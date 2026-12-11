@@ -1,17 +1,75 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native Jujutsu SimpleBackend object storage and immutable snapshot reads.
 pub const commit = @import("simple/commit.zig");
+pub const commit_index = @import("simple/commit_index.zig");
 pub const directory = @import("simple/directory.zig");
 pub const object = @import("simple/object.zig");
 pub const op_store = @import("simple/op_store.zig");
+pub const reader_index = @import("simple/reader_index.zig");
 pub const store = @import("simple/store.zig");
 pub const working_copy = @import("simple/working_copy.zig");
+pub const working_copy_encode = @import("simple/working_copy_encode.zig");
 
 /// Scope the source to a live reader and the same I/O instance used to pin
 /// its directories. The caller keeps the reader alive through all operations.
 pub fn fromDirectory(reader: *directory.Reader, limits: store.Limits) store.Store {
     return .{ .source = .{ .context = reader, .read = directoryRead }, .limits = limits };
 }
+
+pub const Archive = struct {
+    reader: *directory.Reader,
+    limits: store.Limits = .{},
+
+    pub const Error = store.Error || directory.HeadsError || reader_index.Error || error{MultipleOperationHeads};
+    pub const RevisionIssue = enum { no_match, ambiguous_commit, ambiguous_change, hidden, divergent };
+    pub const Difference = union(enum) {
+        changes: store.OwnedDiff,
+        invalid_ref: struct { side: enum { from, to }, issue: RevisionIssue },
+    };
+
+    /// Multiple heads require history reconciliation. A reader can instead
+    /// select an immutable operation explicitly.
+    pub fn soleHead(archive: Archive, allocator: std.mem.Allocator) Error!object.Id {
+        const heads = try archive.reader.readOperationHeads(allocator);
+        defer allocator.free(heads);
+        if (heads.len != 1) return error.MultipleOperationHeads;
+        return heads[0];
+    }
+
+    pub fn statusAt(archive: Archive, allocator: std.mem.Allocator, operation_id: object.Id, workspace: []const u8) Error!store.RecordedStatus {
+        const repo = fromDirectory(archive.reader, archive.limits);
+        return repo.statusAt(allocator, archive.reader.io, operation_id, workspace);
+    }
+
+    pub fn diffAt(archive: Archive, allocator: std.mem.Allocator, operation_id: object.Id, workspace: []const u8, from: []const u8, to: []const u8) Error!Difference {
+        const io = archive.reader.io;
+        const repo = fromDirectory(archive.reader, archive.limits);
+        var operation = try repo.readOperation(allocator, io, operation_id);
+        defer operation.deinit();
+        var view = try repo.readView(allocator, io, operation.value.view_id);
+        defer view.deinit();
+        const raw = view.value.workspaceCommit(workspace) orelse return error.MissingWorkingCopy;
+        const current = try object.exact(object.Id, raw);
+
+        var index = try reader_index.Index.open(allocator, archive.reader, operation_id);
+        defer index.deinit();
+        const before = try index.resolve(allocator, io, from, current, view.value.head_ids);
+        if (before != .found) return .{ .invalid_ref = .{ .side = .from, .issue = revisionIssue(before) } };
+        const after = try index.resolve(allocator, io, to, current, view.value.head_ids);
+        if (after != .found) return .{ .invalid_ref = .{ .side = .to, .issue = revisionIssue(after) } };
+        return .{ .changes = try repo.diffCommits(allocator, io, before.found, after.found) };
+    }
+
+    fn revisionIssue(revision: reader_index.Revision) RevisionIssue {
+        return switch (revision) {
+            .no_match, .found => .no_match,
+            .ambiguous_commit => .ambiguous_commit,
+            .ambiguous_change => .ambiguous_change,
+            .hidden => .hidden,
+            .divergent => .divergent,
+        };
+    }
+};
 
 fn directoryRead(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, kind: object.Kind, id: object.Id) store.ReadError![]u8 {
     try io.checkCancel();
@@ -24,8 +82,10 @@ const std = @import("std");
 
 test {
     _ = directory;
+    _ = reader_index;
     _ = store;
     _ = working_copy;
+    _ = working_copy_encode;
 }
 
 test "pinned repository directories reproduce WASI status and diff without a subprocess" {
@@ -56,18 +116,42 @@ test "pinned repository directories reproduce WASI status and diff without a sub
         try folder.writeFile(io, .{ .sub_path = row.id, .data = try std.fmt.hexToBytes(&bytes, row.wire) });
     }
 
+    try root.createDirPath(io, "op_heads/heads");
+    try root.createDirPath(io, "index/op_links");
+    try root.createDirPath(io, "index/segments");
+    try root.writeFile(io, .{ .sub_path = "op_heads/type", .data = "simple_op_heads_store" });
+    try root.writeFile(io, .{ .sub_path = "index/type", .data = "default" });
+    const heads = try root.openDir(io, "op_heads/heads", .{});
+    defer heads.close(io);
+    const links = try root.openDir(io, "index/op_links", .{});
+    defer links.close(io);
+    const segments = try root.openDir(io, "index/segments", .{});
+    defer segments.close(io);
+    try heads.writeFile(io, .{ .sub_path = expected.operation_id, .data = "" });
+    try links.writeFile(io, .{ .sub_path = expected.operation_id, .data = try std.fmt.hexToBytes(&bytes, expected.association) });
+    try segments.writeFile(io, .{ .sub_path = expected.segment_id, .data = try std.fmt.hexToBytes(&bytes, expected.segment) });
+
     var reader = try directory.Reader.open(io, root, .{});
     defer reader.deinit();
-    const repository = fromDirectory(&reader, .{});
-    const op = try object.parseId(expected.operation_id);
-    var recorded = try repository.statusAt(allocator, io, op, "default");
+    const archive: Archive = .{ .reader = &reader };
+    const op = try archive.soleHead(allocator);
+    try std.testing.expectEqual(try object.parseId(expected.operation_id), op);
+    var recorded = try archive.statusAt(allocator, op, "default");
     defer recorded.deinit();
     const status = try render.status(allocator, recorded.status.changes, &recorded.change_id);
     defer allocator.free(status);
     try std.testing.expectEqualStrings(expected.status, status);
-    var diff = try repository.diffCommits(allocator, io, object.root_commit, recorded.commit_id);
-    defer diff.deinit();
-    const patch = try render.gitDiff(allocator, diff.entries, 4096);
+    const root_hex = object.hex(object.root_commit);
+    var diff = try archive.diffAt(allocator, op, "default", &root_hex, expected.change_id);
+    try std.testing.expect(diff == .changes);
+    defer diff.changes.deinit();
+    const patch = try render.gitDiff(allocator, diff.changes.entries, 4096);
     defer allocator.free(patch);
     try std.testing.expectEqualStrings(expected.patch, patch);
+    const missing = try archive.diffAt(allocator, op, "default", "@", "!unknown");
+    try std.testing.expect(missing == .invalid_ref);
+    try std.testing.expect(missing.invalid_ref.side == .to);
+    try std.testing.expect(missing.invalid_ref.issue == .no_match);
+    try heads.writeFile(io, .{ .sub_path = &root_hex, .data = "" });
+    try std.testing.expectError(error.MultipleOperationHeads, archive.soleHead(allocator));
 }

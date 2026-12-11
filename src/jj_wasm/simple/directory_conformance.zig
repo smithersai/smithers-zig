@@ -144,3 +144,93 @@ test "SimpleBackend leaves cancellation and allocation failures typed" {
     defer allocator.free(recovered);
     try testing.expectEqualStrings("fixture", recovered);
 }
+
+test "SimpleOpHeadsStore lists sorted typed IDs and the explicit virtual root from names alone" {
+    const IgnoreHeadLeaves = struct {
+        fn leaf(_: ?*anyopaque, operation_io: std.Io, folder: std.Io.Dir, name: []const u8) directory.Error!std.Io.File {
+            if (!std.mem.eql(u8, name, "type")) return error.ReadFailed;
+            const standard: directory.Openers = .{};
+            return standard.leaf(standard.context, operation_io, folder, name);
+        }
+    };
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const root = fixture.dir;
+    try makeStore(root);
+    try root.createDirPath(io, "op_heads/heads");
+    try root.writeFile(io, .{ .sub_path = "op_heads/type", .data = "simple_op_heads_store" });
+    const heads_dir = try root.openDir(io, "op_heads/heads", .{});
+    defer heads_dir.close(io);
+    try heads_dir.writeFile(io, .{ .sub_path = "lock", .data = "unrelated fixture" });
+    const older: directory.Id = @splat(0x11);
+    const newer: directory.Id = @splat(0x33);
+    const virtual_root: directory.Id = @splat(0);
+    // Content and entry kind do not participate in the upstream head list.
+    try heads_dir.writeFile(io, .{ .sub_path = &object.hex(newer), .data = "ignored" });
+    try heads_dir.writeFile(io, .{ .sub_path = &object.hex(virtual_root), .data = "" });
+    try heads_dir.symLink(io, "unused", &object.hex(older), .{});
+    const repo = try root.openDir(io, ".", .{});
+    const opened = directory.Reader.open(io, repo, .{ .openers = .{ .leaf = IgnoreHeadLeaves.leaf } });
+    repo.close(io);
+    var reader = try opened;
+    defer reader.deinit();
+    const heads = try reader.readOperationHeads(allocator);
+    defer allocator.free(heads);
+    try testing.expectEqualSlices(directory.Id, &.{ virtual_root, older, newer }, heads);
+}
+
+test "SimpleOpHeadsStore validates its marker and refuses corrupt or empty head results" {
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const root = fixture.dir;
+    try makeStore(root);
+    try root.createDirPath(io, "op_heads/heads");
+    try root.writeFile(io, .{ .sub_path = "op_heads/type", .data = "wrong" });
+    var reader = try directory.Reader.open(io, root, .{ .max_head_entries = 2 });
+    defer reader.deinit();
+    try testing.expectError(error.UnsupportedStore, reader.readOperationHeads(allocator));
+    try root.writeFile(io, .{ .sub_path = "op_heads/type", .data = "simple_op_heads_store" });
+    try root.writeFile(io, .{ .sub_path = "op_heads/heads/lock", .data = "" });
+    try testing.expectError(error.NoOperationHeads, reader.readOperationHeads(allocator));
+    try root.writeFile(io, .{ .sub_path = "op_heads/heads/aa", .data = "" });
+    try testing.expectError(error.InvalidOperationHead, reader.readOperationHeads(allocator));
+    try root.deleteFile(io, "op_heads/heads/aa");
+    try root.writeFile(io, .{ .sub_path = "op_heads/heads/fixture", .data = "" });
+    try root.writeFile(io, .{ .sub_path = "op_heads/heads/ignored", .data = "" });
+    try testing.expectError(error.OperationHeadsLimit, reader.readOperationHeads(allocator));
+    try root.rename("op_heads/heads", root, "op_heads/alternate", io);
+    try root.symLink(io, "alternate", "op_heads/heads", .{ .is_directory = true });
+    try testing.expectError(error.UnsafePath, reader.readOperationHeads(allocator));
+}
+
+test "DefaultIndexStore reads typed op links and commit segments with independent byte limits" {
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const root = fixture.dir;
+    try makeStore(root);
+    try root.createDirPath(io, "index/op_links");
+    try root.createDirPath(io, "index/segments");
+    try root.writeFile(io, .{ .sub_path = "index/type", .data = "default" });
+    const links = try root.openDir(io, "index/op_links", .{});
+    defer links.close(io);
+    const segments = try root.openDir(io, "index/segments", .{});
+    defer segments.close(io);
+    try links.writeFile(io, .{ .sub_path = &hex, .data = "link" });
+    try segments.writeFile(io, .{ .sub_path = &hex, .data = "segment" });
+    var reader = try directory.Reader.open(io, root, .{ .max_object_bytes = 4, .max_segment_bytes = 7 });
+    defer reader.deinit();
+    const link = try reader.readIndexLink(allocator, id);
+    defer allocator.free(link);
+    try testing.expectEqualStrings("link", link);
+    const segment = try reader.readIndexSegment(allocator, id);
+    defer allocator.free(segment);
+    try testing.expectEqualStrings("segment", segment);
+    try testing.expectError(error.ObjectNotFound, reader.readIndexSegment(allocator, @splat(0xcc)));
+    try links.writeFile(io, .{ .sub_path = &hex, .data = "longer" });
+    try testing.expectError(error.ObjectTooLarge, reader.readIndexLink(allocator, id));
+    try segments.writeFile(io, .{ .sub_path = &hex, .data = "too long" });
+    try testing.expectError(error.ObjectTooLarge, reader.readIndexSegment(allocator, id));
+    try root.writeFile(io, .{ .sub_path = "index/type", .data = "default\n" });
+    try testing.expectError(error.UnsupportedStore, reader.readIndexLink(allocator, id));
+    try testing.expectError(error.UnsupportedStore, reader.readIndexSegment(allocator, id));
+}

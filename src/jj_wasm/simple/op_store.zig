@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native reader for Jujutsu's simple_op_store at 1d7ce38.
+//! Native codec for Jujutsu's simple_op_store at 1d7ce38.
 const std = @import("std");
+const encoder = @import("op_store/encode.zig");
 const model = @import("op_store/model.zig");
 const operation = @import("op_store/operation.zig");
 const view = @import("op_store/view.zig");
@@ -20,6 +21,11 @@ pub const Error = wire.Error;
 pub const max_object_bytes = wire.max_object_bytes;
 pub const root_operation_id = model.root_operation_id;
 pub const root_view_id = model.root_view_id;
+
+/// Return caller-owned protobuf for a normalized, persistable operation.
+pub const encodeOperation = encoder.operation;
+/// Return caller-owned protobuf for a view with ordered, unique set and map entries.
+pub const encodeView = encoder.view;
 
 fn Decoded(comptime T: type) type {
     return struct {

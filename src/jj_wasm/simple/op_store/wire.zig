@@ -10,6 +10,8 @@ pub const max_entries = 65_536;
 pub const Error = proto.Error || error{
     EvenNumberOfRefTargetTerms,
     InvalidHashLength,
+    InvalidOpStoreOperation,
+    InvalidOpStoreOrder,
     InvalidOpStoreWire,
     InvalidRefTarget,
     InvalidRemoteRefStateValue,

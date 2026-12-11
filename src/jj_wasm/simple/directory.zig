@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const object = @import("object.zig");
+const proto = @import("proto.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -10,6 +11,7 @@ const File = Io.File;
 
 pub const Kind = object.Kind;
 pub const Id = object.Id;
+pub const max_index_segment_bytes = 64 * 1024 * 1024;
 pub const Error = Allocator.Error || Io.Cancelable || error{
     UnsupportedPlatform,
     UnsupportedStore,
@@ -20,28 +22,38 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
     ObjectChanged,
     ReadFailed,
 };
+pub const HeadsError = Error || error{
+    NoOperationHeads,
+    InvalidOperationHead,
+    OperationHeadsLimit,
+};
 
 pub const Openers = struct {
     context: ?*anyopaque = null,
     /// Open one directory component without following links.
     directory: *const fn (?*anyopaque, Io, Dir, []const u8) Error!Dir = openDirectory,
+    /// Open one fresh directory cursor without following links.
+    iterable_directory: *const fn (?*anyopaque, Io, Dir, []const u8) Error!Dir = openIterableDirectory,
     /// Open one leaf read-only, nonblocking, and without following links.
     leaf: *const fn (?*anyopaque, Io, Dir, []const u8) Error!File = openLeaf,
 };
 
 pub const Options = struct {
     max_object_bytes: usize = object.max_object_bytes,
+    max_segment_bytes: usize = max_index_segment_bytes,
+    max_head_entries: usize = 100_000,
     openers: Openers = .{},
 };
 
 pub const Reader = struct {
     io: Io,
     options: Options,
+    repo: Dir,
     store: Dir,
     op_store: Dir,
 
     /// `repo` is an already pinned `.jj/repo` directory. Reader borrows it
-    /// during admission and owns only the two verified child descriptors.
+    /// during admission and owns its duplicate plus the two verified children.
     pub fn open(io: Io, repo: Dir, options: Options) Error!Reader {
         try io.checkCancel();
         const store = try options.openers.directory(options.openers.context, io, repo, "store");
@@ -50,12 +62,14 @@ pub const Reader = struct {
         const op_store = try options.openers.directory(options.openers.context, io, repo, "op_store");
         errdefer op_store.close(io);
         try checkMarker(io, options.openers, op_store, "simple_op_store");
-        return .{ .io = io, .options = options, .store = store, .op_store = op_store };
+        const repo_copy = try options.openers.directory(options.openers.context, io, repo, ".");
+        return .{ .io = io, .options = options, .repo = repo_copy, .store = store, .op_store = op_store };
     }
 
     pub fn deinit(reader: *Reader) void {
         reader.op_store.close(reader.io);
         reader.store.close(reader.io);
+        reader.repo.close(reader.io);
         reader.* = undefined;
     }
 
@@ -75,11 +89,64 @@ pub const Reader = struct {
             .operation => "operations",
             .view => "views",
         };
+        return reader.readObject(allocator, store, name, id, reader.options.max_object_bytes);
+    }
+
+    /// Head entries encode identity entirely in their names. The returned IDs
+    /// are owned and sorted, and an explicitly listed zero ID remains the root.
+    pub fn readOperationHeads(reader: *const Reader, allocator: Allocator) HeadsError![]Id {
+        try reader.io.checkCancel();
+        const openers = reader.options.openers;
+        const store = try openers.directory(openers.context, reader.io, reader.repo, "op_heads");
+        defer store.close(reader.io);
+        try checkMarker(reader.io, openers, store, "simple_op_heads_store");
+        const folder = try openers.iterable_directory(openers.context, reader.io, store, "heads");
+        defer folder.close(reader.io);
+        var iterator = folder.iterateAssumeFirstIteration();
+        var heads = std.ArrayList(Id).empty;
+        defer heads.deinit(allocator);
+        var seen: usize = 0;
+        while (iterator.next(reader.io) catch |err| return translate(err)) |entry| {
+            try reader.io.checkCancel();
+            if (seen == reader.options.max_head_entries) return error.OperationHeadsLimit;
+            seen += 1;
+            if (!std.unicode.utf8ValidateSlice(entry.name)) return error.InvalidOperationHead;
+            if (!isHexName(entry.name)) continue;
+            const id = object.parseId(entry.name) catch return error.InvalidOperationHead;
+            try heads.append(allocator, id);
+        }
+        try reader.io.checkCancel();
+        if (heads.items.len == 0) return error.NoOperationHeads;
+        std.mem.sortUnstable(Id, heads.items, {}, idLessThan);
+        return heads.toOwnedSlice(allocator);
+    }
+
+    /// Reads the DefaultIndexStore operation-to-commit-index association.
+    pub fn readIndexLink(reader: *const Reader, allocator: Allocator, operation_id: Id) Error![]u8 {
+        return reader.readIndex(allocator, "op_links", operation_id, @min(reader.options.max_object_bytes, proto.max_message_bytes));
+    }
+
+    /// Reads a DefaultIndexStore commit segment. Its schema and identity are
+    /// validated by the commit-index decoder.
+    pub fn readIndexSegment(reader: *const Reader, allocator: Allocator, segment_id: Id) Error![]u8 {
+        return reader.readIndex(allocator, "segments", segment_id, @min(reader.options.max_segment_bytes, max_index_segment_bytes));
+    }
+
+    fn readIndex(reader: *const Reader, allocator: Allocator, subdir: []const u8, id: Id, limit: usize) Error![]u8 {
+        try reader.io.checkCancel();
+        const openers = reader.options.openers;
+        const index = try openers.directory(openers.context, reader.io, reader.repo, "index");
+        defer index.close(reader.io);
+        try checkMarker(reader.io, openers, index, "default");
+        return reader.readObject(allocator, index, subdir, id, limit);
+    }
+
+    fn readObject(reader: *const Reader, allocator: Allocator, store: Dir, name: []const u8, id: Id, limit: usize) Error![]u8 {
         const openers = reader.options.openers;
         const folder = try openers.directory(openers.context, reader.io, store, name);
         defer folder.close(reader.io);
         const hex = object.hex(id);
-        const opened = try openRegular(reader.io, openers, folder, &hex, reader.options.max_object_bytes);
+        const opened = try openRegular(reader.io, openers, folder, &hex, limit);
         defer opened.file.close(reader.io);
         const result = try allocator.alloc(u8, @intCast(opened.stat.size));
         errdefer allocator.free(result);
@@ -87,6 +154,16 @@ pub const Reader = struct {
         return result;
     }
 };
+
+fn isHexName(name: []const u8) bool {
+    if (name.len == 0 or name.len % 2 != 0) return false;
+    for (name) |digit| if (!std.ascii.isHex(digit)) return false;
+    return true;
+}
+
+fn idLessThan(_: void, left: Id, right: Id) bool {
+    return std.mem.order(u8, &left, &right) == .lt;
+}
 
 const Opened = struct { file: File, stat: File.Stat };
 
@@ -145,6 +222,15 @@ fn openDirectory(_: ?*anyopaque, io: Io, parent: Dir, name: []const u8) Error!Di
     };
 }
 
+fn openIterableDirectory(_: ?*anyopaque, io: Io, parent: Dir, name: []const u8) Error!Dir {
+    try io.checkCancel();
+    return switch (comptime builtin.os.tag) {
+        .linux, .macos => parent.openDir(io, name, .{ .access_sub_paths = false, .iterate = true, .follow_symlinks = false }) catch |err| translate(err),
+        .wasi => .{ .handle = try openWasi(io, parent, name, .iterable_directory) },
+        else => error.UnsupportedPlatform,
+    };
+}
+
 fn openLeaf(_: ?*anyopaque, io: Io, parent: Dir, name: []const u8) Error!File {
     try io.checkCancel();
     const handle = switch (comptime builtin.os.tag) {
@@ -161,15 +247,24 @@ fn openLeaf(_: ?*anyopaque, io: Io, parent: Dir, name: []const u8) Error!File {
     return .{ .handle = handle, .flags = .{ .nonblocking = true } };
 }
 
-fn openWasi(io: Io, parent: Dir, name: []const u8, kind: enum { directory, leaf }) Error!std.os.wasi.fd_t {
+fn openWasi(io: Io, parent: Dir, name: []const u8, kind: enum { directory, iterable_directory, leaf }) Error!std.os.wasi.fd_t {
     const wasi = std.os.wasi;
-    const directory = kind == .directory;
-    const base: wasi.rights_t = if (directory)
-        .{ .PATH_OPEN = true, .PATH_FILESTAT_GET = true, .FD_FILESTAT_GET = true }
-    else
-        .{ .FD_READ = true, .FD_SEEK = true, .FD_TELL = true, .FD_FILESTAT_GET = true };
-    const inheriting: wasi.rights_t = if (directory)
-        .{ .PATH_OPEN = true, .PATH_FILESTAT_GET = true, .FD_READ = true, .FD_SEEK = true, .FD_TELL = true, .FD_FILESTAT_GET = true }
+    const directory = kind != .leaf;
+    const base: wasi.rights_t = switch (kind) {
+        .directory => .{ .PATH_OPEN = true, .PATH_FILESTAT_GET = true, .FD_FILESTAT_GET = true },
+        .iterable_directory => .{ .FD_READDIR = true },
+        .leaf => .{ .FD_READ = true, .FD_SEEK = true, .FD_TELL = true, .FD_FILESTAT_GET = true },
+    };
+    const inheriting: wasi.rights_t = if (kind == .directory)
+        .{
+            .PATH_OPEN = true,
+            .PATH_FILESTAT_GET = true,
+            .FD_READ = true,
+            .FD_SEEK = true,
+            .FD_TELL = true,
+            .FD_FILESTAT_GET = true,
+            .FD_READDIR = try inheritWasiReadDir(io, parent),
+        }
     else
         .{};
     while (true) {
@@ -182,6 +277,20 @@ fn openWasi(io: Io, parent: Dir, name: []const u8, kind: enum { directory, leaf 
             .LOOP, .NOTDIR, .NOTCAPABLE, .PERM, .ACCES, .INVAL, .NAMETOOLONG => return error.UnsafePath,
             .ISDIR => return error.NonRegularObject,
             .FBIG, .OVERFLOW => return error.ObjectTooLarge,
+            .NOSYS, .OPNOTSUPP => return error.UnsupportedPlatform,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
+fn inheritWasiReadDir(io: Io, parent: Dir) Error!bool {
+    while (true) {
+        try io.checkCancel();
+        var stat: std.os.wasi.fdstat_t = undefined;
+        switch (std.os.wasi.fd_fdstat_get(parent.handle, &stat)) {
+            .SUCCESS => return stat.fs_rights_inheriting.FD_READDIR,
+            .INTR => continue,
+            .ACCES, .PERM, .NOTCAPABLE => return error.UnsafePath,
             .NOSYS, .OPNOTSUPP => return error.UnsupportedPlatform,
             else => return error.ReadFailed,
         }

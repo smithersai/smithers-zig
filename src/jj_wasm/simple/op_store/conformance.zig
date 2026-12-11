@@ -47,6 +47,12 @@ test "pinned WASI view and operation bytes decode to their original structural I
         "15843c700679ce38946636b86e91581499567a5906704c80bb9498e6459eeda2d79d348467bb64dbd1b2fe938cf7cd646b5c84c8eb62854f2892525c7bd1bb46",
         &std.fmt.bytesToHex(operation.value.contentHash(), .lower),
     );
+    const view_bytes = try store.encodeView(allocator, view.value);
+    defer allocator.free(view_bytes);
+    try std.testing.expectEqualSlices(u8, &wasi_view, view_bytes);
+    const operation_bytes = try store.encodeOperation(allocator, operation.value);
+    defer allocator.free(operation_bytes);
+    try std.testing.expectEqualSlices(u8, &wasi_operation, operation_bytes);
 }
 
 test "structural hashes match pinned Rust snapshots including remote conflicts and predecessor maps" {
@@ -104,6 +110,38 @@ test "structural hashes match pinned Rust snapshots including remote conflicts a
         "f5963c593a63bb852061a86ad919c12c6ba1940eeef30a832524c39ccea6a9f768aa2aa53becec34d379eb291ec6726837c4113857849cb9dcc62dbe0a517176",
         &std.fmt.bytesToHex(operation.contentHash(), .lower),
     );
+    // Wire fixtures independently composed from the pinned Prost field schema
+    // using create_view() and create_operation() as structural inputs.
+    const expected_view = hexFixture(
+        "0a03aaa1110a03aaa2221a2d0a12726566732f68656164732f666561747572651a171a150a050a03fff11112050a03fff222" ++
+            "12050a03fff3331a1c0a0f726566732f68656164732f6d61696e1a091a0712050a03fff1112a260a0764656c657465641204" ++
+            "1a0212001a150a066f726967696e12091a0712050a03ccc33318002a280a046d61696e12091a0712050a03ccc1111a150a06" ++
+            "6f726967696e12091a0712050a03ccc222180132110a0476312e3012091a0712050a03ddd111420e0a0764656661756c7412" ++
+            "03abc111420b0a04746573741203abc2224a091a0712050a03fff1115a4e0a066f726967696e12100a0764656c6574656412" ++
+            "050a03ccc333120f0a046d61696e12050a03ccc22218011a100a0764656c6574656412050a03ddd3331a0f0a0476312e3012" ++
+            "050a03ddd222180160016a140a0764656661756c7412091a0712050a03fff111",
+    );
+    const expected_operation = hexFixture(
+        "0a40aaa111000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ++
+            "000000000000000000000000000000001240bbb1110000000000000000000000000000000000000000000000000000000000" ++
+            "00000000000000000000000000000000000000000000000000000000000000001240bbb22200000000000000000000000000" ++
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a69" ++
+            "0a0808959aef3a10901c120808a09aef3a10901c1a0d636865636b206f757420666f6f2215736f6d652e686f73742e657861" ++
+            "6d706c652e636f6d2a07736f6d656f6e65320e0a046b657931120676616c756531320e0a046b657932120676616c75653242" ++
+            "047465737422050a03111111220f0a03222222120333333312034444442801",
+    );
+    const view_bytes = try store.encodeView(allocator, view);
+    defer allocator.free(view_bytes);
+    try std.testing.expectEqualSlices(u8, &expected_view, view_bytes);
+    const operation_bytes = try store.encodeOperation(allocator, operation);
+    defer allocator.free(operation_bytes);
+    try std.testing.expectEqualSlices(u8, &expected_operation, operation_bytes);
+    var roundtrip_view = try store.decodeView(allocator, view_bytes, .{});
+    defer roundtrip_view.deinit();
+    try std.testing.expectEqual(view.contentHash(), roundtrip_view.value.contentHash());
+    var roundtrip_operation = try store.decodeOperation(allocator, operation_bytes);
+    defer roundtrip_operation.deinit();
+    try std.testing.expectEqual(operation.contentHash(), roundtrip_operation.value.contentHash());
 }
 
 test "legacy workspace and Git head fall back while virtual root remains unparented" {
@@ -211,9 +249,60 @@ test "whole owned operation and view release allocations under failure injection
             defer view.deinit();
             var operation = try store.decodeOperation(gpa, &wasi_operation);
             defer operation.deinit();
+            const view_bytes = try store.encodeView(gpa, view.value);
+            defer gpa.free(view_bytes);
+            const operation_bytes = try store.encodeOperation(gpa, operation.value);
+            defer gpa.free(operation_bytes);
             try std.testing.expectEqual(@as(usize, 1), view.value.wc_commit_ids.len);
             try std.testing.expectEqual(@as(usize, 1), operation.value.parents.len);
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Fixture.decode, .{});
+}
+
+test "writer keeps optional defaults and repeated empty IDs distinct" {
+    const view_id: store.ViewId = @splat(0x11);
+    const parents = [_]store.OperationId{store.root_operation_id};
+    const operation: store.Operation = .{
+        .view_id = view_id,
+        .parents = &parents,
+        .metadata = .{
+            .start_time = .{ .millis_since_epoch = -1, .tz_offset = -480 },
+            .is_snapshot = true,
+            .workspace_name = "",
+            .attributes = &.{.{ .name = "", .value = "" }},
+        },
+        .commit_predecessors = &.{.{ .name = "", .value = &.{""} }},
+    };
+    const encoded = try store.encodeOperation(allocator, operation);
+    defer allocator.free(encoded);
+    const expected = "\x0a\x40".* ++ view_id ++ "\x12\x40".* ++ parents[0] ++
+        "\x1a\x20\x0a\x16\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01".* ++
+        "\x10\xa0\xfc\xff\xff\xff\xff\xff\xff\xff\x01\x12\x00\x32\x00\x38\x01\x42\x00".* ++
+        "\x22\x02\x12\x00\x28\x01".*;
+    try std.testing.expectEqualSlices(u8, &expected, encoded);
+    var decoded = try store.decodeOperation(allocator, encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqual(operation.contentHash(), decoded.value.contentHash());
+}
+
+test "writer refuses unordered or duplicate views and operations without persistable parents" {
+    try std.testing.expectError(error.InvalidOpStoreOperation, store.encodeOperation(allocator, store.Operation.root()));
+    try std.testing.expectError(error.InvalidOpStoreOperation, store.encodeOperation(allocator, .{ .view_id = store.root_view_id }));
+    try std.testing.expectError(error.InvalidOpStoreOrder, store.encodeView(allocator, .{ .head_ids = &.{ "b", "a" } }));
+    try std.testing.expectError(error.InvalidOpStoreOrder, store.encodeView(allocator, .{ .head_ids = &.{ "a", "a" } }));
+    const unsorted: store.View = .{ .wc_commit_ids = &.{
+        .{ .name = "z", .value = "x" },
+        .{ .name = "a", .value = "y" },
+    } };
+    try std.testing.expectError(error.InvalidOpStoreOrder, store.encodeView(allocator, unsorted));
+    try std.testing.expectError(error.InvalidRefTarget, store.encodeView(allocator, .{
+        .local_bookmarks = &.{.{ .name = "absent", .value = .{} }},
+    }));
+    try std.testing.expectError(error.InvalidRefTarget, store.encodeView(allocator, .{
+        .git_heads = &.{.{ .name = "bad", .value = .{ .terms = &.{ "id", null } } }},
+    }));
+    try std.testing.expectError(error.InvalidUtf8, store.encodeView(allocator, .{
+        .wc_commit_ids = &.{.{ .name = "\xff", .value = "id" }},
+    }));
 }
