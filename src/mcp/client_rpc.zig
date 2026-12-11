@@ -14,7 +14,7 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     InvalidResponse,
 };
 
-pub const Request = struct { id: u64, bytes: []const u8, timeout_ms: u64 };
+pub const Request = struct { id: u64, bytes: []const u8, timeout_ms: u64, method: []const u8 = "" };
 
 pub const Transport = struct {
     context: *anyopaque,
@@ -139,4 +139,8 @@ fn containsBoundedWord(text: []const u8, needle: []const u8) bool {
 
 fn word(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+pub fn replyMatches(record: json.Object, id: u64) Error!bool {
+    return (try candidate(record, id)) != null;
 }

@@ -209,6 +209,7 @@ const Connection = struct {
             .id = id,
             .bytes = bytes,
             .timeout_ms = timeout_ms,
+            .method = method,
         }) catch |err| {
             switch (err) {
                 error.ConnectionClosed, error.SpawnFailed, error.ProtocolError => connection.terminate(err),

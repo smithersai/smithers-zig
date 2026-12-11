@@ -5,6 +5,7 @@ const stdio = @import("mcp/stdio.zig");
 
 pub const wire = @import("mcp/wire.zig");
 pub const client = @import("mcp/client.zig");
+pub const client_stdio = @import("mcp/client_stdio.zig");
 pub const McpError = server.McpError;
 pub const Protocol = server.Protocol;
 pub const Info = server.Info;
@@ -21,5 +22,6 @@ pub const StdioError = stdio.Error;
 
 test {
     _ = client;
+    _ = client_stdio;
     _ = @import("mcp/conformance.zig");
 }
