@@ -48,6 +48,10 @@ test "native flow composition reopens durable storage and resumes with pinned pl
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "hosted Pins shard sequences v2 receipts, compacts, and resumes backfill over SQLite" {
+    try smithers.mvp.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite notes enforce namespace boundaries and atomic supersession" {
     try smithers.memory.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

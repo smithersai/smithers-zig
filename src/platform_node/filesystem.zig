@@ -248,6 +248,15 @@ pub fn pinnedDirectory(raw: kernel.Target) Error!Dir {
     };
 }
 
+/// The returned regular file borrows the pinned target's lifetime.
+pub fn pinnedFile(raw: kernel.Target) Error!File {
+    const target = try fromTarget(raw);
+    return switch (target.node) {
+        .file => |file| file,
+        else => error.InvalidResource,
+    };
+}
+
 fn checkedRegular(file: File, io: Io) Error!void {
     const stat = file.stat(io) catch |err| return classify(err);
     if (stat.kind != .file or stat.nlink != 1) return error.PermissionDenied;
