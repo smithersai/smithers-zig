@@ -32,6 +32,14 @@ test "native runtime publishes state through the same row that fences run owners
     try smithers.claimed_runtime.testing.sqliteClaimedRuntimeConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "SQLite notes enforce namespace boundaries and atomic supersession" {
+    try smithers.memory.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
+test "SQLite memory schema refuses unsafe legacy namespace keys atomically" {
+    try smithers.memory.testing.sqliteSchemaConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
