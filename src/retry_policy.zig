@@ -258,11 +258,23 @@ pub const Schedule = struct {
     pub const Step = struct { attempt: u64, decision: RetryDecision };
 
     pub fn step(driver: *Schedule, now_ms: f64, failure: Failure, random: std.Random) ?Step {
+        return driver.stepUsing(now_ms, failure, .{ .service = random });
+    }
+
+    pub fn stepWithSample(driver: *Schedule, now_ms: f64, failure: Failure, random: ?f64) ?Step {
+        return driver.stepUsing(now_ms, failure, .{ .sample = random });
+    }
+
+    fn stepUsing(driver: *Schedule, now_ms: f64, failure: Failure, random: union(enum) { service: std.Random, sample: ?f64 }) ?Step {
         if (driver.stopped) return null;
         const start = driver.start_ms orelse now_ms;
         driver.start_ms = start;
         driver.attempt += 1;
-        const decision = driver.policy.decideWithRandom(driver.attempt, failure, now_ms - start, random);
+        const draw = switch (random) {
+            .service => |service| driver.policy.sample(service),
+            .sample => |sample| sample,
+        };
+        const decision = driver.policy.decide(driver.attempt, failure, .{ .elapsed_ms = now_ms - start, .random = draw });
         driver.stopped = decision == .give_up;
         return .{ .attempt = driver.attempt, .decision = decision };
     }
