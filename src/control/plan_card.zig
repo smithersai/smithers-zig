@@ -87,3 +87,30 @@ pub fn withBudget(arena: Allocator, envelope: json.Json, budget: ?json.Object) !
     }
     return .{ .object = held };
 }
+
+test "Control plan card matches the pinned Effect-backed review projection" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const envelope = try std.json.parseFromSliceLeaky(json.Json, arena, "{\"capabilities\":[\"fs:read:src/**\"],\"flows\":[],\"budget\":{\"tokens\":42}}", .{});
+    const base = try std.json.parseFromSliceLeaky(json.Json, arena, "{\"planId\":\"plan-fixture\",\"flow\":\"fixture\",\"digest\":\"graph-fixture\",\"nodes\":[{\"id\":\"build\"}]}", .{});
+    const wanted = try std.json.parseFromSliceLeaky(json.Json, arena, "{\"build\":\"cached\"}", .{});
+    const payload = try std.json.parseFromSliceLeaky(json.Json, arena, "{\"z\":\"é\",\"a\":1}", .{});
+    const result = (try make(arena, .standard, .{
+        .id = "plan-fixture",
+        .flow = "fixture",
+        .payload = payload,
+        .envelope = envelope,
+        .deploy = false,
+        .execution_digest = "implementation-fixture",
+        .compiled = base,
+        .statuses = wanted.object,
+    })).object;
+    const approval = result.get("approval").?.object;
+    const expected = "881af6eef66c879ed7e62d96811d038233774b50799d77d6807087498492477c";
+    try std.testing.expectEqualStrings(expected, try json.field(result, "digest"));
+    try std.testing.expectEqualStrings(expected, try json.field(approval.get("target").?.object, "digest"));
+    try std.testing.expectEqualStrings("{\"a\":1,\"z\":\"é\"}", try json.field(result, "inputSummary"));
+    try std.testing.expectEqualStrings("cached", try json.field(result.get("nodes").?.array.items[0].object, "status"));
+    try std.testing.expectEqualStrings("approve:plan-fixture", try json.field(approval, "idempotencyKey"));
+}

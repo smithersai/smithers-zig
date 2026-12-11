@@ -379,6 +379,7 @@ test {
     _ = flow_list;
     _ = execution_list;
     _ = approval_authority;
+    _ = @import("control/plan_card.zig");
     _ = watch;
 }
 
