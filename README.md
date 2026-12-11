@@ -46,6 +46,8 @@ zig-out/bin/smithers-zig index --packages packages.json '//app:*' --json
 zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
 ```
 
+To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
+
 ## Zig Code Mode
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.

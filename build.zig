@@ -63,13 +63,15 @@ pub fn build(b: *std.Build) void {
         });
         b.step("test-jj", "Run the Jujutsu integration tests").dependOn(&b.addRunArtifact(jj_tests).step);
     }
+    const cli_info = b.addOptions();
+    cli_info.addOption([]const u8, "version", @import("build.zig.zon").version);
     const cli = b.addExecutable(.{
         .name = "smithers-zig",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "smithers", .module = library }},
+            .imports = &.{ .{ .name = "smithers", .module = library }, .{ .name = "build_info", .module = cli_info.createModule() } },
         }),
     });
     b.installArtifact(cli);

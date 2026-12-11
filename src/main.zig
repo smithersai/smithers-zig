@@ -1,10 +1,14 @@
 const std = @import("std");
 const smithers = @import("smithers");
+const build_info = @import("build_info");
+const mcp_command = @import("cli/mcp.zig");
 
 const help =
     \\Usage: smithers-zig canonical | key | codemode <source.zig>
     \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
     \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
+    \\       smithers-zig --mcp --packages <manifest.json>
+    \\       smithers-zig --version
     \\canonical and key accept JSON on stdin.
     \\codemode requires SMITHERS_ZIG_ROOT, SMITHERS_BUBBLEWRAP and SMITHERS_CODEMODE_SCRATCH.
     \\
@@ -26,6 +30,15 @@ pub fn main(init: std.process.Init) !void {
 fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const u8) !u8 {
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help")) {
         try output.writeAll(help);
+        return 0;
+    }
+    if (args.len == 1 and std.mem.eql(u8, args[0], "--version")) {
+        try output.print("{s}\n", .{build_info.version});
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[0], "--mcp") and std.mem.eql(u8, args[1], "--packages")) {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], init.arena.allocator(), .limited(smithers.target_commands.max_manifest_bytes));
+        try mcp_command.serve(init.gpa, init.io, std.Io.File.stdin(), output, build_info.version, bytes);
         return 0;
     }
     if (args.len == 1 and (std.mem.eql(u8, args[0], "canonical") or std.mem.eql(u8, args[0], "key"))) {
