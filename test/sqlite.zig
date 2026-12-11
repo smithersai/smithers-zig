@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "headless sh reads the pinned Hub schema and scopes sandbox visibility" {
+    try smithers.sh_headless.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "attempt lifecycle and owner fencing share the SQLite write transaction" {
     try smithers.attempt_store.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
