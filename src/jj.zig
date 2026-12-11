@@ -1,8 +1,13 @@
 //! Jujutsu repository operations over an injected, containment-aware command runner.
 const std = @import("std");
+pub const repository = @import("repository.zig");
 
 const Allocator = std.mem.Allocator;
 pub const minimum_version: std.SemanticVersion = .{ .major = 0, .minor = 39, .patch = 0 };
+
+test {
+    _ = repository;
+}
 
 pub const JjErrorCode = enum { not_installed, conflict, invalid_ref, snapshot_refused, stale_workspace, unsupported_version, unknown };
 pub const JjError = Allocator.Error || std.Io.Cancelable || error{

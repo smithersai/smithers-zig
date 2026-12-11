@@ -1,0 +1,419 @@
+//! Portable Smithers observability with injected time, output and redaction.
+const std = @import("std");
+const bounded_json = @import("bounded_json.zig");
+const canonical = @import("canonical.zig");
+const journal = @import("journal.zig");
+const journal_redaction = @import("journal/redaction.zig");
+const common = @import("observability/common.zig");
+const record = @import("observability/record.zig");
+const Queue = @import("observability/queue.zig").Queue;
+
+pub const endpoint = @import("observability/endpoint.zig");
+pub const resource = @import("observability/resource.zig");
+pub const metric = @import("observability/metric.zig");
+pub const otlp = @import("observability/otlp.zig");
+pub const Clock = common.Clock;
+pub const Signal = common.Signal;
+pub const Log = record.Log;
+pub const Level = record.Level;
+pub const Minimum = record.Minimum;
+pub const CauseReason = record.CauseReason;
+pub const SpanIdentity = record.SpanIdentity;
+
+const Allocator = std.mem.Allocator;
+const Json = std.json.Value;
+
+pub const Runtime = struct {
+    io: std.Io,
+    allocator: Allocator,
+    clock: Clock,
+    redactor: journal.Redactor,
+};
+
+pub const SnapshotError = Allocator.Error || std.Io.Cancelable || error{ InvalidTimestamp, SnapshotTooLarge };
+
+pub const Sink = struct {
+    context: *anyopaque,
+    write: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
+};
+
+pub const Logger = struct {
+    runtime: Runtime,
+    sink: Sink,
+    minimum: Minimum = .{ .level = .info },
+
+    pub fn log(logger: Logger, event: Log) anyerror!bool {
+        if (!logger.minimum.admits(event.level)) return false;
+        const bytes = try snapshot(logger.runtime, event, .structured, record.maximum_snapshot_bytes);
+        defer logger.runtime.allocator.free(bytes);
+        try logger.sink.write(logger.sink.context, logger.runtime.io, bytes);
+        return true;
+    }
+};
+
+/// Returns independent bytes suitable for a deferred sink. The caller owns them.
+pub fn snapshot(runtime: Runtime, event: Log, format: record.Format, requested_limit: usize) SnapshotError![]u8 {
+    const limit = @min(requested_limit, record.maximum_snapshot_bytes);
+    const now = runtime.clock.nowMillis(runtime.io);
+    var scratch = std.heap.ArenaAllocator.init(runtime.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const draft = try record.value(arena, event, now, format);
+    var admitted = try bounded_json.admit(runtime.allocator, draft, .{
+        .max_bytes = limit,
+        .max_depth = record.maximum_snapshot_depth,
+        .max_members = record.maximum_snapshot_members,
+        .max_total_members = record.maximum_snapshot_members,
+        .max_nodes = record.maximum_snapshot_members + 1,
+    }, .{});
+    defer admitted.deinit();
+    switch (admitted) {
+        .ok => |safe| {
+            const redacted = protect(arena, safe.value, runtime.redactor, limit) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |specific| return specific,
+                else => return trimmed(runtime.allocator, arena, event, now, format, limit, record.unrenderable),
+            };
+            return encodeBounded(runtime.allocator, redacted, limit) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SnapshotTooLarge => {
+                    return trimmed(runtime.allocator, arena, event, now, format, limit, record.truncated);
+                },
+                else => return err,
+            };
+        },
+        .refused => |refusal| {
+            const marker = switch (refusal.code) {
+                .depth, .nodes, .bytes, .array_length, .members => record.truncated,
+                else => record.unrenderable,
+            };
+            return trimmed(runtime.allocator, arena, event, now, format, limit, marker);
+        },
+    }
+}
+
+fn encodeBounded(allocator: Allocator, draft: Json, limit: usize) SnapshotError![]u8 {
+    const buffer = try allocator.alloc(u8, limit);
+    defer allocator.free(buffer);
+    var writer: std.Io.Writer = .fixed(buffer);
+    canonical.write(allocator, &writer, draft) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SnapshotTooLarge,
+    };
+    return allocator.dupe(u8, writer.buffered());
+}
+
+fn trimmed(
+    allocator: Allocator,
+    arena: Allocator,
+    event: Log,
+    now: i64,
+    format: record.Format,
+    limit: usize,
+    marker: []const u8,
+) SnapshotError![]u8 {
+    const stripped: Log = .{
+        .level = event.level,
+        .message = record.str(marker),
+        .fiber_id = event.fiber_id,
+        .span = event.span,
+    };
+    const draft = try record.value(arena, stripped, now, format);
+    return encodeBounded(allocator, draft, limit);
+}
+
+pub const JournalDelivery = struct {
+    context: *anyopaque,
+    emit: *const fn (*anyopaque, std.Io, Event) anyerror!Receipt,
+
+    pub const Event = struct {
+        run_id: []const u8,
+        source_id: []const u8 = "flows/observability/logger",
+        event_type: []const u8 = "telemetry.log",
+        payload_json: []const u8,
+        version: u8 = 1,
+        source: []const u8 = "/observability",
+    };
+
+    pub const Receipt = enum { accepted, duplicate, dropped };
+};
+
+pub const DurableJournalSink = struct {
+    journal: journal.Journal,
+    allocator: Allocator,
+    fence: journal.Fence,
+
+    pub fn delivery(adapter: *DurableJournalSink) JournalDelivery {
+        return .{ .context = adapter, .emit = emit };
+    }
+
+    fn emit(context: *anyopaque, _: std.Io, event: JournalDelivery.Event) anyerror!JournalDelivery.Receipt {
+        const adapter: *DurableJournalSink = @ptrCast(@alignCast(context));
+        var scratch = std.heap.ArenaAllocator.init(adapter.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const payload = try std.json.parseFromSliceLeaky(Json, arena, event.payload_json, .{});
+        var meta: std.json.ObjectMap = .empty;
+        try meta.put(arena, "version", .{ .integer = event.version });
+        try meta.put(arena, "source", record.str(event.source));
+        const input: journal.Input = .{
+            .run_id = event.run_id,
+            .source_id = event.source_id,
+            .event_type = event.event_type,
+            .payload = payload,
+            .meta = .{ .object = meta },
+        };
+        const receipt = switch (adapter.fence) {
+            .owned => |owner| try adapter.journal.emitDurable(adapter.allocator, input, owner),
+            .unfenced => try adapter.journal.emitDurableUnfenced(adapter.allocator, input),
+        };
+        return switch (receipt) {
+            .accepted => .accepted,
+            .duplicate => .duplicate,
+        };
+    }
+};
+
+pub const JournalLogger = struct {
+    runtime: Runtime,
+    downstream: JournalDelivery,
+    metrics: *metric.Registry,
+    options: Options,
+    queue: Queue,
+    worker: std.Io.Mutex = .init,
+
+    pub const maximum_capacity = 65_536;
+    pub const options_error_tag = "@smthrs/observability/InvalidJournalLoggerOptions";
+    pub const Options = struct {
+        run_id: []const u8,
+        capacity: usize = 256,
+        minimum: Minimum = .{ .level = .info },
+        diagnostic: ?Diagnostic = null,
+    };
+    pub const Diagnostic = struct {
+        context: *anyopaque,
+        warn: *const fn (*anyopaque, []const u8, Code) void,
+
+        pub const Code = enum { journal_forwarding_failed, journal_forwarding_defect };
+    };
+    pub const Offer = enum { accepted, filtered, dropped };
+    pub const Drain = struct { attempted: usize = 0, accepted: usize = 0, dropped: usize = 0, busy: bool = false };
+
+    pub fn init(
+        runtime: Runtime,
+        downstream: JournalDelivery,
+        metrics: *metric.Registry,
+        options: Options,
+    ) (Allocator.Error || error{InvalidJournalLoggerOptions})!JournalLogger {
+        if (options.capacity == 0 or options.capacity > maximum_capacity or options.run_id.len == 0 or
+            !common.validText(options.run_id, 1024)) return error.InvalidJournalLoggerOptions;
+        var captured = options;
+        captured.run_id = try runtime.allocator.dupe(u8, options.run_id);
+        errdefer runtime.allocator.free(captured.run_id);
+        return .{
+            .runtime = runtime,
+            .downstream = downstream,
+            .metrics = metrics,
+            .options = captured,
+            .queue = try Queue.init(runtime.allocator, options.capacity),
+        };
+    }
+
+    /// Call after producers and drains have joined. Shutdown losses are counted explicitly.
+    pub fn deinit(logger: *JournalLogger) void {
+        const discarded = logger.queue.deinit(logger.runtime.allocator);
+        logger.runtime.allocator.free(logger.options.run_id);
+        _ = logger.metrics.add(.observability_log_dropped, discarded);
+    }
+
+    pub fn offer(logger: *JournalLogger, event: Log) SnapshotError!Offer {
+        if (!logger.options.minimum.admits(event.level)) return .filtered;
+        const slot = logger.queue.reserve(logger.runtime.io) orelse {
+            _ = logger.metrics.add(.observability_log_dropped, 1);
+            return .dropped;
+        };
+        const bytes = snapshot(logger.runtime, event, .durable, record.maximum_snapshot_bytes) catch |err| {
+            logger.queue.finish(logger.runtime.io, slot, null);
+            _ = logger.metrics.add(.observability_log_dropped, 1);
+            return err;
+        };
+        logger.queue.finish(logger.runtime.io, slot, bytes);
+        return .accepted;
+    }
+
+    /// Drives delivery on a caller-owned task or event loop. One worker drains at a time.
+    pub fn drain(logger: *JournalLogger, limit: usize) std.Io.Cancelable!Drain {
+        if (!logger.worker.tryLock()) return .{ .busy = true };
+        defer logger.worker.unlock(logger.runtime.io);
+        var result: Drain = .{};
+        for (0..limit) |_| {
+            const item = logger.queue.pop(logger.runtime.io);
+            switch (item) {
+                .vacant => break,
+                .skipped => {},
+                .ready => |bytes| {
+                    defer logger.runtime.allocator.free(bytes);
+                    result.attempted += 1;
+                    const receipt = logger.downstream.emit(logger.downstream.context, logger.runtime.io, .{
+                        .run_id = logger.options.run_id,
+                        .payload_json = bytes,
+                    }) catch |err| {
+                        _ = logger.metrics.add(.observability_log_dropped, 1);
+                        result.dropped += 1;
+                        if (err == error.Canceled) return error.Canceled;
+                        if (logger.options.diagnostic) |diag| {
+                            const code: Diagnostic.Code = if (err == error.Defect)
+                                .journal_forwarding_defect
+                            else
+                                .journal_forwarding_failed;
+                            diag.warn(diag.context, logger.options.run_id, code);
+                        }
+                        continue;
+                    };
+                    if (receipt == .dropped) {
+                        _ = logger.metrics.add(.observability_log_dropped, 1);
+                        result.dropped += 1;
+                    } else result.accepted += 1;
+                },
+            }
+        }
+        return result;
+    }
+};
+
+/// The redactor outlives every exporter using the returned service.
+pub fn exporterPrivacy(redactor: *const journal.Redactor) otlp.Privacy {
+    return .{
+        .context = @constCast(redactor),
+        .encode = encodeTelemetry,
+        .sensitive_key = journal_redaction.isSensitiveKey,
+    };
+}
+
+fn encodeTelemetry(
+    context: ?*anyopaque,
+    allocator: Allocator,
+    value: Json,
+    limit: usize,
+) otlp.Privacy.EncodeError![]u8 {
+    const policy: *const journal.Redactor = @ptrCast(@alignCast(context orelse return error.InvalidTelemetry));
+    var admitted = try bounded_json.admit(allocator, value, .{
+        .max_bytes = @max(limit, otlp.max_request_bytes),
+        .max_depth = record.maximum_snapshot_depth,
+        .max_members = record.maximum_snapshot_members,
+        .max_total_members = record.maximum_snapshot_members,
+        .max_nodes = record.maximum_snapshot_members + 1,
+    }, .{});
+    defer admitted.deinit();
+    const input = switch (admitted) {
+        .ok => |safe| safe.value,
+        .refused => |issue| return if (issue.code == .bytes) error.Oversized else error.InvalidTelemetry,
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const safe = protect(arena.allocator(), input, policy.*, otlp.max_request_bytes) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |specific| return specific,
+        else => return error.InvalidTelemetry,
+    };
+    return encodeBounded(allocator, safe, limit) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |specific| specific,
+        error.SnapshotTooLarge => error.Oversized,
+        else => error.InvalidTelemetry,
+    };
+}
+
+fn protect(arena: Allocator, value: Json, redactor: journal.Redactor, limit: usize) journal.JournalError!Json {
+    var walker: WireRedactor = .{ .arena = arena, .redactor = redactor, .limit = limit };
+    return redactor.apply(arena, try walker.walk(value, 0), limit);
+}
+
+const WireRedactor = struct {
+    arena: Allocator,
+    redactor: journal.Redactor,
+    limit: usize,
+    walked: usize = 0,
+
+    fn walk(walker: *WireRedactor, value: Json, depth: usize) journal.JournalError!Json {
+        if (depth > record.maximum_snapshot_depth or walker.walked >= record.maximum_snapshot_members) {
+            return error.InvalidEvent;
+        }
+        walker.walked += 1;
+        return switch (value) {
+            .string => |text| walker.jsonText(text, depth),
+            .object => |object| walker.keyValues(object, depth),
+            .array => |array| blk: {
+                if (array.items.len > record.maximum_snapshot_members - walker.walked) return error.InvalidEvent;
+                var out = try std.json.Array.initCapacity(walker.arena, array.items.len);
+                for (array.items) |item| out.appendAssumeCapacity(try walker.walk(item, depth + 1));
+                break :blk .{ .array = out };
+            },
+            else => value,
+        };
+    }
+
+    fn jsonText(walker: *WireRedactor, text: []const u8, depth: usize) journal.JournalError!Json {
+        const trimmed_text = std.mem.trimStart(u8, text, " \t\r\n");
+        if (trimmed_text.len == 0 or (trimmed_text[0] != '{' and trimmed_text[0] != '[')) return record.str(text);
+        const value = std.json.parseFromSliceLeaky(Json, walker.arena, trimmed_text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return record.str(text),
+        };
+        const safe = try walker.redactor.apply(walker.arena, try walker.walk(value, depth + 1), walker.limit);
+        return record.str(canonical.serialize(walker.arena, safe) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidEvent,
+        });
+    }
+
+    fn keyValues(walker: *WireRedactor, object: std.json.ObjectMap, depth: usize) journal.JournalError!Json {
+        if (object.count() > record.maximum_snapshot_members - walker.walked) return error.InvalidEvent;
+        const name = object.get("key") orelse .null;
+        const attr = object.get("value") orelse .null;
+        const secret = name == .string and try walker.isSecretAttribute(name.string, attr);
+        var out: std.json.ObjectMap = .empty;
+        for (object.keys(), object.values()) |key, item| {
+            if (secret and std.mem.eql(u8, key, "value")) {
+                var replacement: std.json.ObjectMap = .empty;
+                try replacement.put(walker.arena, "stringValue", record.str(journal_redaction.placeholder));
+                try out.put(walker.arena, key, .{ .object = replacement });
+            } else try out.put(walker.arena, key, try walker.walk(item, depth + 1));
+        }
+        return .{ .object = out };
+    }
+
+    fn isSecretAttribute(walker: *WireRedactor, name: []const u8, attribute: Json) journal.JournalError!bool {
+        if (!journal_redaction.isSensitiveKey(name)) return false;
+        if (attribute != .object or attribute.object.count() != 1) return true;
+        const numeric = attribute.object.get("intValue") orelse attribute.object.get("doubleValue") orelse return true;
+        const scalar: Json = if (numeric == .string) .{ .number_string = numeric.string } else numeric;
+        var projected: std.json.ObjectMap = .empty;
+        try projected.put(walker.arena, name, scalar);
+        const structural = journal.Redactor.structural;
+        const sanitized = structural.apply(walker.arena, .{ .object = projected }, walker.limit) catch |err| {
+            return switch (err) {
+                error.InvalidEvent => true,
+                else => |specific| specific,
+            };
+        };
+        const field = sanitized.object.get(name) orelse return true;
+        return field == .string;
+    }
+};
+
+test {
+    _ = endpoint;
+    _ = resource;
+    _ = metric;
+    _ = record;
+    _ = otlp;
+}
+test "durable journal allocates a fresh sequence for repeated log messages" {
+    try @import("observability/conformance.zig").durableSink(@This(), journal);
+}
+
+test "journal logger reserves capacity before redaction and preserves ordered cause reasons" {
+    try @import("observability/conformance.zig").journalQueue(@This());
+}
+
+test "OTLP request splitting retries only the refused part and redacts encoded attributes" {
+    try @import("observability/conformance.zig").otlpRetry(@This(), journal);
+}
