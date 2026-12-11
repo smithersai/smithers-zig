@@ -1,5 +1,6 @@
 //! Provider-neutral model APIs with deployment-owned HTTP, authentication, and authority.
 const std = @import("std");
+pub const anthropic = @import("model/anthropic.zig");
 pub const endpoint = @import("model/endpoint.zig");
 pub const failure = @import("model/failure.zig");
 pub const framing = @import("model/framing.zig");
@@ -11,6 +12,7 @@ pub const ModelError = failure.ModelError;
 pub const ModelErrorCode = failure.ModelErrorCode;
 
 test {
+    _ = anthropic;
     _ = endpoint;
     _ = failure;
     _ = framing;

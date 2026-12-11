@@ -25,6 +25,7 @@ pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
+pub const eval_authoring = @import("eval_authoring.zig");
 pub const evals = @import("evals.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
@@ -44,6 +45,7 @@ pub const journal = @import("journal.zig");
 pub const jj = @import("jj.zig");
 pub const linux_sandbox = @import("codemode/linux.zig");
 pub const mcp = @import("mcp.zig");
+pub const maintainer_site = @import("maintainer_site.zig");
 pub const merge_queue = @import("merge_queue.zig");
 pub const memory = @import("memory.zig");
 pub const migrate = @import("migrate.zig");
@@ -81,6 +83,7 @@ pub const testing = @import("testing.zig");
 pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 pub const triggers = @import("triggers.zig");
+pub const tui_headless = @import("tui_headless.zig");
 
 test {
     _ = agent;
@@ -108,6 +111,7 @@ test {
     _ = engine;
     _ = engine_store;
     _ = errors;
+    _ = eval_authoring;
     _ = evals;
     _ = flow;
     _ = flow_runtime;
@@ -127,6 +131,7 @@ test {
     _ = jj;
     _ = linux_sandbox;
     _ = mcp;
+    _ = maintainer_site;
     _ = merge_queue;
     _ = memory;
     _ = migrate;
@@ -164,4 +169,5 @@ test {
     _ = time_travel;
     _ = trampoline;
     _ = triggers;
+    _ = tui_headless;
 }

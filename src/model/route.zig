@@ -132,6 +132,15 @@ pub const Protocol = struct {
     start: *const fn (?*anyopaque, Allocator, Json) ProtocolError!ProtocolSession,
     headers: ?*const fn (?*anyopaque, Allocator, Json) ProtocolError![]const Header = null,
     classify: ?*const fn (?*anyopaque, Allocator, u16, []const u8) Allocator.Error!failure.ModelErrorCode = null,
+    classify_detail: ?*const fn (?*anyopaque, Allocator, u16, []const u8, i64) Allocator.Error!RefusalDetail = null,
+};
+
+pub const RefusalDetail = struct {
+    code: failure.ModelErrorCode,
+    /// Adapters return a stable code, with no provider message or payload.
+    provider_code: ?[]const u8 = null,
+    quota_scope: ?failure.QuotaScope = null,
+    reset_at_ms: ?u64 = null,
 };
 
 pub const Auth = struct {
@@ -308,18 +317,22 @@ pub const Route = struct {
             length += count;
         }
         const body = buffer[0..length];
-        const code = if (route.protocol.classify) |classifier|
-            try classifier(route.protocol.context, allocator, response.status, body)
+        const detail: RefusalDetail = if (route.protocol.classify_detail) |classifier|
+            try classifier(route.protocol.context, allocator, response.status, body, now)
+        else if (route.protocol.classify) |classifier|
+            .{ .code = try classifier(route.protocol.context, allocator, response.status, body) }
         else
-            try classifyError(allocator, response.status, body);
+            .{ .code = try classifyError(allocator, response.status, body) };
         const reset = retry.hint(headerValue(response.headers, "retry-after-ms"), headerValue(response.headers, "retry-after"), now);
         return .{
-            .code = code,
+            .code = detail.code,
             .httpStatus = response.status,
             .message = "Provider request failed",
+            .providerCode = detail.provider_code,
+            .quotaScope = detail.quota_scope,
             .retryAfterMillis = if (reset) |value| value.delay else null,
-            .resetAtEpochMillis = if (reset) |value| value.epoch else null,
-            .resetSource = if (reset) |value| value.source else null,
+            .resetAtEpochMillis = detail.reset_at_ms orelse if (reset) |value| value.epoch else null,
+            .resetSource = if (detail.reset_at_ms != null) null else if (reset) |value| value.source else null,
         };
     }
 };
@@ -662,6 +675,20 @@ test "executor closes each failed response and spends only remaining retry budge
             data(context).events += 1;
         }
 
+        fn lower(_: ?*anyopaque, _: Allocator, request: Json) ProtocolError!Json {
+            return request;
+        }
+
+        fn start(_: ?*anyopaque, _: Allocator, _: Json) ProtocolError!ProtocolSession {
+            return error.InvalidRequest;
+        }
+
+        fn sign(_: ?*anyopaque, _: Allocator, _: std.Io, _: *const PreparedRequest) RuntimeError![]const Header {
+            return &.{};
+        }
+
+        fn check(_: ?*anyopaque, _: std.Io, _: []const u8, _: []const u8) RuntimeError!void {}
+
         fn send(context: ?*anyopaque, _: std.Io, _: Request, _: std.Io.Timeout) RuntimeError!Response {
             const state = data(context);
             if (state.sends != state.closes) return error.Transport;
@@ -690,13 +717,24 @@ test "executor closes each failed response and spends only remaining retry budge
         .sleep = Harness.sleep,
         .random = Harness.entropy,
     };
-    var route: Route = undefined;
-    route.protocol.classify = null;
-    route.transport = .{ .context = &harness, .send = Harness.send };
-    route.response_start = .fromSeconds(10);
-    route.retries = .{ .clock = clock, .observer = .{ .context = &harness, .notify = Harness.notify } };
-    const prepared: PreparedRequest = undefined;
-    const result = try route.open(std.testing.allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} });
+    const route: Route = .{
+        .id = "fixture",
+        .provider_name = "fixture",
+        .protocol = .{ .context = null, .id = "fixture", .lower = Harness.lower, .start = Harness.start },
+        .endpoint_options = .{ .url = "https://example.invalid", .path = "/v1/model" },
+        .auth = .{ .context = null, .sign = Harness.sign },
+        .permission = .{ .context = null, .check = Harness.check },
+        .transport = .{ .context = &harness, .send = Harness.send },
+        .response_start = .fromSeconds(10),
+        .retries = .{ .clock = clock, .observer = .{ .context = &harness, .notify = Harness.notify } },
+    };
+    const allocator = std.testing.allocator;
+    const input = try std.json.parseFromSlice(Json, allocator, "{\"modelId\":\"fixture\",\"messages\":[],\"tools\":[],\"system\":[],\"params\":{}}", .{});
+    defer input.deinit();
+    var prepared = try route.prepare(allocator, input.value);
+    defer prepared.deinit();
+    const result = try route.open(allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} });
+    try std.testing.expect(result == .failure);
     try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, result.failure.code);
     try std.testing.expectEqual(@as(?u64, 45_000), result.failure.retryAfterMillis);
     try std.testing.expectEqual(@as(usize, 2), harness.sends);
