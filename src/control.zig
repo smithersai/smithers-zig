@@ -151,7 +151,7 @@ pub const Mount = struct {
         const filter = watch.Filter.decode(request.payload) catch return false;
         if (!filter.follow) return false;
         if (live.millis == 0 or live.millis > protocol.max_safe_integer) return error.InvalidHeartbeat;
-        const opened = try service.open(allocator, access, filter);
+        const opened = try service.open(mount.service.store.allocator, access, filter);
         if (opened == .fail) {
             var output: std.Io.Writer.Allocating = .init(allocator);
             defer output.deinit();
@@ -210,7 +210,7 @@ pub const Mount = struct {
         const service = mount.watch_service orelse return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "watch" });
         const filter = watch.Filter.decode(request.payload) catch return respond(arena, &output.writer, request, try died(arena));
         if (filter.follow) return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "live watch over buffered HTTP" });
-        const opened = try service.open(arena, access, filter);
+        const opened = try service.open(mount.service.store.allocator, access, filter);
         if (opened == .fail) return watch.writeExit(arena, &output.writer, request.id, opened.fail);
         var stream = opened.stream;
         defer stream.deinit();
@@ -254,14 +254,18 @@ const Follow = struct {
             const next = try follow.stream.next(timeout);
             switch (next) {
                 .event => |event| {
-                    follow.cursor = event.cursor;
+                    if (follow.stream.run_id.len != 0) follow.cursor = event.cursor;
                     if (follow.discard) continue;
                     try watch.writeEvent(follow.allocator, &frame.writer, follow.id, event);
                 },
                 .timeout => {
                     if (follow.discard) continue;
-                    const stamp = follow.clock.now_ms(follow.clock.context, io);
-                    try watch.writeHeartbeat(follow.allocator, &frame.writer, follow.id, follow.stream.run_id, follow.cursor, @intCast(@max(0, stamp)));
+                    if (follow.stream.run_id.len == 0) {
+                        try wire.writeServer(follow.allocator, &frame.writer, .pong);
+                    } else {
+                        const stamp = follow.clock.now_ms(follow.clock.context, io);
+                        try watch.writeHeartbeat(follow.allocator, &frame.writer, follow.id, follow.stream.run_id, follow.cursor, @intCast(@max(0, stamp)));
+                    }
                 },
                 .done => try watch.writeExit(follow.allocator, &frame.writer, follow.id, null),
                 .fail => |fault| try watch.writeExit(follow.allocator, &frame.writer, follow.id, fault),
@@ -339,6 +343,7 @@ test {
     _ = protocol;
     _ = auth;
     _ = @import("control/sql_catalog.zig");
+    _ = @import("control/watch_global_conformance.zig");
     _ = watch;
 }
 
@@ -370,8 +375,11 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
             if (!std.mem.eql(u8, id, "mine")) return null;
             return .{ .key = .{ .source = 0, .sequence = 1, .createdAt = 50, .runId = "mine" }, .launched_by = .{ .id = "owner", .kind = "user" } };
         }
-        fn scan(_: *const anyopaque, _: std.mem.Allocator, _: std.Io, _: read.Query) read.CatalogError!read.Page {
-            return .{ .entries = &.{}, .has_more = false };
+        fn scan(_: *const anyopaque, _: std.mem.Allocator, _: std.Io, query: read.Query) read.CatalogError!read.Page {
+            const row: read.Entry = .{ .key = .{ .source = 0, .sequence = 1, .createdAt = 50, .runId = "mine" }, .launched_by = .{ .id = "owner", .kind = "user" } };
+            if (query.launcher) |launcher| if (!launcher.admits(row.launched_by)) return .{ .entries = &.{}, .has_more = false };
+            if (query.after) |key| if (key.compare(row.key, query.order) != .lt) return .{ .entries = &.{}, .has_more = false };
+            return .{ .entries = &.{row}, .has_more = false };
         }
     };
     const engine_store = @import("engine_store.zig");
@@ -475,12 +483,12 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
     composition.options.heartbeat_millis = 15;
     var native = (try gateway.http.Server.listen(io, composition, .{ .request_timeout = .fromSeconds(5) })).ready;
     defer native.close(io);
-    var serving = try io.concurrent(gateway.http.Server.serveOne, .{ &native, allocator, io });
-    defer _ = serving.cancel(io) catch |err| switch (err) {
-        error.Canceled => {},
-        else => std.debug.panic("native Watch fixture ended with {s}", .{@errorName(err)}),
-    };
-    {
+    for ([_]bool{ false, true }) |all| {
+        var serving = try io.concurrent(gateway.http.Server.serveOne, .{ &native, allocator, io });
+        defer _ = serving.cancel(io) catch |err| switch (err) {
+            error.Canceled, error.WriteFailed => {},
+            else => std.debug.panic("native Watch fixture ended with {s}", .{@errorName(err)}),
+        };
         var client: std.http.Client = .{ .allocator = allocator, .io = io };
         defer client.deinit();
         const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/rpc", .{native.address().getPort()});
@@ -491,7 +499,8 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         });
         defer live.deinit();
         var live_input = "{\"_tag\":\"Request\",\"id\":\"watch-http\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{\"runId\":\"mine\"}}\n".*;
-        try live.sendBodyComplete(&live_input);
+        var global_input = "{\"_tag\":\"Request\",\"id\":\"watch-http\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{}}\n".*;
+        try live.sendBodyComplete(if (all) &global_input else &live_input);
         var response = try live.receiveHead(&.{});
         try std.testing.expectEqual(.ok, response.head.status);
         try std.testing.expectEqualStrings(framing.content_type, response.head.content_type.?);
@@ -505,6 +514,10 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         const heartbeat_line = try incoming.takeDelimiterInclusive('\n');
         const heartbeat = try wire.decodeServer(allocator, heartbeat_line[0 .. heartbeat_line.len - 1], .{});
         defer heartbeat.deinit();
+        if (all) {
+            try std.testing.expectEqual(.pong, heartbeat.value);
+            continue;
+        }
         const beat = heartbeat.value.chunk.values[0].object;
         try std.testing.expectEqualStrings("control.gateway.heartbeat", beat.get("kind").?.string);
         try std.testing.expectEqualStrings("mine", beat.get("runId").?.string);
@@ -512,9 +525,5 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         try std.testing.expect(beat.get("payload").? == .null);
         try std.testing.expectEqual(loaded.get("cursor").?.object.get("sequence").?.integer, beat.get("cursor").?.object.get("sequence").?.integer);
     }
-    serving.cancel(io) catch |err| switch (err) {
-        error.Canceled, error.WriteFailed => {},
-        else => return err,
-    };
     try std.testing.expectEqual(@as(u16, 0), history.subscribers);
 }

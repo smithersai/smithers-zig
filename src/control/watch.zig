@@ -3,6 +3,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const read = @import("read.zig");
 const projection = @import("watch_projection.zig");
+const global = @import("watch_global.zig");
 const journal = @import("../journal.zig");
 const wire = @import("../rpc/wire.zig");
 const json = @import("../rpc/json.zig");
@@ -11,6 +12,9 @@ pub const Cursor = projection.Cursor;
 pub const Event = projection.Event;
 pub const HostError = std.Io.Cancelable || std.mem.Allocator.Error;
 pub const default_page_size = 128;
+pub const PlanInventory = global.PlanInventory;
+pub const PlanPage = global.PlanPage;
+pub const PlanQuery = global.PlanQuery;
 
 pub const Filter = struct {
     run_id: ?[]const u8 = null,
@@ -92,12 +96,31 @@ pub const Service = struct {
     source: journal.Journal,
     catalog: read.Catalog,
     page_size: usize = default_page_size,
+    plans: ?PlanInventory = null,
+    global_interval_ms: u64 = 1000,
 
     pub const Open = union(enum) { stream: Stream, fail: Fault };
 
     pub fn open(service: Service, allocator: std.mem.Allocator, access: protocol.Access, filter: Filter) HostError!Open {
         if (filter.validateCursor()) |issue| return .{ .fail = .{ .InvalidInput = issue } };
-        const id = filter.run_id orelse return .{ .fail = .{ .Unavailable = "global watch" } };
+        if (service.page_size == 0 or service.page_size > journal.max_entries_limit)
+            return .{ .fail = .{ .Unavailable = "watch" } };
+        const id = filter.run_id orelse {
+            if (service.global_interval_ms == 0 or service.global_interval_ms > protocol.max_safe_integer)
+                return .{ .fail = .{ .Unavailable = "global watch interval" } };
+            const label = try allocator.alloc(u8, 0);
+            errdefer allocator.free(label);
+            return .{ .stream = .{
+                .source = service.source,
+                .allocator = allocator,
+                .run_id = label,
+                .sees_all_runs = access.sees_all_runs,
+                .state = .{ .global = try global.Stream.init(allocator, service, access, filter.follow) },
+                .limit = service.page_size,
+                .after = null,
+                .checkpoint = null,
+            } };
+        };
         if (!access.sees_all_runs) {
             if (std.mem.startsWith(u8, id, "plan:")) return .{ .fail = .{ .RunNotFound = id } };
             const actor = access.principal.actor;
@@ -115,8 +138,6 @@ pub const Service = struct {
         const units = json.utf16Length(id) orelse 0;
         if (units == 0 or units > 1024 or std.mem.indexOfScalar(u8, id, 0) != null)
             return .{ .fail = .{ .InvalidInput = "runId: must be 1 to 1024 well-formed, NUL-free code units" } };
-        if (service.page_size == 0 or service.page_size > journal.max_entries_limit)
-            return .{ .fail = .{ .Unavailable = "watch" } };
         const owned = try allocator.dupe(u8, id);
         const after = filter.sourceAfter();
         const state: Stream.State = if (filter.follow) follow: {
@@ -162,7 +183,7 @@ pub const Stream = struct {
     index: usize = 0,
     active: ?projection.Expansion = null,
 
-    const State = union(enum) { snapshot: journal.Seq, follow: journal.Follower, ended };
+    const State = union(enum) { snapshot: journal.Seq, follow: journal.Follower, global: *global.Stream, ended };
 
     pub fn deinit(stream: *Stream) void {
         stream.close();
@@ -205,6 +226,7 @@ pub const Stream = struct {
             }
             const page = switch (stream.state) {
                 .ended => return .done,
+                .global => |all| return all.next(deadline),
                 .snapshot => stream.source.entries(stream.allocator, .{
                     .run_id = stream.run_id,
                     .after = stream.after,
@@ -231,6 +253,7 @@ pub const Stream = struct {
         if (stream.page) |*page| page.deinit();
         stream.page = null;
         if (stream.state == .follow) stream.state.follow.deinit();
+        if (stream.state == .global) stream.state.global.deinit();
         stream.state = .ended;
     }
 };

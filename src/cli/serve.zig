@@ -69,7 +69,11 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     var control: smithers.control.Mount = .{
         .service = native.service(),
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
-        .watch_service = .{ .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest }, .catalog = native.catalog.service() },
+        .watch_service = .{
+            .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest },
+            .catalog = native.catalog.service(),
+            .plans = native.catalog.plans(),
+        },
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);

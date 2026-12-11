@@ -5,6 +5,8 @@ const database = @import("../database.zig");
 const run_store = @import("../run_store.zig");
 const protocol = @import("protocol.zig");
 const read = @import("read.zig");
+const watch = @import("watch.zig");
+const plan_snapshot = @import("../plan_store/snapshot.zig");
 
 pub const SqlCatalog = struct {
     writer: *database.DurableWriter,
@@ -12,6 +14,38 @@ pub const SqlCatalog = struct {
 
     pub fn service(catalog: *const SqlCatalog) read.Catalog {
         return .{ .context = catalog, .find = find, .scan = scan };
+    }
+
+    pub fn plans(catalog: *const SqlCatalog) watch.PlanInventory {
+        return .{ .context = catalog, .page = planPage };
+    }
+
+    fn planPage(context: *const anyopaque, arena: std.mem.Allocator, io: std.Io, query: watch.PlanQuery) read.CatalogError!watch.PlanPage {
+        const catalog: *const SqlCatalog = @ptrCast(@alignCast(context));
+        try io.checkCancel();
+        if (catalog.writer.client.dialect != .sqlite or query.limit == 0 or query.limit > protocol.max_limit)
+            return error.PersistenceFailed;
+        var rows: PlanRows = .{ .arena = arena, .limit = query.limit + 1, .digest = catalog.digest };
+        catalog.writer.query(
+            "WITH plans(id, plan_id) AS MATERIALIZED (" ++
+                "SELECT id, json_extract(json_extract(CAST(payload AS TEXT), '$.plan_json'), '$.planId') " ++
+                "FROM smithers_native_state WHERE id >= 'plans/v1/' AND id < 'plans/v10'), " ++
+                "boundary(mark) AS (SELECT COALESCE(?2, MAX(plan_id COLLATE BINARY)) FROM plans) " ++
+                "SELECT id, plan_id, mark FROM plans, boundary WHERE " ++
+                "plan_id IS NULL OR ((?1 IS NULL OR plan_id COLLATE BINARY > ?1) AND plan_id COLLATE BINARY <= mark) " ++
+                "ORDER BY plan_id COLLATE BINARY LIMIT ?3",
+            &.{
+                if (query.after) |id| .{ .text = id } else .null,
+                if (query.through) |id| .{ .text = id } else .null,
+                .{ .integer = @intCast(query.limit + 1) },
+            },
+            .{ .context = &rows, .row = PlanRows.collect },
+        ) catch |err| return map(err);
+        return .{
+            .ids = rows.ids.items[0..@min(rows.ids.items.len, query.limit)],
+            .has_more = rows.ids.items.len > query.limit,
+            .through = rows.through orelse query.through,
+        };
     }
 
     fn find(context: *const anyopaque, arena: std.mem.Allocator, io: std.Io, id: []const u8, launcher: ?protocol.Launcher) read.CatalogError!?read.Entry {
@@ -85,6 +119,34 @@ pub const SqlCatalog = struct {
             .entries = rows.entries.items[0..@min(rows.entries.items.len, query.limit)],
             .has_more = rows.entries.items.len > query.limit,
         };
+    }
+};
+
+const PlanRows = struct {
+    arena: std.mem.Allocator,
+    limit: usize,
+    digest: crypto.Digest,
+    ids: std.ArrayList([]const u8) = .empty,
+    through: ?[]const u8 = null,
+
+    fn collect(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
+        const rows: *PlanRows = @ptrCast(@alignCast(context.?));
+        if (fields.len != 3 or fields[0].value != .text or fields[1].value != .text or fields[2].value != .text or rows.ids.items.len >= rows.limit)
+            return error.Schema;
+        const id = fields[1].value.text;
+        const through = fields[2].value.text;
+        if (id.len == 0 or id.len > 4096) return error.Schema;
+        if (through.len == 0 or through.len > 4096) return error.Schema;
+        if (rows.through) |old| {
+            if (!std.mem.eql(u8, old, through)) return error.Schema;
+        } else rows.through = try rows.arena.dupe(u8, through);
+        const expected = plan_snapshot.storageId(rows.arena, rows.digest, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Schema,
+        };
+        defer rows.arena.free(expected);
+        if (!std.mem.eql(u8, fields[0].value.text, expected)) return error.Schema;
+        try rows.ids.append(rows.arena, try rows.arena.dupe(u8, id));
     }
 };
 

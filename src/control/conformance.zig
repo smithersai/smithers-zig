@@ -6,6 +6,10 @@ const storage = @import("../engine_store_sql.zig");
 const run_store = @import("../run_store.zig");
 const read = @import("read.zig");
 const protocol = @import("protocol.zig");
+const plan = @import("../plan.zig");
+const plan_store = @import("../plan_store.zig");
+const watch = @import("watch.zig");
+const journal = @import("../journal.zig");
 const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
 
 pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
@@ -79,4 +83,39 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqual(@as(usize, 0), hidden.items.len);
     const scoped = (try service.list(scratch, io, restricted, .{})).ok;
     try std.testing.expectEqual(@as(usize, 0), scoped.items.len);
+
+    const snapshots: plan_store.PlanStore = .{ .storage = backing.service(), .digest = .standard };
+    const plans = catalog.plans();
+    for ([_][]const u8{ "plan-a", "plan-b" }) |id| {
+        var value = try plan.compile(allocator, .standard, .{ .plan_id = id, .flow = "fixture", .nodes = &.{} });
+        defer value.deinit();
+        try std.testing.expectEqual(.recorded, try snapshots.record(allocator, io, value, 200));
+    }
+    const first_plan = try plans.page(plans.context, scratch, io, .{ .after = null, .through = null, .limit = 1 });
+    try std.testing.expectEqualStrings("plan-a", first_plan.ids[0]);
+    try std.testing.expectEqualStrings("plan-b", first_plan.through.?);
+    try std.testing.expect(first_plan.has_more);
+    var later = try plan.compile(allocator, .standard, .{ .plan_id = "plan-c", .flow = "fixture", .nodes = &.{} });
+    defer later.deinit();
+    try std.testing.expectEqual(.recorded, try snapshots.record(allocator, io, later, 201));
+    const second_plan = try plans.page(plans.context, scratch, io, .{ .after = first_plan.ids[0], .through = first_plan.through, .limit = 1 });
+    try std.testing.expectEqualStrings("plan-b", second_plan.ids[0]);
+    try std.testing.expectEqualStrings("plan-b", second_plan.through.?);
+    try std.testing.expect(!second_plan.has_more);
+
+    var events = journal.MemoryStore.init(allocator);
+    defer events.deinit();
+    const source: journal.Journal = .{ .io = io, .store = events.store(), .redactor = .structural, .digest = .standard };
+    const watching: watch.Service = .{ .source = source, .catalog = catalog.service(), .plans = plans };
+    const expected = [_][]const u8{ "plan:plan-b", "run-a", "run-c" };
+    for (expected) |id| {
+        _ = try source.emitDurableUnfenced(allocator, .{ .run_id = id, .source_id = "fixture", .event_type = "ready", .payload = .null });
+    }
+    var stream = (try watching.open(allocator, reader, .{ .follow = false })).stream;
+    defer stream.deinit();
+    for (expected) |id| try std.testing.expectEqualStrings(id, (try stream.next(.none)).event.runId);
+    try std.testing.expectEqual(.done, try stream.next(.none));
+    var private = (try watching.open(allocator, restricted, .{ .follow = false })).stream;
+    defer private.deinit();
+    try std.testing.expectEqual(.done, try private.next(.none));
 }
