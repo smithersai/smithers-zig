@@ -34,6 +34,7 @@ pub const linux_sandbox = @import("codemode/linux.zig");
 pub const mcp = @import("mcp.zig");
 pub const merge_queue = @import("merge_queue.zig");
 pub const memory = @import("memory.zig");
+pub const migrate = @import("migrate.zig");
 pub const migrations = @import("migrations.zig");
 pub const model = @import("model.zig");
 pub const model_host = @import("model_host.zig");
@@ -97,6 +98,7 @@ test {
     _ = mcp;
     _ = merge_queue;
     _ = memory;
+    _ = migrate;
     _ = migrations;
     _ = model;
     _ = model_host;
