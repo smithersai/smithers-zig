@@ -5,7 +5,11 @@ pub const Runtime = @import("build/runtime.zig");
 pub const Workspace = @import("build/workspace.zig");
 pub const BunLockfile = @import("build/bun_lockfile.zig");
 pub const Toml = @import("build/config.zig").Toml;
+pub const PlannerKey = @import("build/key.zig");
+pub const Executor = @import("build/executor.zig");
 
 test {
     _ = @import("build/conformance.zig");
+    _ = PlannerKey;
+    _ = @import("build/executor_conformance.zig");
 }

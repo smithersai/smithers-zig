@@ -114,8 +114,13 @@ fn sortObject(allocator: std.mem.Allocator, object: std.json.ObjectMap) Canonica
 }
 
 fn lessThan(keys: []const []const u8, a: usize, b: usize) bool {
-    var left = (std.unicode.Utf8View.initUnchecked(keys[a])).iterator();
-    var right = (std.unicode.Utf8View.initUnchecked(keys[b])).iterator();
+    return utf16LessThan(keys[a], keys[b]);
+}
+
+/// Compares well-formed UTF-8 strings in UTF-16 code unit order.
+pub fn utf16LessThan(first: []const u8, second: []const u8) bool {
+    var left = (std.unicode.Utf8View.initUnchecked(first)).iterator();
+    var right = (std.unicode.Utf8View.initUnchecked(second)).iterator();
     while (left.nextCodepoint()) |l| {
         const r = right.nextCodepoint() orelse return false;
         if (l != r) return utf16Rank(l) < utf16Rank(r);
@@ -172,7 +177,7 @@ fn writeScalar(allocator: std.mem.Allocator, writer: *std.Io.Writer, value: std.
     }
 }
 
-fn writeNumber(writer: *std.Io.Writer, number: f64) CanonicalError!void {
+pub fn writeNumber(writer: *std.Io.Writer, number: f64) CanonicalError!void {
     if (std.math.isNan(number)) return error.CanonicalNan;
     if (!std.math.isFinite(number)) return error.CanonicalNonFinite;
     if (number == 0) return writer.writeByte('0');

@@ -1,0 +1,25 @@
+//! Native typed collections and in-process queries following Effect TanStack DB.
+const store = @import("effect_tanstack_db/collection.zig");
+const schema = @import("effect_tanstack_db/schema.zig");
+
+pub const Collection = store.Collection;
+pub const Codec = schema.Codec;
+pub const JsonCodec = schema.JsonCodec;
+pub const Key = schema.Key;
+pub const Storage = store.Storage;
+pub const StoredChange = store.StoredChange;
+pub const Definition = store.Definition;
+pub const Mutation = store.Mutation;
+pub const Operation = store.Operation;
+pub const Transaction = store.Transaction;
+pub const Settlement = store.Settlement;
+pub const TransactionFailed = store.TransactionFailed;
+pub const MutationRefused = store.MutationRefused;
+pub const LoadFailed = store.LoadFailed;
+pub const Limits = store.Limits;
+pub const query = @import("effect_tanstack_db/query.zig");
+
+test {
+    _ = @import("effect_tanstack_db/conformance.zig");
+    _ = query;
+}

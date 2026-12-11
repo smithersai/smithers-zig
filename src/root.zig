@@ -17,6 +17,7 @@ pub const sqlite = @import("database_sqlite.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
 pub const effect_code_storage = @import("effect_code_storage.zig");
 pub const effect_electric = @import("effect_electric.zig");
+pub const effect_tanstack_db = @import("effect_tanstack_db.zig");
 pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
@@ -94,6 +95,7 @@ test {
     _ = durable_deferred;
     _ = effect_code_storage;
     _ = effect_electric;
+    _ = effect_tanstack_db;
     _ = engine;
     _ = engine_store;
     _ = errors;

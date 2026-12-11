@@ -315,10 +315,10 @@ test "parallel plugin observers honor the concurrency bound and report failures 
             _ = fixture.peak.fetchMax(concurrent, .seq_cst);
             defer _ = fixture.running.fetchSub(1, .seq_cst);
             if (concurrent == 2) fixture.both.set(io);
-            if (registration.slow) {
+            if (registration.fail) {
                 try fixture.both.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } });
-                try io.sleep(.fromMilliseconds(10), .awake);
             }
+            if (registration.slow) try io.sleep(.fromMilliseconds(10), .awake);
             if (registration.fail) return error.InertObserverFault;
             return .none;
         }
