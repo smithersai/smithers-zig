@@ -36,7 +36,7 @@ pub const Kernel = struct {
 /// Resolves the input against the pre-hook configuration, threads `config`
 /// patches, and runs `configResolved` observers on detached final snapshots.
 /// Layer construction remains an explicit host operation on `Kernel.resolved`.
-pub fn start(allocator: std.mem.Allocator, diagnostics: *std.heap.ArenaAllocator, io: std.Io, input: PluginInput, raw: hooks.Json, options: resolution.Options, observer: ?dispatch.Observer) faults.HostError!Outcome(Kernel) {
+pub fn start(allocator: std.mem.Allocator, diagnostics: *std.heap.ArenaAllocator, io: std.Io, input: PluginInput, raw: hooks.Json, options: resolution.Options, observer: ?dispatch.Observer) (faults.HostError || std.Io.ConcurrentError)!Outcome(Kernel) {
     var initial = switch (try config.snapshot(allocator, diagnostics, raw)) {
         .ok => |value| value,
         .fail => |fault| return .{ .fail = fault },
@@ -324,7 +324,9 @@ test "parallel plugin observers honor the concurrency bound and report failures 
         }
     };
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
+    var runtime = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
+    defer runtime.deinit();
+    const io = runtime.io();
     var fixture: Fixture = .{};
     var first: Fixture.Observer = .{ .fixture = &fixture, .slow = true, .fail = true };
     var second: Fixture.Observer = .{ .fixture = &fixture, .slow = false, .fail = true };

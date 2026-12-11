@@ -76,6 +76,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(cli);
+    const suffix = if (target.result.os.tag == .windows) ".exe" else "";
+    inline for (.{ "smthrs", "smithers" }) |alias| {
+        const installed = b.addInstallArtifact(cli, .{ .dest_sub_path = b.fmt("{s}{s}", .{ alias, suffix }) });
+        b.getInstallStep().dependOn(&installed.step);
+    }
     const check = b.step("check", "Check formatting and compile the tests");
     check.dependOn(&tests.step);
     check.dependOn(&cli.step);

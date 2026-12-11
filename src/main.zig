@@ -11,6 +11,7 @@ const help =
     \\       smithers-zig --mcp --packages <manifest.json>
     \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen]
     \\       smithers-zig --version
+    \\       smithers-zig --migration-notice
     \\canonical and key accept JSON on stdin.
     \\codemode requires SMITHERS_ZIG_ROOT, SMITHERS_BUBBLEWRAP and SMITHERS_CODEMODE_SCRATCH.
     \\
@@ -36,6 +37,10 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     }
     if (args.len == 1 and std.mem.eql(u8, args[0], "--version")) {
         try output.print("{s}\n", .{build_info.version});
+        return 0;
+    }
+    if (args.len == 1 and std.mem.eql(u8, args[0], "--migration-notice")) {
+        try smithers.deprecation.writeNotice(output);
         return 0;
     }
     if (args.len == 3 and std.mem.eql(u8, args[0], "--mcp") and std.mem.eql(u8, args[1], "--packages")) {

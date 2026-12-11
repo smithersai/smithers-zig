@@ -102,7 +102,7 @@ pub const Dispatcher = struct {
     /// The arena's backing allocator, injected handler services and observer
     /// must support calls from the selected I/O runtime's parallel workers.
     /// Plugin failures are collected in admitted order and do not fail siblings.
-    pub fn parallel(dispatcher: Dispatcher, output: *std.heap.ArenaAllocator, io: std.Io, name: []const u8, args: []const hooks.Json) faults.HostError![]const faults.PluginError {
+    pub fn parallel(dispatcher: Dispatcher, output: *std.heap.ArenaAllocator, io: std.Io, name: []const u8, args: []const hooks.Json) (faults.HostError || std.Io.ConcurrentError)![]const faults.PluginError {
         const allocator = output.allocator();
         if (try dispatcher.kindMismatch(allocator, name, .parallel)) |fault| return try allocator.dupe(faults.PluginError, &.{fault});
         const records = dispatcher.resolved.records(name);
@@ -112,7 +112,10 @@ pub const Dispatcher = struct {
         var work: ParallelWork = .{ .dispatcher = dispatcher, .allocator = output.child_allocator, .io = io, .records = records, .args = args, .outcomes = outcomes };
         var group: std.Io.Group = .init;
         defer group.cancel(io);
-        for (0..@min(records.len, dispatcher.resolved.parallel_concurrency)) |_| group.async(io, ParallelWork.run, .{&work});
+        const workers = @min(records.len, dispatcher.resolved.parallel_concurrency);
+        for (0..workers -| 1) |_| try group.concurrent(io, ParallelWork.run, .{&work});
+        work.begin.set(io);
+        try work.run();
         try group.await(io);
         var failures: std.ArrayList(faults.PluginError) = .empty;
         for (outcomes) |outcome| if (outcome) |item| switch (item) {
@@ -181,8 +184,10 @@ const ParallelWork = struct {
     args: []const hooks.Json,
     outcomes: []ParallelOutcome,
     next: std.atomic.Value(usize) = .init(0),
+    begin: std.Io.Event = .unset,
 
     fn run(work: *ParallelWork) std.Io.Cancelable!void {
+        try work.begin.wait(work.io);
         while (true) {
             const index = work.next.fetchAdd(1, .monotonic);
             if (index >= work.records.len) return;
