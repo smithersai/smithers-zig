@@ -13,6 +13,7 @@ pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
+pub const gateway = @import("gateway.zig");
 pub const grant_store = @import("grant_store.zig");
 pub const keys = @import("keys.zig");
 pub const kernel = @import("kernel.zig");
@@ -50,6 +51,7 @@ test {
     _ = errors;
     _ = flow;
     _ = flow_runtime;
+    _ = gateway;
     _ = grant_store;
     _ = keys;
     _ = kernel;
