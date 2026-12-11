@@ -28,6 +28,10 @@ test "native SQLite trigger registration and claims are fenced across connection
     try smithers.triggers.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native runtime publishes state through the same row that fences run ownership" {
+    try smithers.claimed_runtime.testing.sqliteClaimedRuntimeConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
