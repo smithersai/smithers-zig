@@ -202,18 +202,23 @@ pub const Runtime = struct {
 
     /// Author the registered flow without effects, then durably admit it under its resolved identity.
     pub fn start(runtime: *const Runtime, tag: []const u8, payload: Json, explicit_id: ?[]const u8) Error!flow.Flow.Admission {
-        return runtime.startUsing(runtime.host, tag, payload, explicit_id);
+        return runtime.startUsing(runtime.host, tag, payload, explicit_id, null);
     }
 
     pub fn startScoped(runtime: *const Runtime, tag: []const u8, payload: Json, execution_id: []const u8, authority: *const capability.CapabilitySet) Error!flow.Flow.Admission {
+        return runtime.startScopedDiagnosed(tag, payload, execution_id, authority, null);
+    }
+
+    pub fn startScopedDiagnosed(runtime: *const Runtime, tag: []const u8, payload: Json, execution_id: []const u8, authority: *const capability.CapabilitySet, diagnostic: ?*engine.AdmissionDiagnostic) Error!flow.Flow.Admission {
+        if (diagnostic) |detail| detail.deinit();
         var narrowed = try runtime.narrow(authority);
         defer if (narrowed) |*ceiling| ceiling.deinit();
         var host = runtime.host;
         host.authority = if (narrowed) |*ceiling| ceiling else authority;
-        return runtime.startUsing(host, tag, payload, execution_id);
+        return runtime.startUsing(host, tag, payload, execution_id, diagnostic);
     }
 
-    fn startUsing(runtime: *const Runtime, runtime_host: claimed.ClaimedRuntime, tag: []const u8, payload: Json, explicit_id: ?[]const u8) Error!flow.Flow.Admission {
+    fn startUsing(runtime: *const Runtime, runtime_host: claimed.ClaimedRuntime, tag: []const u8, payload: Json, explicit_id: ?[]const u8, diagnostic: ?*engine.AdmissionDiagnostic) Error!flow.Flow.Admission {
         const registered = runtime.registered.find(tag) orelse return error.FlowNotRegistered;
         const authored = registered.flow;
         const host = runtime.host.run_store;
@@ -225,7 +230,7 @@ pub const Runtime = struct {
         errdefer host.allocator.free(id);
         var compiled = try runtime.compile(authored, encoded);
         defer compiled.deinit();
-        return .{ .execution_id = id, .status = try runtime_host.admit(id, compiled, encoded) };
+        return .{ .execution_id = id, .status = try runtime_host.admitDiagnosed(id, compiled, encoded, diagnostic) };
     }
 
     pub fn poll(runtime: *const Runtime, execution_id: []const u8) Error!engine.Execution {
@@ -249,6 +254,7 @@ pub const Runtime = struct {
         var run = try runtime.poll(execution_id);
         defer run.deinit();
         if (terminal(run.state.status)) return run.state.status;
+        if (run.cancellation_requested) return host.cancel(execution_id, runtime.claim(evidence));
         var compiled = try runtime.compileRegistered(run.state);
         defer compiled.deinit();
         return host.advance(execution_id, compiled, runtime.claim(evidence));
@@ -275,6 +281,20 @@ pub const Runtime = struct {
 
     pub fn cancel(runtime: *const Runtime, execution_id: []const u8, evidence: ?runs.ownership.LivenessEvidence) Error!engine.Status {
         return runtime.host.cancel(execution_id, runtime.claim(evidence));
+    }
+
+    /// A scheduler can observe this receipt after request processing ends.
+    pub fn requestCancellation(runtime: *const Runtime, execution_id: []const u8) Error!runs.RequestCancelOutcome {
+        const host = runtime.host.run_store;
+        const now = host.clock.now_ms(host.clock.context, host.io);
+        return host.requestCancel(execution_id, now);
+    }
+
+    pub fn admitWithin(runtime: *const Runtime, allocator: Allocator, state: engine.State, authority: *const capability.CapabilitySet) Error!bool {
+        var narrowed = try runtime.narrow(authority);
+        defer if (narrowed) |*ceiling| ceiling.deinit();
+        const effective = if (narrowed) |*ceiling| ceiling else authority;
+        return engine.admissionWithin(allocator, state.capabilityCeilings, effective.groups);
     }
 
     fn claim(runtime: *const Runtime, evidence: ?runs.ownership.LivenessEvidence) claimed.Claim {

@@ -252,3 +252,7 @@ test "SQLite migration ledger admits lower-block appends and retains previous na
         .{ .namespace = "base", .id_offset = 0, .migrations = &.{.{ .key = "00_replaced", .body = add }} },
     }));
 }
+
+test "native authenticated flow proxy joins, scopes and durably requests cancellation" {
+    try smithers.flows.testing.proxyConformance(std.testing.allocator, std.testing.io, lib);
+}

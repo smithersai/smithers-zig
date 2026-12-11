@@ -26,6 +26,26 @@ pub const RuntimeError = storage.StoreError || plan.Error || error{
 };
 
 pub const Status = enum { pending, running, suspended, completed, failed, cancelled };
+pub const AdmissionDiagnostic = struct {
+    allocator: Allocator,
+    conflict: ?Conflict = null,
+
+    pub const Conflict = struct {
+        field: enum { flow, payload, capabilities, plan },
+        expected: []const u8,
+        actual: []const u8,
+        status: Status,
+    };
+
+    pub fn deinit(diagnostic: *AdmissionDiagnostic) void {
+        if (diagnostic.conflict) |conflict| {
+            diagnostic.allocator.free(conflict.actual);
+            diagnostic.allocator.free(conflict.expected);
+        }
+        diagnostic.conflict = null;
+    }
+};
+
 pub const WaitingAnnotation = struct {
     reason: []const u8,
     wakeAt: ?i64 = null,
@@ -72,6 +92,7 @@ pub const Execution = struct {
     arena: *std.heap.ArenaAllocator,
     revision: u64,
     state: State,
+    cancellation_requested: bool = false,
 
     pub fn deinit(execution: *Execution) void {
         const allocator = execution.arena.child_allocator;
@@ -130,6 +151,11 @@ pub const Runtime = struct {
 
     /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
     pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
+        return runtime.admitDiagnosed(id, compiled, payload, null);
+    }
+
+    pub fn admitDiagnosed(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
+        if (diagnostic) |detail| detail.deinit();
         var checked = try plan.verify(compiled, runtime.allocator, runtime.digest);
         defer checked.deinit();
         const payload_digest = try canonicalKey(runtime.allocator, runtime.digest, payload);
@@ -147,14 +173,47 @@ pub const Runtime = struct {
             error.RevisionConflict => {
                 var previous = try runtime.poll(id);
                 defer previous.deinit();
-                if (!same(previous.state.flowName, state.flowName) or !same(previous.state.planDigest, &plan_digest) or
-                    !same(previous.state.payloadDigest, &payload_digest) or
-                    !sameCeiling(previous.state.capabilityCeilings, state.capabilityCeilings)) return error.ExecutionIdentityConflict;
-                return previous.state.status;
+                return runtime.sameAdmission(previous.state, state, diagnostic);
             },
             else => |other| return other,
         };
         return state.status;
+    }
+
+    fn sameAdmission(runtime: Runtime, saved: State, requested: State, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
+        const relationship: AdmissionDiagnostic.Conflict = if (!same(saved.flowName, requested.flowName))
+            .{ .field = .flow, .expected = saved.flowName, .actual = requested.flowName, .status = saved.status }
+        else if (!same(saved.payloadDigest, requested.payloadDigest))
+            .{ .field = .payload, .expected = saved.payloadDigest, .actual = requested.payloadDigest, .status = saved.status }
+        else if (!try admissionWithin(runtime.allocator, saved.capabilityCeilings, requested.capabilityCeilings)) {
+            const detail = diagnostic orelse return error.ExecutionIdentityConflict;
+            const saved_digest = try runtime.hashCeiling(saved.capabilityCeilings);
+            const requested_digest = try runtime.hashCeiling(requested.capabilityCeilings);
+            try recordAdmission(detail, .{ .field = .capabilities, .expected = &saved_digest, .actual = &requested_digest, .status = saved.status });
+            return error.ExecutionIdentityConflict;
+        } else if (!same(saved.planDigest, requested.planDigest))
+            .{ .field = .plan, .expected = saved.planDigest, .actual = requested.planDigest, .status = saved.status }
+        else
+            return saved.status;
+        if (diagnostic) |detail| try recordAdmission(detail, relationship);
+        return error.ExecutionIdentityConflict;
+    }
+
+    fn hashCeiling(runtime: Runtime, ceiling: ?[]const Ceiling.Group) RuntimeError![64]u8 {
+        const bytes = try std.json.Stringify.valueAlloc(runtime.allocator, ceiling, .{});
+        defer runtime.allocator.free(bytes);
+        return runtime.digest.digest(bytes);
+    }
+
+    fn recordAdmission(diagnostic: *AdmissionDiagnostic, value: AdmissionDiagnostic.Conflict) Allocator.Error!void {
+        const expected = try diagnostic.allocator.dupe(u8, value.expected);
+        errdefer diagnostic.allocator.free(expected);
+        diagnostic.conflict = .{
+            .field = value.field,
+            .expected = expected,
+            .actual = try diagnostic.allocator.dupe(u8, value.actual),
+            .status = value.status,
+        };
     }
 
     pub fn poll(runtime: Runtime, id: []const u8) RuntimeError!Execution {
@@ -364,17 +423,15 @@ fn copyCeiling(allocator: Allocator, groups: []const Ceiling.Group) RuntimeError
     };
 }
 
-fn sameCeiling(left: ?[]const Ceiling.Group, right: ?[]const Ceiling.Group) bool {
-    const groups = left orelse return right == null;
-    const expected = right orelse return false;
-    if (groups.len != expected.len) return false;
-    for (groups, expected) |a, b| {
-        if (a.len != b.len) return false;
-        for (a, b) |have, want| {
-            if (have.action != want.action or !same(have.resource, want.resource)) return false;
-        }
-    }
-    return true;
+/// Legacy unscoped runs were admitted without an explicit restriction.
+pub fn admissionWithin(allocator: Allocator, saved: ?[]const Ceiling.Group, requested: ?[]const Ceiling.Group) RuntimeError!bool {
+    const requested_groups = requested orelse return true;
+    if (requested_groups.len == 0) return true;
+    var outer = try copyCeiling(allocator, requested_groups);
+    defer outer.deinit();
+    var inner = try copyCeiling(allocator, saved orelse &.{});
+    defer inner.deinit();
+    return inner.within(&outer);
 }
 
 fn canonicalKey(allocator: Allocator, digest: crypto.Digest, payload: Json) RuntimeError![64]u8 {

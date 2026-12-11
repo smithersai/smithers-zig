@@ -10,7 +10,7 @@ const retry = @import("retry_policy.zig");
 const Allocator = std.mem.Allocator;
 const max_state_bytes = 8 * 1024 * 1024;
 
-pub const Error = runs.RunStoreError || engine.RuntimeError || error{ Busy, EvidenceRequired, FenceLost, Quarantined };
+pub const Error = runs.RunStoreError || engine.RuntimeError || error{ Busy, EvidenceRequired, FenceLost, Quarantined, CancellationRequested };
 pub const testing = if (@import("builtin").is_test) @import("claimed_runtime/conformance.zig") else void;
 
 pub const Claim = struct {
@@ -29,15 +29,21 @@ pub const ClaimedRuntime = struct {
     authority: ?*const capability.CapabilitySet = null,
 
     pub fn admit(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value) Error!engine.Status {
+        return host.admitDiagnosed(id, compiled, payload, null);
+    }
+
+    pub fn admitDiagnosed(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
         var progress: Progress = .{};
         var operation: Operation = .{ .host = host, .id = id, .progress = &progress, .admit = true };
-        return operation.runtime().admit(id, compiled, payload);
+        return operation.runtime().admitDiagnosed(id, compiled, payload, diagnostic);
     }
 
     pub fn poll(host: ClaimedRuntime, id: []const u8) Error!engine.Execution {
         var progress: Progress = .{};
         var operation: Operation = .{ .host = host, .id = id, .progress = &progress };
-        return operation.runtime().poll(id);
+        var execution = try operation.runtime().poll(id);
+        execution.cancellation_requested = progress.cancellation_requested;
+        return execution;
     }
 
     /// Drives at most one step. Repeated driver calls can use the same holder's owner ID.
@@ -50,7 +56,10 @@ pub const ClaimedRuntime = struct {
             !std.mem.eql(u8, initial.state.flowName, checked.flow)) return error.ExecutionIdentityConflict;
         var progress: Progress = .{};
         var operation = try host.begin(id, claim, &progress);
-        const result = operation.runtime().advance(id, checked);
+        const result = if (initial.cancellation_requested)
+            operation.runtime().cancel(id)
+        else
+            operation.runtime().advance(id, checked);
         return operation.finish(engine.Status, result);
     }
 
@@ -96,6 +105,7 @@ pub const ClaimedRuntime = struct {
 
 const Progress = struct {
     wrote: bool = false,
+    cancellation_requested: bool = false,
     dispatch_revision: ?u64 = null,
     refusal: ?Error = null,
 };
@@ -169,6 +179,7 @@ const Operation = struct {
             else => |reason| return storeError(reason),
         };
         defer record.deinit();
+        operation.progress.cancellation_requested = record.row().cancelRequestedAtMs != null;
         if (record.row().stateJson.len > max_state_bytes) return error.StateTooLarge;
         const bytes = try allocator.dupe(u8, record.row().stateJson);
         return .{ .revision = record.revision, .bytes = bytes, .storage = bytes };
@@ -195,6 +206,8 @@ const Operation = struct {
         const row = current.row();
         if (row.rewindAuditId != null) return operation.refuse(error.Quarantined);
         if (!owns(row.*, owner)) return operation.refuse(error.FenceLost);
+        if (row.cancelRequestedAtMs != null and state.value.status != .cancelled)
+            return operation.refuse(error.CancellationRequested);
         if (current.revision != revision) return operation.refuse(error.Busy);
         row.stateJson = bytes;
         if (state.value.status != .running) {
@@ -230,6 +243,7 @@ const Operation = struct {
         const row = current.row();
         if (row.rewindAuditId != null) return operation.refuse(error.Quarantined);
         if (!owns(row.*, owner)) return operation.refuse(error.FenceLost);
+        if (row.cancelRequestedAtMs != null) return operation.refuse(error.CancellationRequested);
         if (current.revision != revision) return operation.refuse(error.Busy);
         try io.checkCancel();
         // Once invoked, external effects remain the handler's responsibility. The result still needs the owning CAS.
