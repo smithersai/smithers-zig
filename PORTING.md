@@ -22,7 +22,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
-| `smithers-ci` | `packages/ci` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `smithers-ci` | `packages/ci` | Full | Partial | Native Zig ZON build graphs, cache manifests, deterministic affected-path closures and conservative grouping over injected source inspection and build evidence. Zig subprocess hosting, the raw server protocol, other languages, CLI and broader CI workflows remain. |
 | `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Partial | Hosted REST methods, bounded reads, owned file streams, typed upstream failures and retry hints, and namespace-scoped ES256 credentials compatible with existing PEM keys. The concrete HTTP/TLS host and Git smart-HTTP head, ref and proxy services remain. |
 | `@smthrs/effect-electric` | `packages/effect-electric` | Full | Partial | Canonical shape proxy admission, host-selected authority, guarded responses, bounded batch validation, jitter and retry hints, plus atomic row and cursor updates over injected storage. Live transports, native row storage, progressive subsets, watcher coordination and transaction waits remain. |
 | `@smthrs/effect-tanstack-db` | `packages/effect-tanstack-db` | Full | Partial | Typed collection restore, optimistic batch mutations, injected persistence receipts and rollback, change subscriptions and ordered single-source queries. SQLite migrations, outbox, journal sync, lazy and joined queries remain. |

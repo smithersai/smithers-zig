@@ -9,6 +9,7 @@ pub const bounded_json = @import("bounded_json.zig");
 pub const build = @import("build.zig");
 pub const build_infra = @import("build_infra.zig");
 pub const capability = @import("capability.zig");
+pub const ci = @import("ci.zig");
 pub const control = @import("control.zig");
 pub const core = @import("core.zig");
 pub const crypto = @import("crypto.zig");
@@ -93,6 +94,7 @@ test {
     _ = build;
     _ = build_infra;
     _ = capability;
+    _ = ci;
     _ = control;
     _ = core;
     _ = crypto;
