@@ -35,6 +35,14 @@ pub const Probe = struct {
 };
 
 fn measure(_: ?*anyopaque, io: Io, dir: Dir, leaf: [:0]const u8) HostError!?Info {
+    return collect(io, dir.handle, leaf);
+}
+
+pub fn describeFile(io: Io, file: Io.File) HostError!Info {
+    return (try collect(io, file.handle, null)) orelse error.HostUnavailable;
+}
+
+fn collect(io: Io, handle: Io.File.Handle, leaf: ?[:0]const u8) HostError!?Info {
     while (true) {
         try io.checkCancel();
         switch (comptime builtin.os.tag) {
@@ -43,8 +51,9 @@ fn measure(_: ?*anyopaque, io: Io, dir: Dir, leaf: [:0]const u8) HostError!?Info
                 var stat: linux.Statx = undefined;
                 const needed = @as(u32, @bitCast(linux.STATX.BASIC_STATS));
                 const wanted: linux.STATX = @bitCast(needed | @as(u32, @bitCast(linux.STATX{ .BTIME = true })));
-                const flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
-                switch (linux.errno(linux.statx(dir.handle, leaf, flags, wanted, &stat))) {
+                const flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT |
+                    @as(u32, if (leaf == null) linux.AT.EMPTY_PATH else 0);
+                switch (linux.errno(linux.statx(handle, leaf orelse "", flags, wanted, &stat))) {
                     .SUCCESS => {},
                     .NOENT => return null,
                     .INTR => continue,
@@ -70,7 +79,11 @@ fn measure(_: ?*anyopaque, io: Io, dir: Dir, leaf: [:0]const u8) HostError!?Info
             },
             .macos => {
                 var stat: std.c.Stat = undefined;
-                switch (std.posix.errno(std.c.fstatat(dir.handle, leaf, &stat, std.c.AT.SYMLINK_NOFOLLOW))) {
+                const result = if (leaf) |name|
+                    std.c.fstatat(handle, name, &stat, std.c.AT.SYMLINK_NOFOLLOW)
+                else
+                    std.c.fstat(handle, &stat);
+                switch (std.posix.errno(result)) {
                     .SUCCESS => {},
                     .NOENT => return null,
                     .INTR => continue,

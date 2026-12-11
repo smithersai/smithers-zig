@@ -1,10 +1,11 @@
-//! Capability-checked stat and regular-file rename for the native Node/Bun host.
+//! Capability-checked metadata and regular-file rename for the native Node/Bun host.
 const std = @import("std");
 const builtin = @import("builtin");
 const capability = @import("../capability.zig");
 const kernel = @import("../kernel.zig");
 const filesystem = @import("filesystem.zig");
 const metadata = @import("metadata.zig");
+const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
 
 const Allocator = std.mem.Allocator;
@@ -54,6 +55,7 @@ pub const GuardedFileSystem = struct {
     ceiling: *const capability.CapabilitySet,
     grants: kernel.GrantStore,
     probe: metadata.Probe = .native,
+    mutator: mutation.Port = .native,
     renamer: Rename = .native,
     directory_sync: publication.DirectorySync = .native,
     observer: ?publication.Observer = null,
@@ -68,6 +70,57 @@ pub const GuardedFileSystem = struct {
         try service.verifyBoundary(io);
         const current = try service.verify(allocator, io, path, entry);
         return current orelse error.NotFound;
+    }
+
+    pub fn chmod(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, mode: i64) Error!void {
+        const permission = std.math.cast(u12, mode) orelse return error.InvalidResource;
+        return service.changeMetadata(allocator, io, name, .{ .mode = permission });
+    }
+
+    /// A UID or GID of -1 leaves that field unchanged.
+    pub fn chown(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, uid: i64, gid: i64) Error!void {
+        return service.changeMetadata(allocator, io, name, .{ .owner = .{
+            .uid = try mutation.ownerId(uid),
+            .gid = try mutation.ownerId(gid),
+        } });
+    }
+
+    fn changeMetadata(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, change: mutation.Change) Error!void {
+        const path = try service.absolute(allocator, name);
+        defer allocator.free(path);
+        if (eql(u8, path, service.root.rootPath())) return error.PermissionDenied;
+        try service.verifyBoundary(io);
+        var entry = try service.locate(allocator, io, path);
+        defer entry.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:write", entry.resource);
+
+        try io.checkCancel();
+        const shield = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(shield);
+        try service.verifyBoundary(io);
+        const current = (try service.verify(allocator, io, path, entry)) orelse return error.NotFound;
+        if (current.kind != .file) return error.PermissionDenied;
+        if (comptime builtin.os.tag == .linux) {
+            if (current.identity.device != entry.parent_id.device) return error.HostUnavailable;
+        }
+
+        const parent = try publication.syncable(try filesystem.pinnedDirectory(entry.parent), io);
+        defer parent.close(io);
+        try publication.verifyDirectory(parent, io, entry.parent.resource);
+        const leaf = std.posix.toPosixPath(std.fs.path.basename(entry.resource)) catch return error.ResourceLimit;
+        const mutator = service.mutator;
+        const file = try mutator.open(mutator.context, io, parent, std.mem.sliceTo(&leaf, 0));
+        defer file.close(io);
+        const held = try mutator.stat(mutator.context, io, file);
+        if (held.nlink != 1 or !sameEntry(held, current)) return error.PermissionDenied;
+        try service.verifyBoundary(io);
+        _ = try service.verify(allocator, io, path, entry);
+        try publication.verifyDirectory(parent, io, entry.parent.resource);
+        try mutator.apply(mutator.context, io, file, change);
+
+        mutator.sync(mutator.context, io, parent, file) catch return service.uncertain(.flush);
+        service.verifyBoundary(io) catch return service.uncertain(.validate);
+        _ = service.verify(allocator, io, path, entry) catch return service.uncertain(.validate);
     }
 
     pub fn rename(service: GuardedFileSystem, allocator: Allocator, io: Io, from: []const u8, to: []const u8) Error!void {
