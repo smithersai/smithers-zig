@@ -41,10 +41,16 @@ const Harness = struct {
     allow: bool,
     calls: u32 = 0,
     complete: u32 = 0,
+    failure: ?linux.Failure = null,
 
     fn observe(context: ?*anyopaque, _: [64]u8, phase: linux.Phase) void {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (phase == .complete) self.complete += 1;
+    }
+
+    fn observeFailure(context: ?*anyopaque, _: [64]u8, event: linux.Failure) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.failure = event;
     }
 
     fn call(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, request: runner.Request) runner.ScriptFailure!std.json.Value {
@@ -60,7 +66,7 @@ const Harness = struct {
             .bubblewrap = options.bubblewrap,
             .scratch = scratch,
             .digester = .standard,
-            .observer = .{ .context = self, .event_fn = observe },
+            .observer = .{ .context = self, .event_fn = observe, .failure_fn = observeFailure },
         };
     }
 
@@ -99,8 +105,12 @@ test "native code mode refuses compiler failures, unauthorized calls and exhaust
     var harness: Harness = .{ .allow = false };
     const sandbox = harness.sandbox(path[0..len]);
     const service = sandbox.runnerService();
-    for ([_][]const u8{ "pub fn main(", echo, forever }, [_]runner.ScriptFailure{ error.Compile, error.ToolDenied, error.ResourceLimit }) |source, err| {
+    for ([_][]const u8{ "pub fn main(", echo, forever }, [_]runner.ScriptFailure{ error.Compile, error.ToolDenied, error.ResourceLimit }, [_]linux.Phase{ .compile, .execute, .execute }) |source, err, phase| {
         try std.testing.expectError(err, service.run(allocator, io, try runner.Script.make(.standard, source), harness.handler()));
+        const incident = harness.failure orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(phase, incident.phase);
+        try std.testing.expectEqual(err, incident.reason);
+        try std.testing.expect(incident.elapsed_ms >= 0);
     }
     try std.testing.expectEqual(@as(u32, 1), harness.calls);
     try std.testing.expectEqual(@as(u32, 0), harness.complete);

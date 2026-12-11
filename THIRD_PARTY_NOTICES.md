@@ -50,3 +50,7 @@ SOFTWARE.
 Every `@smthrs/*` package also depends on Effect at runtime, so the notice
 above applies to those dependencies as well as to the vendored engine source.
 
+
+## Unicode Character Database
+
+The NFC tables in src/unicode_nfc/ucd.zig were generated from Unicode 16.0.0. The generator records the two input digests. [Unicode Character Database](https://www.unicode.org/Public/16.0.0/ucd/) · [Unicode license](LICENSE-UNICODE)

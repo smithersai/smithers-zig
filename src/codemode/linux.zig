@@ -18,12 +18,25 @@ const isolation = [_][]const u8{
 
 pub const Phase = enum { validate, prepare, compile, execute, complete, cleanup };
 
+pub const Failure = struct {
+    phase: Phase,
+    reason: runner.ScriptFailure,
+    elapsed_ms: i64,
+};
+
 pub const Observer = struct {
     context: ?*anyopaque,
     event_fn: *const fn (?*anyopaque, [64]u8, Phase) void,
+    failure_fn: ?*const fn (?*anyopaque, [64]u8, Failure) void = null,
 
     fn emit(observer: Observer, script: runner.Script, phase: Phase) void {
         observer.event_fn(observer.context, script.digest, phase);
+    }
+
+    fn fail(observer: Observer, io: std.Io, script: runner.Script, phase: Phase, started: std.Io.Timestamp, reason: runner.ScriptFailure) void {
+        const report = observer.failure_fn orelse return;
+        const now = std.Io.Clock.awake.now(io);
+        report(observer.context, script.digest, .{ .phase = phase, .reason = reason, .elapsed_ms = @max(0, now.toMilliseconds() -| started.toMilliseconds()) });
     }
 };
 
@@ -78,9 +91,17 @@ pub const Sandbox = struct {
         defer dir.close(io);
         try prepare(io, dir, script);
         sandbox.observer.emit(script, .compile);
-        try sandbox.compile(arena, io, dir, path, target);
+        const compile_started = std.Io.Clock.awake.now(io);
+        sandbox.compile(arena, io, dir, path, target) catch |err| {
+            sandbox.observer.fail(io, script, .compile, compile_started, err);
+            return err;
+        };
         sandbox.observer.emit(script, .execute);
-        const result = try sandbox.execute(allocator, arena, io, dir, path, handler);
+        const execution_started = std.Io.Clock.awake.now(io);
+        const result = sandbox.execute(allocator, arena, io, dir, path, handler) catch |err| {
+            sandbox.observer.fail(io, script, .execute, execution_started, err);
+            return err;
+        };
         sandbox.observer.emit(script, .complete);
         return result;
     }
@@ -114,6 +135,7 @@ pub const Sandbox = struct {
             .environ_map = &env,
             .stdout_limit = .limited(64 * 1024),
             .stderr_limit = .limited(64 * 1024),
+            .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(47) } },
         }) catch |err| return translate(err);
         if (!result.term.success()) {
             if (std.mem.startsWith(u8, result.stderr, "bwrap:")) return missing_file;

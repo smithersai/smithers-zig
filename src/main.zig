@@ -60,6 +60,12 @@ fn codeMode(init: std.process.Init, output: *std.Io.Writer, source: []const u8) 
             std.log.info("code mode script={s} phase={t}", .{ &digest, phase });
         }
 
+        fn failure(_: ?*anyopaque, digest: [64]u8, event: smithers.linux_sandbox.Failure) void {
+            std.log.warn("code mode script={s} phase={t} reason={s} elapsed_ms={d}", .{
+                &digest, event.phase, @errorName(event.reason), event.elapsed_ms,
+            });
+        }
+
         fn call(
             _: ?*anyopaque,
             _: std.mem.Allocator,
@@ -76,7 +82,7 @@ fn codeMode(init: std.process.Init, output: *std.Io.Writer, source: []const u8) 
         .bubblewrap = env.get("SMITHERS_BUBBLEWRAP") orelse return error.RunnerUnavailable,
         .scratch = env.get("SMITHERS_CODEMODE_SCRATCH") orelse return error.RunnerUnavailable,
         .digester = .standard,
-        .observer = .{ .context = null, .event_fn = Services.observe },
+        .observer = .{ .context = null, .event_fn = Services.observe, .failure_fn = Services.failure },
     };
     const allocator = init.arena.allocator();
     const data = try std.Io.Dir.cwd().readFileAlloc(init.io, source, allocator, .limited(1024 * 1024));
