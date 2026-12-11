@@ -1,4 +1,5 @@
 pub const agent = @import("agent.zig");
+pub const app_state = @import("app_state.zig");
 pub const artifacts = @import("artifacts.zig");
 pub const attempt_store = @import("attempt_store.zig");
 pub const canonical = @import("canonical.zig");
@@ -62,6 +63,7 @@ pub const triggers = @import("triggers.zig");
 
 test {
     _ = agent;
+    _ = app_state;
     _ = artifacts;
     _ = attempt_store;
     _ = canonical;
