@@ -72,6 +72,7 @@ pub const standard = @import("standard.zig");
 pub const sync = @import("sync.zig");
 pub const target_commands = @import("target_commands.zig");
 pub const targets = @import("targets.zig");
+pub const testing = @import("testing.zig");
 pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 pub const triggers = @import("triggers.zig");
@@ -149,6 +150,7 @@ test {
     _ = sync;
     _ = target_commands;
     _ = targets;
+    _ = testing;
     _ = time_travel;
     _ = trampoline;
     _ = triggers;

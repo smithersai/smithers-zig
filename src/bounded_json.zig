@@ -41,6 +41,7 @@ pub const StrictLimits = struct {
 
 pub const Options = struct {
     preflight_objects: bool = true,
+    lossless_numbers: bool = false,
 };
 
 pub const StrictOptions = struct {
@@ -322,6 +323,8 @@ const Walker = struct {
                 return .{ .string = try arena.dupe(u8, text) };
             },
             .integer, .float, .number_string => {
+                if (walker.policy == .ordinary and walker.policy.ordinary.lossless_numbers and !losslessNumber(node.value))
+                    return walker.refuse(.number, node.edge, null, "contains a number changed by JSON serialization");
                 var buffer: [64]u8 = undefined;
                 var writer: std.Io.Writer = .fixed(&buffer);
                 canonical.write(walker.allocator, &writer, node.value) catch |err| switch (err) {
@@ -456,6 +459,19 @@ const Walker = struct {
         return error.Refused;
     }
 };
+
+fn losslessNumber(input: Json) bool {
+    const value: f64 = switch (input) {
+        .integer => |integer| {
+            const number: f64 = @floatFromInt(integer);
+            return @as(i128, @intFromFloat(number)) == integer;
+        },
+        .float => |number| number,
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch return false,
+        else => return false,
+    };
+    return std.math.isFinite(value) and (value != 0 or !std.math.signbit(value));
+}
 
 fn reserved(key: []const u8) bool {
     for ([_][]const u8{ "__proto__", "constructor", "prototype" }) |name| {

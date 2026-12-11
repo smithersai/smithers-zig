@@ -34,8 +34,16 @@ pub const Invocation = struct { target: *const targets.IndexedTarget, dependenci
 pub const Decision = union(enum) {
     hit: Key,
     ran: ?Key,
+    ran_deferred: struct { key: ?Key, publication: Publication },
     failed: struct { cause: anyerror, key: ?Key = null, blocking: bool = true },
     skipped: anyerror,
+};
+
+pub const Publication = struct {
+    context: ?*anyopaque,
+    /// Called only after successful finalization. The callback's borrowed
+    /// request allocations stay live until it returns.
+    publish: *const fn (?*anyopaque, Allocator, Io) anyerror!void,
 };
 
 pub const Driver = struct {
@@ -179,7 +187,7 @@ pub const Executor = struct {
         var lifetime = scope.Scope.init(allocator, io, .sequential);
         const resolved = executor.driver.run(executor.driver.context, scratch.allocator(), io, &lifetime, invocation);
         const exit: scope.Exit = if (resolved) |decision| switch (decision) {
-            .hit, .ran => .success,
+            .hit, .ran, .ran_deferred => .success,
             .failed => |fault| .{ .failure = fault.cause },
             .skipped => |cause| .{ .failure = cause },
         } else |err| if (err == error.Canceled) .{ .interrupted = null } else .{ .defect = err };
@@ -205,6 +213,16 @@ pub const Executor = struct {
             .ran => |key| {
                 report.status = .ran;
                 report.key = key;
+            },
+            .ran_deferred => |pending| {
+                io.checkCancel() catch return report;
+                pending.publication.publish(pending.publication.context, scratch.allocator(), io) catch |err| switch (err) {
+                    error.Canceled => return report,
+                    else => return err,
+                };
+                report.status = .ran;
+                report.key = pending.key;
+                report.durationMs = executor.clock.elapsed(io, start);
             },
             .failed => |fault| {
                 report.status = .failed;
