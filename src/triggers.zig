@@ -6,6 +6,7 @@ const calendar = @import("triggers/calendar.zig");
 const policies = @import("triggers/schedule.zig");
 const cron = @import("triggers/cron.zig");
 const binding = @import("triggers/binding.zig");
+const store = @import("triggers/store.zig");
 const Json = std.json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -18,6 +19,21 @@ pub const Timezone = @import("triggers/timezone.zig");
 pub const ClaimDecision = @import("triggers/claim.zig");
 pub const On = binding.On;
 pub const Binding = binding.Binding;
+pub const SqlStore = store.SqlStore(@import("database.zig"), @import("crypto.zig"), Trigger);
+pub const Registration = store.Registration;
+
+pub const testing = struct {
+    pub fn sqliteConformance(allocator: Allocator, io: std.Io, library: []const u8) !void {
+        try @import("triggers/store_conformance.zig").sqliteConformance(
+            SqlStore,
+            @import("database.zig"),
+            @import("database_sqlite.zig"),
+            allocator,
+            io,
+            library,
+        );
+    }
+};
 
 pub const Cron = cron.Cron;
 pub const Schedule = policies.Schedule;

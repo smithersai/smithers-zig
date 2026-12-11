@@ -24,6 +24,10 @@ test "rewind quarantine fences native run claims in the audit transaction" {
     try smithers.time_travel.testing.sqliteNativeQuarantineConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native SQLite trigger registration and claims are fenced across connections" {
+    try smithers.triggers.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

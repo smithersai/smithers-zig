@@ -64,7 +64,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/sandbox` | `packages/smithers/flows/sandbox` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Partial | Scoped placeholders, binding validation, echo scrubbing and audited egress through injected services. Live transports and sandbox host bindings remain. |
 | `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
-| `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Partial | Typed authorized snapshots, exact public byte budgets, transactional restore receipts, and deterministic journal paging with generation fences. Live subscriptions, collaborative branch and shard protocols, signing and persistent public projections remain. |
 | `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, SQL fork intent fencing, rewind audits, compensation receipts, native and upstream run quarantine, and transactional journal archive/truncation. Fork and rewind orchestration, workspace restoration and live PostgreSQL remain. |
 
 ## Agents and integrations
@@ -80,14 +80,14 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/integrations` | `packages/smithers/agent/integrations` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/memory` | `packages/smithers/agent/memory` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/model` | `packages/smithers/agent/model` | Full | Partial | Deterministic endpoint and request preparation, signed header separation, typed failures and events, bounded framing, OpenAI Chat Completions, and injected authorization, transport, credential refresh and retry timing. Other provider protocols, quota reset metadata, pool rebuilding, tracing and pricing remain. |
-| `@smthrs/model-host` | `packages/smithers/agent/model-host` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/model-host` | `packages/smithers/agent/model-host` | Full | Partial | Credential-safe provider stream, split text redaction, complete JSON tool argument scrubbing, and settlement and identity validation. Durable model outcomes, route resolution, host tools, credential callbacks and provider transports remain. |
 | `@smthrs/agent` | `packages/smithers/agent` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/plugin` | `packages/smithers/agent/plugin` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/registry` | `packages/smithers/agent/registry` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/eval-agent` | `packages/smithers/agent/regression` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/scorers` | `packages/smithers/agent/scorers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/std` | `packages/smithers/agent/std` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Schedule and event registration, cron with injected time-zone rules, due occurrence and overlap policy, and fenced claim and result transitions. Persistent stores, scheduler dispatch, system time zones and webhook transport remain. |
+| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Cron and injected time zones, event registration, due and overlap policy, plus SQLite registration, claim, lease and result fencing. Scheduler dispatch, history and pruning, heartbeats, PostgreSQL, system time zones and webhook transport remain. |
 
 ## Build, control and distribution
 
