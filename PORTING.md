@@ -53,7 +53,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/merge-queue` | `packages/smithers/flows/merge-queue` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/observability` | `packages/smithers/flows/observability` | Full | Partial | Injected resources, durable logging, privacy and redaction, bounded metrics, and OTLP batching with selective retries. Exact Effect formatting, background SDK lifecycle, spans, process instrumentation, browser and relay entry points, and live transport verification remain. |
 | `@smthrs/flows` | `packages/smithers/flows` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/patterns` | `packages/smithers/flows/patterns` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/patterns` | `packages/smithers/flows/patterns` | Full | Partial | Operational bounded fan-out, quarantine, escalation, intervention, review, saga, scan/fix/verify, and stall detection. Durable plan lowering, slots, decorators, remaining patterns and legacy cause encoding remain. |
 | `@smthrs/plan` | `packages/smithers/flows/plan` | Full | Partial | Static DAG authoring, dependency and conflict validation, canonical wire keys and generation verification. Dynamic graph lowering and dispatch-time identities remain. |
 | `@smthrs/plan-store` | `packages/smithers/flows/plan-store` | Full | Partial | Verified plan generations over atomic CAS, with pinned build identity and one-way decisions. The existing SQL schema and Control token, grant and receipt behavior remain. |
 | `@smthrs/platform-browser` | `packages/smithers/flows/platform-browser` | Full | Pending | Filesystem, subprocess, durable storage and host services used in browser deployments. |
@@ -65,7 +65,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Partial | Scoped placeholders, binding validation, echo scrubbing and audited egress through injected services. Live transports and sandbox host bindings remain. |
 | `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
 | `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, compaction checkpoints, and SQL fork intent reservation, reclamation and fencing. Fork and rewind orchestration, compensation, workspace restoration and live PostgreSQL remain. |
+| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, SQL fork intent fencing, rewind audits, compensation receipts and quarantine over the upstream run table. Fork and rewind orchestration, native run gating, archive/truncation, workspace restoration and live PostgreSQL remain. |
 
 ## Agents and integrations
 

@@ -12,6 +12,10 @@ test "time travel reserves, reclaims, and fences durable fork intents" {
     try smithers.time_travel.testing.sqliteStoreConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "rewind audit quarantine and compensation receipts are atomic and fenced" {
+    try smithers.time_travel.testing.sqliteRewindConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

@@ -79,7 +79,12 @@ pub const SqlTimeTravelStore = @import("time_travel/fork_store.zig").SqlTimeTrav
 pub const ForkIntent = @import("time_travel/fork_store.zig").ForkIntent;
 pub const ForkIntents = @import("time_travel/fork_store.zig").ForkIntents;
 pub const ForkCommitStatus = @import("time_travel/fork_store.zig").ForkCommitStatus;
-pub const testing = if (@import("builtin").is_test) @import("time_travel/store_conformance.zig") else void;
+pub const rewind_store = @import("time_travel/rewind_store.zig");
+pub const sql_run_quarantine = @import("time_travel/rewind_quarantine.zig").sql_run_quarantine;
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const sqliteStoreConformance = @import("time_travel/store_conformance.zig").sqliteStoreConformance;
+    pub const sqliteRewindConformance = @import("time_travel/rewind_conformance.zig").sqliteRewindConformance;
+} else void;
 
 pub const ReplayOptions = struct {
     page_size: ?usize = null,
@@ -280,5 +285,6 @@ fn versioned(event_type: []const u8) bool {
 
 test {
     _ = @import("time_travel/conformance.zig");
-    _ = testing;
+    _ = @import("time_travel/store_conformance.zig");
+    _ = @import("time_travel/rewind_conformance.zig");
 }
