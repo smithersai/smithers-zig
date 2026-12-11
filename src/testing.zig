@@ -1,9 +1,11 @@
 //! Deterministic test services for Smithers' native runtime and model ports.
 pub const clock = @import("testing/clock.zig");
+pub const process_table = @import("testing/process_table.zig");
 pub const recorded_model = @import("testing/recorded_model.zig");
 pub const recording_model = @import("testing/recording_model.zig");
 pub const scripted_model = @import("testing/scripted_model.zig");
 pub const seeded_random = @import("testing/seeded_random.zig");
+pub const test_process = @import("testing/test_process.zig");
 pub const turn_gate = @import("testing/turn_gate.zig");
 
 pub const TestClock = clock.TestClock;
@@ -19,6 +21,8 @@ pub const UnscriptedModelError = scripted_model.UnscriptedModelError;
 test {
     _ = @import("testing/conformance.zig");
     _ = @import("testing/recorded_conformance.zig");
+    _ = process_table;
     _ = recording_model;
     _ = seeded_random;
+    _ = test_process;
 }
