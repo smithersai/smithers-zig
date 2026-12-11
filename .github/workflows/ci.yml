@@ -1,0 +1,32 @@
+name: Zig checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Zig 0.17.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig-x86_64-linux-0.17.1.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz --output "$archive"
+          printf '%s  %s\n' 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a "$archive" \
+            | sha256sum --check --status
+          tar --extract --file "$archive" --directory "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Static checks, tests and native SQLite
+        run: zig build check test test-sqlite -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+      - name: ReleaseSafe tests
+        run: zig build test -Doptimize=ReleaseSafe --summary all

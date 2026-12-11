@@ -127,3 +127,60 @@ test "SQLite store shares revision fences across database connections" {
     try std.testing.expectEqual(@as(u64, 2), snapshot.revision);
     try std.testing.expectEqualStrings("second", snapshot.bytes);
 }
+
+test "SQLite migration ledger admits lower-block appends and retains previous names" {
+    const Harness = struct {
+        fn event(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
+
+        fn base(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            _ = try tx.execute("CREATE TABLE records (name TEXT NOT NULL)", &.{}, null);
+        }
+
+        fn add(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            _ = try tx.execute("INSERT INTO records VALUES ('added')", &.{}, null);
+        }
+    };
+    const m = smithers.migrations;
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var library = try sqlite.Library.open(lib);
+    defer library.close();
+    var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer connection.close() catch @panic("closing the migration test connection failed");
+    var writer: db.DurableWriter = .{
+        .client = connection.service(),
+        .io = io,
+        .allocator = allocator,
+        .observer = .{ .context = null, .event = Harness.event },
+    };
+    const base: db.Body = .{ .context = null, .run = Harness.base };
+    const add: db.Body = .{ .context = null, .run = Harness.add };
+    const high: m.MigrationSet = .{ .namespace = "audit", .id_offset = 2000, .migrations = &.{.{ .key = "01_seed", .body = add }} };
+    var first = try m.run(allocator, &writer, &.{
+        high,
+        .{ .namespace = "base", .id_offset = 0, .migrations = &.{.{ .key = "00_init", .body = base }} },
+    });
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 2), first.entries.len);
+    try std.testing.expectEqual(@as(i32, 0), first.entries[0].id);
+    try std.testing.expectEqual(@as(i32, 2001), first.entries[1].id);
+    const renamed: m.Migration = .{ .key = "00_create", .body = base, .previous_names = &.{"init"} };
+    const updated: m.MigrationSet = .{
+        .namespace = "base",
+        .id_offset = 0,
+        .migrations = &.{ renamed, .{ .key = "01_sample", .body = add } },
+    };
+    var appended = try m.run(allocator, &writer, &.{ updated, high });
+    defer appended.deinit();
+    try std.testing.expectEqual(@as(usize, 1), appended.entries.len);
+    try std.testing.expectEqualStrings("base_sample", appended.entries[0].name);
+    var replayed = try m.run(allocator, &writer, &.{ updated, high });
+    defer replayed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), replayed.entries.len);
+    try std.testing.expectError(error.SkippedMigration, m.run(allocator, &writer, &.{
+        .{ .namespace = "missing", .id_offset = 1000, .migrations = &.{.{ .key = "1_seed", .body = add }} },
+    }));
+    try std.testing.expectError(error.NameMismatch, m.run(allocator, &writer, &.{
+        .{ .namespace = "base", .id_offset = 0, .migrations = &.{.{ .key = "00_replaced", .body = add }} },
+    }));
+}

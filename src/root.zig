@@ -1,3 +1,4 @@
+pub const artifacts = @import("artifacts.zig");
 pub const canonical = @import("canonical.zig");
 pub const bounded_json = @import("bounded_json.zig");
 pub const capability = @import("capability.zig");
@@ -15,13 +16,17 @@ pub const codemode = @import("codemode/runner.zig");
 pub const chain = @import("codemode/chain.zig");
 pub const journal = @import("journal.zig");
 pub const linux_sandbox = @import("codemode/linux.zig");
+pub const migrations = @import("migrations.zig");
 pub const plan = @import("plan.zig");
 pub const retry_policy = @import("retry_policy.zig");
+pub const run_store = @import("run_store.zig");
 pub const scope = @import("scope.zig");
+pub const secrets = @import("secrets.zig");
 pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
 
 test {
+    _ = artifacts;
     _ = canonical;
     _ = bounded_json;
     _ = capability;
@@ -37,9 +42,12 @@ test {
     _ = chain;
     _ = journal;
     _ = linux_sandbox;
+    _ = migrations;
     _ = plan;
     _ = retry_policy;
+    _ = run_store;
     _ = scope;
+    _ = secrets;
     _ = step_cache;
     _ = step_identity;
 }
