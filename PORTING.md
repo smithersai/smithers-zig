@@ -6,7 +6,7 @@ Code Mode design is referenced at [OpenCode commit `2e32fd96`](https://github.co
 
 The pinned npm workspace has 87 members. Of those, 74 are fully in scope, 7 include headless surfaces, and 6 are UI-specific. The two native workspace crates and their two standalone fuzz crates bring the in-scope inventory to 85 tracked units.
 
-Membership comes from the root workspace globs and tracked package manifests. A package listed as Pending may already have Zig code. Mark it Verified after checking the whole scoped public contract against the pinned source, including wire formats, named errors, injected services and applicable conformance tests. Formal specifications and fixtures provide parity evidence for their owning packages. Runtime and deployment code owned by a package is tracked with that package.
+Membership comes from the root workspace globs and tracked package manifests. Partial means the repository has a tested subset. Mark a row Verified after checking the whole scoped public contract against the pinned source, including wire formats, named errors, injected services and applicable conformance tests. Formal specifications and fixtures provide parity evidence for their owning packages. Runtime and deployment code owned by a package is tracked with that package.
 
 ## Code Mode integration points
 
@@ -26,7 +26,7 @@ Membership comes from the root workspace globs and tracked package manifests. A 
 | `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/effect-electric` | `packages/effect-electric` | Full | Pending | Database sync, retry and server shape-proxy contracts. |
 | `@smthrs/effect-tanstack-db` | `packages/effect-tanstack-db` | Full | Pending | Collection, query, mutation and typed-decoding contracts used by application state. |
-| `@smthrs/errors` | `packages/errors` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/errors` | `packages/errors` | Full | Partial | Native error codes, documentation references, shallow details snapshots, stable JSON and structural decoding. VibeLang matcher and JavaScript subclass behavior are language-specific. |
 | `@smthrs/fuzz` | `packages/fuzz` | Full | Pending | Feedback-guided fuzzing and deterministic fiber simulation. |
 | `@smthrs/repo-targets` | `packages/repo-targets` | Full | Pending | Build defaults, target discovery and review rules. |
 | `@smthrs/rpc` | `packages/rpc` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
@@ -38,23 +38,23 @@ Membership comes from the root workspace globs and tracked package manifests. A 
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
 | `@smthrs/artifacts` | `packages/smithers/flows/artifacts` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/canonical` | `packages/smithers/flows/canonical` | Full | Pending | Canonical JSON, bounded admission and typed errors. |
-| `@smthrs/capability` | `packages/smithers/flows/capability` | Full | Pending | Capability parsing, matching, permissions and effect tiers. |
+| `@smthrs/canonical` | `packages/smithers/flows/canonical` | Full | Partial | RFC 8785 serialization and bounded native JSON admission. Remaining contracts include record helpers, issue paths, and legacy surrogate compatibility. |
+| `@smthrs/capability` | `packages/smithers/flows/capability` | Full | Partial | Parsing, matching, effect tiers, explicit ceilings, rule precedence and permission errors. Verify platform and grant-store interoperability. |
 | `@smthrs/core` | `packages/smithers/flows/core` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/crypto` | `packages/smithers/flows/crypto` | Full | Pending | Injected hashing, identity and UUID contracts. |
+| `@smthrs/crypto` | `packages/smithers/flows/crypto` | Full | Partial | Injected SHA-256 and UUID v5. Callback capture identity, WebCrypto binding, streaming and reusable digest prefixes remain. |
 | `@smthrs/database` | `packages/smithers/flows/database` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Partial | Single-driver static plan execution, checkpointed retries and waking. Dynamic graph orchestration, lineage and proxy protocols remain. |
+| `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Partial | Local atomic state storage with checksums and revision fencing. Existing SQL schema, transactional lifecycle evidence, disaster recovery and store migrations remain. |
+| `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Partial | Retry evaluation, step identities, deferred tokens and first-writer completion. Flow declarations, registration, dynamic waits, queue processing and host parity remain. |
 | `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/journal` | `packages/smithers/flows/journal` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/journal` | `packages/smithers/flows/journal` | Full | Partial | Injected journal port, memory adapter, wire ordering, dedupe, cursor reads and checkpoint compaction. SQL stores, shared transactions and full diagnostic redaction remain. |
 | `@smthrs/kernel` | `packages/smithers/flows/kernel` | Full | Pending | Grant stores and service decorators at filesystem, process and network boundaries. |
-| `@smthrs/keys` | `packages/smithers/flows/keys` | Full | Pending | Persistent key derivation and stored-key validation. |
+| `@smthrs/keys` | `packages/smithers/flows/keys` | Full | Partial | Stored-key text validation and derivation for native JSON. Verify composed schema interoperability and diagnostic parity. |
 | `@smthrs/merge-queue` | `packages/smithers/flows/merge-queue` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/observability` | `packages/smithers/flows/observability` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/flows` | `packages/smithers/flows` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/patterns` | `packages/smithers/flows/patterns` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/plan` | `packages/smithers/flows/plan` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/plan` | `packages/smithers/flows/plan` | Full | Partial | Static DAG authoring, dependency and conflict validation, canonical wire keys and generation verification. Dynamic graph lowering and dispatch-time identities remain. |
 | `@smthrs/plan-store` | `packages/smithers/flows/plan-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/platform-browser` | `packages/smithers/flows/platform-browser` | Full | Pending | Filesystem, subprocess, durable storage and host services used in browser deployments. |
 | `@smthrs/platform-bun` | `packages/smithers/flows/platform-bun` | Full | Pending | Host capability and lifecycle contracts currently provided by Bun. |
@@ -71,7 +71,7 @@ Membership comes from the root workspace globs and tracked package manifests. A 
 
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
-| `@smthrs/chain` | `packages/smithers/agent/chain` | Full | Pending | ScriptRunner, journal, trampoline, outcome and replay contract. |
+| `@smthrs/chain` | `packages/smithers/agent/chain` | Full | Partial | Linux Zig ScriptRunner, outcomes, tool catalog, injected authorization and per-link call replay. Authoring, full lineage trampoline, journal migration and other host integrations remain. |
 | `@smthrs/evals` | `packages/smithers/agent/evals` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/fs` | `packages/smithers/agent/fs` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/eval-swebench` | `packages/smithers/agent/harness/benchmarks/swebench` | Full | Pending | Package behavior, public contracts and accompanying conformance. |

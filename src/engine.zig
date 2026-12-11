@@ -1,0 +1,423 @@
+//! A durable, checkpointed driver for compiled Smithers plans.
+const std = @import("std");
+const canonical = @import("canonical.zig");
+const crypto = @import("crypto.zig");
+const plan = @import("plan.zig");
+const retry = @import("retry_policy.zig");
+const storage = @import("engine_store.zig");
+
+const Allocator = std.mem.Allocator;
+const Json = std.json.Value;
+
+pub const RuntimeError = storage.StoreError || plan.Error || error{
+    ActionDispatchFailed,
+    ExecutionIdentityConflict,
+    FlowExecutionNotFound,
+    InvalidClock,
+    InvalidRunState,
+    InvalidWaitingAnnotation,
+    StaleWait,
+};
+
+pub const Status = enum { pending, running, suspended, completed, failed, cancelled };
+pub const WaitingAnnotation = struct {
+    reason: []const u8,
+    wakeAt: ?i64 = null,
+    token: ?[]const u8 = null,
+    request: ?[]const u8 = null,
+};
+
+pub const State = struct {
+    version: u32 = 1,
+    flowName: []const u8,
+    planDigest: []const u8,
+    payload: Json,
+    payloadDigest: []const u8,
+    status: Status = .pending,
+    settled: []const Json = &.{},
+    result: ?Json = null,
+    failure: ?Json = null,
+    attempt: u64 = 1,
+    firstAttemptAt: ?i64 = null,
+    leaseUntil: ?i64 = null,
+    waiting: ?WaitingAnnotation = null,
+    resumeValue: ?Json = null,
+    hasResumeValue: bool = false,
+};
+
+pub const Execution = struct {
+    arena: *std.heap.ArenaAllocator,
+    revision: u64,
+    state: State,
+
+    pub fn deinit(execution: *Execution) void {
+        const allocator = execution.arena.child_allocator;
+        execution.arena.deinit();
+        allocator.destroy(execution.arena);
+        execution.* = undefined;
+    }
+};
+
+pub const ActionOutcome = union(enum) { success: Json, failure: Json, park: WaitingAnnotation };
+
+pub const ActionRequest = struct {
+    execution_id: []const u8,
+    step: *const plan.PlanNode,
+    attempt: u64,
+    lease_until_ms: i64,
+    payload: Json,
+    input: []const ?Json,
+    resume_value: ?Json,
+};
+
+pub const Actions = struct {
+    context: ?*anyopaque,
+    run: *const fn (?*anyopaque, Allocator, std.Io, ActionRequest) RuntimeError!ActionOutcome,
+};
+
+pub const Clock = struct {
+    context: ?*anyopaque,
+    now_ms: *const fn (?*anyopaque, std.Io) i64,
+
+    fn now(clock: Clock, io: std.Io) RuntimeError!i64 {
+        const ms = clock.now_ms(clock.context, io);
+        if (ms < 0) return error.InvalidClock;
+        return ms;
+    }
+};
+
+pub const Observer = struct {
+    context: ?*anyopaque,
+    transition: *const fn (?*anyopaque, execution: []const u8, revision: u64, status: Status, step: usize) void,
+};
+
+pub const Runtime = struct {
+    allocator: Allocator,
+    io: std.Io,
+    store: storage.Store,
+    actions: Actions,
+    clock: Clock,
+    digest: crypto.Digest,
+    random: std.Random,
+    policy: retry.RetryPolicy,
+    observer: Observer,
+    lease_ms: i64 = 30_000,
+
+    /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
+    pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
+        var checked = try plan.verify(compiled, runtime.allocator, runtime.digest);
+        defer checked.deinit();
+        const payload_digest = try canonicalKey(runtime.allocator, runtime.digest, payload);
+        const plan_digest = checked.digest.text();
+        const state: State = .{
+            .flowName = checked.flow,
+            .planDigest = &plan_digest,
+            .payload = payload,
+            .payloadDigest = &payload_digest,
+        };
+        _ = runtime.persist(id, null, state) catch |err| switch (err) {
+            error.RevisionConflict => {
+                var previous = try runtime.poll(id);
+                defer previous.deinit();
+                if (!same(previous.state.flowName, state.flowName) or !same(previous.state.planDigest, &plan_digest) or
+                    !same(previous.state.payloadDigest, &payload_digest)) return error.ExecutionIdentityConflict;
+                return previous.state.status;
+            },
+            else => |other| return other,
+        };
+        return state.status;
+    }
+
+    pub fn poll(runtime: Runtime, id: []const u8) RuntimeError!Execution {
+        var snapshot = (try runtime.store.load(runtime.allocator, runtime.io, id)) orelse return error.FlowExecutionNotFound;
+        defer snapshot.deinit(runtime.allocator);
+        const arena = try runtime.allocator.create(std.heap.ArenaAllocator);
+        arena.* = .init(runtime.allocator);
+        errdefer {
+            arena.deinit();
+            runtime.allocator.destroy(arena);
+        }
+        const state = std.json.parseFromSliceLeaky(State, arena.allocator(), snapshot.bytes, .{
+            .allocate = .alloc_always,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRunState,
+        };
+        if (state.version != 1 or state.attempt == 0) return error.InvalidRunState;
+        if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
+        if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
+        return .{ .arena = arena, .revision = snapshot.revision, .state = state };
+    }
+
+    /// Drive at most one step. A suspended step is eligible when its timer is due or wake wins its CAS.
+    pub fn advance(runtime: Runtime, id: []const u8, compiled: plan.Plan) RuntimeError!Status {
+        var run = try runtime.poll(id);
+        defer run.deinit();
+        const state = &run.state;
+        if (!same(state.planDigest, &compiled.digest.text()) or !same(state.flowName, compiled.flow)) {
+            return error.ExecutionIdentityConflict;
+        }
+        if (terminal(state.status)) return state.status;
+        if (state.settled.len > compiled.nodes.len or runtime.lease_ms <= 0) return error.InvalidRunState;
+        const now = try runtime.clock.now(runtime.io);
+        if (state.waiting) |waiting| {
+            const due = waiting.wakeAt orelse return .suspended;
+            if (now < due) return .suspended;
+        }
+        if (state.leaseUntil) |lease| {
+            if (now < lease) return .running;
+        }
+        if (state.settled.len == compiled.nodes.len) {
+            state.status = .completed;
+            state.result = if (state.settled.len == 0) .null else state.settled[state.settled.len - 1];
+            _ = try runtime.persist(id, run.revision, state.*);
+            return .completed;
+        }
+        const node = &compiled.nodes[state.settled.len];
+        if (state.status == .running and node.material.kind == .irreversible) {
+            state.status = .suspended;
+            state.leaseUntil = null;
+            state.waiting = .{ .reason = "quarantine" };
+            _ = try runtime.persist(id, run.revision, state.*);
+            return .suspended;
+        }
+        return runtime.dispatch(id, compiled, &run, node, now);
+    }
+
+    pub fn wake(runtime: Runtime, id: []const u8, token: []const u8, value: Json) RuntimeError!void {
+        var run = try runtime.poll(id);
+        defer run.deinit();
+        const waiting = run.state.waiting orelse return error.StaleWait;
+        const expected = waiting.token orelse return error.StaleWait;
+        if (!same(token, expected)) return error.StaleWait;
+        run.state.status = .pending;
+        run.state.waiting = null;
+        try validateJson(runtime.allocator, value);
+        run.state.resumeValue = value;
+        run.state.hasResumeValue = true;
+        _ = try runtime.persist(id, run.revision, run.state);
+    }
+
+    pub fn cancel(runtime: Runtime, id: []const u8) RuntimeError!Status {
+        var run = try runtime.poll(id);
+        defer run.deinit();
+        if (terminal(run.state.status)) return run.state.status;
+        run.state.status = .cancelled;
+        run.state.leaseUntil = null;
+        run.state.waiting = null;
+        _ = try runtime.persist(id, run.revision, run.state);
+        return .cancelled;
+    }
+
+    fn dispatch(
+        runtime: Runtime,
+        id: []const u8,
+        compiled: plan.Plan,
+        execution: *Execution,
+        node: *const plan.PlanNode,
+        now: i64,
+    ) RuntimeError!Status {
+        const arena = execution.arena.allocator();
+        const state = &execution.state;
+        const input = try resolve(arena, compiled, state.settled, node.material.inputs);
+        const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
+        state.firstAttemptAt = state.firstAttemptAt orelse now;
+        state.status = .running;
+        state.waiting = null;
+        state.leaseUntil = lease;
+        const revision = try runtime.persist(id, execution.revision, state.*);
+        const outcome = try runtime.actions.run(runtime.actions.context, arena, runtime.io, .{
+            .execution_id = id,
+            .step = node,
+            .attempt = state.attempt,
+            .lease_until_ms = lease,
+            .payload = state.payload,
+            .input = input,
+            .resume_value = if (state.hasResumeValue) state.resumeValue orelse .null else null,
+        });
+        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len);
+        _ = try runtime.persist(id, revision, state.*);
+        return state.status;
+    }
+
+    fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize) RuntimeError!void {
+        state.leaseUntil = null;
+        state.resumeValue = null;
+        state.hasResumeValue = false;
+        switch (outcome) {
+            .success => |value| {
+                try validateJson(runtime.allocator, value);
+                const settled = try arena.alloc(Json, state.settled.len + 1);
+                @memcpy(settled[0..state.settled.len], state.settled);
+                settled[settled.len - 1] = value;
+                state.settled = settled;
+                state.attempt = 1;
+                state.firstAttemptAt = null;
+                state.status = if (settled.len == count) .completed else .pending;
+                if (state.status == .completed) state.result = value;
+            },
+            .failure => |failure| {
+                try validateJson(runtime.allocator, failure);
+                const now = try runtime.clock.now(runtime.io);
+                const elapsed = now -| (state.firstAttemptAt orelse now);
+                switch (runtime.policy.decideWithRandom(state.attempt, retry.Failure.fromJson(failure), @floatFromInt(@max(elapsed, 0)), runtime.random)) {
+                    .give_up => {
+                        state.status = .failed;
+                        state.failure = failure;
+                    },
+                    .retry_after => |delay| {
+                        if (delay >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) return error.InvalidClock;
+                        const wake_at = std.math.add(i64, now, @intFromFloat(@ceil(delay))) catch return error.InvalidClock;
+                        state.status = .suspended;
+                        state.waiting = .{ .reason = "retry", .wakeAt = wake_at };
+                        state.attempt = std.math.add(u64, state.attempt, 1) catch return error.InvalidRunState;
+                    },
+                }
+            },
+            .park => |wait| {
+                if (wait.reason.len == 0 or (wait.wakeAt orelse 0) < 0) return error.InvalidWaitingAnnotation;
+                state.status = .suspended;
+                state.waiting = wait;
+            },
+        }
+    }
+
+    fn persist(runtime: Runtime, id: []const u8, expected: ?u64, state: State) RuntimeError!u64 {
+        const bytes = std.json.Stringify.valueAlloc(runtime.allocator, state, .{}) catch return error.OutOfMemory;
+        defer runtime.allocator.free(bytes);
+        const revision = try runtime.store.commit(runtime.allocator, runtime.io, id, expected, bytes);
+        runtime.observer.transition(runtime.observer.context, id, revision, state.status, state.settled.len);
+        return revision;
+    }
+};
+
+fn canonicalKey(allocator: Allocator, digest: crypto.Digest, payload: Json) RuntimeError![64]u8 {
+    const bytes = canonical.serialize(allocator, payload) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRunState,
+    };
+    defer allocator.free(bytes);
+    return digest.digest(bytes);
+}
+
+fn validateJson(allocator: Allocator, value: Json) RuntimeError!void {
+    const bytes = canonical.serialize(allocator, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRunState,
+    };
+    allocator.free(bytes);
+}
+
+fn resolve(arena: Allocator, compiled: plan.Plan, settled: []const Json, inputs: []const plan.InputRef) RuntimeError![]const ?Json {
+    const values = try arena.alloc(?Json, inputs.len);
+    for (values, inputs) |*out, input| out.* = switch (input) {
+        .literal => |value| value,
+        .pending => |name| try priorValue(compiled, settled, name),
+        .ref => |ref| try project(try priorValue(compiled, settled, ref.from), ref.path),
+    };
+    return values;
+}
+
+fn priorValue(compiled: plan.Plan, settled: []const Json, id: []const u8) RuntimeError!Json {
+    for (compiled.nodes[0..settled.len], settled) |node, value| if (same(node.id, id)) return value;
+    return error.InvalidRunState;
+}
+
+fn project(root: Json, path: []const []const u8) RuntimeError!Json {
+    var current = root;
+    for (path) |key| current = switch (current) {
+        .object => |fields| fields.get(key) orelse return error.InvalidRunState,
+        .array => |items| item: {
+            const i = std.fmt.parseUnsigned(usize, key, 10) catch return error.InvalidRunState;
+            if (i >= items.items.len) return error.InvalidRunState;
+            break :item items.items[i];
+        },
+        else => return error.InvalidRunState,
+    };
+    return current;
+}
+
+fn terminal(status: Status) bool {
+    return switch (status) {
+        .pending, .running, .suspended => false,
+        .completed, .failed, .cancelled => true,
+    };
+}
+
+fn same(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+test "a reopened driver retries, waits, fences stale wakes and replays a settled result" {
+    const Harness = struct {
+        now: i64 = 160,
+        calls: usize = 0,
+
+        fn clock(context: ?*anyopaque, _: std.Io) i64 {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            return harness.now;
+        }
+
+        fn events(_: ?*anyopaque, _: []const u8, _: u64, _: Status, _: usize) void {}
+
+        fn dispatch(context: ?*anyopaque, _: Allocator, _: std.Io, action: ActionRequest) RuntimeError!ActionOutcome {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            harness.calls += 1;
+            if (same(action.step.id, "first")) {
+                if (action.attempt == 1) return .{ .failure = .{ .string = "transient" } };
+                return .{ .success = .{ .integer = 7 } };
+            }
+            if (action.input.len != 1 or action.input[0].?.integer != 7) return error.ActionDispatchFailed;
+            if (action.resume_value == null) return .{ .park = .{ .reason = "approval", .token = "approve" } };
+            if (action.resume_value.? != .null) return error.ActionDispatchFailed;
+            return .{ .success = .{ .integer = 33 } };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var prng = std.Random.DefaultPrng.init(0);
+    var harness: Harness = .{};
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "p1",
+        .flow = "process",
+        .nodes = &.{
+            .{ .id = "first", .material = .{ .body = .null } },
+            .{ .id = "second", .material = .{ .body = .null, .inputs = &.{.{ .ref = .{ .from = "first" } }} } },
+        },
+    });
+    defer compiled.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = store.service(),
+        .actions = .{ .context = &harness, .run = Harness.dispatch },
+        .clock = .{ .context = &harness, .now_ms = Harness.clock },
+        .digest = .standard,
+        .random = prng.random(),
+        .policy = .{ .initial_ms = 10, .factor = 1, .max_ms = 10, .max_attempts = 2 },
+        .observer = .{ .context = null, .transition = Harness.events },
+    };
+    try std.testing.expectEqual(.pending, try runtime.admit("run", compiled, .null));
+    try std.testing.expectEqual(.suspended, try runtime.advance("run", compiled));
+    try std.testing.expectEqual(.suspended, try runtime.advance("run", compiled));
+    try std.testing.expectEqual(@as(usize, 1), harness.calls);
+    const reopened: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    runtime.store = reopened.service();
+    harness.now += 10;
+    try std.testing.expectEqual(.pending, try runtime.advance("run", compiled));
+    try std.testing.expectEqual(.suspended, try runtime.advance("run", compiled));
+    try std.testing.expectError(error.StaleWait, runtime.wake("run", "other", .null));
+    try runtime.wake("run", "approve", .null);
+    try std.testing.expectError(error.StaleWait, runtime.wake("run", "approve", .null));
+    try std.testing.expectEqual(.completed, try runtime.advance("run", compiled));
+    try std.testing.expectEqual(.completed, try runtime.advance("run", compiled));
+    try std.testing.expectEqual(.completed, try runtime.admit("run", compiled, .null));
+    try std.testing.expectError(error.ExecutionIdentityConflict, runtime.admit("run", compiled, .{ .bool = true }));
+    try std.testing.expectEqual(@as(usize, 4), harness.calls);
+    var finished = try runtime.poll("run");
+    defer finished.deinit();
+    try std.testing.expectEqual(@as(i64, 33), finished.state.result.?.integer);
+}

@@ -14,6 +14,11 @@ pub const ScriptFailure = std.mem.Allocator.Error || error{
     InvalidFrame,
     ToolDenied,
     ToolFailed,
+    ApprovalRequired,
+    AuthorizeUnavailable,
+    ReplayDivergence,
+    InvalidJournal,
+    CallUncertain,
     Canceled,
 };
 
