@@ -137,6 +137,17 @@ pub fn runTarget(
     store: ?corpus.Store,
     options: Options,
 ) FuzzError!Report {
+    return runTargetWithStore(Value, allocator, io, target, if (store) |*snapshot_store| snapshot_store.service() else null, options);
+}
+
+pub fn runTargetWithStore(
+    comptime Value: type,
+    allocator: Allocator,
+    io: Io,
+    target: Target(Value),
+    store: ?corpus.Port,
+    options: Options,
+) FuzzError!Report {
     try io.checkCancel();
     if (target.id.len == 0 or target.revision.len == 0 or
         target.id.len > options.limits.max_metadata_bytes or target.revision.len > options.limits.max_metadata_bytes or
@@ -322,7 +333,7 @@ fn regression(
         .execution = 0,
         .shrinks = 0,
         .saved = if (entry.value == null) .Tape else .Value,
-        .store_key = loaded.stored.key[0..16].*,
+        .store_key = engineKey(loaded.stored.key),
     });
 }
 
@@ -333,7 +344,7 @@ fn newFailure(
     target: Target(Value),
     candidate: replay.Case,
     outcome: runner.Outcome,
-    store: ?corpus.Store,
+    store: ?corpus.Port,
     options: Options,
     found: *Findings,
     execution: u64,
@@ -386,6 +397,12 @@ fn newFailure(
         finding.saved = if (encoded == null) .Tape else .Value;
     };
     return found.record(finding);
+}
+
+fn engineKey(key: []const u8) ?[16]u8 {
+    if (key.len != 16) return null;
+    for (key) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return null;
+    return key[0..16].*;
 }
 
 fn recheck(confirmation: runner.Confirmation) ?runner.Outcome {

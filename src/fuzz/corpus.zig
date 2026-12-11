@@ -223,6 +223,26 @@ pub const Snapshot = struct {
     }
 };
 
+/// The pinned Fuzz.Store contract. Adapters own directory handles or backend
+/// state; the caller owns the returned snapshot.
+pub const Port = struct {
+    context: *const anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        load: *const fn (*const anyopaque, Allocator, std.Io, []const u8) FuzzError!Snapshot,
+        save: *const fn (*const anyopaque, Allocator, std.Io, []const u8, StoredEntry) FuzzError!void,
+    };
+
+    pub fn load(port: Port, allocator: Allocator, io: std.Io, id: []const u8) FuzzError!Snapshot {
+        return port.vtable.load(port.context, allocator, io, id);
+    }
+
+    pub fn save(port: Port, allocator: Allocator, io: std.Io, id: []const u8, entry: StoredEntry) FuzzError!void {
+        return port.vtable.save(port.context, allocator, io, id, entry);
+    }
+};
+
 /// An ordered, bounded store using the native atomic replacement contract.
 /// Every load orders failures first, then inputs, with lexical keys in each
 /// group, matching the original file corpus. Callers may inject any backend
@@ -230,6 +250,22 @@ pub const Snapshot = struct {
 pub const Store = struct {
     backend: state_store.Store,
     limits: Limits = .{},
+
+    const port: Port.VTable = .{ .load = loadPort, .save = savePort };
+
+    pub fn service(store: *const Store) Port {
+        return .{ .context = store, .vtable = &port };
+    }
+
+    fn loadPort(context: *const anyopaque, allocator: Allocator, io: std.Io, id: []const u8) FuzzError!Snapshot {
+        const store: *const Store = @ptrCast(@alignCast(context));
+        return store.load(allocator, io, id);
+    }
+
+    fn savePort(context: *const anyopaque, allocator: Allocator, io: std.Io, id: []const u8, entry: StoredEntry) FuzzError!void {
+        const store: *const Store = @ptrCast(@alignCast(context));
+        return store.save(allocator, io, id, entry);
+    }
 
     pub fn load(store: Store, allocator: Allocator, io: std.Io, id: []const u8) FuzzError!Snapshot {
         const resource = try resourceId(allocator, id);
