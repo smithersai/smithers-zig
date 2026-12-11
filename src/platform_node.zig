@@ -2,6 +2,7 @@
 const local = @import("platform_node/filesystem.zig");
 const owner = @import("platform_node/owner_private.zig");
 const publication = @import("platform_node/publication.zig");
+const private_append = @import("platform_node/private_append.zig");
 
 pub const LocalFileSystem = local.LocalFileSystem;
 pub const FileSystemOptions = local.Options;
@@ -14,8 +15,14 @@ pub const DirectorySync = publication.DirectorySync;
 pub const PublicationEntropy = publication.Entropy;
 pub const PublicationObserver = publication.Observer;
 pub const PublicationError = publication.Error;
+pub const AppendError = private_append.Error;
+pub const AppendOptions = private_append.Options;
+pub const AppendOpener = private_append.Opener;
+pub const AppendWrite = private_append.Write;
+pub const FileOwnership = private_append.FileOwnership;
 
 test {
     _ = @import("platform_node/conformance.zig");
     _ = @import("platform_node/owner_private_conformance.zig");
+    _ = @import("platform_node/owner_private_append_conformance.zig");
 }

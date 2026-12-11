@@ -217,6 +217,10 @@ pub const LocalFileSystem = struct {
         return target;
     }
 
+    pub fn resolveForRead(fs: *const LocalFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!kernel.Target {
+        return resolve(@constCast(fs), allocator, io, fs.root_path, path, .read);
+    }
+
     /// A sync uses the original inode, and refuses a moved directory even
     /// when the old name now refers to another directory.
     pub fn directoryForSync(fs: *const LocalFileSystem, allocator: Allocator, io: Io, raw: kernel.Target) Error!Dir {
@@ -227,7 +231,7 @@ pub const LocalFileSystem = struct {
         const path = try realDirectory(allocator, io, dir);
         defer allocator.free(path);
         if (!std.mem.eql(u8, target.path, path)) return error.PermissionDenied;
-        const current = resolve(@constCast(fs), allocator, io, fs.root_path, path, .read) catch |err| switch (err) {
+        const current = fs.resolveForRead(allocator, io, path) catch |err| switch (err) {
             error.InvalidResource => return error.PermissionDenied,
             else => return err,
         };

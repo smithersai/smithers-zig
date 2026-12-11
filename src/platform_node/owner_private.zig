@@ -4,6 +4,8 @@ const builtin = @import("builtin");
 const filesystem = @import("filesystem.zig");
 const publication = @import("publication.zig");
 const kernel = @import("../kernel.zig");
+const ownership = @import("ownership.zig");
+const private_append = @import("private_append.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -12,40 +14,7 @@ const File = Io.File;
 const Error = publication.Error;
 const supported = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
-pub const Ownership = struct {
-    context: ?*anyopaque,
-    check: *const fn (?*anyopaque, Io, Dir) kernel.HostError!void,
-
-    pub const native: Ownership = .{ .context = null, .check = ownerCheck };
-
-    fn ownerCheck(_: ?*anyopaque, io: Io, directory: Dir) kernel.HostError!void {
-        while (true) {
-            try io.checkCancel();
-            const owned = switch (comptime builtin.os.tag) {
-                .linux => blk: {
-                    const linux = std.os.linux;
-                    var stat: linux.Statx = undefined;
-                    switch (linux.errno(linux.statx(directory.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true }, &stat))) {
-                        .SUCCESS => break :blk stat.mask.UID and stat.uid == linux.geteuid(),
-                        .INTR => continue,
-                        else => return error.HostUnavailable,
-                    }
-                },
-                .macos => blk: {
-                    var stat: std.c.Stat = undefined;
-                    switch (std.posix.errno(std.c.fstat(directory.handle, &stat))) {
-                        .SUCCESS => break :blk stat.uid == std.c.geteuid(),
-                        .INTR => continue,
-                        else => return error.HostUnavailable,
-                    }
-                },
-                else => return error.HostUnavailable,
-            };
-            if (!owned) return error.PermissionDenied;
-            return;
-        }
-    }
-};
+pub const Ownership = ownership.Directory;
 
 pub const OwnerPrivate = struct {
     /// Host-authorized storage root. Model-facing filesystem access still uses
@@ -53,6 +22,7 @@ pub const OwnerPrivate = struct {
     root: *const filesystem.LocalFileSystem,
     entropy: publication.Entropy,
     ownership: Ownership = .native,
+    append_options: private_append.Options = .{},
     directory_sync: publication.DirectorySync = .native,
     observer: ?publication.Observer = null,
 
@@ -82,6 +52,36 @@ pub const OwnerPrivate = struct {
         defer staged.file.close(io);
         service.publish(allocator, io, prepared, leaf, bytes, &staged) catch |err|
             return staged.abort(prepared.dir, io, service.observer, err);
+    }
+
+    /// Append UTF-8 text using the host's native append flag and flush both inodes.
+    pub fn append(service: OwnerPrivate, allocator: Allocator, io: Io, name: []const u8, text: []const u8) private_append.Error!void {
+        return service.appendText(allocator, io, name, text, false);
+    }
+
+    /// Serialize cooperating writers on the destination inode through both
+    /// flushes. A contended lock returns AppendBusy before transferring bytes.
+    pub fn appendLocked(service: OwnerPrivate, allocator: Allocator, io: Io, name: []const u8, text: []const u8) private_append.Error!void {
+        return service.appendText(allocator, io, name, text, true);
+    }
+
+    fn appendText(service: OwnerPrivate, allocator: Allocator, io: Io, name: []const u8, text: []const u8, lock: bool) private_append.Error!void {
+        if (text.len > service.root.options.max_file_bytes) return error.ResourceLimit;
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidResource;
+        const path = try service.resolve(allocator, name);
+        defer allocator.free(path);
+        const parent = std.fs.path.dirname(path) orelse return error.InvalidResource;
+        const target = service.root.resolveForRead(allocator, io, parent) catch |err| return service.failure(.authority, err);
+        defer target.release(target.context, io);
+        const context: private_append.Context = .{
+            .root = service.root,
+            .parent = target,
+            .leaf = std.fs.path.basename(path),
+            .options = service.append_options,
+            .directory_sync = service.directory_sync,
+            .observer = service.observer,
+        };
+        return context.run(allocator, io, text, lock);
     }
 
     /// Sync an opened directory of this root. Refuse an unrelated or substituted descriptor.
