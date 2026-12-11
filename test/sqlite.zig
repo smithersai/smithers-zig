@@ -280,3 +280,7 @@ test "Cloudflare routing persists scoped writes and receipts across SQLite conne
 test "Cloudflare typed signals and answers commit scoped inbox receipts before waking" {
     try smithers.platform_cloudflare.testing.sqliteInboxConformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "Cloudflare SQLite alarm state replays expired leases and fences stale deliveries" {
+    try smithers.platform_cloudflare.testing.sqliteAlarmConformance(std.testing.allocator, std.testing.io, lib);
+}

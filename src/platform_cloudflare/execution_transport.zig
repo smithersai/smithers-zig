@@ -24,6 +24,11 @@ pub const Target = struct {
 
 pub const Action = enum { start, wake, cancel, alarm, advance, signal, answer };
 pub const Decision = enum { authorized, unauthenticated, denied };
+pub const AlarmTicket = struct {
+    namespace: []const u8,
+    object_key: []const u8,
+    position: execution.AlarmPosition,
+};
 
 /// The evidence is opaque to this adapter. The host can bind a verified
 /// principal, an internal namespace capability, or a platform event.
@@ -136,6 +141,15 @@ pub const Binding = struct {
     pub fn alarm(binding: Binding, io: Io, proof: Proof) Error!execution.Result {
         try binding.authorization.require(io, binding.target, .alarm, proof);
         return binding.object.alarm();
+    }
+
+    /// Delivers an observed alarm from the namespace's durable scheduler.
+    /// The result, when present, is owned by the execution object's allocator.
+    pub fn alarmScheduled(binding: Binding, io: Io, proof: Proof, ticket: AlarmTicket) Error!?execution.Result {
+        try binding.authorization.require(io, binding.target, .alarm, proof);
+        if (!std.mem.eql(u8, ticket.namespace, binding.target.namespace) or
+            !std.mem.eql(u8, ticket.object_key, binding.object.key)) return error.Forbidden;
+        return binding.object.alarmScheduled(ticket.position);
     }
 
     pub fn advance(binding: Binding, io: Io, proof: Proof) Error!void {
