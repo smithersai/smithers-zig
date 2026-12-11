@@ -5,6 +5,8 @@ const json = @import("rpc/json.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const reactor = @import("jj_wasm_reactor.zig");
+pub const render = @import("jj_wasm/render.zig");
+pub const tree_engine = @import("jj_wasm/tree_engine.zig");
 pub const max_request_bytes = 1024 * 1024;
 pub const max_response_bytes = 16 * 1024 * 1024;
 pub const OpErrorCode = enum { conflict, invalid_ref, unknown };
@@ -33,7 +35,7 @@ pub const Request = struct {
         if (!absolutePath(root)) return error.InvalidPayload;
         const operation: Operation = switch (kind) {
             .init => .init,
-            .snapshot => .{ .snapshot = .{ .message = try json.nullable(object, "message") } },
+            .snapshot => .{ .snapshot = .{ .message = if (object.contains("message")) try json.nullable(object, "message") else null } },
             .restore => .{ .restore = .{ .changeId = try member(object, "changeId") } },
             .diff => .{ .diff = .{ .from = try member(object, "from"), .to = try member(object, "to") } },
             .workspaceAdd => workspace: {
@@ -243,6 +245,8 @@ test "Jujutsu reactor wire preserves the eight request and result variants" {
 
 test "Jujutsu reactor response pointers use the pinned 32-bit packing law" {
     _ = reactor;
+    _ = render;
+    _ = tree_engine;
     const buffer: Buffer = .{ .pointer = 120, .len = 32 };
     try std.testing.expectEqual(@as(u64, 515_396_075_552), buffer.pack());
     try std.testing.expectEqual(buffer, Buffer.unpack(buffer.pack(), 152).?);

@@ -12,6 +12,7 @@ pub const bug_worker = @import("bug_worker.zig");
 pub const capability = @import("capability.zig");
 pub const ci = @import("ci.zig");
 pub const control = @import("control.zig");
+pub const coding_workflows = @import("coding_workflows.zig");
 pub const core = @import("core.zig");
 pub const crypto = @import("crypto.zig");
 pub const database = @import("database.zig");
@@ -26,6 +27,7 @@ pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
+pub const eval_agent = @import("eval_agent.zig");
 pub const eval_authoring = @import("eval_authoring.zig");
 pub const eval_review_seeded = @import("eval_review_seeded.zig");
 pub const evals = @import("evals.zig");
@@ -90,6 +92,7 @@ pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 pub const triggers = @import("triggers.zig");
 pub const tui_headless = @import("tui_headless.zig");
+pub const vibelang_headless = @import("vibelang_headless.zig");
 
 test {
     _ = agent;
@@ -106,6 +109,7 @@ test {
     _ = capability;
     _ = ci;
     _ = control;
+    _ = coding_workflows;
     _ = core;
     _ = crypto;
     _ = database;
@@ -118,6 +122,7 @@ test {
     _ = engine;
     _ = engine_store;
     _ = errors;
+    _ = eval_agent;
     _ = eval_authoring;
     _ = eval_review_seeded;
     _ = evals;
@@ -182,4 +187,5 @@ test {
     _ = trampoline;
     _ = triggers;
     _ = tui_headless;
+    _ = vibelang_headless;
 }
