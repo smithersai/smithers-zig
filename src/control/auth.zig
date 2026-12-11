@@ -29,12 +29,16 @@ pub const BearerAuthenticator = struct {
         return .{ .context = auth, .authenticate = authenticate };
     }
 
+    pub fn verifies(auth: *const BearerAuthenticator, header: ?[]const u8) crypto.DigestError!bool {
+        const token = bearerCredential(header orelse return false) orelse return false;
+        return std.crypto.timing_safe.eql([32]u8, auth.expected, try auth.digest.hash(token));
+    }
+
     fn authenticate(context: ?*const anyopaque, _: std.mem.Allocator, io: std.Io, call: Call) AuthError!protocol.Access {
         const auth: *const BearerAuthenticator = @ptrCast(@alignCast(context.?));
         try io.checkCancel();
-        const token = bearerCredential(call.authorization orelse return error.Unauthorized) orelse return error.Unauthorized;
-        const actual = auth.digest.hash(token) catch return error.AuthenticationFailed;
-        if (!std.crypto.timing_safe.eql([32]u8, auth.expected, actual)) return error.Unauthorized;
+        const accepted = auth.verifies(call.authorization) catch return error.AuthenticationFailed;
+        if (!accepted) return error.Unauthorized;
         const stamped = auth.clock.now_ms(auth.clock.context, io);
         if (stamped < 0 or stamped > protocol.max_safe_integer) return error.AuthenticationFailed;
         return .{ .principal = .{ .actor = auth.actor, .stamped_at = stamped }, .sees_all_runs = auth.sees_all_runs };

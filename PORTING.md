@@ -104,7 +104,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/mcp` | `packages/smithers/mcp` | Full | Partial | Outbound client negotiation, bounded tool catalog pagination, correlated calls and structured results over an injected transport. Native server interoperability is tested. Concrete transports, diagnostics, flow registration and advanced schema compatibility remain. |
 | `@smthrs/migrate` | `packages/smithers/migrate` | Full | Partial | Legacy specification and manifest classification, contained verification argv, ordered migration units, mapping decisions and whole-tree receipts over an injected reader. TypeScript and JSX source discovery, run-state analysis, reports and apply remain. |
 | `@smthrs/notifications` | `packages/smithers/notifications` | Full | Partial | Durable queue admission, coalescing, edit cutoff, boundary promotion, steering codecs and transactional SQLite journal rows. Cached fold, PostgreSQL, inbox, alerts and channel adapters remain. |
-| `@smthrs/cli` | `packages/smithers` | Full | Partial | Native CLI exposes bounded Zig Code Mode and target inspection, including a scoped read-only MCP stdio server for an explicit manifest. The rest of the MCP catalog, HTTP hosting, workspace discovery, control, history, credentials, and remaining commands remain. |
+| `@smthrs/cli` | `packages/smithers` | Full | Partial | Native CLI exposes bounded Zig Code Mode, target inspection, scoped MCP stdio and `serve` over an explicit read-only native SQLite database. The rest of the MCP catalog, workspace discovery, control mutations, history, credentials, and remaining commands remain. |
 
 ## Applications, repository workflows and evaluation suites
 

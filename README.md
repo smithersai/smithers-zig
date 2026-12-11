@@ -4,7 +4,7 @@ A native Zig port of the headless Smithers packages. [PORTING.md](PORTING.md) pi
 
 ## Build
 
-Use Zig 0.17.1. The library and CLI build with the Zig standard library.
+Use Zig 0.17.1. The library uses the Zig standard library. The Linux and macOS CLI uses the host C runtime to load SQLite for `serve`.
 
 ```sh
 zig build check
@@ -17,7 +17,7 @@ printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key
 ```
 
-The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The SQLite adapter loads that library through the host C runtime. The base CLI and default test suite have no SQLite dependency.
+The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The default test suite runs without SQLite.
 
 Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
 
@@ -47,6 +47,20 @@ zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
 ```
 
 To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
+
+## Read-only control gateway
+
+From the workspace root, serve an existing database produced by the native Smithers runtime. Pass the absolute path to the trusted system SQLite library.
+
+```sh
+zig-out/bin/smithers-zig serve --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so --port 3000
+curl http://127.0.0.1:3000/health
+```
+
+`POST /rpc` accepts NDJSON `List` requests for runs and `Watch` requests for individual runs. Followed watches stream events and idle heartbeats with the last delivered cursor. The gateway opens SQLite read-only and closes a connection after one request or five minutes. A Watch client can reconnect with its last cursor.
+
+When `SMITHERS_TOKEN` is set, RPC requests require its bearer credential. A non-loopback bind requires an explicit `--listen` and `SMITHERS_TOKEN`.
 
 ## Zig Code Mode
 
