@@ -1,0 +1,234 @@
+//! Retry whole shape turns and commit decoded changes with their resume cursor.
+const std = @import("std");
+const http = @import("http.zig");
+const retry = @import("retry.zig");
+const batch = @import("batch.zig");
+
+const Allocator = http.Allocator;
+const Text = http.Text;
+pub const Error = Allocator.Error || std.Io.Cancelable || error{ SyncFailed, InvalidConfiguration };
+pub const sync_failed_tag = "SyncFailed";
+pub const await_timeout_tag = "AwaitTimeout";
+pub const resume_key = "electric:resume";
+
+pub const Position = struct { handle: Text, offset: Text, cursor: ?Text = null };
+
+pub const Snapshot = struct {
+    revision: u64,
+    position: ?Position = null,
+};
+
+pub const Phase = enum { first, catch_up, live };
+pub const Poll = struct {
+    phase: Phase,
+    offset: Text,
+    handle: ?Text = null,
+    cursor: ?Text = null,
+    priority: enum { normal, low },
+    cache: enum { no_store } = .no_store,
+};
+
+pub const Source = struct {
+    context: ?*anyopaque,
+    request: *const fn (?*anyopaque, Allocator, std.Io, Poll) http.Error!http.Response,
+};
+
+pub const Update = union(enum) {
+    apply: struct {
+        position: Position,
+        messages: []const batch.Json,
+        info: batch.Info,
+        first: bool,
+    },
+    reset,
+};
+
+pub const Store = struct {
+    context: ?*anyopaque,
+    /// Position strings are snapshots owned by the supplied allocator.
+    load: *const fn (?*anyopaque, Allocator, std.Io) Error!Snapshot,
+    /// Installs the whole batch and its cursor, or clears both on reset.
+    /// Compare revision in the same durable transaction. A stale write returns
+    /// false without running any of its changes.
+    commit: *const fn (?*anyopaque, std.Io, u64, Update) Error!bool,
+};
+
+pub const Stop = struct {
+    reason: enum { request_failed, status, unreadable, body_too_large },
+    status: ?u16 = null,
+};
+
+pub const Event = union(enum) {
+    sent: Phase,
+    succeeded: Phase,
+    failed: retry.RequestFailed,
+    stopped: Stop,
+    applied: batch.Info,
+    reset,
+};
+
+pub const Observer = struct {
+    context: ?*anyopaque,
+    publish: *const fn (?*anyopaque, Event) void,
+};
+
+pub const Outcome = union(enum) { applied: batch.Info, reset, superseded, stopped: Stop };
+
+pub const Driver = struct {
+    io: std.Io,
+    transport: Source,
+    store: Store,
+    clock: retry.Clock = .standard,
+    policy: retry.Policy = .{},
+    observer: ?Observer = null,
+    body_limit: usize = batch.default_body_bytes,
+
+    pub fn turn(driver: Driver, allocator: Allocator, live: bool) Error!Outcome {
+        if (driver.body_limit == 0) return error.InvalidConfiguration;
+        var state_arena = std.heap.ArenaAllocator.init(allocator);
+        defer state_arena.deinit();
+        const current = try driver.store.load(driver.store.context, state_arena.allocator(), driver.io);
+        if (current.position) |position| {
+            if (!validCursor(position.handle) or !validCursor(position.offset) or
+                (position.cursor != null and !validCursor(position.cursor.?))) return error.SyncFailed;
+        }
+        const request: Poll = if (current.position) |position| .{
+            .phase = if (live) .live else .catch_up,
+            .offset = position.offset,
+            .handle = position.handle,
+            .cursor = if (live) position.cursor else null,
+            .priority = if (live) .low else .normal,
+        } else .{ .phase = .first, .offset = "-1", .priority = .normal };
+        var failures: usize = 0;
+
+        while (true) {
+            try driver.io.checkCancel();
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const work = arena.allocator();
+            if (failures > 0) {
+                const latest = try driver.store.load(driver.store.context, work, driver.io);
+                if (latest.revision != current.revision) return .superseded;
+            }
+            switch (try driver.attempt(work, current, request)) {
+                .retry => |failure| {
+                    driver.emit(.{ .failed = failure });
+                    const fraction = driver.clock.random(driver.clock.context, driver.io);
+                    const delay = driver.policy.delay(failures, fraction, failure) orelse
+                        return driver.stop(.{ .reason = .request_failed, .status = failure.status });
+                    failures +|= 1;
+                    try driver.clock.sleep(driver.clock.context, driver.io, delay);
+                },
+                .done => |result| return result,
+            }
+        }
+    }
+
+    pub fn evict(driver: Driver, allocator: Allocator) Error!bool {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const current = try driver.store.load(driver.store.context, arena.allocator(), driver.io);
+        const committed = try driver.store.commit(driver.store.context, driver.io, current.revision, .reset);
+        if (committed) driver.emit(.reset);
+        return committed;
+    }
+
+    const Attempt = union(enum) { retry: retry.RequestFailed, done: Outcome };
+
+    fn attempt(driver: Driver, allocator: Allocator, current: Snapshot, request: Poll) Error!Attempt {
+        const io = driver.io;
+        driver.emit(.{ .sent = request.phase });
+        const response = driver.transport.request(driver.transport.context, allocator, io, request) catch |failure|
+            switch (failure) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .retry = .{} },
+            };
+        if (retry.retryableStatus(response.status)) {
+            const hint = retry.retryAfter(http.header(response.headers, "retry-after"), driver.clock.now(driver.clock.context, io));
+            http.finish(response.body, io, .canceled);
+            return .{ .retry = .{ .status = response.status, .retry_after_ms = hint } };
+        }
+        const resetting = response.status == 409;
+        if (!resetting and (response.status < 200 or response.status >= 300)) {
+            http.finish(response.body, io, .canceled);
+            return .{ .done = driver.stop(.{ .status = response.status, .reason = .status }) };
+        }
+
+        const position = if (resetting) null else ownPosition(allocator, response, request.phase) catch {
+            http.finish(response.body, io, .canceled);
+            return error.OutOfMemory;
+        };
+        if (!resetting and position == null) {
+            http.finish(response.body, io, .canceled);
+            return .{ .done = driver.stop(.{ .status = response.status, .reason = .unreadable }) };
+        }
+        if (response.status == 204) {
+            http.finish(response.body, io, if (response.body == null) .complete else .canceled);
+            if (response.body != null) return .{ .done = driver.stop(.{ .status = 204, .reason = .unreadable }) };
+            driver.emit(.{ .succeeded = request.phase });
+            return .{ .done = try driver.apply(current, position.?, &.{}, .{ .up_to_date = true }) };
+        }
+        const bytes = http.collect(allocator, io, response.body, driver.body_limit) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.BodyTooLarge => return .{ .done = driver.stop(.{ .status = response.status, .reason = .body_too_large }) },
+            else => return .{ .retry = .{} },
+        };
+        var data = batch.parse(allocator, bytes, driver.body_limit) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BodyTooLarge => return .{ .done = driver.stop(.{ .status = response.status, .reason = .body_too_large }) },
+            error.Unreadable => return .{ .done = driver.stop(.{ .status = response.status, .reason = .unreadable }) },
+        };
+        defer data.deinit();
+        if (!resetting) driver.emit(.{ .succeeded = request.phase });
+        if (data.info.must_refetch) {
+            const stored = try driver.store.commit(driver.store.context, io, current.revision, .reset);
+            if (stored) driver.emit(.reset);
+            return .{ .done = if (stored) .reset else .superseded };
+        }
+        if (resetting) return .{ .done = driver.stop(.{ .status = response.status, .reason = .unreadable }) };
+        return .{ .done = try driver.apply(current, position.?, data.messages(), data.info) };
+    }
+
+    fn apply(driver: Driver, snapshot: Snapshot, position: Position, messages: []const batch.Json, info: batch.Info) Error!Outcome {
+        const stored = try driver.store.commit(driver.store.context, driver.io, snapshot.revision, .{ .apply = .{
+            .position = position,
+            .messages = messages,
+            .info = info,
+            .first = snapshot.position == null,
+        } });
+        if (!stored) return .superseded;
+        driver.emit(.{ .applied = info });
+        return .{ .applied = info };
+    }
+
+    fn emit(driver: Driver, event: Event) void {
+        if (driver.observer) |observer| observer.publish(observer.context, event);
+    }
+
+    fn stop(driver: Driver, refusal: Stop) Outcome {
+        driver.emit(.{ .stopped = refusal });
+        return .{ .stopped = refusal };
+    }
+};
+
+fn validCursor(value: Text) bool {
+    return value.len > 0 and value.len <= 4096 and http.validText(value);
+}
+
+fn ownPosition(allocator: Allocator, response: http.Response, phase: Phase) Allocator.Error!?Position {
+    const handle = http.header(response.headers, "electric-handle") orelse return null;
+    const offset = http.header(response.headers, "electric-offset") orelse return null;
+    if (!validCursor(handle) or !validCursor(offset)) return null;
+    const cursor = http.header(response.headers, "electric-cursor");
+    if (cursor) |value| if (!validCursor(value)) return null;
+    if (phase == .live) {
+        if (cursor == null) return null;
+    } else if (http.header(response.headers, "electric-schema") == null) return null;
+    return .{
+        .handle = try allocator.dupe(u8, handle),
+        .offset = try allocator.dupe(u8, offset),
+        .cursor = if (cursor) |value| try allocator.dupe(u8, value) else null,
+    };
+}

@@ -24,10 +24,10 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | --- | --- | --- | --- | --- |
 | `smithers-ci` | `packages/ci` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Partial | Hosted REST methods, bounded reads, owned file streams, typed upstream failures and retry hints, and namespace-scoped ES256 credentials compatible with existing PEM keys. The concrete HTTP/TLS host and Git smart-HTTP head, ref and proxy services remain. |
-| `@smthrs/effect-electric` | `packages/effect-electric` | Full | Pending | Database sync, retry and server shape-proxy contracts. |
+| `@smthrs/effect-electric` | `packages/effect-electric` | Full | Partial | Canonical shape proxy admission, host-selected authority, guarded responses, bounded batch validation, jitter and retry hints, plus atomic row and cursor updates over injected storage. Live transports, native row storage, progressive subsets, watcher coordination and transaction waits remain. |
 | `@smthrs/effect-tanstack-db` | `packages/effect-tanstack-db` | Full | Pending | Collection, query, mutation and typed-decoding contracts used by application state. |
 | `@smthrs/errors` | `packages/errors` | Full | Partial | Native error codes, documentation references, shallow details snapshots, stable JSON and structural decoding. VibeLang matcher and JavaScript subclass behavior are language-specific. |
-| `@smthrs/fuzz` | `packages/fuzz` | Full | Pending | Feedback-guided fuzzing and deterministic fiber simulation. |
+| `@smthrs/fuzz` | `packages/fuzz` | Full | Partial | Deterministic case generation, upstream replay tokens with random and schedule tapes, and a virtual scheduler with priority, events, timers, bounded execution and finalization. Feedback-guided corpus management, automatic shrinking, failure confirmation and ambient fiber replacement remain. |
 | `@smthrs/repo-targets` | `packages/repo-targets` | Full | Pending | Build defaults, target discovery and review rules. |
 | `@smthrs/rpc` | `packages/rpc` | Full | Partial | Local identity, health, file, app, and LSP models, refusal codes, worker eligibility, Effect-compatible NDJSON envelopes, unary calls and resumable projection following. Remaining product schemas, concrete transports, multiplexed request handling, and typed durable projections remain. |
 | `smthrs` | `packages/smthrs-deprecation` | Full | Pending | Package migration and npx compatibility behavior. |

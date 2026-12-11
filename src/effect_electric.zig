@@ -1,0 +1,10 @@
+//! Native Electric shape proxy, retry and durable cursor admission.
+pub const http = @import("effect_electric/http.zig");
+pub const retry = @import("effect_electric/retry.zig");
+pub const batch = @import("effect_electric/batch.zig");
+pub const proxy = @import("effect_electric/proxy.zig");
+pub const client = @import("effect_electric/client.zig");
+
+test {
+    _ = @import("effect_electric/conformance.zig");
+}
