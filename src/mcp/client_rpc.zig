@@ -2,6 +2,7 @@
 const std = @import("std");
 const json = @import("../rpc/json.zig");
 const wire = @import("wire.zig");
+const diagnostics = @import("diagnostics.zig");
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -43,7 +44,9 @@ pub fn cancellation(buffer: []u8, id: u64) error{NoSpaceLeft}![]u8 {
 }
 
 const Reply = union(enum) { result: json.Json, remote_error: RemoteError };
-const RemoteError = struct { code: f64, message: []const u8 };
+const RemoteError = struct { code: f64, message: []const u8, data: ?json.Json };
+
+pub const Diagnostic = struct { reporter: diagnostics.Reporter, server: []const u8 };
 
 pub const Incoming = union(enum) {
     notification,
@@ -63,6 +66,10 @@ pub const ServerRequest = struct {
 };
 
 pub fn frame(allocator: Allocator, bytes: []const u8, limit: usize, id: u64, method: []const u8) Error!json.Json {
+    return frameObserved(allocator, bytes, limit, id, method, null);
+}
+
+pub fn frameObserved(allocator: Allocator, bytes: []const u8, limit: usize, id: u64, method: []const u8, diagnostic: ?Diagnostic) Error!json.Json {
     json.preflight(allocator, bytes, .{ .max_frame = limit }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ProtocolError,
@@ -86,11 +93,25 @@ pub fn frame(allocator: Allocator, bytes: []const u8, limit: usize, id: u64, met
     return switch (reply) {
         .result => |result| result,
         .remote_error => |failure| {
+            if (diagnostic) |host| reportRemote(allocator, host, failure);
             if (!eql(u8, method, "tools/call")) return error.ProtocolError;
             if ((failure.code == -32601 or failure.code == -32602) and toolMissing(failure.message)) return error.ToolNotFound;
             return error.ToolFailed;
         },
     };
+}
+
+fn reportRemote(allocator: Allocator, host: Diagnostic, failure: RemoteError) void {
+    var object: json.Object = .empty;
+    defer object.deinit(allocator);
+    const code: json.Json = if (@abs(failure.code) <= json.max_safe_integer)
+        .{ .integer = @intFromFloat(failure.code) }
+    else
+        .{ .float = failure.code };
+    object.put(allocator, "code", code) catch return;
+    object.put(allocator, "message", .{ .string = failure.message }) catch return;
+    if (failure.data) |data| object.put(allocator, "data", data) catch return;
+    host.reporter.report(allocator, host.server, .@"remote-error", .{ .object = object });
 }
 
 fn candidate(record: json.Object, id: u64) Error!?Reply {
@@ -132,7 +153,7 @@ fn remoteError(value: json.Json) Error!RemoteError {
     };
     if (!std.math.isFinite(code) or code != @trunc(code)) return error.ProtocolError;
     const message = json.field(payload, "message") catch return error.ProtocolError;
-    return .{ .code = code, .message = message };
+    return .{ .code = code, .message = message, .data = payload.get("data") };
 }
 
 fn numericId(value: json.Json) Error!i64 {

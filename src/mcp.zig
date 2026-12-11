@@ -9,6 +9,7 @@ pub const client_stdio = @import("mcp/client_stdio.zig");
 pub const client_process = @import("mcp/client_process.zig");
 pub const client_http = @import("mcp/client_http.zig");
 pub const flows = @import("mcp/flows.zig");
+pub const diagnostics = @import("mcp/diagnostics.zig");
 pub const McpError = server.McpError;
 pub const Protocol = server.Protocol;
 pub const Info = server.Info;
@@ -29,5 +30,6 @@ test {
     _ = client_process;
     _ = client_http;
     _ = flows;
+    _ = diagnostics;
     _ = @import("mcp/conformance.zig");
 }

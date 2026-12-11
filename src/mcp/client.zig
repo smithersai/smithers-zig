@@ -6,6 +6,7 @@ const encoding = @import("../journal/encoding.zig");
 const rpc = @import("client_rpc.zig");
 const text = @import("client_unicode.zig");
 const schema = @import("client_schema.zig");
+const diagnostics = @import("diagnostics.zig");
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -44,6 +45,7 @@ pub const Options = struct {
     max_tool_document_bytes: usize = 65_536,
     max_catalog_document_bytes: usize = 1024 * 1024,
     max_catalog_pages: usize = 32,
+    diagnostics: ?diagnostics.Reporter = null,
 
     pub fn validate(options: Options) McpError!void {
         if (!text.validName(options.server, default_max_tool_name_bytes)) return error.ProtocolError;
@@ -98,6 +100,8 @@ pub const McpClient = struct {
         const memory = try createArena(allocator);
         errdefer destroyArena(memory);
         const arena = memory.allocator();
+        const server = try arena.dupe(u8, options.server);
+        if (options.diagnostics) |reporter| connection.diagnostic = .{ .reporter = reporter, .server = server };
         var startup: std.heap.ArenaAllocator = .init(allocator);
         defer startup.deinit();
         const scratch = startup.allocator();
@@ -133,7 +137,7 @@ pub const McpClient = struct {
         }
         return .{
             .arena = memory,
-            .server = try arena.dupe(u8, options.server),
+            .server = server,
             .protocol = protocol,
             .tools = catalog.tools.items,
             .validators = validators,
@@ -161,7 +165,10 @@ pub const McpClient = struct {
         defer client.gate.unlock(io);
         if (client.connection.terminal) |failure| return failure;
         const tool = client.by_name.get(name) orelse return error.ToolNotFound;
-        if (args != .object) return error.ProtocolError;
+        if (args != .object) {
+            client.connection.report(allocator, .@"invalid-arguments", .{ .string = "tool arguments must be a JSON object" });
+            return error.ProtocolError;
+        }
         var bounded = try bounded_json.admit(allocator, args, .{
             .max_depth = 128,
             .max_nodes = 1_000_000,
@@ -169,13 +176,19 @@ pub const McpClient = struct {
             .max_bytes = client.connection.max_outbound_frame,
         }, .{});
         defer bounded.deinit();
-        if (bounded == .refused) return error.ProtocolError;
+        if (bounded == .refused) {
+            client.connection.report(allocator, .@"invalid-arguments", .{ .string = @tagName(bounded.refused.code) });
+            return error.ProtocolError;
+        }
         const arena = try createArena(allocator);
         errdefer destroyArena(arena);
         const owned = arena.allocator();
         const params = .{ .name = client.tools[tool].name, .arguments = bounded.ok.value };
         const value = try client.connection.call(owned, "tools/call", params, client.request_timeout_ms);
-        return toolResult(arena, io, value, client.validators[tool]);
+        return toolResult(arena, io, value, client.validators[tool]) catch |err| {
+            if (err == error.InvalidResponse) client.connection.report(allocator, .@"invalid-response", value);
+            return err;
+        };
     }
 };
 
@@ -186,6 +199,11 @@ const Connection = struct {
     max_outbound_frame: usize,
     next_id: u64 = 0,
     terminal: ?McpError = null,
+    diagnostic: ?rpc.Diagnostic = null,
+
+    fn report(connection: *const Connection, allocator: Allocator, source: diagnostics.Source, detail: Json) void {
+        if (connection.diagnostic) |host| host.reporter.report(allocator, host.server, source, detail);
+    }
 
     fn terminate(connection: *Connection, failure: McpError) void {
         if (connection.terminal != null) return;
@@ -211,6 +229,8 @@ const Connection = struct {
             .timeout_ms = timeout_ms,
             .method = method,
         }) catch |err| {
+            if (err != error.Canceled and err != error.OutOfMemory)
+                connection.report(arena, if (err == error.SpawnFailed) .spawn else .transport, .{ .string = @errorName(err) });
             switch (err) {
                 error.ConnectionClosed, error.SpawnFailed, error.ProtocolError => connection.terminate(err),
                 else => {},
@@ -218,7 +238,7 @@ const Connection = struct {
             return err;
         };
         defer arena.free(frame);
-        return rpc.frame(arena, frame, connection.max_frame, id, method) catch |err| {
+        return rpc.frameObserved(arena, frame, connection.max_frame, id, method, connection.diagnostic) catch |err| {
             if (err == error.ProtocolError) connection.terminate(err);
             return err;
         };
