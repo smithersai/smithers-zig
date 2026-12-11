@@ -70,7 +70,7 @@ pub const Session = struct {
             return null;
         };
 
-        if (eql(u8, request.method, "ping")) return try wire.result(allocator, id, .{});
+        if (eql(u8, request.method, "ping")) return try wire.result(allocator, id, wire.Json{ .object = .{} });
         if (eql(u8, request.method, "initialize")) return try session.initialize(allocator, id, args);
         const listing = eql(u8, request.method, "tools/list");
         if (!listing and !eql(u8, request.method, "tools/call")) return try wire.failure(allocator, id, .method_not_found);

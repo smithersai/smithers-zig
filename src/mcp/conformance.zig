@@ -109,6 +109,8 @@ test "MCP negotiation preserves IDs and requires the initialized notification" {
     const ping = try result(&session, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"probe\"}");
     defer ping.deinit();
     try std.testing.expectEqualStrings("probe", try json.field(try json.object(ping.value), "id"));
+    const pong = try json.object(try json.require(try json.object(ping.value), "result"));
+    try std.testing.expectEqual(@as(usize, 0), pong.count());
     const opened = try result(&session, initialize);
     defer opened.deinit();
     try expectCode(&session, list, .not_initialized);
