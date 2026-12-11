@@ -13,6 +13,7 @@ const journal = @import("../journal.zig");
 const triggers = @import("../triggers.zig");
 const trigger_list = @import("trigger_list.zig");
 const execution_list = @import("execution_list.zig");
+const plan_list = @import("plan_list.zig");
 
 pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
 pub const sqliteExecutionConformance = @import("execution_sql_conformance.zig").sqliteConformance;
@@ -252,4 +253,65 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqual(@as(usize, 1), admitted_items.len);
     try std.testing.expectEqualStrings("run-owned", admitted_items[0].object.get("runId").?.string);
     try std.testing.expect(admitted_fires.get("nextCursor") == null);
+
+    const Archive = struct {
+        fn seed(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute(
+                "CREATE TABLE control_plans (plan_id TEXT PRIMARY KEY,card_json TEXT NOT NULL,decoded_input_json TEXT NOT NULL,decision TEXT NOT NULL)",
+                &.{},
+                null,
+            );
+            const card =
+                \\{"planId":"initial","flowId":"initial","digest":"digest-fixture","inputSummary":"Review input",
+                \\ "envelope":{"capabilities":[],"flows":[],"budget":{"deadline":1500,"onExceeded":"park"}},
+                \\ "deployClass":false,"nodes":[],"extra":"internal fixture",
+                \\ "approval":{"target":{"_tag":"Plan","planId":"initial","digest":"digest-fixture",
+                \\ "envelope":{"capabilities":[],"flows":[],"budget":{"deadline":1500,"onExceeded":"park"}}},
+                \\ "scope":"once","idempotencyKey":"request-fixture"}}
+            ;
+            _ = try tx.execute(
+                "INSERT INTO control_plans " ++
+                    "SELECT 'z-first',json_set(?1,'$.planId','z-first','$.approval.target.planId','z-first','$.flowId','review'), '{\"input\":1}', 'pending'",
+                &.{.{ .text = card }},
+                null,
+            );
+            _ = try tx.execute(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<201) " ++
+                    "INSERT INTO control_plans SELECT 'other-'||n,json_set(?1,'$.planId','other-'||n,'$.approval.target.planId','other-'||n,'$.flowId','skip'), 'null','pending' FROM rows",
+                &.{.{ .text = card }},
+                null,
+            );
+            _ = try tx.execute(
+                "INSERT INTO control_plans " ++
+                    "SELECT 'a-second',json_set(?1,'$.planId','a-second','$.approval.target.planId','a-second','$.flowId','review'), 'null', 'pending'",
+                &.{.{ .text = card }},
+                null,
+            );
+            _ = try tx.execute("INSERT INTO control_plans VALUES ('corrupt','{}','null','denied')", &.{}, null);
+        }
+    };
+    try writer.write(.{ .context = null, .run = Archive.seed });
+    const archive: plan_list.SqliteSource = .{ .writer = &writer };
+    const by_flow = (try protocol.objectFrom(scratch, .{ .limit = 1, .filters = .{ .flowId = "review", .decision = "pending" } })).object;
+    const first_card = (try plan_list.list(scratch, io, reader, archive.service(), by_flow)).page.object;
+    const summary = first_card.get("items").?.array.items[0].object;
+    const card = summary.get("card").?.object;
+    try std.testing.expectEqualStrings("z-first", card.get("planId").?.string);
+    try std.testing.expectEqualStrings("request-fixture", card.get("approval").?.object.get("idempotencyKey").?.string);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("input").?.object.get("input").?.integer);
+    try std.testing.expect(card.get("extra") == null);
+    const continuation = (try protocol.objectFrom(scratch, .{
+        .limit = 1,
+        .cursor = first_card.get("nextCursor").?.string,
+        .filters = .{ .flowId = "review", .decision = "pending" },
+    })).object;
+    const last_card = (try plan_list.list(scratch, io, reader, archive.service(), continuation)).page.object;
+    const last_summary = last_card.get("items").?.array.items[0].object;
+    try std.testing.expectEqualStrings("a-second", last_summary.get("card").?.object.get("planId").?.string);
+    try std.testing.expect(last_summary.get("input").? == .null);
+    try std.testing.expect(last_card.get("nextCursor") == null);
+    const denied = (try protocol.objectFrom(scratch, .{ .filters = .{ .decision = "denied" } })).object;
+    try std.testing.expect((try plan_list.list(scratch, io, reader, archive.service(), denied)).fail == .PersistenceError);
+    const secret_plan = (try plan_list.list(scratch, io, restricted, archive.service(), denied)).page.object;
+    try std.testing.expectEqual(@as(usize, 0), secret_plan.get("items").?.array.items.len);
 }

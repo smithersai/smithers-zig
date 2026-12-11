@@ -74,6 +74,8 @@ When the database has a migrated trigger store, `List` also accepts `triggers` a
 
 `List` with `_tag` set to `executions` returns observations within an authorized run tree. For a separate migrated engine database, pass `--execution-store /path/to/engine.sqlite`. The gateway opens it read-only and pins the source revision for the whole observation and ancestry check.
 
+Operators can list stored review cards with `_tag` set to `plans`. Pass `--plan-store /path/to/control.sqlite` to attach a separate migrated Control database read-only.
+
 `runs list`, `ps`, and `runs count` query an existing native SQLite database locally and print JSON. A list can resume with `--cursor` and the previous page's `nextCursor`. The same filters apply to a count, which reads every page in one SQLite snapshot.
 
 ```sh

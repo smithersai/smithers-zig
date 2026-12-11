@@ -15,6 +15,7 @@ pub const cancel = @import("control/cancel.zig");
 pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
+pub const plan_list = @import("control/plan_list.zig");
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
@@ -33,6 +34,7 @@ pub const Mount = struct {
     flow_source: ?flow_list.Source = null,
     trigger_store: ?trigger_list.Store = null,
     execution_source: ?execution_list.Source = null,
+    plan_source: ?plan_list.Source = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -215,6 +217,8 @@ pub const Mount = struct {
                         flow_list.list(arena, io, access, mount.flow_source, fields)
                     else if (std.mem.eql(u8, tag.string, "executions"))
                         execution_list.list(arena, io, access, mount.service, mount.execution_source, fields)
+                    else if (std.mem.eql(u8, tag.string, "plans"))
+                        plan_list.list(arena, io, access, mount.plan_source, fields)
                     else if (std.meta.stringToEnum(trigger_list.Kind, tag.string)) |kind|
                         trigger_list.list(arena, io, access, mount.trigger_store, mount.service.catalog, kind, fields)
                     else
@@ -229,7 +233,6 @@ pub const Mount = struct {
                             .fail => |fault| failed(arena, fault),
                         };
                     }
-                    if (otherListKind(tag.string)) return failed(arena, .{ .Unavailable = tag.string });
                 }
             }
         }
@@ -279,10 +282,6 @@ fn otherProcedure(tag: []const u8) bool {
         if (std.mem.eql(u8, tag, known)) return true;
     }
     return false;
-}
-
-fn otherListKind(kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "plans");
 }
 
 fn failed(arena: std.mem.Allocator, failure: protocol.ControlError) !wire.Exit {

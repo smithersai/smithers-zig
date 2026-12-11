@@ -83,6 +83,22 @@ pub const NativeRead = struct {
     }
 };
 
+pub const AttachedReader = struct {
+    connection: smithers.sqlite.Connection,
+    writer: smithers.database.DurableWriter,
+
+    pub fn init(reader: *AttachedReader, native: *const NativeRead, path: []const u8) !void {
+        const scope = &native.writer;
+        reader.connection = try native.openExisting(scope.allocator, scope.io, path, true);
+        reader.writer = .{ .client = reader.connection.service(), .allocator = scope.allocator, .io = scope.io, .observer = scope.observer };
+    }
+
+    pub fn deinit(reader: *AttachedReader) void {
+        reader.connection.close() catch |err| std.log.err("closing attached database failed: {t}", .{err});
+        reader.* = undefined;
+    }
+};
+
 pub const clock: smithers.run_store.Clock = .{ .context = null, .now_ms = now };
 
 fn now(_: ?*anyopaque, io: std.Io) i64 {
