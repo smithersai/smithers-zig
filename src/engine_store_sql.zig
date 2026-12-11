@@ -29,20 +29,8 @@ pub const SqlStore = struct {
     }
 
     fn load(context: *const anyopaque, allocator: std.mem.Allocator, _: std.Io, id: []const u8) storage.StoreError!?storage.Snapshot {
-        try validateId(id);
         const store: *const SqlStore = @ptrCast(@alignCast(context));
-        const sql = switch (store.writer.client.dialect) {
-            .sqlite => "SELECT revision, payload FROM smithers_native_state WHERE id = ?1",
-            .postgres => "SELECT revision, payload FROM smithers_native_state WHERE id = $1",
-        };
-        var reader: Load = .{ .allocator = allocator, .max_bytes = store.max_bytes };
-        errdefer if (reader.snapshot) |*snapshot| snapshot.deinit(allocator);
-        store.writer.query(sql, &.{.{ .text = id }}, .{ .context = &reader, .row = Load.read }) catch |err| {
-            if (reader.bad_value) return error.IntegrityMismatch;
-            if (reader.over_limit) return error.StateTooLarge;
-            return mapError(err);
-        };
-        return reader.snapshot;
+        return loadFrom(.{ .writer = store.writer }, allocator, store.max_bytes, id);
     }
 
     fn commit(
@@ -53,19 +41,87 @@ pub const SqlStore = struct {
         expected: ?u64,
         bytes: []const u8,
     ) storage.StoreError!u64 {
-        try validateId(id);
         const store: *const SqlStore = @ptrCast(@alignCast(context));
-        if (bytes.len > store.max_bytes) return error.StateTooLarge;
-        const prior = if (expected) |rev| std.math.cast(i64, rev) orelse return error.RevisionOverflow else null;
-        const revision = std.math.add(i64, prior orelse 0, 1) catch return error.RevisionOverflow;
-        var change: Commit = .{ .id = id, .expected = prior, .revision = revision, .bytes = bytes };
-        store.writer.write(.{ .context = &change, .run = Commit.write }) catch |err| {
-            if (change.conflict and err == error.Constraint) return error.RevisionConflict;
-            return mapError(err);
-        };
-        return @intCast(revision);
+        return commitTo(.{ .writer = store.writer }, store.max_bytes, id, expected, bytes);
     }
 };
+
+/// Borrows a transaction for the duration of its write callback.
+pub const TransactionStore = struct {
+    transaction: *database.Transaction,
+    max_bytes: usize = 32 * 1024 * 1024,
+
+    const vtable: storage.Store.VTable = .{ .load = load, .commit = commit };
+
+    pub fn service(store: *const TransactionStore) storage.Store {
+        return .{ .context = store, .vtable = &vtable };
+    }
+
+    fn load(context: *const anyopaque, allocator: std.mem.Allocator, io: std.Io, id: []const u8) storage.StoreError!?storage.Snapshot {
+        try io.checkCancel();
+        const store: *const TransactionStore = @ptrCast(@alignCast(context));
+        return loadFrom(.{ .transaction = store.transaction }, allocator, store.max_bytes, id);
+    }
+
+    fn commit(context: *const anyopaque, _: std.mem.Allocator, io: std.Io, id: []const u8, expected: ?u64, bytes: []const u8) storage.StoreError!u64 {
+        try io.checkCancel();
+        const store: *const TransactionStore = @ptrCast(@alignCast(context));
+        if (store.transaction.writer.client.read_only) return error.StoreUnavailable;
+        return commitTo(.{ .transaction = store.transaction }, store.max_bytes, id, expected, bytes);
+    }
+};
+
+const Access = union(enum) {
+    writer: *database.DurableWriter,
+    transaction: *database.Transaction,
+
+    fn read(access: Access, statement: []const u8, args: []const database.Value, sink: database.RowSink) database.DatabaseError!void {
+        switch (access) {
+            .writer => |writer| try writer.query(statement, args, sink),
+            .transaction => |transaction| _ = try transaction.execute(statement, args, sink),
+        }
+    }
+
+    fn write(access: Access, change: *Commit) database.DatabaseError!void {
+        switch (access) {
+            .writer => |writer| try writer.write(.{ .context = change, .run = Commit.write }),
+            .transaction => |transaction| try Commit.write(change, transaction),
+        }
+    }
+};
+
+fn loadFrom(access: Access, allocator: std.mem.Allocator, max_bytes: usize, id: []const u8) storage.StoreError!?storage.Snapshot {
+    try validateId(id);
+    const writer = switch (access) {
+        .writer => |writer| writer,
+        .transaction => |transaction| transaction.writer,
+    };
+    const sql = switch (writer.client.dialect) {
+        .sqlite => "SELECT revision, payload FROM smithers_native_state WHERE id = ?1",
+        .postgres => "SELECT revision, payload FROM smithers_native_state WHERE id = $1",
+    };
+    var reader: Load = .{ .allocator = allocator, .max_bytes = max_bytes };
+    errdefer if (reader.snapshot) |*snapshot| snapshot.deinit(allocator);
+    access.read(sql, &.{.{ .text = id }}, .{ .context = &reader, .row = Load.read }) catch |err| {
+        if (reader.bad_value) return error.IntegrityMismatch;
+        if (reader.over_limit) return error.StateTooLarge;
+        return mapError(err);
+    };
+    return reader.snapshot;
+}
+
+fn commitTo(access: Access, max_bytes: usize, id: []const u8, expected: ?u64, bytes: []const u8) storage.StoreError!u64 {
+    try validateId(id);
+    if (bytes.len > max_bytes) return error.StateTooLarge;
+    const prior = if (expected) |rev| std.math.cast(i64, rev) orelse return error.RevisionOverflow else null;
+    const revision = std.math.add(i64, prior orelse 0, 1) catch return error.RevisionOverflow;
+    var change: Commit = .{ .id = id, .expected = prior, .revision = revision, .bytes = bytes };
+    access.write(&change) catch |err| {
+        if (change.conflict and err == error.Constraint) return error.RevisionConflict;
+        return mapError(err);
+    };
+    return @intCast(revision);
+}
 
 const Load = struct {
     allocator: std.mem.Allocator,

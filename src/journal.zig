@@ -76,19 +76,25 @@ pub const Journal = struct {
     }
 
     fn emit(journal: Journal, allocator: std.mem.Allocator, input: Input, fence: Fence) JournalError!DurableReceipt {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const event = try journal.prepare(arena.allocator(), input);
+        return journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
+    }
+
+    /// Prepares an event for a caller-owned transaction. Input identifiers
+    /// borrow the input and serialized data borrows the supplied arena.
+    pub fn prepare(journal: Journal, scratch: std.mem.Allocator, input: Input) JournalError!PreparedAppend {
         _ = try model.identifierLength(input.run_id);
         _ = try model.identifierLength(input.source_id);
         _ = try model.identifierLength(input.event_type);
         if (input.source_seq) |seq| if (seq > max_sequence) return error.InvalidEvent;
         const timestamp = try journal.currentTime();
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const scratch = arena.allocator();
         const payload = try journal.encode(scratch, input.payload);
         const meta = try journal.encode(scratch, input.meta);
         if (payload.len +| meta.len > journal.max_entry_bytes) return error.InvalidEvent;
-        const event: PreparedAppend = .{
+        return .{
             .run_id = input.run_id,
             .source_id = input.source_id,
             .source_seq = input.source_seq,
@@ -98,7 +104,6 @@ pub const Journal = struct {
             .payload_json = payload,
             .meta_json = meta,
         };
-        return journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
     }
 
     fn encode(journal: Journal, arena: std.mem.Allocator, value: std.json.Value) JournalError![]const u8 {
@@ -190,7 +195,7 @@ pub const Journal = struct {
         return @intCast(ms);
     }
 
-    fn fingerprint(journal: *const Journal) Fingerprint {
+    pub fn fingerprint(journal: *const Journal) Fingerprint {
         return .{ .context = &journal.digest, .hash_fn = hashEvent };
     }
 };

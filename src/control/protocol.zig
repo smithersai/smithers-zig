@@ -223,6 +223,7 @@ pub const ListResponse = struct {
 
 pub const ControlError = union(enum) {
     Unauthorized: void,
+    RunNotFound: []const u8,
     InvalidInput: []const u8,
     PersistenceError: []const u8,
     Unavailable: []const u8,
@@ -235,11 +236,12 @@ pub const ControlError = union(enum) {
                 .message = "A valid bearer credential is required",
             }),
             .InvalidInput => |issue| objectFrom(allocator, .{ ._tag = "/control/InvalidInput", .code = "invalid_input", .issue = issue }),
+            .RunNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/RunNotFound", .code = "run_not_found", .runId = id }),
             .PersistenceError => |operation| objectFrom(allocator, .{
                 ._tag = "/control/PersistenceError",
                 .code = "persistence_failed",
                 .operation = operation,
-                .message = "Could not read durable run state",
+                .message = if (std.mem.eql(u8, operation, "cancel")) "Could not record durable cancellation" else "Could not read durable run state",
             }),
             .Unavailable => |feature| objectFrom(allocator, .{
                 ._tag = "/control/Unavailable",

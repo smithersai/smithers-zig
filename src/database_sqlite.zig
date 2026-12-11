@@ -64,12 +64,13 @@ pub const Connection = struct {
 
     const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
 
-    pub const Options = struct { read_only: bool = false, busy_timeout_ms: u31 = 0 };
+    pub const Options = struct { read_only: bool = false, create: bool = true, busy_timeout_ms: u31 = 0 };
 
     pub fn open(library: *const Library, io: std.Io, path: [:0]const u8, options: Options) database.DatabaseError!Connection {
         try io.checkCancel();
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidStatement;
-        const flags: c_int = 0x10000 | if (options.read_only) @as(c_int, 1) else @as(c_int, 2 | 4);
+        const access: c_int = if (options.read_only) 1 else if (options.create) 2 | 4 else 2;
+        const flags: c_int = 0x10000 | access;
         var raw: ?*Handle = null;
         const code = library.api.sqlite3_open_v2(path, &raw, flags, null);
         const handle = raw orelse return classify(code, "");

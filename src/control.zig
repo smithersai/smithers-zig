@@ -11,6 +11,7 @@ pub const protocol = @import("control/protocol.zig");
 pub const auth = @import("control/auth.zig");
 pub const read = @import("control/read.zig");
 pub const watch = @import("control/watch.zig");
+pub const cancel = @import("control/cancel.zig");
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
@@ -24,6 +25,7 @@ pub const Mount = struct {
     flows: ?*const flow_proxy.Server = null,
     limits: wire.Limits = .{},
     watch_service: ?watch.Service = null,
+    cancel_service: ?cancel.Port = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -176,6 +178,14 @@ pub const Mount = struct {
     }
 
     fn unary(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request) !wire.Exit {
+        if (std.mem.eql(u8, request.tag, "Cancel")) {
+            const service = mount.cancel_service orelse return failed(arena, .{ .Unavailable = "Cancel" });
+            const input = cancel.Request.decode(request.payload) catch return died(arena);
+            return switch (try service.request(service.context, arena, io, access, input)) {
+                .receipt => |value| .{ .success = if (request.discard) .null else try value.encode(arena, input) },
+                .fail => |fault| failed(arena, fault),
+            };
+        }
         if (!std.mem.eql(u8, request.tag, "List")) {
             if (otherProcedure(request.tag)) return failed(arena, .{ .Unavailable = request.tag });
             if (mount.flows) |flows| {

@@ -10,6 +10,8 @@ const plan = @import("../plan.zig");
 const plan_store = @import("../plan_store.zig");
 const watch = @import("watch.zig");
 const journal = @import("../journal.zig");
+
+pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
 const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
 
 pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {

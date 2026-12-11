@@ -60,6 +60,15 @@ pub const SqliteStore = struct {
         return store.transact(.write, appendTx, .{ store, event, fence, fingerprint }, error.SinkFailed, null);
     }
 
+    /// Adds a prepared event to the caller's write transaction on this store.
+    /// The caller rolls back its transaction on a failed append.
+    pub fn appendInTransaction(store: *SqliteStore, tx: *db.Transaction, event: model.PreparedAppend, fence: model.Fence, fingerprint: model.Fingerprint) Error!model.DurableReceipt {
+        if (tx.writer != store.writer or store.writer.client.dialect != .sqlite or store.writer.client.read_only)
+            return error.InvalidEvent;
+        var rows: Rows = .{ .tx = tx };
+        return appendTx(&rows, store, event, fence, fingerprint);
+    }
+
     fn appendTx(rows: *Rows, store: *SqliteStore, event: model.PreparedAppend, fence: model.Fence, fingerprint: model.Fingerprint) Error!model.DurableReceipt {
         switch (fence) {
             .unfenced => {},

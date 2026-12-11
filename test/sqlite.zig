@@ -48,6 +48,10 @@ test "control authorizes native SQLite run pages and binds pagination to the pri
     try smithers.control.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "control cancel atomically records authenticated requests and rolls back journal failures" {
+    try smithers.control.testing.sqliteCancelConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "notification queue admission, cutoff and promotions stay atomic across SQLite connections" {
     try smithers.notifications.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

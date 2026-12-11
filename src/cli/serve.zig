@@ -1,4 +1,4 @@
-//! Opens the read-only native control gateway for an existing SQLite workspace.
+//! Opens the native Control gateway for an existing SQLite workspace.
 const std = @import("std");
 const smithers = @import("smithers");
 const native_read = @import("native_read.zig");
@@ -7,6 +7,7 @@ const Arguments = struct {
     state: []const u8,
     sqlite_library: []const u8,
     options: smithers.gateway.Options,
+    writable: bool,
 
     fn parse(args: []const []const u8) !Arguments {
         var state: ?[]const u8 = null;
@@ -14,6 +15,7 @@ const Arguments = struct {
         var host: ?[]const u8 = null;
         var port: ?[]const u8 = null;
         var network = false;
+        var writable = false;
         var index: usize = 0;
         while (index < args.len) {
             const option = args[index];
@@ -21,6 +23,11 @@ const Arguments = struct {
             if (std.mem.eql(u8, option, "--listen")) {
                 if (network) return error.InvalidArguments;
                 network = true;
+                continue;
+            }
+            if (std.mem.eql(u8, option, "--write-control")) {
+                if (writable) return error.InvalidArguments;
+                writable = true;
                 continue;
             }
             const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port" };
@@ -38,6 +45,7 @@ const Arguments = struct {
         return .{
             .state = state orelse return error.MissingStatePath,
             .sqlite_library = library orelse return error.MissingSqliteLibrary,
+            .writable = writable,
             .options = .{
                 .host = host orelse "127.0.0.1",
                 .port = if (port) |value| try std.fmt.parseInt(u16, value, 10) else 3000,
@@ -55,25 +63,30 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const clock = native_read.clock;
     const credential = init.environ_map.get("SMITHERS_TOKEN") orelse "";
     var bearer = if (credential.len == 0) null else try smithers.control.BearerAuthenticator.init(credential, .{ .id = "gateway", .kind = "bearer" }, true, digest, clock);
+    if (arguments.writable and bearer == null) return error.ControlCredentialRequired;
     if (bearer) |*auth| arguments.options.authorizer = .{ .context = auth, .accept = authorize };
     if (arguments.options.bindRefusal(false)) |refusal| return refused(output, refusal);
 
     var native: native_read.NativeRead = undefined;
-    try native.init(allocator, io, arguments.state, arguments.sqlite_library);
+    try native.initExisting(allocator, io, arguments.state, arguments.sqlite_library, !arguments.writable);
     defer native.deinit();
     try native.require("SELECT run_id, seq FROM flows_journal_events LIMIT 0");
     try native.require("SELECT run_id, seq FROM flows_journal_checkpoints LIMIT 0");
     var fence: smithers.journal.NativeConsensus = .{ .digest = digest };
     var history: smithers.journal.SqliteStore = .{ .writer = &native.writer, .consensus = fence.service() };
     defer history.deinit() catch |err| std.log.err("gateway journal close failed: {t}", .{err});
+    const service = native.service();
+    const cancel: smithers.control.cancel.Service = .{ .history = &history, .redactor = .structural, .store = service.store };
+    if (arguments.writable) try cancel.initialize();
     var control: smithers.control.Mount = .{
-        .service = native.service(),
+        .service = service,
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
         .watch_service = .{
             .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest },
             .catalog = native.catalog.service(),
             .plans = native.catalog.plans(),
         },
+        .cancel_service = if (arguments.writable) cancel.port() else null,
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);

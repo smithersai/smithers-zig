@@ -52,7 +52,7 @@ zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
 
 To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
 
-## Read-only control gateway
+## Control gateway
 
 From the workspace root, serve an existing database produced by the native Smithers runtime. Pass the absolute path to the trusted system SQLite library.
 
@@ -62,9 +62,11 @@ zig-out/bin/smithers-zig serve --state /path/to/workspace.sqlite \
 curl http://127.0.0.1:3000/health
 ```
 
-`POST /rpc` accepts NDJSON `List` requests for runs and `Watch` requests for individual runs. Followed watches stream events and idle heartbeats with the last delivered cursor. The gateway opens SQLite read-only and closes a connection after one request or five minutes. A Watch client can reconnect with its last cursor.
+`POST /rpc` accepts NDJSON `List` requests for runs and individual or global `Watch` requests. Followed watches stream events and idle heartbeats. Individual-run heartbeats carry the last delivered cursor so clients can resume on reconnect. The gateway opens SQLite read-only by default and closes a connection after one request or five minutes.
 
 When `SMITHERS_TOKEN` is set, RPC requests require its bearer credential. A non-loopback bind requires an explicit `--listen` and `SMITHERS_TOKEN`.
+
+With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution.
 
 `runs list`, `ps`, and `runs count` query an existing native SQLite database locally and print JSON. A list can resume with `--cursor` and the previous page's `nextCursor`. The same filters apply to a count, which reads every page in one SQLite snapshot.
 

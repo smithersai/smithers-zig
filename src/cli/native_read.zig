@@ -1,4 +1,4 @@
-//! Read-only native SQLite state shared by local control CLI commands.
+//! Native SQLite state shared by local control CLI commands.
 const std = @import("std");
 const smithers = @import("smithers");
 
@@ -11,11 +11,15 @@ pub const NativeRead = struct {
 
     /// Initialize in the caller's final storage so client and catalog pointers stay valid.
     pub fn init(native: *NativeRead, allocator: std.mem.Allocator, io: std.Io, state: []const u8, sqlite_library: []const u8) !void {
+        return native.initExisting(allocator, io, state, sqlite_library, true);
+    }
+
+    pub fn initExisting(native: *NativeRead, allocator: std.mem.Allocator, io: std.Io, state: []const u8, sqlite_library: []const u8, read_only: bool) !void {
         native.library = try smithers.sqlite.Library.open(sqlite_library);
         errdefer native.library.close();
         const path = try allocator.dupeSentinel(u8, state, 0);
         defer allocator.free(path);
-        native.connection = try smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = true });
+        native.connection = try smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = read_only, .create = false });
         errdefer native.closeConnection();
         native.writer = .{
             .client = native.connection.service(),
@@ -52,7 +56,7 @@ pub const NativeRead = struct {
     }
 
     fn closeConnection(native: *NativeRead) void {
-        native.connection.close() catch |err| std.log.err("closing read-only SQLite state failed: {t}", .{err});
+        native.connection.close() catch |err| std.log.err("closing SQLite state failed: {t}", .{err});
     }
 };
 
@@ -67,5 +71,5 @@ fn noRows(_: ?*anyopaque, _: []const smithers.database.Field) smithers.database.
 }
 
 fn databaseFailure(_: ?*anyopaque, event: smithers.database.WriteObserver.Event, err: smithers.database.DatabaseError) void {
-    std.log.warn("read-only state database {t} {t}", .{ event, err });
+    std.log.warn("state database {t} {t}", .{ event, err });
 }
