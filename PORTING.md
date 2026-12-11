@@ -86,7 +86,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/registry` | `packages/smithers/agent/registry` | Full | Partial | Atomic first-found registry snapshots, declaration and execution digests, bounded discovery over pinned local directories, and capability-checked body verification. Metadata projection, import closure, lockfile measurement, pack handling and execution loading remain. |
 | `@smthrs/eval-agent` | `packages/smithers/agent/regression` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/scorers` | `packages/smithers/agent/scorers` | Full | Partial | Stable scorer identities, text, latency and diff scoring, replay-stable sampling, and fixed-suite score gates. Schema and sandbox callbacks are injected. Checks, model rubric and durable score stores and runners remain. |
-| `@smthrs/std` | `packages/smithers/agent/std` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/std` | `packages/smithers/agent/std` | Full | Partial | Checkpoint capture and scoped materialization over an injected repository, safe checkpoint path relocation, plan update admission and tree fingerprint parsing. Concrete Git and container adapters, fingerprint measurement and remaining standard tools remain. |
 | `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Cron and injected time zones, event registration, due and overlap policy, plus SQLite registration, claim, lease and result fencing. Scheduler dispatch, history and pruning, heartbeats, PostgreSQL, system time zones and webhook transport remain. |
 
 ## Build, control and distribution
