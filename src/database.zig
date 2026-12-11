@@ -1,0 +1,289 @@
+//! Driver-neutral SQL execution and Smithers' serialized write boundary.
+const std = @import("std");
+
+pub const DatabaseErrorCode = enum { busy, constraint, io, schema, unsupported, unknown };
+pub const DatabaseError = std.mem.Allocator.Error || std.Io.Cancelable || error{
+    Busy,
+    Constraint,
+    DatabaseIo,
+    Schema,
+    UnsupportedBackend,
+    UnknownDatabaseFailure,
+    RollbackFailed,
+    PublicationFailed,
+    InvalidStatement,
+    InvalidTransaction,
+};
+
+pub const Value = union(enum) { null, integer: i64, real: f64, text: []const u8, blob: []const u8 };
+pub const Field = struct { name: []const u8, value: Value };
+pub const RowSink = struct {
+    context: ?*anyopaque,
+    row: *const fn (?*anyopaque, []const Field) DatabaseError!void,
+};
+
+pub const Command = union(enum) {
+    begin,
+    commit,
+    rollback,
+    savepoint: u32,
+    release: u32,
+    rollback_to: u32,
+};
+
+pub const Dialect = enum { sqlite, postgres };
+
+pub const SqlClient = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+    dialect: Dialect,
+    read_only: bool = false,
+
+    pub const VTable = struct {
+        control: *const fn (*anyopaque, std.Io, Command) DatabaseError!void,
+        execute: *const fn (*anyopaque, std.mem.Allocator, std.Io, []const u8, []const Value, ?RowSink) DatabaseError!u64,
+    };
+
+    pub fn control(client: SqlClient, io: std.Io, command: Command) DatabaseError!void {
+        return client.vtable.control(client.context, io, command);
+    }
+
+    pub fn execute(
+        client: SqlClient,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        sql: []const u8,
+        args: []const Value,
+        sink: ?RowSink,
+    ) DatabaseError!u64 {
+        return client.vtable.execute(client.context, allocator, io, sql, args, sink);
+    }
+};
+
+pub const Callback = struct {
+    context: ?*anyopaque,
+    run: *const fn (?*anyopaque, std.Io) DatabaseError!void,
+};
+
+pub const Body = struct {
+    context: ?*anyopaque,
+    run: *const fn (?*anyopaque, *Transaction) DatabaseError!void,
+};
+
+pub const WriteRetryOptions = struct {
+    max_attempts: u32 = 10,
+    delay_ms: u32 = 50,
+    max_delay_ms: u32 = 10_000,
+};
+
+pub const WriteObserver = struct {
+    context: ?*anyopaque,
+    event: *const fn (?*anyopaque, Event, DatabaseError) void,
+    pub const Event = enum { retry, rollback_failed, publication_failed };
+
+    fn record(observer: WriteObserver, event: Event, err: DatabaseError) void {
+        observer.event(observer.context, event, err);
+    }
+};
+
+/// A writer owns the driver's exclusive mutable transaction handle. A nested write uses its Transaction.
+pub const DurableWriter = struct {
+    client: SqlClient,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    observer: WriteObserver,
+    retry: WriteRetryOptions = .{},
+    gate: std.Io.Mutex = .init,
+    failed_rollback: bool = false,
+
+    /// Runs a trusted read statement outside any writer transaction on this connection.
+    pub fn query(writer: *DurableWriter, sql: []const u8, args: []const Value, sink: RowSink) DatabaseError!void {
+        try writer.gate.lock(writer.io);
+        defer writer.gate.unlock(writer.io);
+        if (writer.failed_rollback) return error.RollbackFailed;
+        _ = try writer.client.execute(writer.allocator, writer.io, sql, args, sink);
+    }
+
+    pub fn write(writer: *DurableWriter, body: Body) DatabaseError!void {
+        if (writer.client.read_only) return error.UnsupportedBackend;
+        try writer.gate.lock(writer.io);
+        var held = true;
+        defer if (held) writer.gate.unlock(writer.io);
+        if (writer.failed_rollback) return error.RollbackFailed;
+        var delay = @min(@max(writer.retry.delay_ms, 1), @max(writer.retry.max_delay_ms, 1));
+        const max_attempts = @max(writer.retry.max_attempts, 1);
+        for (0..max_attempts) |trial| {
+            var state: Transaction = .{ .writer = writer };
+            defer state.deinit();
+            writer.attempt(&state, body) catch |err| {
+                if (err != error.Busy or trial + 1 == max_attempts) return err;
+                writer.observer.record(.retry, err);
+                try writer.io.sleep(.fromMilliseconds(delay), .awake);
+                delay = @min(delay *| 2, @max(writer.retry.max_delay_ms, 1));
+                continue;
+            };
+            // A publication can perform a fresh write and must not retain this permit.
+            writer.gate.unlock(writer.io);
+            held = false;
+            if (writer.runCallbacks(state.publish.items, .publication_failed, false)) return error.PublicationFailed;
+            return;
+        }
+        return error.Busy;
+    }
+
+    fn attempt(writer: *DurableWriter, state: *Transaction, body: Body) DatabaseError!void {
+        try writer.client.control(writer.io, .begin);
+        body.run(body.context, state) catch |err| return state.abort(err);
+        if (state.poisoned) return state.abort(error.InvalidTransaction);
+        const protection = writer.io.swapCancelProtection(.blocked);
+        defer _ = writer.io.swapCancelProtection(protection);
+        writer.client.control(writer.io, .commit) catch |err| return state.abort(err);
+    }
+
+    fn runCallbacks(writer: *DurableWriter, callbacks: []const Callback, event: WriteObserver.Event, reverse: bool) bool {
+        const protection = writer.io.swapCancelProtection(.blocked);
+        defer _ = writer.io.swapCancelProtection(protection);
+        var failed = false;
+        for (0..callbacks.len) |i| {
+            const callback = callbacks[if (reverse) callbacks.len - 1 - i else i];
+            callback.run(callback.context, writer.io) catch |err| {
+                writer.observer.record(event, err);
+                failed = true;
+            };
+        }
+        return failed;
+    }
+};
+
+pub const Transaction = struct {
+    writer: *DurableWriter,
+    publish: std.ArrayList(Callback) = .empty,
+    undo: std.ArrayList(Callback) = .empty,
+    height: u32 = 0,
+    poisoned: bool = false,
+
+    pub fn execute(tx: *Transaction, sql: []const u8, args: []const Value, sink: ?RowSink) DatabaseError!u64 {
+        if (tx.poisoned) return error.InvalidTransaction;
+        return tx.writer.client.execute(tx.writer.allocator, tx.writer.io, sql, args, sink);
+    }
+
+    pub fn afterCommit(tx: *Transaction, callback: Callback) DatabaseError!void {
+        return tx.publish.append(tx.writer.allocator, callback);
+    }
+
+    pub fn afterRollback(tx: *Transaction, callback: Callback) DatabaseError!void {
+        return tx.undo.append(tx.writer.allocator, callback);
+    }
+
+    pub fn savepoint(tx: *Transaction, body: Body) DatabaseError!void {
+        if (tx.poisoned or tx.height == 128) return error.InvalidTransaction;
+        const writer = tx.writer;
+        tx.height += 1;
+        defer tx.height -= 1;
+        const publish_count = tx.publish.items.len;
+        const undo_count = tx.undo.items.len;
+        try writer.client.control(writer.io, .{ .savepoint = tx.height });
+        body.run(body.context, tx) catch |err| {
+            return tx.undoSavepoint(publish_count, undo_count, err);
+        };
+        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| {
+            return tx.undoSavepoint(publish_count, undo_count, err);
+        };
+    }
+
+    fn undoSavepoint(tx: *Transaction, publish_count: usize, undo_count: usize, cause: DatabaseError) DatabaseError {
+        const writer = tx.writer;
+        const protection = writer.io.swapCancelProtection(.blocked);
+        defer _ = writer.io.swapCancelProtection(protection);
+        writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
+        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
+        tx.publish.items.len = publish_count;
+        const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true);
+        tx.undo.items.len = undo_count;
+        return if (failed) tx.poison(error.RollbackFailed) else cause;
+    }
+
+    fn poison(tx: *Transaction, err: DatabaseError) DatabaseError {
+        tx.poisoned = true;
+        tx.writer.observer.record(.rollback_failed, err);
+        return error.RollbackFailed;
+    }
+
+    fn abort(tx: *Transaction, cause: DatabaseError) DatabaseError {
+        const writer = tx.writer;
+        const protection = writer.io.swapCancelProtection(.blocked);
+        defer _ = writer.io.swapCancelProtection(protection);
+        writer.client.control(writer.io, .rollback) catch |err| {
+            writer.failed_rollback = true;
+            _ = writer.runCallbacks(tx.undo.items, .rollback_failed, true);
+            return tx.poison(err);
+        };
+        const failed = writer.runCallbacks(tx.undo.items, .rollback_failed, true);
+        return if (failed) error.RollbackFailed else cause;
+    }
+
+    fn deinit(tx: *Transaction) void {
+        tx.publish.deinit(tx.writer.allocator);
+        tx.undo.deinit(tx.writer.allocator);
+    }
+};
+
+pub fn codeOf(err: DatabaseError) DatabaseErrorCode {
+    return switch (err) {
+        error.Busy => .busy,
+        error.Constraint => .constraint,
+        error.DatabaseIo => .io,
+        error.Schema => .schema,
+        error.UnsupportedBackend => .unsupported,
+        else => .unknown,
+    };
+}
+
+test "busy COMMIT rolls back local state and retries the whole write before publishing" {
+    const Harness = struct {
+        calls: u32 = 0,
+        tentative: u32 = 0,
+        published: u32 = 0,
+
+        fn control(context: *anyopaque, _: std.Io, command: Command) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (command == .commit and self.calls == 1) return error.Busy;
+        }
+
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: []const Value, _: ?RowSink) DatabaseError!u64 {
+            return 0;
+        }
+
+        fn event(_: ?*anyopaque, _: WriteObserver.Event, _: DatabaseError) void {}
+
+        fn body(context: ?*anyopaque, tx: *Transaction) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+            try tx.afterRollback(.{ .context = self, .run = undo });
+            self.tentative += 1;
+            try tx.afterCommit(.{ .context = self, .run = publish });
+        }
+
+        fn undo(context: ?*anyopaque, _: std.Io) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.tentative -= 1;
+        }
+
+        fn publish(context: ?*anyopaque, _: std.Io) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.published += 1;
+        }
+    };
+    var harness: Harness = .{};
+    var writer: DurableWriter = .{
+        .client = .{ .context = &harness, .dialect = .sqlite, .vtable = &.{ .control = Harness.control, .execute = Harness.execute } },
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .observer = .{ .context = null, .event = Harness.event },
+        .retry = .{ .max_attempts = 2, .delay_ms = 1 },
+    };
+    try writer.write(.{ .context = &harness, .run = Harness.body });
+    try std.testing.expectEqual(@as(u32, 2), harness.calls);
+    try std.testing.expectEqual(@as(u32, 1), harness.tentative);
+    try std.testing.expectEqual(@as(u32, 1), harness.published);
+}

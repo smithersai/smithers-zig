@@ -11,6 +11,23 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = library });
     const run = b.addRunArtifact(tests);
     b.step("test", "Run Smithers tests").dependOn(&run.step);
+    if (b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests")) |path| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "path", path);
+        const sqlite_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/sqlite.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "smithers", .module = library },
+                    .{ .name = "sqlite_options", .module = options.createModule() },
+                },
+            }),
+        });
+        b.step("test-sqlite", "Run the native SQLite integration tests").dependOn(&b.addRunArtifact(sqlite_tests).step);
+    }
     const cli = b.addExecutable(.{
         .name = "smithers-zig",
         .root_module = b.createModule(.{
@@ -24,5 +41,5 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Check formatting and compile the tests");
     check.dependOn(&tests.step);
     check.dependOn(&cli.step);
-    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src") }, .check = true }).step);
+    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test") }, .check = true }).step);
 }

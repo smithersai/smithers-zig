@@ -1,0 +1,129 @@
+const std = @import("std");
+const smithers = @import("smithers");
+const db = smithers.database;
+const sqlite = smithers.sqlite;
+const lib = @import("sqlite_options").path;
+
+test "SQLite binds text, empty blobs, and NULL distinctly" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var library = try sqlite.Library.open(lib);
+    defer library.close();
+    var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer connection.close() catch @panic("closing the test SQLite connection failed");
+    const client = connection.service();
+    _ = try client.execute(allocator, io, "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BLOB, n INTEGER)", &.{}, null);
+    try std.testing.expectEqual(@as(u64, 1), try client.execute(allocator, io, "INSERT INTO t VALUES (1, ?1, ?2, ?3)", &.{
+        .{ .text = "東京\x00field" },
+        .{ .blob = &.{} },
+        .null,
+    }, null));
+    const Reader = struct {
+        rows: usize = 0,
+
+        fn read(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (fields.len != 3) return error.InvalidStatement;
+            if (fields[0].value != .text or !std.mem.eql(u8, fields[0].value.text, "東京\x00field")) return error.InvalidStatement;
+            if (fields[1].value != .blob or fields[1].value.blob.len != 0) return error.InvalidStatement;
+            if (fields[2].value != .null) return error.InvalidStatement;
+            self.rows += 1;
+        }
+    };
+    var reader: Reader = .{};
+    const sink: db.RowSink = .{ .context = &reader, .row = Reader.read };
+    try std.testing.expectEqual(@as(u64, 0), try client.execute(allocator, io, "SELECT s, b, n FROM t", &.{}, sink));
+    try std.testing.expectEqual(@as(usize, 1), reader.rows);
+    try std.testing.expectError(error.Constraint, client.execute(allocator, io, "INSERT INTO t (id) VALUES (1)", &.{}, null));
+    try std.testing.expectError(error.Schema, client.execute(allocator, io, "SELECT * FROM missing", &.{}, null));
+    try std.testing.expectError(error.InvalidStatement, client.execute(allocator, io, "SELECT 1; SELECT 2", &.{}, null));
+}
+
+test "a caught savepoint failure leaves parent writes and discards the savepoint publication" {
+    const Harness = struct {
+        publishes: u32 = 0,
+        undos: u32 = 0,
+
+        fn event(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
+
+        fn outer(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            _ = try tx.execute("INSERT INTO t VALUES (10)", &.{}, null);
+            tx.savepoint(.{ .context = context, .run = inner }) catch |err| {
+                if (err != error.Constraint) return err;
+            };
+            try tx.afterCommit(.{ .context = context, .run = publish });
+        }
+
+        fn inner(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            _ = try tx.execute("INSERT INTO t VALUES (20)", &.{}, null);
+            try tx.afterCommit(.{ .context = context, .run = publish });
+            try tx.afterRollback(.{ .context = context, .run = undo });
+            _ = try tx.execute("INSERT INTO t VALUES (10)", &.{}, null);
+        }
+
+        fn publish(context: ?*anyopaque, _: std.Io) db.DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.publishes += 1;
+        }
+
+        fn undo(context: ?*anyopaque, _: std.Io) db.DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.undos += 1;
+        }
+    };
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var library = try sqlite.Library.open(lib);
+    defer library.close();
+    var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer connection.close() catch @panic("closing the test SQLite connection failed");
+    const client = connection.service();
+    _ = try client.execute(allocator, io, "CREATE TABLE t (id INTEGER PRIMARY KEY)", &.{}, null);
+    var harness: Harness = .{};
+    var writer: db.DurableWriter = .{
+        .client = client,
+        .io = io,
+        .allocator = allocator,
+        .observer = .{ .context = null, .event = Harness.event },
+    };
+    try writer.write(.{ .context = &harness, .run = Harness.outer });
+    try std.testing.expectEqual(@as(u32, 1), harness.publishes);
+    try std.testing.expectEqual(@as(u32, 1), harness.undos);
+    try std.testing.expectEqual(@as(u64, 1), try client.execute(allocator, io, "DELETE FROM t WHERE id = 10", &.{}, null));
+    try std.testing.expectEqual(@as(u64, 0), try client.execute(allocator, io, "DELETE FROM t WHERE id = 20", &.{}, null));
+}
+
+test "SQLite store shares revision fences across database connections" {
+    const Observe = struct {
+        fn event(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
+    };
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path);
+    const filename = try std.fmt.allocPrintSentinel(allocator, "{s}/store.sqlite", .{path[0..path_len]}, 0);
+    defer allocator.free(filename);
+    var library = try sqlite.Library.open(lib);
+    defer library.close();
+    var first = try sqlite.Connection.open(&library, io, filename, .{});
+    defer first.close() catch @panic("closing the first test SQLite connection failed");
+    var second = try sqlite.Connection.open(&library, io, filename, .{});
+    defer second.close() catch @panic("closing the second test SQLite connection failed");
+    const observe: db.WriteObserver = .{ .context = null, .event = Observe.event };
+    var writer_a: db.DurableWriter = .{ .client = first.service(), .io = io, .allocator = allocator, .observer = observe };
+    var writer_b: db.DurableWriter = .{ .client = second.service(), .io = io, .allocator = allocator, .observer = observe };
+    const a: smithers.engine_store_sql.SqlStore = .{ .writer = &writer_a };
+    const b: smithers.engine_store_sql.SqlStore = .{ .writer = &writer_b };
+    try a.initialize();
+    try std.testing.expect(try b.service().load(allocator, io, "db-run") == null);
+    try std.testing.expectEqual(@as(u64, 1), try a.service().commit(allocator, io, "db-run", null, "first"));
+    try std.testing.expectError(error.RevisionConflict, b.service().commit(allocator, io, "db-run", null, "wrong"));
+    try std.testing.expectEqual(@as(u64, 2), try b.service().commit(allocator, io, "db-run", 1, "second"));
+    try std.testing.expectError(error.RevisionConflict, a.service().commit(allocator, io, "db-run", 1, "stale"));
+    var snapshot = (try a.service().load(allocator, io, "db-run")).?;
+    defer snapshot.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), snapshot.revision);
+    try std.testing.expectEqualStrings("second", snapshot.bytes);
+}

@@ -42,10 +42,10 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/capability` | `packages/smithers/flows/capability` | Full | Partial | Parsing, matching, effect tiers, explicit ceilings, rule precedence and permission errors. Verify platform and grant-store interoperability. |
 | `@smthrs/core` | `packages/smithers/flows/core` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/crypto` | `packages/smithers/flows/crypto` | Full | Partial | Injected SHA-256 and UUID v5. Callback capture identity, WebCrypto binding, streaming and reusable digest prefixes remain. |
-| `@smthrs/database` | `packages/smithers/flows/database` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/database` | `packages/smithers/flows/database` | Full | Partial | Injected SQL client, durable writer, SQLite binding, savepoints and commit/rollback hooks. PostgreSQL drivers, installed migrations, dialect helpers and database metrics remain. |
 | `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Partial | Single-driver static plan execution, checkpointed retries and waking. Dynamic graph orchestration, lineage and proxy protocols remain. |
-| `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Partial | Local atomic state storage with checksums and revision fencing. Existing SQL schema, transactional lifecycle evidence, disaster recovery and store migrations remain. |
-| `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Partial | Retry evaluation, step identities, deferred tokens and first-writer completion. Flow declarations, registration, dynamic waits, queue processing and host parity remain. |
+| `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Partial | Local atomic files and SQLite state with revision fencing. Existing SQL schema, transactional lifecycle evidence, disaster recovery and store migrations remain. |
+| `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Partial | Native flow admission and execution identity sources, retry evaluation, step identities, deferred tokens and first-writer completion. Typed authoring, dynamic waits, queue processing and host parity remain. |
 | `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/journal` | `packages/smithers/flows/journal` | Full | Partial | Injected journal port, memory adapter, wire ordering, dedupe, cursor reads and checkpoint compaction. SQL stores, shared transactions and full diagnostic redaction remain. |
 | `@smthrs/kernel` | `packages/smithers/flows/kernel` | Full | Pending | Grant stores and service decorators at filesystem, process and network boundaries. |
@@ -63,7 +63,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/run-store` | `packages/smithers/flows/run-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/sandbox` | `packages/smithers/flows/sandbox` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
 | `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 

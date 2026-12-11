@@ -2,10 +2,14 @@ pub const canonical = @import("canonical.zig");
 pub const bounded_json = @import("bounded_json.zig");
 pub const capability = @import("capability.zig");
 pub const crypto = @import("crypto.zig");
+pub const database = @import("database.zig");
+pub const sqlite = @import("database_sqlite.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
 pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
+pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
+pub const flow = @import("flow.zig");
 pub const keys = @import("keys.zig");
 pub const codemode = @import("codemode/runner.zig");
 pub const chain = @import("codemode/chain.zig");
@@ -14,6 +18,7 @@ pub const linux_sandbox = @import("codemode/linux.zig");
 pub const plan = @import("plan.zig");
 pub const retry_policy = @import("retry_policy.zig");
 pub const scope = @import("scope.zig");
+pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
 
 test {
@@ -21,10 +26,12 @@ test {
     _ = bounded_json;
     _ = capability;
     _ = crypto;
+    _ = database;
     _ = durable_deferred;
     _ = engine;
     _ = engine_store;
     _ = errors;
+    _ = flow;
     _ = keys;
     _ = codemode;
     _ = chain;
@@ -33,5 +40,6 @@ test {
     _ = plan;
     _ = retry_policy;
     _ = scope;
+    _ = step_cache;
     _ = step_identity;
 }
