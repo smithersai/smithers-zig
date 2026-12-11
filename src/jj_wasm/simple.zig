@@ -3,9 +3,12 @@
 pub const commit = @import("simple/commit.zig");
 pub const commit_index = @import("simple/commit_index.zig");
 pub const directory = @import("simple/directory.zig");
+pub const ignore = @import("simple/ignore.zig");
 pub const object = @import("simple/object.zig");
 pub const op_store = @import("simple/op_store.zig");
+pub const repo_lock = @import("simple/repo_lock.zig");
 pub const reader_index = @import("simple/reader_index.zig");
+pub const snapshot_tree = @import("simple/snapshot_tree.zig");
 pub const store = @import("simple/store.zig");
 pub const working_copy = @import("simple/working_copy.zig");
 pub const working_copy_encode = @import("simple/working_copy_encode.zig");
@@ -82,7 +85,10 @@ const std = @import("std");
 
 test {
     _ = directory;
+    _ = ignore;
+    _ = repo_lock;
     _ = reader_index;
+    _ = snapshot_tree;
     _ = store;
     _ = working_copy;
     _ = working_copy_encode;
