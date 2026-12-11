@@ -93,7 +93,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
-| `@smthrs/app-core` | `packages/smithers/app-core` | Full | Pending | Principal-bound core and CLI, MCP, SDK and GUI-facing protocol projections. |
+| `@smthrs/app-core` | `packages/smithers/app-core` | Full | Partial | Issuer-local principals and nested ceilings, protected launch confirmations, catalog and paginated reads, and principal-checked projections. Durable execution and provenance, live queries, and client adapters remain. |
 | `@smthrs/app-state` | `packages/smithers/app-state` | Full | Partial | Plan tree, chat and pins reducers, plus shard and replica epoch fencing, command receipts, commit order, snapshot recovery and optimistic rebasing. Lean receipts verify native decisions and intermediate and final replica states. End-to-end product integration remains. |
 | `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Partial | Cross-platform target labels, selection, graph planning, and text, JSON and Mermaid inspection over native package declarations. Package discovery, private graph edges, rule execution, caching and remaining commands remain. |
 | `@smthrs/build-infra` | `packages/smithers/build/infra` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
