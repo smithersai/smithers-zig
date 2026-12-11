@@ -15,6 +15,7 @@ pub const Error = std.mem.Allocator.Error || error{
 
 pub const Principal = struct {
     id: []const u8,
+    kind: ?[]const u8 = null,
 };
 
 pub const Authorizer = struct {
@@ -33,13 +34,14 @@ pub const Method = struct {
     tag: []const u8,
     context: ?*anyopaque,
     mode: enum { unary, streaming } = .unary,
+    requires_reply: bool = false,
     payload: ?Validate = null,
     success: ?Validate = null,
     failure: ?Validate = null,
     handle: *const fn (?*anyopaque, std.mem.Allocator, std.Io, Invocation) Error!Completion,
 };
 
-pub const Completion = union(enum) { success: wire.Json, failure: wire.Json };
+pub const Completion = union(enum) { success: wire.Json, failure: wire.Json, defect: wire.Json };
 
 pub const Invocation = struct {
     principal: Principal,
@@ -87,6 +89,7 @@ pub const Dispatcher = struct {
         const scratch = arena.allocator();
         const principal = try dispatcher.auth.authorizer(dispatcher.auth.context, scratch, io, request);
         const method = dispatcher.find(request.tag) orelse return error.UnknownRpc;
+        if (method.requires_reply and (request.discard or request.notification)) return error.InvalidPayload;
         if (method.payload) |validate_payload| try validate_payload(request.payload);
         if (request.discard and !request.notification) {
             try sink.send(sink.context, io, .{ .exit = .{ .id = request.id, .exit = .{ .success = .null } } });
@@ -112,6 +115,12 @@ pub const Dispatcher = struct {
             .failure => |detail| {
                 if (method.failure) |validate_failure| try validate_failure(detail);
                 const cause = [_]wire.Failure{.{ .fail = detail }};
+                try sink.send(sink.context, io, .{
+                    .exit = .{ .id = request.id, .exit = .{ .failure = &cause } },
+                });
+            },
+            .defect => |detail| {
+                const cause = [_]wire.Failure{.{ .die = detail }};
                 try sink.send(sink.context, io, .{
                     .exit = .{ .id = request.id, .exit = .{ .failure = &cause } },
                 });

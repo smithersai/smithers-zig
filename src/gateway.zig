@@ -72,11 +72,13 @@ pub const Routed = struct {
     route: Route,
     request: Request,
     body: []const u8,
+    path: []const u8 = "",
     heartbeat_millis: u64 = default_heartbeat_millis,
 };
 
 pub const Mounts = struct {
     context: ?*anyopaque,
+    flow_proxy: bool = false,
     /// Control POST authenticates here per procedure, after bounded ingress.
     dispatch: *const fn (?*anyopaque, std.mem.Allocator, std.Io, Routed, Listener) anyerror!void,
 };
@@ -129,6 +131,8 @@ pub const Gateway = struct {
     pub const Init = union(enum) { ready: Gateway, refused: GatewayError };
 
     pub fn init(options: Options, health: Health, mounts: Mounts) error{InvalidPayload}!Init {
+        if (mounts.flow_proxy and options.authorizer == null)
+            return .{ .refused = bindFailed("Refusing to serve flow proxy endpoints without a bearer authorizer") };
         if (options.bindRefusal(health.runtime_bridge != null)) |refusal| return .{ .refused = refusal };
         try health.validate();
         return .{ .ready = .{ .options = options, .health = health, .mounts = mounts } };
@@ -161,7 +165,10 @@ pub const Gateway = struct {
         }
 
         const path = try route.normalize(scratch, request.target);
-        const resolved = Route.match(path) orelse return listener.send(listener.context, io, .{ .status = .not_found });
+        const resolved = Route.match(path) orelse if (gateway.mounts.flow_proxy and std.mem.startsWith(u8, path, "/flow-"))
+            Route.flow_proxy
+        else
+            return listener.send(listener.context, io, .{ .status = .not_found });
         const scope = resolved.scope();
         const ticket = resolved == .@"/auth/ticket";
         var redeemed: ?[]u8 = null;
@@ -224,6 +231,7 @@ pub const Gateway = struct {
             .route = resolved,
             .request = effective,
             .body = body,
+            .path = path,
             .heartbeat_millis = options.heartbeat_millis orelse default_heartbeat_millis,
         }, listener);
     }

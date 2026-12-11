@@ -1,9 +1,12 @@
 //! RFC 8785 canonical serialization of the Zig JSON value model.
 const std = @import("std");
+const unicode = @import("canonical/unicode.zig");
+pub const issue_path = @import("canonical/issue_path.zig");
+pub const ReadonlyMap = @import("canonical/readonly_map.zig").ReadonlyMap;
 
 pub const max_depth = 10_000;
 
-pub const CanonicalError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
+const Refusal = error{
     CanonicalCircular,
     CanonicalDepthExceeded,
     CanonicalLoneSurrogate,
@@ -12,13 +15,78 @@ pub const CanonicalError = std.mem.Allocator.Error || std.Io.Writer.Error || err
     CanonicalUnsupportedValue,
 };
 
+pub const CanonicalError = std.mem.Allocator.Error || std.Io.Writer.Error || Refusal;
+
+pub const Options = struct {
+    lone_surrogates: enum { reject, escape } = .reject,
+};
+
+pub const CanonicalErrorCode = enum {
+    canonical_circular,
+    canonical_depth_exceeded,
+    canonical_lone_surrogate,
+    canonical_nan,
+    canonical_non_finite,
+    canonical_unsupported_value,
+
+    fn fromError(err: Refusal) CanonicalErrorCode {
+        return switch (err) {
+            error.CanonicalCircular => .canonical_circular,
+            error.CanonicalDepthExceeded => .canonical_depth_exceeded,
+            error.CanonicalLoneSurrogate => .canonical_lone_surrogate,
+            error.CanonicalNan => .canonical_nan,
+            error.CanonicalNonFinite => .canonical_non_finite,
+            error.CanonicalUnsupportedValue => .canonical_unsupported_value,
+        };
+    }
+};
+
+pub const Diagnostic = struct {
+    code: CanonicalErrorCode,
+    detail: []const u8,
+    path: []const u8,
+
+    pub fn write(diagnostic: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{s}: {s} at {s}", .{ @tagName(diagnostic.code), diagnostic.detail, diagnostic.path });
+    }
+};
+
+pub const Serialization = union(enum) {
+    ok: []u8,
+    refused: Diagnostic,
+
+    pub fn deinit(result: Serialization, allocator: std.mem.Allocator) void {
+        switch (result) {
+            .ok => |bytes| allocator.free(bytes),
+            .refused => |diagnostic| allocator.free(diagnostic.path),
+        }
+    }
+};
+
+/// Guard the shape of the native value without inspecting any member.
+pub fn isRecord(value: std.json.Value) bool {
+    return value == .object;
+}
+
+/// Parse the native JSON document representation into an owned value.
+pub fn parseDocument(allocator: std.mem.Allocator, document: []const u8) (std.mem.Allocator.Error || error{CanonicalMalformed})!std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, document, .{
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CanonicalMalformed,
+    };
+}
+
 const Container = union(enum) {
     array: []const std.json.Value,
-    object: struct { map: std.json.ObjectMap, order: []usize },
+    object: struct { map: std.json.ObjectMap, order: []usize, legacy: bool },
 };
 
 const Frame = struct {
     container: Container,
+    edge: ?issue_path.Segment,
     index: usize = 0,
 
     fn deinit(frame: Frame, allocator: std.mem.Allocator) void {
@@ -28,6 +96,8 @@ const Frame = struct {
         }
     }
 };
+
+const Node = struct { value: std.json.Value, edge: ?issue_path.Segment = null };
 
 const Identity = struct {
     kind: enum { array, object },
@@ -45,8 +115,38 @@ pub fn serialize(allocator: std.mem.Allocator, value: std.json.Value) CanonicalE
     return output.toOwnedSlice();
 }
 
+/// Serialize or retain the first located semantic refusal. The caller owns the result.
+pub fn serializeWith(allocator: std.mem.Allocator, value: std.json.Value, options: Options) CanonicalError!Serialization {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var diagnostic: ?Diagnostic = null;
+    emit(allocator, &output.writer, value, options, &diagnostic) catch |err| {
+        if (diagnostic) |issue| return .{ .refused = issue };
+        return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => err,
+        };
+    };
+    return .{ .ok = try output.toOwnedSlice() };
+}
+
 /// Writes JSON incrementally. The caller must discard partial output on failure.
 pub fn write(allocator: std.mem.Allocator, writer: *std.Io.Writer, root: std.json.Value) CanonicalError!void {
+    return emit(allocator, writer, root, .{}, null);
+}
+
+/// Writes strict or legacy JSON incrementally under the selected Unicode policy.
+pub fn writeWith(allocator: std.mem.Allocator, writer: *std.Io.Writer, root: std.json.Value, options: Options) CanonicalError!void {
+    return emit(allocator, writer, root, options, null);
+}
+
+fn emit(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    root: std.json.Value,
+    options: Options,
+    diagnostic: ?*?Diagnostic,
+) CanonicalError!void {
     var stack: std.ArrayList(Frame) = .empty;
     defer {
         for (stack.items) |frame| frame.deinit(allocator);
@@ -55,24 +155,34 @@ pub fn write(allocator: std.mem.Allocator, writer: *std.Io.Writer, root: std.jso
     var ancestors: std.AutoHashMapUnmanaged(Identity, void) = .empty;
     defer ancestors.deinit(allocator);
 
-    var next: ?std.json.Value = root;
+    const walk: Walk = .{ .allocator = allocator, .writer = writer, .options = options, .diagnostic = diagnostic, .stack = &stack };
+    var next: ?Node = .{ .value = root };
     while (true) {
-        if (next) |value| {
-            if (stack.items.len > max_depth) return error.CanonicalDepthExceeded;
+        if (next) |node| {
+            if (stack.items.len > max_depth)
+                return walk.refuse(error.CanonicalDepthExceeded, "depth 10,001 exceeds 10,000", node.edge, null);
             next = null;
-            const container = switch (value) {
-                .array => |array| Container{ .array = array.items },
-                .object => |object| try sortObject(allocator, object),
+            const container = switch (node.value) {
+                .array => |array| blk: {
+                    if (array.items.len > std.math.maxInt(u32)) return walk.refuse(
+                        error.CanonicalUnsupportedValue,
+                        "array length exceeds 4,294,967,295",
+                        node.edge,
+                        null,
+                    );
+                    break :blk Container{ .array = array.items };
+                },
+                .object => |object| try walk.sortObject(object, node.edge),
                 else => {
-                    try writeScalar(allocator, writer, value);
+                    try walk.writeScalar(node);
                     continue;
                 },
             };
-            const frame: Frame = .{ .container = container };
+            const frame: Frame = .{ .container = container, .edge = node.edge };
             errdefer frame.deinit(allocator);
             if (identity(container)) |key| {
                 const entry = try ancestors.getOrPut(allocator, key);
-                if (entry.found_existing) return error.CanonicalCircular;
+                if (entry.found_existing) return walk.refuse(error.CanonicalCircular, "circular reference", node.edge, null);
             }
             try writer.writeByte(if (container == .array) '[' else '{');
             try stack.append(allocator, frame);
@@ -101,20 +211,111 @@ fn identity(container: Container) ?Identity {
     };
 }
 
-fn sortObject(allocator: std.mem.Allocator, object: std.json.ObjectMap) CanonicalError!Container {
-    const keys = object.keys();
-    const order = try allocator.alloc(usize, keys.len);
-    errdefer allocator.free(order);
-    for (keys, order, 0..) |key, *index, i| {
-        if (!std.unicode.utf8ValidateSlice(key)) return error.CanonicalLoneSurrogate;
-        index.* = i;
+const Walk = struct {
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    options: Options,
+    diagnostic: ?*?Diagnostic,
+    stack: *const std.ArrayList(Frame),
+
+    fn refuse(
+        walk: Walk,
+        err: Refusal,
+        detail: []const u8,
+        edge: ?issue_path.Segment,
+        child: ?issue_path.Segment,
+    ) CanonicalError {
+        const diagnostic = walk.diagnostic orelse return err;
+        var path: std.Io.Writer.Allocating = .init(walk.allocator);
+        defer path.deinit();
+        path.writer.writeByte('$') catch return error.OutOfMemory;
+        for (walk.stack.items) |frame| {
+            if (frame.edge) |segment| issue_path.writeSegment(&path.writer, segment) catch return error.OutOfMemory;
+        }
+        if (edge) |segment| issue_path.writeSegment(&path.writer, segment) catch return error.OutOfMemory;
+        if (child) |segment| issue_path.writeSegment(&path.writer, segment) catch return error.OutOfMemory;
+        const owned = path.toOwnedSlice() catch return error.OutOfMemory;
+        diagnostic.* = .{
+            .code = CanonicalErrorCode.fromError(err),
+            .detail = detail,
+            .path = owned,
+        };
+        return err;
     }
-    std.mem.sortUnstable(usize, order, keys, lessThan);
-    return .{ .object = .{ .map = object, .order = order } };
-}
+
+    fn sortObject(walk: Walk, object: std.json.ObjectMap, edge: ?issue_path.Segment) CanonicalError!Container {
+        const keys = object.keys();
+        const order = try walk.allocator.alloc(usize, keys.len);
+        errdefer walk.allocator.free(order);
+        var legacy = false;
+        for (keys, order, 0..) |key, *index, i| {
+            switch (unicode.kind(key)) {
+                .utf8 => {},
+                .surrogate => legacy = true,
+                .invalid => return walk.refuse(error.CanonicalLoneSurrogate, "lone surrogate in key", edge, .{ .key = key }),
+            }
+            index.* = i;
+        }
+        if (legacy) {
+            std.mem.sortUnstable(usize, order, keys, legacyLessThan);
+            if (walk.options.lone_surrogates == .reject) {
+                var remaining = order.len;
+                // Upstream checks the keys in reverse sorted order while scheduling the value visits.
+                while (remaining > 0) {
+                    remaining -= 1;
+                    const key = keys[order[remaining]];
+                    if (unicode.kind(key) == .surrogate)
+                        return walk.refuse(error.CanonicalLoneSurrogate, "lone surrogate in key", edge, .{ .key = key });
+                }
+            }
+        } else {
+            std.mem.sortUnstable(usize, order, keys, lessThan);
+        }
+        return .{ .object = .{ .map = object, .order = order, .legacy = legacy } };
+    }
+
+    fn writeScalar(walk: Walk, node: Node) CanonicalError!void {
+        switch (node.value) {
+            .null => try walk.writer.writeAll("null"),
+            .bool => |flag| try walk.writer.writeAll(if (flag) "true" else "false"),
+            .integer => |number| try writeNumber(walk.writer, @floatFromInt(number)),
+            .float => |number| try walk.writeFloat(number, node.edge),
+            .number_string => |text| {
+                var scanner = std.json.Scanner.initCompleteInput(walk.allocator, text);
+                defer scanner.deinit();
+                const token = scanner.next() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return walk.refuse(error.CanonicalUnsupportedValue, "invalid number", node.edge, null),
+                };
+                if (token != .number or token.number.len != text.len)
+                    return walk.refuse(error.CanonicalUnsupportedValue, "invalid number", node.edge, null);
+                const number = std.fmt.parseFloat(f64, text) catch
+                    return walk.refuse(error.CanonicalUnsupportedValue, "invalid number", node.edge, null);
+                try walk.writeFloat(number, node.edge);
+            },
+            .string => |text| {
+                const encoding = unicode.kind(text);
+                if (encoding == .invalid or (encoding == .surrogate and walk.options.lone_surrogates == .reject))
+                    return walk.refuse(error.CanonicalLoneSurrogate, "lone surrogate in value", node.edge, null);
+                try unicode.writeString(walk.writer, text, encoding);
+            },
+            .array, .object => return walk.refuse(error.CanonicalUnsupportedValue, "unsupported value", node.edge, null),
+        }
+    }
+
+    fn writeFloat(walk: Walk, number: f64, edge: ?issue_path.Segment) CanonicalError!void {
+        if (std.math.isNan(number)) return walk.refuse(error.CanonicalNan, "NaN", edge, null);
+        if (!std.math.isFinite(number)) return walk.refuse(error.CanonicalNonFinite, if (number < 0) "-Infinity" else "Infinity", edge, null);
+        return writeNumber(walk.writer, number);
+    }
+};
 
 fn lessThan(keys: []const []const u8, a: usize, b: usize) bool {
     return utf16LessThan(keys[a], keys[b]);
+}
+
+fn legacyLessThan(keys: []const []const u8, a: usize, b: usize) bool {
+    return unicode.lessThan(keys[a], keys[b]);
 }
 
 /// Compares well-formed UTF-8 strings in UTF-16 code unit order.
@@ -134,46 +335,25 @@ fn utf16Rank(point: u21) u22 {
     return point;
 }
 
-fn take(writer: *std.Io.Writer, frame: *Frame) CanonicalError!?std.json.Value {
+fn take(writer: *std.Io.Writer, frame: *Frame) CanonicalError!?Node {
     const index = frame.index;
     switch (frame.container) {
         .array => |items| {
             if (index == items.len) return null;
             if (index != 0) try writer.writeByte(',');
             frame.index += 1;
-            return items[index];
+            return .{ .value = items[index], .edge = .{ .index = index } };
         },
         .object => |object| {
             if (index == object.order.len) return null;
             if (index != 0) try writer.writeByte(',');
             const i = object.order[index];
-            try std.json.Stringify.encodeJsonString(object.map.keys()[i], .{}, writer);
+            const key = object.map.keys()[i];
+            try unicode.writeString(writer, key, if (object.legacy) unicode.kind(key) else .utf8);
             try writer.writeByte(':');
             frame.index += 1;
-            return object.map.values()[i];
+            return .{ .value = object.map.values()[i], .edge = .{ .key = key } };
         },
-    }
-}
-
-fn writeScalar(allocator: std.mem.Allocator, writer: *std.Io.Writer, value: std.json.Value) CanonicalError!void {
-    switch (value) {
-        .null => try writer.writeAll("null"),
-        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
-        .integer => |number| try writeNumber(writer, @floatFromInt(number)),
-        .float => |number| try writeNumber(writer, number),
-        .number_string => |s| {
-            var scanner = std.json.Scanner.initCompleteInput(allocator, s);
-            defer scanner.deinit();
-            const token = scanner.next() catch return error.CanonicalUnsupportedValue;
-            if (token != .number or token.number.len != s.len) return error.CanonicalUnsupportedValue;
-            const number = std.fmt.parseFloat(f64, s) catch return error.CanonicalUnsupportedValue;
-            try writeNumber(writer, number);
-        },
-        .string => |s| {
-            if (!std.unicode.utf8ValidateSlice(s)) return error.CanonicalLoneSurrogate;
-            try std.json.Stringify.encodeJsonString(s, .{}, writer);
-        },
-        .array, .object => return error.CanonicalUnsupportedValue,
     }
 }
 
@@ -213,4 +393,8 @@ test "canonical serialization refuses malformed and non-finite data" {
     try std.testing.expectError(error.CanonicalNonFinite, serialize(allocator, .{ .number_string = "1e400" }));
     try std.testing.expectError(error.CanonicalUnsupportedValue, serialize(allocator, .{ .number_string = " 1" }));
     try std.testing.expectError(error.CanonicalNan, serialize(allocator, .{ .float = std.math.nan(f64) }));
+}
+
+test {
+    _ = @import("canonical/conformance.zig");
 }

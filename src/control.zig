@@ -1,6 +1,9 @@
 //! Headless control RPCs over the injected gateway and durable run services.
 const std = @import("std");
 const gateway = @import("gateway.zig");
+const flow_proxy = @import("flow_proxy.zig");
+const rpc_json = @import("rpc/json.zig");
+const rpc_service = @import("rpc/service.zig");
 const wire = @import("rpc/wire.zig");
 const framing = @import("rpc/ndjson.zig");
 
@@ -17,16 +20,18 @@ pub const Mount = struct {
     service: ReadService,
     authenticator: auth.Authenticator,
     fallback: ?gateway.Mounts = null,
+    flows: ?*const flow_proxy.Server = null,
     limits: wire.Limits = .{},
     watch_service: ?watch.Service = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
-        return .{ .context = mount, .dispatch = dispatch };
+        return .{ .context = mount, .dispatch = dispatch, .flow_proxy = mount.flows != null };
     }
 
     fn dispatch(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, routed: gateway.Routed, listener: gateway.Listener) anyerror!void {
         const mount: *Mount = @ptrCast(@alignCast(context.?));
+        if (routed.route == .flow_proxy) return mount.flowHttp(allocator, io, routed, listener);
         if (routed.route != .@"/rpc" or routed.request.method != .POST) {
             if (mount.fallback) |fallback| return fallback.dispatch(fallback.context, allocator, io, routed, listener);
             return listener.send(listener.context, io, .{ .status = .not_found });
@@ -70,6 +75,44 @@ pub const Mount = struct {
 
     const FollowTransport = struct { listener: gateway.Listener, millis: u64 };
     const Response = enum { buffered, streamed };
+
+    fn flowHttp(mount: *const Mount, arena: std.mem.Allocator, io: std.Io, routed: gateway.Routed, listener: gateway.Listener) !void {
+        const flows = mount.flows orelse return listener.send(listener.context, io, .{ .status = .not_found });
+        const endpoint = flows.group.httpEndpoint(routed.path) orelse return listener.send(listener.context, io, .{ .status = .not_found });
+        var parsed = rpc_json.parse(arena, routed.body, mount.limits) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ResourceLimit => return listener.send(listener.context, io, .{ .status = .payload_too_large }),
+            else => return listener.send(listener.context, io, .{ .status = .bad_request }),
+        };
+        defer parsed.deinit();
+        const access = mount.authenticator.authenticate(mount.authenticator.context, arena, io, .{
+            .authorization = routed.request.authorization,
+            .tag = endpoint.rpc_tag,
+            .payload = parsed.value,
+        }) catch |err| switch (err) {
+            error.Unauthorized => return listener.send(listener.context, io, .{ .status = .unauthorized }),
+            error.AuthenticationFailed => return listener.send(listener.context, io, .{ .status = .internal_server_error }),
+            else => |host| return host,
+        };
+        const principal: rpc_service.Principal = .{ .id = access.principal.actor.id, .kind = access.principal.actor.kind };
+        const result = flows.httpCall(arena, io, routed.request.method, routed.path, principal, parsed.value) catch |err| switch (err) {
+            error.InvalidPayload => return listener.send(listener.context, io, .{ .status = .bad_request }),
+            error.Unauthorized => return listener.send(listener.context, io, .{ .status = .unauthorized }),
+            error.UnknownRpc => return listener.send(listener.context, io, .{ .status = .not_found }),
+            error.OutOfMemory, error.Canceled => |host| return host,
+            else => return listener.send(listener.context, io, .{ .status = .internal_server_error }),
+        };
+        const status: std.http.Status, const value: wire.Json = switch (result) {
+            .success => |value| ok: {
+                if (endpoint.operation != .execute) return listener.send(listener.context, io, .{ .status = .no_content });
+                break :ok .{ .ok, value };
+            },
+            .failure, .defect => |value| .{ .internal_server_error, value },
+        };
+        const body = try std.json.Stringify.valueAlloc(arena, value, .{ .escape_unicode = true });
+        defer arena.free(body);
+        return listener.send(listener.context, io, .{ .status = status, .cache_control = "no-store", .content_type = "application/json", .body = body });
+    }
 
     fn procedure(mount: Mount, arena: std.mem.Allocator, io: std.Io, output: *std.Io.Writer.Allocating, transport: ?[]const u8, request: wire.Request, follow: ?FollowTransport) !Response {
         const credential = auth.select(transport, request.headers) catch {
@@ -138,6 +181,16 @@ pub const Mount = struct {
     fn unary(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request) !wire.Exit {
         if (!std.mem.eql(u8, request.tag, "List")) {
             if (otherProcedure(request.tag)) return failed(arena, .{ .Unavailable = request.tag });
+            if (mount.flows) |flows| {
+                const principal: rpc_service.Principal = .{ .id = access.principal.actor.id, .kind = access.principal.actor.kind };
+                const result = flows.rpcRequest(arena, io, principal, request) catch |err| switch (err) {
+                    error.Unauthorized => return failed(arena, .{ .Unauthorized = {} }),
+                    error.InvalidPayload => return failed(arena, .{ .InvalidInput = "invalid flow proxy request" }),
+                    error.OutOfMemory, error.Canceled => |host| return host,
+                    else => return died(arena),
+                };
+                return flowExit(arena, result);
+            }
             return died(arena);
         }
         if (request.payload == .object) {
@@ -246,6 +299,15 @@ fn failed(arena: std.mem.Allocator, failure: protocol.ControlError) !wire.Exit {
     const reasons = try arena.alloc(wire.Failure, 1);
     reasons[0] = .{ .fail = try failure.encode(arena) };
     return .{ .failure = reasons };
+}
+
+fn flowExit(arena: std.mem.Allocator, completion: rpc_service.Completion) !wire.Exit {
+    const cause: wire.Failure = switch (completion) {
+        .success => |value| return .{ .success = value },
+        .failure => |value| .{ .fail = value },
+        .defect => |value| .{ .die = value },
+    };
+    return .{ .failure = try arena.dupe(wire.Failure, &.{cause}) };
 }
 fn died(arena: std.mem.Allocator) !wire.Exit {
     const reasons = try arena.alloc(wire.Failure, 1);

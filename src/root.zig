@@ -34,6 +34,7 @@ pub const eval_swebench = @import("eval_swebench.zig");
 pub const evals = @import("evals.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
+pub const flow_proxy = @import("flow_proxy.zig");
 pub const flows = @import("flows.zig");
 pub const fs = @import("fs.zig");
 pub const fuzz = @import("fuzz.zig");
@@ -132,6 +133,7 @@ test {
     _ = evals;
     _ = flow;
     _ = flow_runtime;
+    _ = flow_proxy;
     _ = flows;
     _ = fs;
     _ = fuzz;

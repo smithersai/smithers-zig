@@ -1,5 +1,12 @@
-//! The `effect/crypto/Digest` port and its standard-library implementation.
+//! Smithers SHA-256, callback identities, and the injected Effect digest service.
 const std = @import("std");
+
+const incremental = @import("crypto/incremental.zig");
+pub const identity = @import("crypto/identity.zig");
+pub const DigestParts = incremental.DigestParts;
+pub const Sha256State = incremental.State;
+pub const Sha256StreamError = incremental.StreamError;
+pub const digestStream = incremental.digestStream;
 
 pub const DigestError = error{DigestFailed};
 pub const Sha256Error = DigestError || error{ InvalidDigest, InvalidText };
@@ -101,4 +108,9 @@ test "UUID v5 matches the RFC 9562 DNS namespace example" {
     const uuid = try dns.v5(.standard, "www.example.com");
     try std.testing.expectEqualStrings("2ed6657d-e927-568b-95e1-2665a8aea6a2", &uuid.text());
     try std.testing.expectError(error.InvalidNamespace, Uuid.parse("6ba7b810+9dad-11d1-80b4-00c04fd430c8"));
+}
+
+test {
+    _ = incremental;
+    _ = identity;
 }

@@ -28,7 +28,22 @@ const Budget = struct {
 const Identity = struct {
     kind: enum { object, array },
     address: usize,
+    len: usize,
 };
+
+fn identityOf(value: std.json.Value) ?Identity {
+    return switch (value) {
+        .object => |object| if (object.count() > 0)
+            .{ .kind = .object, .address = @intFromPtr(object.keys().ptr), .len = object.count() }
+        else
+            null,
+        .array => |array| if (array.items.len > 0)
+            .{ .kind = .array, .address = @intFromPtr(array.items.ptr), .len = array.items.len }
+        else
+            null,
+        else => null,
+    };
+}
 
 const Snapshot = struct {
     value: std.json.Value,
@@ -50,21 +65,11 @@ const Walker = struct {
     fn copy(walker: *Walker, value: std.json.Value, depth: usize) CopyError!Snapshot {
         if (depth > max_depth) return error.MetadataTooDeep;
         if (value != .object and value != .array) return .{ .value = try walker.copyScalar(value) };
-        const identity: ?Identity = switch (value) {
-            .object => |object| if (object.count() > 0)
-                .{ .kind = .object, .address = @intFromPtr(object.keys().ptr) }
-            else
-                null,
-            .array => |array| if (array.items.len > 0)
-                .{ .kind = .array, .address = @intFromPtr(array.items.ptr) }
-            else
-                null,
-            else => return error.InvalidMetadata,
-        };
+        const identity = identityOf(value);
         walker.ancestors[depth] = identity;
         if (identity) |key| {
             for (walker.ancestors[0..depth]) |ancestor| if (ancestor) |active| {
-                if (active.kind == key.kind and active.address == key.address) return error.MetadataCycle;
+                if (std.meta.eql(active, key)) return error.MetadataCycle;
             };
             if (walker.cache.get(key)) |found| {
                 if (found.snapshot.height > max_depth - depth) return error.MetadataTooDeep;
@@ -139,6 +144,66 @@ const Walker = struct {
         }
     }
 };
+
+/// Validates a borrowed JSON graph before enforcing the separate constructor
+/// limits. A checked node can recur at another location without a cycle.
+pub fn isJsonObject(allocator: std.mem.Allocator, input: std.json.Value) std.mem.Allocator.Error!bool {
+    if (input != .object) return false;
+    const Frame = struct { value: std.json.Value, identity: Identity, index: usize = 0 };
+    var stack = std.ArrayList(Frame).empty;
+    defer stack.deinit(allocator);
+    var seen: std.AutoHashMapUnmanaged(Identity, enum { active, checked }) = .empty;
+    defer seen.deinit(allocator);
+    var next: ?std.json.Value = input;
+    while (true) {
+        if (next) |value| {
+            next = null;
+            if (identityOf(value)) |identity| {
+                const entry = try seen.getOrPut(allocator, identity);
+                if (entry.found_existing) {
+                    if (entry.value_ptr.* == .active) return false;
+                } else {
+                    entry.value_ptr.* = .active;
+                    try stack.append(allocator, .{ .value = value, .identity = identity });
+                }
+            } else if (!try validScalarOrEmpty(allocator, value)) return false;
+        }
+        if (stack.items.len == 0) return true;
+        const frame = &stack.items[stack.items.len - 1];
+        if (frame.index == frame.identity.len) {
+            seen.getPtr(frame.identity).?.* = .checked;
+            _ = stack.pop();
+            continue;
+        }
+        const index = frame.index;
+        frame.index += 1;
+        switch (frame.value) {
+            .object => |object| {
+                if (!std.unicode.utf8ValidateSlice(object.keys()[index])) return false;
+                next = object.values()[index];
+            },
+            .array => |array| next = array.items[index],
+            else => unreachable,
+        }
+    }
+}
+
+fn validScalarOrEmpty(allocator: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error!bool {
+    return switch (value) {
+        .null, .bool, .integer, .array, .object => true,
+        .string => |text| std.unicode.utf8ValidateSlice(text),
+        .float => |number| std.math.isFinite(number),
+        .number_string => blk: {
+            var buffer: [64]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buffer);
+            canonical.write(allocator, &writer, value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :blk false,
+            };
+            break :blk true;
+        },
+    };
+}
 
 /// The allocator must be an arena owned by the error snapshot. Depth and
 /// member limits bound the walk, including malformed cyclic native inputs.

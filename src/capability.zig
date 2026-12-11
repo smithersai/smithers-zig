@@ -1,6 +1,7 @@
 //! Capability vocabulary, matching, and effect classification for guarded host services.
 const std = @import("std");
 const resource = @import("capability/resource.zig");
+const schema = @import("capability/schema.zig");
 
 pub const permission = @import("capability/permission.zig");
 pub const CapabilitySet = @import("capability/set.zig").CapabilitySet;
@@ -8,6 +9,7 @@ pub const max_resource_length = resource.max_length;
 pub const max_match_work = max_resource_length * max_resource_length;
 pub const InvalidCapabilityAction = error{InvalidCapabilityAction};
 pub const ResourceError = error{ InvalidResource, ResourceTooLong };
+pub const SchemaError = schema.ShapeError || InvalidCapabilityAction || ResourceError;
 
 pub const Action = enum {
     @"fs:read",
@@ -82,9 +84,17 @@ pub const Capability = struct {
     action: Action,
     resource: []const u8,
 
+    pub const schema_id = "@smthrs/capability/Capability";
+
     pub fn init(action: Action, name: []const u8) ResourceError!Capability {
         try validateResource(name);
         return .{ .action = action, .resource = name };
+    }
+
+    /// Borrows the decoded resource. Ordinary schema decoding projects the
+    /// required fields from the input object.
+    pub fn decode(input: std.json.Value) SchemaError!Capability {
+        return schema.decodeResource(Capability, Action, input);
     }
 };
 
@@ -92,9 +102,15 @@ pub const CapabilityPattern = struct {
     action: PatternAction,
     resource: []const u8,
 
+    pub const schema_id = "@smthrs/capability/CapabilityPattern";
+
     pub fn init(action: PatternAction, name: []const u8) ResourceError!CapabilityPattern {
         try validateResource(name);
         return .{ .action = action, .resource = name };
+    }
+
+    pub fn decode(input: std.json.Value) SchemaError!CapabilityPattern {
+        return schema.decodeResource(CapabilityPattern, PatternAction, input);
     }
 };
 
@@ -302,4 +318,5 @@ test "effect tiers keep relative and absolute workspace containment" {
 test {
     _ = permission;
     _ = CapabilitySet;
+    _ = @import("capability/boundary_conformance.zig");
 }

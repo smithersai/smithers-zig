@@ -4,6 +4,7 @@ const capability = @import("../capability.zig");
 const resource = @import("resource.zig");
 const display = @import("display.zig");
 const permission_error = @import("permission_error.zig");
+const schema = @import("schema.zig");
 
 pub const PermissionRequired = permission_error.PermissionRequired;
 pub const PermissionDenied = permission_error.PermissionDenied;
@@ -12,6 +13,7 @@ pub const GrantStoreErrorCode = permission_error.GrantStoreErrorCode;
 pub const PermissionError = permission_error.PermissionError;
 pub const DecodedPermissionError = permission_error.DecodedPermissionError;
 pub const decodePermissionError = permission_error.decodePermissionError;
+pub const isPermissionError = permission_error.isPermissionError;
 pub const permissionRequired = permission_error.permissionRequired;
 pub const permissionDenied = permission_error.permissionDenied;
 
@@ -22,6 +24,17 @@ pub const RuleEffect = enum { allow, deny, ask };
 pub const Rule = struct {
     effect: RuleEffect,
     pattern: capability.CapabilityPattern,
+
+    pub const schema_id = "@smthrs/capability/Rule";
+
+    /// Borrows the decoded pattern resource. The rule holds a nominal pattern.
+    pub fn decode(input: std.json.Value) capability.SchemaError!Rule {
+        const fields = try schema.record(input);
+        const effect = std.meta.stringToEnum(RuleEffect, try schema.text(fields, "effect")) orelse
+            return error.InvalidCapabilityPayload;
+        const pattern = try capability.CapabilityPattern.decode(try schema.member(fields, "pattern"));
+        return .{ .effect = effect, .pattern = pattern };
+    }
 };
 
 /// Last matching rule wins, with a veto for the first ruleset's final deny.
@@ -97,6 +110,17 @@ pub fn toPlatformError(options: struct {
 
 pub fn fromPlatformError(error_value: PlatformError) PermissionError {
     return error_value.cause;
+}
+
+/// Borrows a foreign Effect platform reason's validated cause. The envelope
+/// establishes data shape. Callers establish producer and request identity.
+pub fn fromPlatformErrorRecord(allocator: std.mem.Allocator, input: std.json.Value) std.mem.Allocator.Error!?std.json.Value {
+    const outer = schema.record(input) catch return null;
+    const reason = schema.record(schema.member(outer, "reason") catch return null) catch return null;
+    const tag = schema.text(reason, "_tag") catch return null;
+    if (!std.mem.eql(u8, tag, PlatformError.tag)) return null;
+    const cause = reason.get("cause") orelse return null;
+    return if (try isPermissionError(allocator, cause)) cause else null;
 }
 
 pub fn formatError(writer: *std.Io.Writer, err: PermissionError) display.Error!void {

@@ -140,18 +140,44 @@ pub fn decodePermissionError(allocator: std.mem.Allocator, input: std.json.Value
     if (input != .object) return error.InvalidPermissionError;
     const arena = try createArena(allocator);
     errdefer destroyArena(arena);
-    const scratch = arena.allocator();
-    const data = input.object;
-    const tag = try stringField(data, "_tag");
-    const value: PermissionError = if (std.mem.eql(u8, tag, PermissionRequired.tag))
-        .{ .permission_required = try decodeRequired(scratch, data) }
-    else if (std.mem.eql(u8, tag, PermissionDenied.tag))
-        .{ .permission_denied = try decodeDenied(scratch, data) }
-    else if (std.mem.eql(u8, tag, GrantStoreError.tag))
-        .{ .grant_store = try decodeStore(scratch, data) }
-    else
-        return error.InvalidPermissionError;
+    const value = try decodeFields(.{ .allocator = arena.allocator(), .mode = .construct }, input.object);
     return .{ .arena = arena, .value = value };
+}
+
+/// Checks the data-only wire payload. Constructor budgets apply when the
+/// caller later requests an owned permission failure.
+pub fn isPermissionError(allocator: std.mem.Allocator, input: std.json.Value) std.mem.Allocator.Error!bool {
+    if (input != .object) return false;
+    _ = decodeFields(.{ .allocator = allocator, .mode = .inspect }, input.object) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
+}
+
+const Decoder = struct {
+    allocator: std.mem.Allocator,
+    mode: enum { inspect, construct },
+
+    fn text(decoder: Decoder, value: []const u8) std.mem.Allocator.Error![]const u8 {
+        return if (decoder.mode == .construct) decoder.allocator.dupe(u8, value) else value;
+    }
+
+    fn optionalText(decoder: Decoder, value: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+        return if (value) |text_value| try decoder.text(text_value) else null;
+    }
+};
+
+fn decodeFields(decoder: Decoder, data: std.json.ObjectMap) DecodeError!PermissionError {
+    const tag = try stringField(data, "_tag");
+    return if (std.mem.eql(u8, tag, PermissionRequired.tag))
+        .{ .permission_required = try decodeRequired(decoder, data) }
+    else if (std.mem.eql(u8, tag, PermissionDenied.tag))
+        .{ .permission_denied = try decodeDenied(decoder, data) }
+    else if (std.mem.eql(u8, tag, GrantStoreError.tag))
+        .{ .grant_store = try decodeStore(decoder, data) }
+    else
+        error.InvalidPermissionError;
 }
 
 fn createArena(allocator: std.mem.Allocator) std.mem.Allocator.Error!*std.heap.ArenaAllocator {
@@ -167,51 +193,58 @@ fn destroyArena(arena: *std.heap.ArenaAllocator) void {
     allocator.destroy(arena);
 }
 
-fn decodeRequired(allocator: std.mem.Allocator, data: std.json.ObjectMap) DecodeError!PermissionRequired {
+fn decodeRequired(decoder: Decoder, data: std.json.ObjectMap) DecodeError!PermissionRequired {
     try hasOnly(data, &.{ "_tag", "code", "requestId", "runId", "capability", "tier", "meta" });
     if (!std.mem.eql(u8, try stringField(data, "code"), PermissionRequired.code)) return error.InvalidPermissionError;
     const tier = std.meta.stringToEnum(capability.EffectTier, try stringField(data, "tier")) orelse
         return error.InvalidPermissionError;
     const meta = data.get("meta") orelse return error.InvalidPermissionError;
     if (meta != .object) return error.InvalidPermissionError;
-    const result = try metadata.snapshot(allocator, meta);
+    const context = switch (decoder.mode) {
+        .construct => (try metadata.snapshot(decoder.allocator, meta)).object,
+        .inspect => if (try metadata.isJsonObject(decoder.allocator, meta)) meta.object else return error.InvalidMetadata,
+    };
     return .{
-        .request_id = try allocator.dupe(u8, try stringField(data, "requestId")),
-        .run_id = try dupeOptional(allocator, try optionalStringField(data, "runId")),
-        .capability = try decodeCapability(allocator, data),
+        .request_id = try decoder.text(try stringField(data, "requestId")),
+        .run_id = try decoder.optionalText(try optionalStringField(data, "runId")),
+        .capability = try decodeCapability(decoder, data),
         .tier = tier,
-        .meta = result.object,
+        .meta = context,
     };
 }
 
-fn decodeDenied(allocator: std.mem.Allocator, data: std.json.ObjectMap) DecodeError!PermissionDenied {
+fn decodeDenied(decoder: Decoder, data: std.json.ObjectMap) DecodeError!PermissionDenied {
     try hasOnly(data, &.{ "_tag", "code", "capability", "reason" });
     if (!std.mem.eql(u8, try stringField(data, "code"), PermissionDenied.code)) return error.InvalidPermissionError;
     return .{
-        .capability = try decodeCapability(allocator, data),
-        .reason = try allocator.dupe(u8, try stringField(data, "reason")),
+        .capability = try decodeCapability(decoder, data),
+        .reason = try decoder.text(try stringField(data, "reason")),
     };
 }
 
-fn decodeStore(allocator: std.mem.Allocator, data: std.json.ObjectMap) DecodeError!GrantStoreError {
+fn decodeStore(decoder: Decoder, data: std.json.ObjectMap) DecodeError!GrantStoreError {
     try hasOnly(data, &.{ "_tag", "code", "message", "cause" });
     const code = std.meta.stringToEnum(GrantStoreErrorCode, try stringField(data, "code")) orelse
         return error.InvalidPermissionError;
-    const cause = if (data.get("cause")) |value| try metadata.snapshot(allocator, value) else null;
+    const cause = if (data.get("cause")) |value|
+        if (decoder.mode == .construct) try metadata.snapshot(decoder.allocator, value) else value
+    else
+        null;
     return .{
         .code = code,
-        .message = try dupeOptional(allocator, try optionalStringField(data, "message")),
+        .message = try decoder.optionalText(try optionalStringField(data, "message")),
         .cause = cause,
     };
 }
 
-fn decodeCapability(allocator: std.mem.Allocator, data: std.json.ObjectMap) DecodeError!capability.Capability {
+fn decodeCapability(decoder: Decoder, data: std.json.ObjectMap) DecodeError!capability.Capability {
     const field = data.get("capability") orelse return error.InvalidPermissionError;
     if (field != .object) return error.InvalidPermissionError;
     try hasOnly(field.object, &.{ "action", "resource" });
     const action = std.meta.stringToEnum(capability.Action, try stringField(field.object, "action")) orelse
         return error.InvalidPermissionError;
-    return snapshotCapability(allocator, action, try stringField(field.object, "resource"));
+    const request = try capability.Capability.init(action, try stringField(field.object, "resource"));
+    return .{ .action = request.action, .resource = try decoder.text(request.resource) };
 }
 
 fn snapshotCapability(

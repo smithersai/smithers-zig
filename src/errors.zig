@@ -1,5 +1,7 @@
 //! The closed error vocabulary shared by Smithers integration adapters.
+//! Zig distinguishes native type identity, wire shape, and exact tag routing.
 const std = @import("std");
+const encoding = @import("errors/encoding.zig");
 
 pub const ERROR_REFERENCE_URL =
     "https://github.com/smithersai/smithers/blob/main/packages/errors/docs/reference/error-codes.md";
@@ -7,29 +9,32 @@ pub const ERROR_REFERENCE_URL =
 pub const SmithersErrorCode = enum { INVALID_INPUT, INTEGRATION_ERROR };
 pub const smithers_error_codes = std.enums.values(SmithersErrorCode);
 pub const SmithersErrorDefinition = struct { when: []const u8, details: []const u8 };
+pub const smithers_error_definitions = std.EnumArray(SmithersErrorCode, SmithersErrorDefinition).init(.{
+    .INVALID_INPUT = .{
+        .when = "An integration signal service or event segment is empty after trimming or contains a colon.",
+        .details = "`{ service: value }` or `{ event: value }`, naming the invalid segment",
+    },
+    .INTEGRATION_ERROR = .{
+        .when = "An integration client, webhook source, or listener reconciliation fails. " ++
+            "`reason` classifies the failure so a caller can map it to a transport status.",
+        .details = "{ reason, ...providerSafeDetails }",
+    },
+});
 
 pub fn isSmithersErrorCode(s: []const u8) bool {
     return std.meta.stringToEnum(SmithersErrorCode, s) != null;
 }
 
 pub fn getSmithersErrorDefinition(s: []const u8) ?SmithersErrorDefinition {
-    return switch (std.meta.stringToEnum(SmithersErrorCode, s) orelse return null) {
-        .INVALID_INPUT => .{
-            .when = "An integration signal service or event segment is empty after trimming or contains a colon.",
-            .details = "`{ service: value }` or `{ event: value }`, naming the invalid segment",
-        },
-        .INTEGRATION_ERROR => .{
-            .when = "An integration client, webhook source, or listener reconciliation fails. " ++
-                "`reason` classifies the failure so a caller can map it to a transport status.",
-            .details = "{ reason, ...providerSafeDetails }",
-        },
-    };
+    return smithers_error_definitions.get(std.meta.stringToEnum(SmithersErrorCode, s) orelse return null);
 }
+
+pub const smithers_error_tag = "SmithersError";
 
 pub const SmithersErrorOptions = struct {
     include_docs_url: bool = true,
     cause: ?std.json.Value = null,
-    tag: []const u8 = "SmithersError",
+    tag: []const u8 = smithers_error_tag,
 };
 
 pub const SmithersError = struct {
@@ -43,7 +48,8 @@ pub const SmithersError = struct {
 
     pub const Error = std.mem.Allocator.Error || error{InvalidText};
 
-    /// The top-level details map is copied. Nested values and cause are borrowed.
+    /// The top-level details map is copied. Any borrowed storage in nested
+    /// values and cause must stay alive with stable addresses until deinit.
     pub fn make(
         allocator: std.mem.Allocator,
         code: SmithersErrorCode,
@@ -95,10 +101,34 @@ pub const SmithersError = struct {
         failure.* = undefined;
     }
 
+    pub fn name(failure: SmithersError) []const u8 {
+        return failure.tag;
+    }
+
+    pub fn docsUrl(_: SmithersError) []const u8 {
+        return ERROR_REFERENCE_URL;
+    }
+
+    pub fn matchesTag(failure: SmithersError, tag: []const u8) bool {
+        return std.mem.eql(u8, failure.tag, tag);
+    }
+
+    pub fn shape(failure: *const SmithersError) SmithersErrorShape {
+        return .{ .code = failure.code, .summary = failure.summary, .docs_url = failure.docsUrl(), .details = failure.details };
+    }
+
+    /// A borrowed wire view for adapters with typed enumerable fields.
+    pub fn withFields(failure: *const SmithersError, fields: anytype) ErrorWithFields(@TypeOf(fields)) {
+        return .{ .failure = failure, .fields = fields };
+    }
+
     pub fn jsonStringify(failure: SmithersError, writer: *std.json.Stringify) std.Io.Writer.Error!void {
         try writer.beginObject();
-        try writer.objectField("_tag");
-        try writer.write(failure.tag);
+        try failure.writeFields(writer);
+        try writer.endObject();
+    }
+
+    fn writeFields(failure: SmithersError, writer: *std.json.Stringify) std.Io.Writer.Error!void {
         try writer.objectField("code");
         try writer.write(@tagName(failure.code));
         try writer.objectField("summary");
@@ -107,22 +137,95 @@ pub const SmithersError = struct {
         try writer.write(ERROR_REFERENCE_URL);
         if (failure.details) |details| {
             try writer.objectField("details");
-            try writer.write(std.json.Value{ .object = details });
+            try encoding.write(failure.arena.child_allocator, writer, .{ .object = details });
         }
-        try writer.endObject();
+        try writer.objectField("_tag");
+        try writer.write(failure.tag);
     }
 };
 
-/// Checks a decoded error record from another native module or a wire boundary.
+pub fn ErrorWithFields(comptime Fields: type) type {
+    const info = @typeInfo(Fields);
+    if (info != .@"struct" or info.@"struct".is_tuple) @compileError("Smithers error adapter fields must be a named struct");
+    const names = info.@"struct".field_names;
+    for (names) |field| {
+        for ([_][]const u8{ "_tag", "name", "code", "summary", "docsUrl", "details", "message", "cause", "stack" }) |reserved| {
+            if (std.mem.eql(u8, field, reserved)) @compileError("reserved Smithers error field: " ++ field);
+        }
+    }
+    return struct {
+        failure: *const SmithersError,
+        fields: Fields,
+
+        pub fn jsonStringify(value: @This(), writer: *std.json.Stringify) std.Io.Writer.Error!void {
+            try writer.beginObject();
+            try value.failure.writeFields(writer);
+            inline for (names) |name| {
+                try writer.objectField(name);
+                const field = @field(value.fields, name);
+                if (@TypeOf(field) == std.json.Value)
+                    try encoding.write(value.failure.arena.child_allocator, writer, field)
+                else
+                    try writer.write(field);
+            }
+            try writer.endObject();
+        }
+    };
+}
+
+/// Recognizes the native type or one of its single-item pointers. Custom
+/// adapter tags remain native SmithersError values.
+pub fn isSmithersError(value: anytype) bool {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .optional => if (value) |present| isSmithersError(present) else false,
+        .pointer => |pointer| pointer.size == .one and pointer.child == SmithersError,
+        else => T == SmithersError,
+    };
+}
+
+/// The VibeLang base matcher accepts native instances and the literal base
+/// tag on a record. Adapter tags are selected separately by exact equality.
+pub fn matchesSmithersError(value: anytype) bool {
+    return switch (@typeInfo(@TypeOf(value))) {
+        .optional => if (value) |present| matchesSmithersError(present) else false,
+        else => if (@TypeOf(value) == std.json.Value) matchesErrorTag(value, smithers_error_tag) else isSmithersError(value),
+    };
+}
+
+pub fn matchesErrorTag(value: std.json.Value, expected: []const u8) bool {
+    const tag = stringField(value, "_tag") orelse return false;
+    return std.mem.eql(u8, tag, expected);
+}
+
+pub const SmithersErrorShape = struct {
+    code: SmithersErrorCode,
+    summary: []const u8,
+    docs_url: []const u8,
+    details: ?std.json.ObjectMap,
+};
+
+/// Validates the field shape of a decoded record. Borrowed fields live as
+/// long as that record. Native identity stays independent of wire data.
+pub fn smithersErrorShape(value: std.json.Value) ?SmithersErrorShape {
+    const code = std.meta.stringToEnum(SmithersErrorCode, stringField(value, "code") orelse return null) orelse return null;
+    const summary = stringField(value, "summary") orelse return null;
+    const docs_url = stringField(value, "docsUrl") orelse return null;
+    const details: ?std.json.ObjectMap = if (value.object.get("details")) |context|
+        if (context == .object) context.object else return null
+    else
+        null;
+    return .{ .code = code, .summary = summary, .docs_url = docs_url, .details = details };
+}
+
 pub fn hasSmithersErrorShape(value: std.json.Value) bool {
-    if (value != .object) return false;
-    const code = value.object.get("code") orelse return false;
-    if (code != .string or !isSmithersErrorCode(code.string)) return false;
-    const summary = value.object.get("summary") orelse return false;
-    const docs = value.object.get("docsUrl") orelse return false;
-    if (summary != .string or docs != .string) return false;
-    const details = value.object.get("details") orelse return true;
-    return details == .object;
+    return smithersErrorShape(value) != null;
+}
+
+fn stringField(value: std.json.Value, field: []const u8) ?[]const u8 {
+    if (value != .object) return null;
+    const field_value = value.object.get(field) orelse return null;
+    return if (field_value == .string) field_value.string else null;
 }
 
 fn trimEnd(bytes: []const u8) []const u8 {
@@ -175,4 +278,8 @@ test "SmithersError omits its cause and message from JSON and snapshots top-leve
     try std.testing.expectEqual(false, failure.cause.?.bool);
     try std.testing.expectEqualStrings("Bad event", failure.message);
     try std.testing.expect(!isSmithersErrorCode("constructor"));
+}
+
+test {
+    _ = @import("errors/conformance.zig");
 }

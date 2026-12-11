@@ -16,8 +16,10 @@ pub const Route = enum {
     @"/runtime/v1/monitor",
     @"/runtime/v1/observe",
     @"/auth/ticket",
+    flow_proxy,
 
     pub fn match(path: []const u8) ?Route {
+        if (path.len == 0 or path[0] != '/') return null;
         return std.meta.stringToEnum(Route, path);
     }
 
@@ -29,7 +31,7 @@ pub const Route = enum {
     }
 
     pub fn bounded(route: Route) bool {
-        return route.rpc() or route.runtime();
+        return route.rpc() or route.runtime() or route == .flow_proxy;
     }
 
     pub fn runtime(route: Route) bool {

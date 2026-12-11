@@ -8,6 +8,7 @@ const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
+pub const proxy = @import("flow_proxy.zig");
 
 pub const RuntimeError = storage.StoreError || plan.Error || error{
     ActionDispatchFailed,
