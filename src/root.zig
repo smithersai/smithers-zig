@@ -4,6 +4,7 @@ pub const canonical = @import("canonical.zig");
 pub const claimed_runtime = @import("claimed_runtime.zig");
 pub const bounded_json = @import("bounded_json.zig");
 pub const capability = @import("capability.zig");
+pub const control = @import("control.zig");
 pub const core = @import("core.zig");
 pub const crypto = @import("crypto.zig");
 pub const database = @import("database.zig");
@@ -58,6 +59,7 @@ test {
     _ = claimed_runtime;
     _ = bounded_json;
     _ = capability;
+    _ = control;
     _ = core;
     _ = crypto;
     _ = database;
