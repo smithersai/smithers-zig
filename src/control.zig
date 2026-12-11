@@ -12,6 +12,7 @@ pub const auth = @import("control/auth.zig");
 pub const read = @import("control/read.zig");
 pub const watch = @import("control/watch.zig");
 pub const cancel = @import("control/cancel.zig");
+pub const flow_list = @import("control/flow_list.zig");
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
@@ -26,6 +27,7 @@ pub const Mount = struct {
     limits: wire.Limits = .{},
     watch_service: ?watch.Service = null,
     cancel_service: ?cancel.Port = null,
+    flow_source: ?flow_list.Source = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -201,8 +203,21 @@ pub const Mount = struct {
             return died(arena);
         }
         if (request.payload == .object) {
-            if (request.payload.object.get("_tag")) |tag| {
-                if (tag == .string and otherListKind(tag.string)) return failed(arena, .{ .Unavailable = tag.string });
+            const fields = request.payload.object;
+            if (fields.get("_tag")) |tag| {
+                if (tag == .string) {
+                    if (std.mem.eql(u8, tag.string, "flows")) {
+                        const result = flow_list.list(arena, io, access, mount.flow_source, fields) catch |err| switch (err) {
+                            error.InvalidPayload => return died(arena),
+                            else => return err,
+                        };
+                        return switch (result) {
+                            .page => |page| .{ .success = if (request.discard) .null else page },
+                            .fail => |fault| failed(arena, fault),
+                        };
+                    }
+                    if (otherListKind(tag.string)) return failed(arena, .{ .Unavailable = tag.string });
+                }
             }
         }
         const list = protocol.List.decode(request.payload) catch return died(arena);
@@ -254,7 +269,7 @@ fn otherProcedure(tag: []const u8) bool {
 }
 
 fn otherListKind(kind: []const u8) bool {
-    for ([_][]const u8{ "executions", "flows", "triggers", "fires", "plans" }) |other| {
+    for ([_][]const u8{ "executions", "triggers", "fires", "plans" }) |other| {
         if (std.mem.eql(u8, kind, other)) return true;
     }
     return false;
@@ -305,6 +320,7 @@ test {
     _ = auth;
     _ = @import("control/sql_catalog.zig");
     _ = @import("control/watch_global_conformance.zig");
+    _ = flow_list;
     _ = watch;
 }
 

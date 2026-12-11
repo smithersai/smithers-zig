@@ -10,7 +10,7 @@ const help =
     \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
     \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
     \\       smithers-zig --mcp --packages <manifest.json>
-    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control]
+    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--flow-root <dir>]
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig --version

@@ -68,6 +68,8 @@ When `SMITHERS_TOKEN` is set, RPC requests require its bearer credential. A non-
 
 With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution.
 
+`--flow-root /absolute/path/to/flows` enables `List` with `_tag` set to `flows`. The native scanner reads metadata from Markdown flows with JSON frontmatter and includes discovery warnings in the response.
+
 `runs list`, `ps`, and `runs count` query an existing native SQLite database locally and print JSON. A list can resume with `--cursor` and the previous page's `nextCursor`. The same filters apply to a count, which reads every page in one SQLite snapshot.
 
 ```sh

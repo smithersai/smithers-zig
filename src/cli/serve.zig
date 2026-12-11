@@ -2,18 +2,21 @@
 const std = @import("std");
 const smithers = @import("smithers");
 const native_read = @import("native_read.zig");
+const flow_discovery = @import("flow_discovery.zig");
 
 const Arguments = struct {
     state: []const u8,
     sqlite_library: []const u8,
     options: smithers.gateway.Options,
     writable: bool,
+    flow_root: ?[]const u8,
 
     fn parse(args: []const []const u8) !Arguments {
         var state: ?[]const u8 = null;
         var library: ?[]const u8 = null;
         var host: ?[]const u8 = null;
         var port: ?[]const u8 = null;
+        var flow_root: ?[]const u8 = null;
         var network = false;
         var writable = false;
         var index: usize = 0;
@@ -30,8 +33,8 @@ const Arguments = struct {
                 writable = true;
                 continue;
             }
-            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port" };
-            const fields = [_]*?[]const u8{ &state, &library, &host, &port };
+            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root" };
+            const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root };
             const field = selected: {
                 for (flags, fields) |flag, field| {
                     if (std.mem.eql(u8, option, flag)) break :selected field;
@@ -46,6 +49,7 @@ const Arguments = struct {
             .state = state orelse return error.MissingStatePath,
             .sqlite_library = library orelse return error.MissingSqliteLibrary,
             .writable = writable,
+            .flow_root = flow_root,
             .options = .{
                 .host = host orelse "127.0.0.1",
                 .port = if (port) |value| try std.fmt.parseInt(u16, value, 10) else 3000,
@@ -78,6 +82,9 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const service = native.service();
     const cancel: smithers.control.cancel.Service = .{ .history = &history, .redactor = .structural, .store = service.store };
     if (arguments.writable) try cancel.initialize();
+    var discovery: flow_discovery.FlowDiscovery = undefined;
+    if (arguments.flow_root) |path| try discovery.init(allocator, io, path);
+    defer if (arguments.flow_root != null) discovery.deinit();
     var control: smithers.control.Mount = .{
         .service = service,
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
@@ -87,6 +94,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .plans = native.catalog.plans(),
         },
         .cancel_service = if (arguments.writable) cancel.port() else null,
+        .flow_source = if (arguments.flow_root != null) discovery.source() else null,
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);
