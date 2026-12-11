@@ -2,9 +2,11 @@
 const std = @import("std");
 const metric = @import("metric.zig");
 const record = @import("record.zig");
+const format = @import("format.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const Error = Allocator.Error || error{ InvalidTimestamp, InvalidTelemetry };
+pub const AttributeError = Allocator.Error || error{InvalidTelemetry};
 
 pub const MetricTimes = struct { start_ms: i64, now_ms: i64 };
 
@@ -80,11 +82,22 @@ pub fn logRecord(arena: Allocator, log: record.Log, now_ms: i64) Error!Json {
     return .{ .object = out };
 }
 
+pub fn spanAttribute(arena: Allocator, key: []const u8, value: Json) AttributeError!Json {
+    var encoder: AnyValue = .{ .arena = arena, .effect_span = true };
+    return keyValue(arena, key, try encoder.value(value, 0));
+}
+
+pub fn spanAttributes(arena: Allocator, object: std.json.ObjectMap) AttributeError!std.json.Array {
+    var encoder: AnyValue = .{ .arena = arena, .effect_span = true };
+    return encoder.attributes(object, 0);
+}
+
 const AnyValue = struct {
     arena: Allocator,
     count: usize = 0,
+    effect_span: bool = false,
 
-    fn value(encoder: *AnyValue, input: Json, depth: usize) Error!Json {
+    fn value(encoder: *AnyValue, input: Json, depth: usize) AttributeError!Json {
         if (depth > record.maximum_snapshot_depth or encoder.count >= record.maximum_snapshot_members) {
             return error.InvalidTelemetry;
         }
@@ -93,13 +106,25 @@ const AnyValue = struct {
             .string => |s| field(encoder.arena, "stringValue", text(s)),
             .null => field(encoder.arena, "stringValue", text("null")),
             .bool => |b| field(encoder.arena, "boolValue", .{ .bool = b }),
-            .integer => |n| field(encoder.arena, "intValue", try integerText(encoder.arena, n)),
+            .integer => |n| encoder.integer(n),
             .float => |n| blk: {
                 if (!std.math.isFinite(n)) return error.InvalidTelemetry;
+                if (encoder.effect_span and n >= -0x1p63 and n < 0x1p63 and @trunc(n) == n) {
+                    break :blk try encoder.integer(@intFromFloat(n));
+                }
                 break :blk field(encoder.arena, "doubleValue", .{ .float = n });
             },
             .number_string => |s| field(encoder.arena, "stringValue", text(s)),
             .object => |obj| blk: {
+                if (encoder.effect_span) {
+                    var output: std.Io.Writer.Allocating = .init(encoder.arena);
+                    defer output.deinit();
+                    format.writeJson(encoder.arena, &output.writer, input) catch |err| switch (err) {
+                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                        error.InvalidRecord => return error.InvalidTelemetry,
+                    };
+                    break :blk try field(encoder.arena, "stringValue", text(try output.toOwnedSlice()));
+                }
                 const items = try encoder.attributes(obj, depth + 1);
                 const dict = try field(encoder.arena, "values", .{ .array = items });
                 break :blk field(encoder.arena, "kvlistValue", dict);
@@ -114,7 +139,16 @@ const AnyValue = struct {
         };
     }
 
-    fn attributes(encoder: *AnyValue, input: std.json.ObjectMap, depth: usize) Error!std.json.Array {
+    fn integer(encoder: *AnyValue, number: i64) AttributeError!Json {
+        const max_safe_integer = 9_007_199_254_740_991;
+        const encoded: Json = if (encoder.effect_span and @abs(number) <= max_safe_integer)
+            .{ .integer = number }
+        else
+            try integerText(encoder.arena, number);
+        return field(encoder.arena, "intValue", encoded);
+    }
+
+    fn attributes(encoder: *AnyValue, input: std.json.ObjectMap, depth: usize) AttributeError!std.json.Array {
         if (input.count() > record.maximum_snapshot_members - encoder.count) return error.InvalidTelemetry;
         var items = try std.json.Array.initCapacity(encoder.arena, input.count());
         for (input.keys(), input.values()) |key, data| {

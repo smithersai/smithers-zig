@@ -15,6 +15,7 @@ pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
 pub const otlp_scope = @import("observability/otlp_scope.zig");
+pub const trace = @import("observability/trace.zig");
 pub const Clock = common.Clock;
 pub const Signal = common.Signal;
 pub const Log = record.Log;
@@ -384,7 +385,13 @@ fn encodeTelemetry(
     };
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const safe = protect(arena.allocator(), input, policy.*, otlp.max_request_bytes) catch |err| switch (err) {
+    var walker: WireRedactor = .{
+        .arena = arena.allocator(),
+        .redactor = policy.*,
+        .limit = otlp.max_request_bytes,
+        .wire = true,
+    };
+    const safe = walker.walk(input, 0) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |specific| return specific,
         else => return error.InvalidTelemetry,
     };
@@ -404,6 +411,7 @@ const WireRedactor = struct {
     arena: Allocator,
     redactor: journal.Redactor,
     limit: usize,
+    wire: bool = false,
     walked: usize = 0,
 
     fn walk(walker: *WireRedactor, value: Json, depth: usize) journal.JournalError!Json {
@@ -414,34 +422,61 @@ const WireRedactor = struct {
         return switch (value) {
             .string => |text| walker.jsonText(text, depth),
             .object => |object| walker.keyValues(object, depth),
-            .array => |array| blk: {
-                if (array.items.len > record.maximum_snapshot_members - walker.walked) return error.InvalidEvent;
-                var out = try std.json.Array.initCapacity(walker.arena, array.items.len);
-                for (array.items) |item| out.appendAssumeCapacity(try walker.walk(item, depth + 1));
-                break :blk .{ .array = out };
-            },
+            .array => |array| walker.arrayValue(array, depth),
             else => value,
         };
     }
 
+    fn arrayValue(walker: *WireRedactor, array: std.json.Array, depth: usize) journal.JournalError!Json {
+        if (array.items.len > record.maximum_snapshot_members - walker.walked) return error.InvalidEvent;
+        var out = try std.json.Array.initCapacity(walker.arena, array.items.len);
+        var previous: Json = .null;
+        for (array.items) |item| {
+            var value = item;
+            if (walker.wire and previous == .string and item == .string and
+                std.mem.startsWith(u8, previous.string, "-") and journal_redaction.isSensitiveKey(previous.string))
+            {
+                var pair = try std.json.Array.initCapacity(walker.arena, 2);
+                pair.appendAssumeCapacity(previous);
+                pair.appendAssumeCapacity(item);
+                const safe = try walker.redactor.apply(walker.arena, .{ .array = pair }, walker.limit);
+                if (safe != .array or safe.array.items.len != 2) return error.InvalidEvent;
+                value = safe.array.items[1];
+            }
+            out.appendAssumeCapacity(try walker.walk(value, depth + 1));
+            previous = item;
+        }
+        return .{ .array = out };
+    }
+
     fn jsonText(walker: *WireRedactor, text: []const u8, depth: usize) journal.JournalError!Json {
         const trimmed_text = std.mem.trimStart(u8, text, " \t\r\n");
-        if (trimmed_text.len == 0 or (trimmed_text[0] != '{' and trimmed_text[0] != '[')) return record.str(text);
+        if (trimmed_text.len == 0 or (trimmed_text[0] != '{' and trimmed_text[0] != '[')) return walker.plainText(text);
         const value = std.json.parseFromSliceLeaky(Json, walker.arena, trimmed_text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return record.str(text),
+            else => return walker.plainText(text),
         };
+        const wire_mode = walker.wire;
+        walker.wire = false;
+        defer walker.wire = wire_mode;
         const safe = try walker.redactor.apply(walker.arena, try walker.walk(value, depth + 1), walker.limit);
-        return record.str(canonical.serialize(walker.arena, safe) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidEvent,
-        });
+        const original = try encodeEmbeddedJson(walker.arena, value);
+        const sanitized = try encodeEmbeddedJson(walker.arena, safe);
+        // The upstream wire redactor retains an unchanged embedded JSON
+        // string, including its whitespace and precision.
+        return record.str(if (std.mem.eql(u8, original, sanitized)) text else sanitized);
+    }
+
+    fn plainText(walker: *WireRedactor, text: []const u8) journal.JournalError!Json {
+        const value = record.str(text);
+        return if (walker.wire) walker.redactor.apply(walker.arena, value, walker.limit) else value;
     }
 
     fn keyValues(walker: *WireRedactor, object: std.json.ObjectMap, depth: usize) journal.JournalError!Json {
         if (object.count() > record.maximum_snapshot_members - walker.walked) return error.InvalidEvent;
         const name = object.get("key") orelse .null;
         const attr = object.get("value") orelse .null;
+        const key_value = walker.wire and name == .string and object.count() == 2 and recognizedAnyValue(attr);
         const secret = name == .string and try walker.isSecretAttribute(name.string, attr);
         var out: std.json.ObjectMap = .empty;
         for (object.keys(), object.values()) |key, item| {
@@ -449,7 +484,22 @@ const WireRedactor = struct {
                 var replacement: std.json.ObjectMap = .empty;
                 try replacement.put(walker.arena, "stringValue", record.str(journal_redaction.placeholder));
                 try out.put(walker.arena, key, .{ .object = replacement });
-            } else try out.put(walker.arena, key, try walker.walk(item, depth + 1));
+                continue;
+            }
+            // OTLP uses the protocol member "key" for an attribute's name.
+            // Redact that name as data. Ordinary object fields still use the
+            // application's structured field policy.
+            if (walker.wire and !key_value and journal_redaction.isSensitiveKey(key)) {
+                var field: std.json.ObjectMap = .empty;
+                try field.put(walker.arena, key, item);
+                const safe = try walker.redactor.apply(walker.arena, .{ .object = field }, walker.limit);
+                if (safe != .object or safe.object.count() != 1) return error.InvalidEvent;
+                try out.put(walker.arena, safe.object.keys()[0], try walker.walk(safe.object.values()[0], depth + 1));
+                continue;
+            }
+            const field_name = try walker.plainText(key);
+            if (field_name != .string) return error.InvalidEvent;
+            try out.put(walker.arena, field_name.string, try walker.walk(item, depth + 1));
         }
         return .{ .object = out };
     }
@@ -473,12 +523,30 @@ const WireRedactor = struct {
     }
 };
 
+fn recognizedAnyValue(value: Json) bool {
+    if (value != .object or value.object.count() != 1) return false;
+    const fields = [_][]const u8{ "stringValue", "boolValue", "intValue", "doubleValue", "bytesValue", "arrayValue", "kvlistValue" };
+    for (fields) |field| if (value.object.contains(field)) return true;
+    return false;
+}
+
+fn encodeEmbeddedJson(arena: Allocator, value: Json) journal.JournalError![]u8 {
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    defer encoded.deinit();
+    format.writeJson(arena, &encoded.writer, value) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.InvalidRecord => return error.InvalidEvent,
+    };
+    return encoded.toOwnedSlice();
+}
+
 test {
     _ = endpoint;
     _ = resource;
     _ = metric;
     _ = record;
     _ = otlp;
+    _ = trace;
 }
 test "durable journal allocates a fresh sequence for repeated log messages" {
     try @import("observability/conformance.zig").durableSink(@This(), journal);
@@ -510,4 +578,20 @@ test "scoped OTLP bounds capacity and cancels a stalled transport on shutdown" {
 
 test "scoped OTLP cadence and per-signal disable window use the injected monotonic clock" {
     try @import("observability/otlp_scope_conformance.zig").virtualInterval(@This(), journal);
+}
+
+test "tracing pairs explicit parent context and sampled children" {
+    try @import("observability/trace_conformance.zig").samplingAndContext();
+}
+
+test "tracing closes scopes once and preserves bounded attributes" {
+    try @import("observability/trace_conformance.zig").scopeAndCapacity();
+}
+
+test "tracing matches the pinned collector records and protects nested payloads" {
+    try @import("observability/trace_conformance.zig").collectorOracle(@This(), journal);
+}
+
+test "tracing releases captured telemetry when an injected allocation fails" {
+    try @import("observability/trace_conformance.zig").failureOwnership();
 }

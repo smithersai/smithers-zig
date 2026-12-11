@@ -114,6 +114,7 @@ pub const Options = struct {
     headers: []const Header = &.{},
     plaintext_headers: []const []const u8 = &.{},
     scope_name: []const u8 = "smithers-zig",
+    scope_version: ?[]const u8 = null,
     max_bytes: usize = max_request_bytes,
     max_records: usize = 1000,
     reporter: ?Reporter = null,
@@ -157,6 +158,9 @@ pub const Exporter = struct {
     ) InitError!Exporter {
         if (options.max_bytes == 0 or options.max_records == 0 or options.scope_name.len == 0 or
             !common.validText(options.scope_name, resource.maximum_identity_length)) return error.InvalidOtlpOptions;
+        if (options.scope_version) |version| {
+            if (version.len == 0 or !common.validText(version, resource.maximum_identity_length)) return error.InvalidOtlpOptions;
+        }
         if (configured_resource.json.len > resource.maximum_resource_bytes) return error.InvalidResourceConfiguration;
         const target = try endpoint.Endpoint.decode(options.base_url);
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -169,6 +173,7 @@ pub const Exporter = struct {
         copied.plaintext_headers = &.{};
         errdefer scrub(copied.headers);
         copied.scope_name = try scratch.dupe(u8, options.scope_name);
+        if (options.scope_version) |version| copied.scope_version = try scratch.dupe(u8, version);
         const decoded = std.json.parseFromSliceLeaky(Json, scratch, configured_resource.json, .{}) catch |err| {
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -185,6 +190,7 @@ pub const Exporter = struct {
         if (encoded.len > resource.maximum_resource_bytes) return error.InvalidResourceConfiguration;
         var scope_fields: std.json.ObjectMap = .empty;
         try scope_fields.put(scratch, "name", .{ .string = copied.scope_name });
+        if (copied.scope_version) |version| try scope_fields.put(scratch, "version", .{ .string = version });
         const scope_value: Json = .{ .object = scope_fields };
         const scope_json = privacy.encode(privacy.context, scratch, scope_value, maximum_envelope_bytes) catch |err| {
             return switch (err) {

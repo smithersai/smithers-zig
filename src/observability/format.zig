@@ -125,7 +125,7 @@ fn truthy(value: Json) bool {
 }
 
 /// JavaScript JSON.stringify enumerates array-index properties before insertion order.
-fn writeJson(allocator: Allocator, writer: *Writer, value: Json) Error!void {
+pub fn writeJson(allocator: Allocator, writer: *Writer, value: Json) Error!void {
     var remaining: usize = record.maximum_snapshot_members + 1;
     try writeValue(allocator, writer, value, 0, &remaining);
 }
