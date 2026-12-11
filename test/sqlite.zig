@@ -44,6 +44,10 @@ test "SQLite journal atomically fences writes, compacts and follows across conne
     try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
+    try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite notes enforce namespace boundaries and atomic supersession" {
     try smithers.memory.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
