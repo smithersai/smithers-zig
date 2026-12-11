@@ -5,9 +5,11 @@ pub const recorded_model = @import("testing/recorded_model.zig");
 pub const recording_model = @import("testing/recording_model.zig");
 pub const scripted_model = @import("testing/scripted_model.zig");
 pub const seeded_random = @import("testing/seeded_random.zig");
+pub const test_host = @import("testing/test_host.zig");
 pub const test_process = @import("testing/test_process.zig");
 pub const turn_gate = @import("testing/turn_gate.zig");
 
+pub const TestHost = test_host.TestHost;
 pub const TestClock = clock.TestClock;
 pub const SeededRandom = seeded_random.SeededRandom;
 pub const ScriptedModel = scripted_model.ScriptedModel;
@@ -24,5 +26,6 @@ test {
     _ = process_table;
     _ = recording_model;
     _ = seeded_random;
+    _ = test_host;
     _ = test_process;
 }
