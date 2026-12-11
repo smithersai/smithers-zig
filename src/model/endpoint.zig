@@ -154,6 +154,7 @@ fn validatePair(name: []const u8, value: []const u8) Error!void {
 }
 
 pub fn isCredentialName(name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(name, "x-codex-turn-state")) return true;
     for ([_][]const u8{
         "authorization", "apikey", "access_token",       "refresh_token", "id_token", "auth_token", "api_token",
         "session_token", "bearer", "secret",             "credential",    "password", "passphrase", "passwd",

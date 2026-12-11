@@ -1,5 +1,6 @@
 //! OpenAI Responses and ChatGPT-plan routes over host-owned signing and transport.
 const std = @import("std");
+const affinity = @import("affinity.zig");
 const json = @import("../rpc/json.zig");
 const event = @import("responses/event.zig");
 const request = @import("responses/request.zig");
@@ -30,6 +31,7 @@ pub const Options = struct {
             .headers = headers,
             .classify_detail = classify,
             .invalid_request_detail = invalidRequest,
+            .affinity_header = if (options.continuation == .encrypted) affinity.codex_header else null,
         };
     }
 };
@@ -41,6 +43,7 @@ pub const RouteServices = struct {
     auth: route.Auth,
     permission: route.Permission,
     transport: route.Transport,
+    affinity_store: ?affinity.Store = null,
 };
 
 pub fn chatgptRoute(services: RouteServices, base_url: ?[]const u8) route.Route {
@@ -52,6 +55,7 @@ pub fn chatgptRoute(services: RouteServices, base_url: ?[]const u8) route.Route 
         .auth = services.auth,
         .permission = services.permission,
         .transport = services.transport,
+        .affinity_store = services.affinity_store,
         .headers = &chatgpt_identity_headers,
     };
 }

@@ -1,5 +1,6 @@
 //! Deterministic request preparation and resource-scoped provider delivery.
 const std = @import("std");
+const affinity = @import("affinity.zig");
 const bounded_json = @import("../bounded_json.zig");
 const canonical = @import("../canonical.zig");
 const endpoint = @import("endpoint.zig");
@@ -144,6 +145,7 @@ pub const Protocol = struct {
     classify: ?*const fn (?*anyopaque, Allocator, u16, []const u8) Allocator.Error!failure.ModelErrorCode = null,
     classify_detail: ?*const fn (?*anyopaque, Allocator, u16, []const u8, i64) Allocator.Error!RefusalDetail = null,
     invalid_request_detail: ?*const fn (?*anyopaque, Json) ?failure.ModelError = null,
+    affinity_header: ?[]const u8 = null,
 };
 
 pub const RefusalDetail = struct {
@@ -194,6 +196,7 @@ pub const Route = struct {
     limits: framing.Limits = .{},
     response_start: std.Io.Duration = .fromSeconds(60),
     retries: retry.Policy = .{},
+    affinity_store: ?affinity.Store = null,
     headers: []const Header = &.{},
     extra_body: ?std.json.ObjectMap = null,
 
@@ -264,9 +267,23 @@ pub const Route = struct {
             for (signed) |header| if (!validHeader(header) or transportHeader(header.name))
                 return .{ .code = .invalid_request, .message = "Signed model header failed validation" };
 
-            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = signed })) {
+            const conversation = try route.affinityKey(scratch.allocator(), &prepared, signed);
+            var token: ?[]u8 = null;
+            defer if (token) |bytes| affinity.wipe(scratch.allocator(), bytes);
+            var delivery = signed;
+            if (conversation) |slot| {
+                token = try slot.store.load(slot.store.context, scratch.allocator(), io, slot.key);
+                if (token) |bytes| {
+                    if (affinity.validToken(bytes)) delivery = try std.mem.concat(scratch.allocator(), Header, &.{ signed, &.{.{ .name = slot.name, .value = bytes }} });
+                }
+            }
+
+            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = delivery })) {
                 .response => |response| {
                     defer response.close(response.context, io);
+                    if (conversation) |slot| {
+                        if (affinity.returned(response.headers, slot.name)) |bytes| try slot.store.remember(slot.store.context, io, slot.key, bytes);
+                    }
                     return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness);
                 },
                 .failure => |refusal| {
@@ -281,6 +298,17 @@ pub const Route = struct {
                 },
             }
         }
+    }
+
+    const Conversation = struct { store: affinity.Store, name: []const u8, key: affinity.Key };
+
+    fn affinityKey(route: *const Route, allocator: Allocator, prepared: *const PreparedRequest, signed: []const Header) Allocator.Error!?Conversation {
+        const store = route.affinity_store orelse return null;
+        const name = route.protocol.affinity_header orelse return null;
+        const cache_key = prepared.request.ok.value.object.get("cacheKey") orelse return null;
+        if (cache_key != .string) return null;
+        const key = (try affinity.keyFor(allocator, prepared, signed, cache_key.string, name)) orelse return null;
+        return .{ .store = store, .name = name, .key = key };
     }
 
     const Open = union(enum) { response: Response, failure: failure.ModelError };

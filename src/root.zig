@@ -67,6 +67,7 @@ pub const platform_cloudflare = @import("platform_cloudflare.zig");
 pub const platform_node = @import("platform_node.zig");
 pub const plugin = @import("plugin.zig");
 pub const registry = @import("registry.zig");
+pub const release_workflows = @import("release_workflows.zig");
 pub const repo_targets = @import("repo_targets.zig");
 pub const review_workflows = @import("review_workflows.zig");
 pub const retry_policy = @import("retry_policy.zig");
@@ -158,6 +159,7 @@ test {
     _ = platform_node;
     _ = plugin;
     _ = registry;
+    _ = release_workflows;
     _ = repo_targets;
     _ = review_workflows;
     _ = retry_policy;

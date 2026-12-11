@@ -180,3 +180,73 @@ test "ChatGPT route refuses an output cap before signing and classifies a timed 
     try std.testing.expect(fixture.clocks > 1);
     try std.testing.expectEqual(@as(usize, 0), events.items.items.len);
 }
+
+test "ChatGPT affinity replays a turn token only for its signed account and conversation" {
+    const affinity = @import("../affinity.zig");
+    const Fixture = struct {
+        alternate: bool = false,
+        expected: ?[]const u8 = null,
+        returned: []const u8 = "turn-a",
+        header: route.Header = .{ .name = "X-Codex-Turn-State", .value = "" },
+        closes: usize = 0,
+
+        fn sign(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: *const route.PreparedRequest) route.RuntimeError![]const route.Header {
+            const state: *@This() = @ptrCast(@alignCast(context.?));
+            return if (state.alternate)
+                &.{.{ .name = "authorization", .value = "Bearer second-fixture" }}
+            else
+                &.{.{ .name = "Authorization", .value = "Bearer first-fixture" }};
+        }
+        fn check(_: ?*anyopaque, _: std.Io, _: []const u8, _: []const u8) route.RuntimeError!void {}
+        fn send(context: ?*anyopaque, _: std.Io, input: route.Request, _: std.Io.Timeout) route.RuntimeError!route.Response {
+            const state: *@This() = @ptrCast(@alignCast(context.?));
+            const token = affinity.returned(input.signed, affinity.codex_header);
+            if ((token == null) != (state.expected == null)) return error.Transport;
+            if (state.expected) |expected| {
+                if (!std.mem.eql(u8, expected, token.?)) return error.Transport;
+            }
+            state.header.value = state.returned;
+            return .{ .context = context, .status = 200, .headers = (&state.header)[0..1], .read = read, .close = close };
+        }
+        fn read(_: ?*anyopaque, _: std.Io, buffer: []u8, _: std.Io.Timeout) route.RuntimeError!usize {
+            const frame = "data: {\"type\":\"response.completed\"}\n\n";
+            @memcpy(buffer[0..frame.len], frame);
+            return frame.len;
+        }
+        fn close(context: ?*anyopaque, _: std.Io) void {
+            const state: *@This() = @ptrCast(@alignCast(context.?));
+            state.closes += 1;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var memory: affinity.Memory = .{ .allocator = allocator };
+    defer memory.deinit();
+    var model_route = responses.chatgptRoute(.{
+        .auth = .{ .context = &fixture, .sign = Fixture.sign },
+        .permission = .{ .context = null, .check = Fixture.check },
+        .transport = .{ .context = &fixture, .send = Fixture.send },
+        .affinity_store = memory.service(),
+    }, "https://fixture.invalid");
+    const model = model_route.model();
+    var events: Events = .{ .arena = .init(allocator) };
+    defer events.arena.deinit();
+    const sink: route.EventSink = .{ .context = &events, .receive = Events.append };
+    const input = try std.json.parseFromSlice(std.json.Value, allocator, "{\"modelId\":\"fixture\",\"messages\":[],\"tools\":[],\"system\":[],\"params\":{},\"cacheKey\":\"conversation\"}", .{});
+    defer input.deinit();
+    try std.testing.expect(try model.stream(model.context, allocator, std.testing.io, input.value, sink, null) == null);
+    fixture.expected = "turn-a";
+    fixture.returned = "turn-a-next";
+    try std.testing.expect(try model.stream(model.context, allocator, std.testing.io, input.value, sink, null) == null);
+    fixture.alternate = true;
+    fixture.expected = null;
+    fixture.returned = "turn-b";
+    try std.testing.expect(try model.stream(model.context, allocator, std.testing.io, input.value, sink, null) == null);
+    fixture.alternate = false;
+    fixture.expected = "turn-a-next";
+    try std.testing.expect(try model.stream(model.context, allocator, std.testing.io, input.value, sink, null) == null);
+    try std.testing.expectEqual(@as(usize, 4), fixture.closes);
+    try std.testing.expectEqual(fixture.closes, events.items.items.len);
+    model_route.headers = &.{.{ .name = "X-Codex-Turn-State", .value = "caller-supplied" }};
+    try std.testing.expectError(error.InvalidRequest, model_route.prepare(allocator, input.value));
+}
