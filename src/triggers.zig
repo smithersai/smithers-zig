@@ -17,6 +17,8 @@ pub const TriggerError = common.TriggerError;
 pub const TriggerErrorCode = common.Code;
 pub const Admission = common.Admission;
 pub const Timezone = @import("triggers/timezone.zig");
+pub const SystemTimezone = @import("triggers/timezone_fs.zig").System;
+pub const SystemTimezoneOptions = @import("triggers/timezone_fs.zig").Options;
 pub const ClaimDecision = @import("triggers/claim.zig");
 pub const On = binding.On;
 pub const Binding = binding.Binding;
@@ -124,6 +126,7 @@ pub const Trigger = struct {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("triggers/timezone_conformance.zig");
 }
 
 test "trigger declaration defaults policies and reports field refusals without retaining payload" {
