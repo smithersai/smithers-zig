@@ -40,6 +40,7 @@ pub const patterns = @import("patterns.zig");
 pub const plan = @import("plan.zig");
 pub const plan_store = @import("plan_store.zig");
 pub const platform_node = @import("platform_node.zig");
+pub const plugin = @import("plugin.zig");
 pub const registry = @import("registry.zig");
 pub const retry_policy = @import("retry_policy.zig");
 pub const rpc = @import("rpc.zig");
@@ -98,6 +99,7 @@ test {
     _ = plan;
     _ = plan_store;
     _ = platform_node;
+    _ = plugin;
     _ = registry;
     _ = retry_policy;
     _ = rpc;
