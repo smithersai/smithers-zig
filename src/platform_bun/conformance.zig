@@ -16,6 +16,8 @@ test "replacement requires both grants, preserves mode, and safely replays publi
         reads: usize = 0,
         writes: usize = 0,
         stages: usize = 0,
+        lose_sync: bool = true,
+        syncs: usize = 0,
 
         fn grant(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, request: cap.Capability, _: std.json.Value) kernel.HostError!void {
             const host: *@This() = @ptrCast(@alignCast(ctx orelse return error.HostUnavailable));
@@ -34,6 +36,13 @@ test "replacement requires both grants, preserves mode, and safely replays publi
             const host: *@This() = @ptrCast(@alignCast(ctx orelse return error.RandomFailed));
             host.stages += 1;
             @memset(bytes, 0x42);
+        }
+
+        fn sync(ctx: ?*anyopaque, input: std.Io, parent: std.Io.Dir) kernel.HostError!void {
+            const host: *@This() = @ptrCast(@alignCast(ctx orelse return error.HostUnavailable));
+            host.syncs += 1;
+            if (host.lose_sync) return error.HostUnavailable;
+            try node.DirectorySync.native.run(input, parent);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -62,19 +71,22 @@ test "replacement requires both grants, preserves mode, and safely replays publi
         .ceiling = &ceiling,
         .grants = .{ .context = &host, .check = Host.grant },
         .entropy = .{ .context = &host, .fill = Host.fill },
+        .directory_sync = .{ .context = &host, .sync = Host.sync },
     };
     try std.testing.expectError(error.PermissionDenied, service.replaceFileString(allocator, io, "file", "before", "after"));
     host.allowed = true;
     try std.testing.expectError(error.FileChanged, service.replaceFileString(allocator, io, "file", "wrong", "after"));
     try std.testing.expectEqual(@as(usize, 0), host.stages);
     try std.testing.expectEqual(original.inode, (try tmp.dir.statFile(io, "file", .{})).inode);
-    try service.replaceFileString(allocator, io, "file", "before", "after");
+    try std.testing.expectError(error.PublicationUncertain, service.replaceFileString(allocator, io, "file", "before", "after"));
     const published = try tmp.dir.statFile(io, "file", .{});
     try std.testing.expect(original.inode != published.inode);
     try std.testing.expectEqual(original.permissions.toMode(), published.permissions.toMode());
+    host.lose_sync = false;
     try service.replaceFileString(allocator, io, "file", "before", "after");
     try std.testing.expectEqual(published.inode, (try tmp.dir.statFile(io, "file", .{})).inode);
     try std.testing.expectEqual(@as(usize, 1), host.stages);
+    try std.testing.expectEqual(@as(usize, 2), host.syncs);
     try std.testing.expectEqual(@as(usize, 4), host.reads);
     try std.testing.expectEqual(@as(usize, 4), host.writes);
     const file = try tmp.dir.openFile(io, "file", .{});

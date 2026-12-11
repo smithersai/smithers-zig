@@ -146,7 +146,7 @@ pub const LocalFileSystem = struct {
         return fs.pin(allocator, path, node, access);
     }
 
-    fn checkRoot(fs: *const LocalFileSystem, allocator: Allocator, io: Io) Error!void {
+    pub fn checkRoot(fs: *const LocalFileSystem, allocator: Allocator, io: Io) Error!void {
         const current = try realDirectory(allocator, io, fs.root);
         defer allocator.free(current);
         if (!std.mem.eql(u8, current, fs.root_path)) return error.PermissionDenied;
@@ -216,6 +216,28 @@ pub const LocalFileSystem = struct {
         if (target.owner != fs or target.access != access) return error.PermissionDenied;
         return target;
     }
+
+    /// A sync uses the original inode, and refuses a moved directory even
+    /// when the old name now refers to another directory.
+    pub fn directoryForSync(fs: *const LocalFileSystem, allocator: Allocator, io: Io, raw: kernel.Target) Error!Dir {
+        const target = try fs.resolveHandle(raw, .read);
+        if (target.node != .directory) return error.InvalidResource;
+        try fs.checkRoot(allocator, io);
+        const dir = target.node.directory;
+        const path = try realDirectory(allocator, io, dir);
+        defer allocator.free(path);
+        if (!std.mem.eql(u8, target.path, path)) return error.PermissionDenied;
+        const current = resolve(@constCast(fs), allocator, io, fs.root_path, path, .read) catch |err| switch (err) {
+            error.InvalidResource => return error.PermissionDenied,
+            else => return err,
+        };
+        defer current.release(current.context, io);
+        const named = pinnedDirectory(current) catch return error.PermissionDenied;
+        const held_stat = dir.stat(io) catch |err| return classify(err);
+        const named_stat = named.stat(io) catch |err| return classify(err);
+        if (held_stat.inode != named_stat.inode) return error.PermissionDenied;
+        return dir;
+    }
 };
 
 const Node = union(enum) { file: File, directory: Dir, create: Dir };
@@ -272,14 +294,14 @@ fn writeAndSync(file: File, io: Io, bytes: []const u8) Error!void {
     file.sync(io) catch |err| return classify(err);
 }
 
-fn relative(root: []const u8, candidate: []const u8) ?[]const u8 {
+pub fn relative(root: []const u8, candidate: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, root, candidate)) return "";
     if (std.mem.eql(u8, root, "/")) return if (std.mem.startsWith(u8, candidate, "/")) candidate[1..] else null;
     if (!std.mem.startsWith(u8, candidate, root) or candidate.len <= root.len or candidate[root.len] != '/') return null;
     return candidate[root.len + 1 ..];
 }
 
-fn validateAbsolute(path: []const u8) Error!void {
+pub fn validateAbsolute(path: []const u8) Error!void {
     if (path.len == 0 or path[0] != '/' or path.len > capability.max_resource_length or
         !std.unicode.utf8ValidateSlice(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidResource;
     var parts = std.mem.tokenizeScalar(u8, path, '/');
@@ -288,12 +310,12 @@ fn validateAbsolute(path: []const u8) Error!void {
     }
 }
 
-fn validateChild(parent: []const u8, path: []const u8) Error!void {
+pub fn validateChild(parent: []const u8, path: []const u8) Error!void {
     const suffix = relative(parent, path) orelse return error.PermissionDenied;
     if (suffix.len == 0 or std.mem.indexOfScalar(u8, suffix, '/') != null) return error.PermissionDenied;
 }
 
-fn realDirectory(allocator: Allocator, io: Io, directory: Dir) Error![]u8 {
+pub fn realDirectory(allocator: Allocator, io: Io, directory: Dir) Error![]u8 {
     var buffer: [Dir.max_path_bytes]u8 = undefined;
     const length = directory.realPath(io, &buffer) catch |err| return classify(err);
     try validateAbsolute(buffer[0..length]);
