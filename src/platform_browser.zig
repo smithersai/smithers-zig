@@ -1,0 +1,10 @@
+//! Headless browser storage, coordination and SQLite WAL boundaries.
+pub const wal = @import("platform_browser/wal.zig");
+pub const pending_snapshot = @import("platform_browser/pending_snapshot.zig");
+pub const storage_persistence = @import("platform_browser/storage_persistence.zig");
+pub const web_lock = @import("platform_browser/web_lock.zig");
+pub const tab_channel = @import("platform_browser/tab_channel.zig");
+
+test {
+    _ = @import("platform_browser/conformance.zig");
+}

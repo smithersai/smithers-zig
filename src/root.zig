@@ -49,6 +49,7 @@ pub const observability = @import("observability.zig");
 pub const patterns = @import("patterns.zig");
 pub const plan = @import("plan.zig");
 pub const plan_store = @import("plan_store.zig");
+pub const platform_browser = @import("platform_browser.zig");
 pub const platform_bun = @import("platform_bun.zig");
 pub const platform_cloudflare = @import("platform_cloudflare.zig");
 pub const platform_node = @import("platform_node.zig");
@@ -121,6 +122,7 @@ test {
     _ = patterns;
     _ = plan;
     _ = plan_store;
+    _ = platform_browser;
     _ = platform_bun;
     _ = platform_cloudflare;
     _ = platform_node;
