@@ -3,6 +3,8 @@ const local = @import("platform_node/filesystem.zig");
 const owner = @import("platform_node/owner_private.zig");
 const publication = @import("platform_node/publication.zig");
 const private_append = @import("platform_node/private_append.zig");
+const guarded = @import("platform_node/guarded.zig");
+const metadata = @import("platform_node/metadata.zig");
 
 pub const LocalFileSystem = local.LocalFileSystem;
 pub const FileSystemOptions = local.Options;
@@ -20,9 +22,16 @@ pub const AppendOptions = private_append.Options;
 pub const AppendOpener = private_append.Opener;
 pub const AppendWrite = private_append.Write;
 pub const FileOwnership = private_append.FileOwnership;
+pub const GuardedFileSystem = guarded.GuardedFileSystem;
+pub const FileSystemError = guarded.Error;
+pub const FileInfo = metadata.Info;
+pub const FileIdentity = metadata.Identity;
+pub const MetadataProbe = metadata.Probe;
+pub const Rename = guarded.Rename;
 
 test {
     _ = @import("platform_node/conformance.zig");
     _ = @import("platform_node/owner_private_conformance.zig");
     _ = @import("platform_node/owner_private_append_conformance.zig");
+    _ = @import("platform_node/guarded_conformance.zig");
 }

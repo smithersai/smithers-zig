@@ -1,0 +1,234 @@
+//! Capability-checked stat and regular-file rename for the native Node/Bun host.
+const std = @import("std");
+const builtin = @import("builtin");
+const capability = @import("../capability.zig");
+const kernel = @import("../kernel.zig");
+const filesystem = @import("filesystem.zig");
+const metadata = @import("metadata.zig");
+const publication = @import("publication.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const eql = std.mem.eql;
+
+pub const Error = publication.Error || error{ NotFound, AlreadyExists };
+
+pub const Rename = struct {
+    context: ?*anyopaque,
+    move: *const fn (?*anyopaque, Io, Dir, [:0]const u8, Dir, [:0]const u8, Mode) Error!void,
+
+    pub const Mode = enum { replace, exclusive };
+    pub const native: Rename = .{ .context = null, .move = moveNative };
+
+    fn moveNative(_: ?*anyopaque, io: Io, from: Dir, source: [:0]const u8, to: Dir, target: [:0]const u8, mode: Mode) Error!void {
+        if (mode == .replace) return from.rename(source, to, target, io) catch |err| switch (err) {
+            error.FileNotFound => error.NotFound,
+            error.IsDir, error.NotDir => error.PermissionDenied,
+            else => publication.ioError(err),
+        };
+        // Dir.renamePreserve can fall back to two operations. These hosts use
+        // only the atomic no-replace variant when the authorized name is absent.
+        while (true) {
+            try io.checkCancel();
+            const result = switch (comptime builtin.os.tag) {
+                .linux => std.os.linux.errno(std.os.linux.renameat2(from.handle, source, to.handle, target, .{ .NOREPLACE = true })),
+                .macos => std.posix.errno(std.c.renameatx_np(from.handle, source, to.handle, target, .{ .EXCL = true })),
+                else => return error.HostUnavailable,
+            };
+            switch (result) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .EXIST => return error.AlreadyExists,
+                .NOENT => return error.NotFound,
+                .ACCES, .PERM, .ROFS, .ISDIR, .NOTDIR => return error.PermissionDenied,
+                .NAMETOOLONG => return error.ResourceLimit,
+                else => return error.HostUnavailable,
+            }
+        }
+    }
+};
+
+pub const GuardedFileSystem = struct {
+    root: *const filesystem.LocalFileSystem,
+    ceiling: *const capability.CapabilitySet,
+    grants: kernel.GrantStore,
+    probe: metadata.Probe = .native,
+    renamer: Rename = .native,
+    directory_sync: publication.DirectorySync = .native,
+    observer: ?publication.Observer = null,
+
+    pub fn stat(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8) Error!metadata.Info {
+        const path = try service.absolute(allocator, name);
+        defer allocator.free(path);
+        try service.verifyBoundary(io);
+        var entry = try service.locate(allocator, io, path);
+        defer entry.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:read", entry.resource);
+        try service.verifyBoundary(io);
+        const current = try service.verify(allocator, io, path, entry);
+        return current orelse error.NotFound;
+    }
+
+    pub fn rename(service: GuardedFileSystem, allocator: Allocator, io: Io, from: []const u8, to: []const u8) Error!void {
+        const source_path = try service.absolute(allocator, from);
+        defer allocator.free(source_path);
+        const target_path = try service.absolute(allocator, to);
+        defer allocator.free(target_path);
+        const root = service.root.rootPath();
+        if (eql(u8, source_path, root) or eql(u8, target_path, root)) return error.PermissionDenied;
+        try service.verifyBoundary(io);
+
+        var source = try service.locate(allocator, io, source_path);
+        defer source.deinit(allocator, io);
+        var target = try service.locate(allocator, io, target_path);
+        defer target.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:read", source.resource);
+        _ = try service.verify(allocator, io, source_path, source);
+        try service.authorize(allocator, io, .@"fs:write", source.resource);
+        _ = try service.verify(allocator, io, source_path, source);
+        try service.authorize(allocator, io, .@"fs:write", target.resource);
+        _ = try service.verify(allocator, io, target_path, target);
+
+        // The filesystem may resolve the destination to an existing name with
+        // different spelling. Publication can still create the requested name.
+        const requested = std.fs.path.basename(target_path);
+        const destination = try std.fs.path.join(allocator, &.{ target.parent.resource, requested });
+        defer allocator.free(destination);
+        if (!eql(u8, destination, target.resource)) try service.authorize(allocator, io, .@"fs:write", destination);
+
+        const from_dir = try publication.syncable(try filesystem.pinnedDirectory(source.parent), io);
+        defer from_dir.close(io);
+        const to_dir = try publication.syncable(try filesystem.pinnedDirectory(target.parent), io);
+        defer to_dir.close(io);
+        const old_name = std.posix.toPosixPath(std.fs.path.basename(source.resource)) catch return error.ResourceLimit;
+        const new_name = std.posix.toPosixPath(requested) catch return error.ResourceLimit;
+
+        try io.checkCancel();
+        const shield = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(shield);
+        try service.verifyBoundary(io);
+        const moved = (try service.verify(allocator, io, source_path, source)) orelse return error.NotFound;
+        const replaced = try service.verify(allocator, io, target_path, target);
+        // A directory move requires a policy decision for its descendants.
+        if (moved.kind != .file or (replaced != null and replaced.?.kind != .file)) return error.PermissionDenied;
+        try publication.verifyDirectory(from_dir, io, source.parent.resource);
+        try publication.verifyDirectory(to_dir, io, target.parent.resource);
+        const mode: Rename.Mode = if (replaced == null) .exclusive else .replace;
+        try service.renamer.move(service.renamer.context, io, from_dir, std.mem.sliceTo(&old_name, 0), to_dir, std.mem.sliceTo(&new_name, 0), mode);
+
+        service.directory_sync.run(io, from_dir) catch return service.uncertain(.flush);
+        service.directory_sync.run(io, to_dir) catch return service.uncertain(.flush);
+        service.verifyBoundary(io) catch return service.uncertain(.validate);
+        publication.verifyDirectory(from_dir, io, source.parent.resource) catch return service.uncertain(.validate);
+        publication.verifyDirectory(to_dir, io, target.parent.resource) catch return service.uncertain(.validate);
+        const current = service.measure(io, to_dir, std.mem.sliceTo(&new_name, 0)) catch return service.uncertain(.validate);
+        if (!sameEntry(current, moved)) return service.uncertain(.validate);
+    }
+
+    fn absolute(service: GuardedFileSystem, allocator: Allocator, name: []const u8) Error![]u8 {
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.HostUnavailable;
+        if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.InvalidResource;
+        const path = try std.fs.path.resolve(allocator, &.{ service.root.rootPath(), name });
+        errdefer allocator.free(path);
+        try filesystem.validateAbsolute(path);
+        if (filesystem.relative(service.root.rootPath(), path) == null) return error.PermissionDenied;
+        return path;
+    }
+
+    const Entry = struct {
+        parent: kernel.Target,
+        parent_id: metadata.Identity,
+        resource: []const u8,
+        info: ?metadata.Info,
+
+        fn deinit(entry: *Entry, allocator: Allocator, io: Io) void {
+            entry.parent.release(entry.parent.context, io);
+            allocator.free(entry.resource);
+            entry.* = undefined;
+        }
+    };
+
+    fn locate(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
+        const root_entry = eql(u8, path, service.root.rootPath());
+        const parent_path = if (root_entry) path else std.fs.path.dirname(path) orelse return error.InvalidResource;
+        const parent = try service.root.resolveForRead(allocator, io, parent_path);
+        errdefer parent.release(parent.context, io);
+        const dir = filesystem.pinnedDirectory(parent) catch return error.PermissionDenied;
+        const parent_info = (try service.measure(io, dir, ".")) orelse return error.PermissionDenied;
+        if (parent_info.kind != .directory) return error.PermissionDenied;
+        if (root_entry) return .{
+            .parent = parent,
+            .parent_id = parent_info.identity,
+            .resource = try allocator.dupe(u8, parent.resource),
+            .info = parent_info,
+        };
+
+        const leaf = std.posix.toPosixPath(std.fs.path.basename(path)) catch return error.ResourceLimit;
+        const requested = std.mem.sliceTo(&leaf, 0);
+        const info = try service.measure(io, dir, requested);
+        var name_buffer: [Dir.max_path_bytes]u8 = undefined;
+        const canonical = if (info) |entry|
+            try service.probe.spelling(service.probe.context, io, dir, requested, parent_info.identity, entry.identity, &name_buffer)
+        else
+            requested;
+        if (canonical.len == 0 or std.mem.findAny(u8, canonical, "/\x00") != null or
+            eql(u8, canonical, ".") or eql(u8, canonical, "..")) return error.PermissionDenied;
+        const resolved = try std.fs.path.join(allocator, &.{ parent.resource, canonical });
+        errdefer allocator.free(resolved);
+        try filesystem.validateAbsolute(resolved);
+        const checked = std.posix.toPosixPath(canonical) catch return error.ResourceLimit;
+        if (!sameEntry(info, try service.measure(io, dir, std.mem.sliceTo(&checked, 0)))) return error.PermissionDenied;
+        return .{ .parent = parent, .parent_id = parent_info.identity, .resource = resolved, .info = info };
+    }
+
+    fn measure(service: GuardedFileSystem, io: Io, dir: Dir, leaf: [:0]const u8) kernel.HostError!?metadata.Info {
+        const value = (try service.probe.stat(service.probe.context, io, dir, leaf)) orelse return null;
+        if (value.kind == .sym_link or (value.kind == .file and value.nlink != 1)) return error.PermissionDenied;
+        return value;
+    }
+
+    fn verify(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8, entry: Entry) Error!?metadata.Info {
+        var current = service.locate(allocator, io, path) catch |err| switch (err) {
+            error.InvalidResource => return error.PermissionDenied,
+            else => return err,
+        };
+        defer current.deinit(allocator, io);
+        if (!eql(u8, current.resource, entry.resource) or !sameIdentity(current.parent_id, entry.parent_id) or
+            !sameEntry(current.info, entry.info)) return error.PermissionDenied;
+        return current.info;
+    }
+
+    fn authorize(service: GuardedFileSystem, allocator: Allocator, io: Io, action: capability.Action, resource: []const u8) kernel.HostError!void {
+        const claim = capability.Capability.init(action, resource) catch return error.InvalidResource;
+        if (!service.ceiling.allows(claim)) return error.PermissionDenied;
+        return service.grants.check(service.grants.context, allocator, io, claim, .null);
+    }
+
+    fn verifyBoundary(service: GuardedFileSystem, io: Io) Error!void {
+        const named = service.root.reopenConfiguredRoot(io) catch |err| switch (err) {
+            error.InvalidResource => return error.PermissionDenied,
+            else => return err,
+        };
+        defer named.close(io);
+        const held = try service.measure(io, service.root.root, ".");
+        if (held == null or held.?.kind != .directory or !sameEntry(held, try service.measure(io, named, ".")))
+            return error.PermissionDenied;
+    }
+
+    fn uncertain(service: GuardedFileSystem, stage: publication.Observer.Stage) Error {
+        return publication.report(service.observer, stage, error.PublicationUncertain);
+    }
+};
+
+fn sameIdentity(left: metadata.Identity, right: metadata.Identity) bool {
+    return left.device == right.device and left.inode == right.inode;
+}
+
+fn sameEntry(left: ?metadata.Info, right: ?metadata.Info) bool {
+    if (left) |value| {
+        const expected = right orelse return false;
+        return value.kind == expected.kind and sameIdentity(value.identity, expected.identity);
+    }
+    return right == null;
+}

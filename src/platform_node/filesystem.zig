@@ -52,6 +52,13 @@ pub const LocalFileSystem = struct {
         if (comptime !supported) return error.HostUnavailable;
         if (options.max_file_bytes == 0) return error.InvalidResource;
         try validateAbsolute(root_path);
+        const root = try openRoot(io, root_path);
+        errdefer root.close(io);
+        const canonical = try realDirectory(allocator, io, root);
+        return .{ .allocator = allocator, .io = io, .root = root, .root_path = canonical, .options = options };
+    }
+
+    fn openRoot(io: Io, root_path: []const u8) Error!Dir {
         var root = Dir.openDirAbsolute(io, "/", .{ .follow_symlinks = false }) catch |err| return classify(err);
         errdefer root.close(io);
         var parts = std.mem.tokenizeScalar(u8, root_path, '/');
@@ -60,8 +67,12 @@ pub const LocalFileSystem = struct {
             root.close(io);
             root = child;
         }
-        const canonical = try realDirectory(allocator, io, root);
-        return .{ .allocator = allocator, .io = io, .root = root, .root_path = canonical, .options = options };
+        return root;
+    }
+
+    /// Open the configured name again for comparison with the held root.
+    pub fn reopenConfiguredRoot(fs: *const LocalFileSystem, io: Io) Error!Dir {
+        return openRoot(io, fs.root_path);
     }
 
     pub fn deinit(fs: *LocalFileSystem) void {
