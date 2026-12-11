@@ -28,6 +28,9 @@ pub const HeadsError = Error || error{
     OperationHeadsLimit,
 };
 
+pub const OperationPrefixError = Error || error{ InvalidOperationPrefix, OperationLookupLimit };
+pub const OperationResolution = union(enum) { found: Id, ambiguous, no_match };
+
 pub const Openers = struct {
     context: ?*anyopaque = null,
     /// Open one directory component without following links.
@@ -103,6 +106,52 @@ pub const Reader = struct {
         const folder = try openers.iterable_directory(openers.context, reader.io, store, "heads");
         defer folder.close(reader.io);
         return readHeadNames(reader.io, allocator, folder, reader.options.max_head_entries);
+    }
+
+    /// Resolve a lower-case hex operation prefix, including the virtual root.
+    /// A matched object still has to pass the authenticated object reader.
+    pub fn resolveOperationPrefix(reader: *const Reader, prefix: []const u8, max_entries: usize) OperationPrefixError!OperationResolution {
+        try reader.io.checkCancel();
+        if (prefix.len == 0 or prefix.len > 128) return error.InvalidOperationPrefix;
+        var root = true;
+        for (prefix) |byte| {
+            switch (byte) {
+                '0'...'9', 'a'...'f' => {},
+                else => return error.InvalidOperationPrefix,
+            }
+            if (byte != '0') root = false;
+        }
+        if (prefix.len == 128 and root) return .{ .found = @splat(0) };
+
+        const openers = reader.options.openers;
+        const io = reader.io;
+        if (prefix.len == 128) {
+            const folder = try openers.directory(openers.context, io, reader.op_store, "operations");
+            defer folder.close(io);
+            const stat = folder.statFile(io, prefix, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return .no_match,
+                else => return translate(err),
+            };
+            try checkRegular(stat);
+            return .{ .found = object.parseId(prefix) catch return error.InvalidOperationPrefix };
+        }
+        const folder = try openers.iterable_directory(openers.context, io, reader.op_store, "operations");
+        defer folder.close(io);
+        var iterator = folder.iterateAssumeFirstIteration();
+        var selected: ?Id = if (root) @splat(0) else null;
+        var checked: usize = 0;
+        while (iterator.next(io) catch |err| return translate(err)) |entry| {
+            try io.checkCancel();
+            if (checked == max_entries) return error.OperationLookupLimit;
+            checked += 1;
+            if (entry.name.len != 128 or !std.mem.startsWith(u8, entry.name, prefix)) continue;
+            const id = object.parseId(entry.name) catch continue;
+            const canonical = object.hex(id);
+            if (!std.mem.eql(u8, &canonical, entry.name)) continue;
+            if (selected != null) return .ambiguous;
+            selected = id;
+        }
+        return if (selected) |id| .{ .found = id } else .no_match;
     }
 
     /// Reads the DefaultIndexStore operation-to-commit-index association.

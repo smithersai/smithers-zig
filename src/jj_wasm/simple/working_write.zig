@@ -7,17 +7,20 @@ const directory = @import("directory.zig");
 const lock = @import("repo_lock.zig");
 const object = @import("object.zig");
 const snapshot = @import("snapshot_intent.zig");
+const checkout_journal = @import("checkout_journal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const Id = object.Id;
 const intent_name = "smithers-snapshot-intent.v1";
-pub const Error = directory.HeadsError || lock.Error || snapshot.Error || error{
+const checkout_intent_name = "smithers-checkout-intent.v1";
+pub const Error = directory.HeadsError || lock.Error || snapshot.Error || checkout_journal.Error || error{
     SnapshotRecoveryRequired,
     SnapshotPublicationFailed,
     SnapshotCommitUncertain,
     InvalidSnapshotTarget,
+    CheckoutRecoveryRequired,
 };
 
 pub const Sync = struct {
@@ -92,7 +95,55 @@ pub const Session = struct {
         return directory.readHeadNames(io, allocator, iter, options.max_head_entries);
     }
 
+    pub fn readCheckoutIntent(session: Session, allocator: Allocator) Error!?checkout_journal.Bytes {
+        const bytes = directory.readRegular(allocator, session.reader.io, session.reader.options.openers, session.working, checkout_intent_name, @sizeOf(checkout_journal.Bytes)) catch |err| switch (err) {
+            error.ObjectNotFound => return null,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+        if (bytes.len != @sizeOf(checkout_journal.Bytes)) return error.InvalidCheckoutIntent;
+        return bytes[0..@sizeOf(checkout_journal.Bytes)].*;
+    }
+
+    pub fn storeCheckoutIntent(session: Session, allocator: Allocator, previous: ?checkout_journal.Bytes, current: checkout_journal.Bytes) Error!void {
+        const persisted = try session.readCheckoutIntent(allocator);
+        if (previous) |prior| {
+            if (persisted == null or !std.mem.eql(u8, &persisted.?, &prior)) return error.CheckoutDiverged;
+            const intent = try checkout_journal.Intent.decode(&prior);
+            const expected = try (try intent.confirmed(intent.cursor)).encode();
+            if (!std.mem.eql(u8, &expected, &current)) return error.InvalidCheckoutIntent;
+        } else {
+            if (persisted != null) return error.CheckoutRecoveryRequired;
+            const intent = try checkout_journal.Intent.decode(&current);
+            if (intent.cursor != 0) return error.InvalidCheckoutIntent;
+        }
+        try session.write(session.working, checkout_intent_name, &current, previous != null);
+    }
+
+    pub fn clearCheckoutIntent(session: Session, allocator: Allocator, expected: checkout_journal.Bytes) Error!void {
+        const persisted = (try session.readCheckoutIntent(allocator)) orelse return error.CheckoutDiverged;
+        if (!std.mem.eql(u8, &persisted, &expected)) return error.CheckoutDiverged;
+        const intent = try checkout_journal.Intent.decode(&persisted);
+        if (intent.cursor != intent.actions) return error.CheckoutDiverged;
+        try session.syncDir(session.working);
+        session.working.deleteFile(session.reader.io, checkout_intent_name) catch |err| return writeError(err);
+        try session.syncDir(session.working);
+    }
+
     pub fn publish(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target) Error!void {
+        if (try session.readCheckoutIntent(allocator) != null) return error.CheckoutRecoveryRequired;
+        return session.publishWith(allocator, base, target, .snapshot);
+    }
+
+    pub fn publishCheckout(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target) Error!void {
+        const bytes = (try session.readCheckoutIntent(allocator)) orelse return error.InvalidCheckoutIntent;
+        const state = try checkout_journal.Intent.decode(&bytes);
+        if (state.cursor != state.actions or !std.mem.eql(u8, &state.before_head, &base.head) or
+            !std.mem.eql(u8, &state.after_head, &target.head)) return error.InvalidCheckoutIntent;
+        return session.publishWith(allocator, base, target, .checkout);
+    }
+
+    fn publishWith(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target, mode: enum { snapshot, checkout }) Error!void {
         if (try session.readIntent(allocator)) |pending| {
             allocator.free(pending);
             return error.SnapshotRecoveryRequired;
@@ -104,7 +155,10 @@ pub const Session = struct {
         if (heads.len != 1 or !std.mem.eql(u8, &heads[0], &base.head) or
             !std.mem.eql(u8, current.tree, base.metadata.tree) or
             !std.mem.eql(u8, current.checkout, base.metadata.checkout)) return error.SnapshotDiverged;
-        const intent = try snapshot.Intent.prepare(allocator, session.options.digest, base, target);
+        const intent = switch (mode) {
+            .snapshot => try snapshot.Intent.prepare(allocator, session.options.digest, base, target),
+            .checkout => try snapshot.Intent.prepareCheckout(allocator, session.options.digest, base, target),
+        };
         try session.verify(allocator, intent);
         const bytes = try intent.encode(allocator);
         defer allocator.free(bytes);
@@ -117,6 +171,17 @@ pub const Session = struct {
         const bytes = (try session.readIntent(allocator)) orelse return null;
         defer allocator.free(bytes);
         const intent = try snapshot.Intent.decode(allocator, session.options.digest, bytes);
+        try session.verify(allocator, intent);
+        try session.apply(allocator, intent);
+        return intent.after_head;
+    }
+
+    pub fn recoverCheckout(session: Session, allocator: Allocator, before_head: Id, after_head: Id) Error!?Id {
+        const bytes = (try session.readIntent(allocator)) orelse return null;
+        defer allocator.free(bytes);
+        const intent = try snapshot.Intent.decode(allocator, session.options.digest, bytes);
+        if (!std.mem.eql(u8, &before_head, &intent.before_head) or !std.mem.eql(u8, &after_head, &intent.after_head))
+            return error.CheckoutDiverged;
         try session.verify(allocator, intent);
         try session.apply(allocator, intent);
         return intent.after_head;

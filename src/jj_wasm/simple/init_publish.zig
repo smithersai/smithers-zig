@@ -61,11 +61,23 @@ pub const SyncDirectory = struct {
     sync: *const fn (?*anyopaque, Io, Dir) Error!void = nativeSync,
 };
 
+pub const Observer = struct {
+    context: ?*anyopaque = null,
+    fault: *const fn (?*anyopaque, Phase, Error) void = logFault,
+
+    pub const Phase = enum { publication_confirmation, stage_cleanup };
+
+    fn logFault(_: ?*anyopaque, phase: Phase, err: Error) void {
+        std.log.warn("SimpleBackend init {t} failed with {t}", .{ phase, err });
+    }
+};
+
 pub const Options = struct {
     names: Names = .{},
     rename_exclusive: RenameExclusive = .{},
     directory_sync: SyncDirectory = .{},
     openers: directory.Openers = .{},
+    observer: Observer = .{},
 };
 
 const layout = init_plan.embedded_posix;
@@ -123,11 +135,11 @@ pub fn publish(allocator: Allocator, io: Io, root: Dir, plan: *const init_plan.P
         else => return err,
     };
     finishPublish(io, root, stage, jj_stat.inode, options) catch |err| {
-        std.log.warn("SimpleBackend init publication confirmation failed with {s}", .{@errorName(err)});
+        options.observer.fault(options.observer.context, .publication_confirmation, err);
         return error.PublishUncertain;
     };
     cleanupStage(io, root, stage, options) catch |err| {
-        std.log.warn("SimpleBackend init stage cleanup failed with {s}", .{@errorName(err)});
+        options.observer.fault(options.observer.context, .stage_cleanup, err);
         return error.PublishedCleanupIncomplete;
     };
     return .{ .initialized = operation };

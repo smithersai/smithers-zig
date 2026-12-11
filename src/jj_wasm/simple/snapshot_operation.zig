@@ -98,9 +98,15 @@ pub const Result = union(enum) {
     }
 };
 
+pub const RewriteKind = enum { snapshot, restore };
+
 /// Plan against an immutable observation of the operation heads and checkout.
 /// Publishing requires the caller to recheck that observation under its locks.
 pub fn plan(allocator: Allocator, input: Input) Error!Result {
+    return planWithKind(allocator, input, .snapshot);
+}
+
+pub fn planWithKind(allocator: Allocator, input: Input, kind: RewriteKind) Error!Result {
     const workspace = try validateBase(allocator, input);
     const original = input.working_commit;
     if (original.root_trees.len == 1 and equal(original.root_trees[0], input.candidate_tree)) {
@@ -157,16 +163,23 @@ pub fn plan(allocator: Allocator, input: Input) Error!Result {
         .name = &new_commit_id,
         .value = &predecessor_ids,
     }};
+    const description = switch (kind) {
+        .snapshot => "snapshot working copy",
+        .restore => blk: {
+            const hex = object.hex(input.working_commit_id);
+            break :blk try std.fmt.allocPrint(owner, "restore into commit {s}", .{&hex});
+        },
+    };
     const operation: op_store.Operation = .{
         .view_id = view_id,
         .parents = &operation_parents,
         .metadata = .{
             .start_time = input.metadata.start_time,
             .end_time = input.metadata.end_time,
-            .description = "snapshot working copy",
+            .description = description,
             .hostname = input.metadata.hostname,
             .username = input.metadata.username,
-            .is_snapshot = true,
+            .is_snapshot = kind == .snapshot,
         },
         .commit_predecessors = &predecessors,
     };

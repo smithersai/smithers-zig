@@ -158,6 +158,14 @@ test "init reports a sync failure after rename and verifies the durable result o
     var names: Names = .{};
     const Failure = struct {
         published: bool = false,
+        phase: ?init_publish.Observer.Phase = null,
+        fault: ?init_publish.Error = null,
+
+        fn observe(context: ?*anyopaque, phase: init_publish.Observer.Phase, fault: init_publish.Error) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.phase = phase;
+            self.fault = fault;
+        }
 
         fn rename(context: ?*anyopaque, io_dep: Io, from: Dir, to: Dir) Dir.RenamePreserveError!void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -176,7 +184,10 @@ test "init reports a sync failure after rename and verifies the durable result o
         .names = names.configure(),
         .rename_exclusive = .{ .context = &failure, .rename = Failure.rename },
         .directory_sync = .{ .context = &failure, .sync = Failure.sync },
+        .observer = .{ .context = &failure, .fault = Failure.observe },
     }));
+    try testing.expectEqual(init_publish.Observer.Phase.publication_confirmation, failure.phase.?);
+    try testing.expectEqual(error.InputOutput, failure.fault.?);
     const result = try init_publish.publish(allocator, io, fixture.dir, &planned.plan, planned.indexes(), .{ .names = names.configure() });
     try testing.expectEqual(init_publish.Outcome{ .already_initialized = planned.plan.operation.id }, result);
     try testing.expectEqual(@as(u8, 1), names.counter);

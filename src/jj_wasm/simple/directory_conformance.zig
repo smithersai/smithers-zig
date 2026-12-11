@@ -234,3 +234,31 @@ test "DefaultIndexStore reads typed op links and commit segments with independen
     try testing.expectError(error.UnsupportedStore, reader.readIndexLink(allocator, id));
     try testing.expectError(error.UnsupportedStore, reader.readIndexSegment(allocator, id));
 }
+
+test "SimpleOpStore bounds operation prefixes and includes the virtual root" {
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const root = fixture.dir;
+    try makeStore(root);
+    try root.createDirPath(io, "op_store/operations");
+    const ops = try root.openDir(io, "op_store/operations", .{});
+    defer ops.close(io);
+    const first: object.Id = @splat(0x9a);
+    const second: object.Id = @splat(0x9b);
+    const first_name = object.hex(first);
+    const second_name = object.hex(second);
+    const zero_name = object.hex(object.root_commit);
+    try ops.writeFile(io, .{ .sub_path = &first_name, .data = "sample" });
+    try ops.writeFile(io, .{ .sub_path = &second_name, .data = "sample" });
+
+    var reader = try directory.Reader.open(io, root, .{});
+    defer reader.deinit();
+    try testing.expectEqual(object.root_commit, (try reader.resolveOperationPrefix(&zero_name, 0)).found);
+    try testing.expectEqual(object.root_commit, (try reader.resolveOperationPrefix("0", 100)).found);
+    try testing.expectEqual(first, (try reader.resolveOperationPrefix(&first_name, 0)).found);
+    try testing.expectEqual(first, (try reader.resolveOperationPrefix("9a", 100)).found);
+    try testing.expect((try reader.resolveOperationPrefix("9", 100)) == .ambiguous);
+    try testing.expect((try reader.resolveOperationPrefix("f", 100)) == .no_match);
+    try testing.expectError(error.OperationLookupLimit, reader.resolveOperationPrefix("9a", 0));
+    try testing.expectError(error.InvalidOperationPrefix, reader.resolveOperationPrefix("9A", 100));
+}

@@ -27,6 +27,14 @@ pub const Intent = struct {
 
     /// Files borrow the input buffers through serialization.
     pub fn prepare(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target) Error!Intent {
+        return prepareWith(allocator, digest, base, target, .snapshot);
+    }
+
+    pub fn prepareCheckout(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target) Error!Intent {
+        return prepareWith(allocator, digest, base, target, .checkout);
+    }
+
+    fn prepareWith(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target, mode: enum { snapshot, checkout }) Error!Intent {
         var initial = try wc.decodeSnapshot(allocator, base.metadata.checkout, base.metadata.tree);
         defer initial.deinit();
         var desired = try wc.decodeSnapshot(allocator, target.metadata.checkout, target.metadata.tree);
@@ -39,8 +47,12 @@ pub const Intent = struct {
         const new_root = desired.value.tree_state.root;
         if (old_root.tree_ids.len != 1 or new_root.tree_ids.len != 1) return error.InvalidSnapshotIntent;
         const same_tree = sameId(old_root.tree_ids[0], new_root.tree_ids[0]);
-        if (same_tree != sameId(base.head, target.head)) return error.InvalidSnapshotIntent;
-        if (same_tree and !std.mem.eql(u8, base.metadata.checkout, target.metadata.checkout))
+        const same_head = sameId(base.head, target.head);
+        switch (mode) {
+            .snapshot => if (same_tree != same_head) return error.InvalidSnapshotIntent,
+            .checkout => if (same_head) return error.InvalidSnapshotIntent,
+        }
+        if (same_head and !std.mem.eql(u8, base.metadata.checkout, target.metadata.checkout))
             return error.InvalidSnapshotIntent;
 
         return .{

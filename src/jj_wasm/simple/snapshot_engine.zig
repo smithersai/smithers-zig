@@ -53,6 +53,7 @@ pub const Snapshotter = struct {
             .verify = .{ .context = &verifier, .target = Target.verify },
         });
         defer session.deinit();
+        if (try session.readCheckoutIntent(allocator) != null) return error.CheckoutRecoveryRequired;
         _ = try session.recover(allocator);
 
         const heads = try session.readHeads(allocator);

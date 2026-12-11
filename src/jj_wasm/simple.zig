@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native Jujutsu SimpleBackend object storage and immutable snapshot reads.
+pub const checkout_journal = @import("simple/checkout_journal.zig");
+pub const checkout_plan = @import("simple/checkout_plan.zig");
 pub const commit = @import("simple/commit.zig");
 pub const commit_index = @import("simple/commit_index.zig");
 pub const directory = @import("simple/directory.zig");
@@ -10,10 +12,12 @@ pub const init_plan = @import("simple/init_plan.zig");
 pub const init_publish = @import("simple/init_publish.zig");
 pub const native_engine = @import("simple/native_engine.zig");
 pub const object = @import("simple/object.zig");
+pub const op_restore_plan = @import("simple/op_restore_plan.zig");
 pub const op_store = @import("simple/op_store.zig");
-pub const repo_lock = @import("simple/repo_lock.zig");
 pub const publication = @import("simple/publication.zig");
 pub const reader_index = @import("simple/reader_index.zig");
+pub const repo_lock = @import("simple/repo_lock.zig");
+pub const restore_plan = @import("simple/restore_plan.zig");
 pub const snapshot_engine = @import("simple/snapshot_engine.zig");
 pub const snapshot_intent = @import("simple/snapshot_intent.zig");
 pub const snapshot_operation = @import("simple/snapshot_operation.zig");
@@ -22,7 +26,11 @@ pub const store = @import("simple/store.zig");
 pub const working_copy = @import("simple/working_copy.zig");
 pub const working_copy_encode = @import("simple/working_copy_encode.zig");
 pub const working_write = @import("simple/working_write.zig");
+pub const workspace_add_plan = @import("simple/workspace_add_plan.zig");
 pub const workspace_capture = @import("simple/workspace_capture.zig");
+pub const workspace_forget_plan = @import("simple/workspace_forget_plan.zig");
+pub const workspace_index_publish = @import("simple/workspace_index_publish.zig");
+pub const workspace_index_write = @import("simple/workspace_index_write.zig");
 
 /// Scope the source to a live reader and the same I/O instance used to pin
 /// its directories. The caller keeps the reader alive through all operations.
@@ -103,6 +111,14 @@ test {
     _ = init_publish;
     _ = repo_lock;
     _ = publication;
+    _ = checkout_journal;
+    _ = checkout_plan;
+    _ = op_restore_plan;
+    _ = restore_plan;
+    _ = workspace_index_publish;
+    _ = workspace_index_write;
+    _ = workspace_add_plan;
+    _ = workspace_forget_plan;
     _ = reader_index;
     _ = snapshot_engine;
     _ = snapshot_intent;
