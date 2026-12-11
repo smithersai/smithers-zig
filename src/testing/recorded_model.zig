@@ -60,13 +60,7 @@ pub const Fixture = struct {
             try spend(&bytes, keys.shape.len);
             const events = try owner.alloc(route.ModelEvent, call.events.len);
             for (call.events, events) |event, *copy| {
-                switch (event) {
-                    inline else => |payload, tag| copy.* = @unionInit(
-                        route.ModelEvent,
-                        @tagName(tag),
-                        try clone(@TypeOf(payload), owner, &bytes, payload),
-                    ),
-                }
+                copy.* = try snapshotEvent(owner, &bytes, event);
             }
             snapshot.* = .{
                 .request = keys.full,
@@ -74,7 +68,7 @@ pub const Fixture = struct {
                 .shape = keys.shape,
                 .events = events,
                 .failure = if (call.failure) |failure|
-                    try clone(model_failure.ModelError, owner, &bytes, failure)
+                    try snapshotFailure(owner, &bytes, failure)
                 else
                     null,
             };
@@ -97,6 +91,17 @@ pub const Fixture = struct {
         return &fixture.calls[index];
     }
 };
+
+/// Detach borrowed event or refusal data into the caller's arena.
+pub fn snapshotEvent(arena: Allocator, bytes: *usize, event: route.ModelEvent) Error!route.ModelEvent {
+    return switch (event) {
+        inline else => |payload, tag| @unionInit(route.ModelEvent, @tagName(tag), try clone(@TypeOf(payload), arena, bytes, payload)),
+    };
+}
+
+pub fn snapshotFailure(arena: Allocator, bytes: *usize, failure: model_failure.ModelError) Error!model_failure.ModelError {
+    return clone(model_failure.ModelError, arena, bytes, failure);
+}
 
 fn spend(bytes: *usize, n: usize) Error!void {
     if (n > bytes.*) return error.InvalidFixture;
