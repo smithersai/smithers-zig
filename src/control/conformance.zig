@@ -15,6 +15,8 @@ const trigger_list = @import("trigger_list.zig");
 const execution_list = @import("execution_list.zig");
 const plan_list = @import("plan_list.zig");
 const approval = @import("plan_approval.zig");
+const migrations = @import("../migrations.zig");
+const control_schema = @import("schema_sql.zig");
 
 pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
 pub const sqliteExecutionConformance = @import("execution_sql_conformance.zig").sqliteConformance;
@@ -255,13 +257,50 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqualStrings("run-owned", admitted_items[0].object.get("runId").?.string);
     try std.testing.expect(admitted_fires.get("nextCursor") == null);
 
+    var initial = control_schema.set;
+    initial.migrations = initial.migrations[0..3];
+    var installed = try migrations.run(allocator, &writer, &.{initial});
+    defer installed.deinit();
+    try std.testing.expectEqual(@as(usize, 3), installed.entries.len);
+    try std.testing.expectEqual(@as(i32, 6001), installed.entries[0].id);
+    const Legacy = struct {
+        visible: bool = false,
+
+        fn add(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute("INSERT INTO control_runs (run_id,created_seq) VALUES ('legacy-archive',9)", &.{}, null);
+            _ = try tx.execute("INSERT INTO control_tokens VALUES('Plan','','legacy','legacy','{}',1,NULL)", &.{}, null);
+            _ = try tx.execute("INSERT INTO control_signal_commands(command_id,run_id,payload_json) VALUES('signal-legacy','legacy-archive','null')", &.{}, null);
+        }
+
+        fn observe(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
+            const observed: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            if (observed.visible or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1)
+                return error.Schema;
+            observed.visible = true;
+        }
+    };
+    try writer.write(.{ .context = null, .run = Legacy.add });
+    var upgraded = try migrations.run(allocator, &writer, &.{control_schema.set});
+    defer upgraded.deinit();
+    try std.testing.expectEqual(@as(usize, 8), upgraded.entries.len);
+    try std.testing.expectEqualStrings("control_launch_fence", upgraded.entries[7].name);
+    var old_tables: Legacy = .{};
+    try writer.query(
+        "SELECT 1 FROM control_runs,control_tokens,control_signal_commands WHERE control_runs.run_id='legacy-archive' " ++
+            "AND control_tokens.target_id='legacy' AND control_signal_commands.command_id='signal-legacy' " ++
+            "AND principal_id IS NULL AND principal_kind IS NULL AND launch_pending=0 AND handing_nonce IS NULL " ++
+            "AND resolved=1 AND decision_json IS NULL AND principal_json IS NULL AND rejection IS NULL " ++
+            "AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='control_grants')",
+        &.{},
+        .{ .context = &old_tables, .row = Legacy.observe },
+    );
+    try std.testing.expect(old_tables.visible);
+    var repeated_migrations = try migrations.run(allocator, &writer, &.{control_schema.set});
+    defer repeated_migrations.deinit();
+    try std.testing.expectEqual(@as(usize, 0), repeated_migrations.entries.len);
+
     const Archive = struct {
         fn seed(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
-            _ = try tx.execute(
-                "CREATE TABLE control_plans (plan_id TEXT PRIMARY KEY,card_json TEXT NOT NULL,decoded_input_json TEXT NOT NULL,decision TEXT NOT NULL)",
-                &.{},
-                null,
-            );
             const card =
                 \\{"planId":"initial","flowId":"initial","digest":"digest-fixture","inputSummary":"Review input",
                 \\ "envelope":{"capabilities":[],"flows":[],"budget":{"deadline":1500,"onExceeded":"park"}},
@@ -319,11 +358,8 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     const Decisions = struct {
         fn seed(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
             for ([_][]const u8{
-                "CREATE TABLE control_tokens(target_tag TEXT,run_id TEXT,target_id TEXT,token_id TEXT,target_json TEXT,resolved INTEGER," ++
-                    "decision_principal_json TEXT,decision_json TEXT,PRIMARY KEY(target_tag,run_id,target_id))",
                 "INSERT INTO control_tokens SELECT 'Plan','',plan_id,plan_id,json_extract(card_json,'$.approval.target'),0,NULL,NULL " ++
                     "FROM control_plans WHERE plan_id IN ('z-first','a-second')",
-                "CREATE TABLE control_mutations(mutation_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,receipt_json TEXT NOT NULL)",
                 "CREATE TRIGGER fail_approval BEFORE INSERT ON flows_journal_events WHEN NEW.event_type='control.approval.approved' " ++
                     "BEGIN SELECT RAISE(ABORT,'fixture'); END",
             }) |statement| _ = try tx.execute(statement, &.{}, null);

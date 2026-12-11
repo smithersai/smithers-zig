@@ -22,7 +22,6 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
 
         fn install(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
             const seed: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-            _ = try tx.execute("CREATE TABLE control_sequences (name TEXT PRIMARY KEY,value INTEGER NOT NULL)", &.{}, null);
             _ = try tx.execute("INSERT INTO control_sequences VALUES('run',0)", &.{}, null);
             _ = try tx.execute("INSERT INTO control_plans VALUES('launch-fixture',?1,?2,'pending')", &.{
                 .{ .text = seed.card },

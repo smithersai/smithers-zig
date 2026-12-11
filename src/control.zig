@@ -19,6 +19,7 @@ pub const plan_list = @import("control/plan_list.zig");
 pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
+pub const migration_set = @import("control/schema_sql.zig").set;
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
