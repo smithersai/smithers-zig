@@ -1,0 +1,149 @@
+# Smithers port inventory
+
+Smithers is pinned to [22e35152356d4d1a9f46e8e93a26be620af7a1a6](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6).
+The workspace pins [Effect 4.1.1](https://www.npmjs.com/package/effect/v/4.1.1). Read the package source for the services that a port uses. The flow-engine fork also has an [upstream Effect workflow baseline](https://github.com/Effect-TS/effect/tree/23e176a4f05ed3e81cc13a5d70111099692ea9a5/packages/effect/src/unstable/workflow).
+Code Mode design is referenced at [OpenCode commit `2e32fd96`](https://github.com/anomalyco/opencode/tree/2e32fd96c02803ccbd13ab05908eff3fc628ccbe/packages/codemode).
+
+The pinned npm workspace has 87 members. Of those, 74 are fully in scope, 7 include headless surfaces, and 6 are UI-specific. The two native workspace crates and their two standalone fuzz crates bring the in-scope inventory to 85 tracked units.
+
+Membership comes from the root workspace globs and tracked package manifests. A package listed as Pending may already have Zig code. Mark it Verified after checking the whole scoped public contract against the pinned source, including wire formats, named errors, injected services and applicable conformance tests. Formal specifications and fixtures provide parity evidence for their owning packages. Runtime and deployment code owned by a package is tracked with that package.
+
+## Code Mode integration points
+
+| Pinned source | Contract to check |
+| --- | --- |
+| `packages/smithers/agent/chain/src/ScriptRunner.ts`, `JsonBoundary.ts`, `Outcome.ts`, `QuickJsRunner.ts` | Host-neutral runner, serialized tool calls, typed script failures, and replay-safe outcomes. |
+| `packages/smithers/agent/harness/src/QuickJSSandbox.ts`, `QuickJSLifecycle.ts`, `QuickJSVariant.ts`, `QuickJSWorkerd.ts` | Cell execution and lifecycle. Preserve authorized calls, interruption, bounded execution and durable replay across host placements. |
+| `packages/smithers/agent/src/Agent.ts`, `AgentSession.ts`, `SmithersPlugin.ts` | Wire the native runner through the agent turn and session dependency boundaries. |
+| `apps/sh/worker/CodeModeMcp.ts` | Keep the MCP catalog and its principal-bound caller, including approvals and sandbox capability checks. |
+| `apps/mvp/worker`, `apps/vibelang/worker`, `packages/smithers/mcp` | Check host bindings and headless consumers of script execution. |
+
+## Shared packages
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `smithers-ci` | `packages/ci` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/effect-electric` | `packages/effect-electric` | Full | Pending | Database sync, retry and server shape-proxy contracts. |
+| `@smthrs/effect-tanstack-db` | `packages/effect-tanstack-db` | Full | Pending | Collection, query, mutation and typed-decoding contracts used by application state. |
+| `@smthrs/errors` | `packages/errors` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/fuzz` | `packages/fuzz` | Full | Pending | Feedback-guided fuzzing and deterministic fiber simulation. |
+| `@smthrs/repo-targets` | `packages/repo-targets` | Full | Pending | Build defaults, target discovery and review rules. |
+| `@smthrs/rpc` | `packages/rpc` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `smthrs` | `packages/smthrs-deprecation` | Full | Pending | Package migration and npx compatibility behavior. |
+| `@smthrs/testing` | `packages/testing` | Full | Pending | Test hosts, deterministic fixtures, conformance and fault injection. |
+
+## Flow runtime
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `@smthrs/artifacts` | `packages/smithers/flows/artifacts` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/canonical` | `packages/smithers/flows/canonical` | Full | Pending | Canonical JSON, bounded admission and typed errors. |
+| `@smthrs/capability` | `packages/smithers/flows/capability` | Full | Pending | Capability parsing, matching, permissions and effect tiers. |
+| `@smthrs/core` | `packages/smithers/flows/core` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/crypto` | `packages/smithers/flows/crypto` | Full | Pending | Injected hashing, identity and UUID contracts. |
+| `@smthrs/database` | `packages/smithers/flows/database` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/journal` | `packages/smithers/flows/journal` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/kernel` | `packages/smithers/flows/kernel` | Full | Pending | Grant stores and service decorators at filesystem, process and network boundaries. |
+| `@smthrs/keys` | `packages/smithers/flows/keys` | Full | Pending | Persistent key derivation and stored-key validation. |
+| `@smthrs/merge-queue` | `packages/smithers/flows/merge-queue` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/observability` | `packages/smithers/flows/observability` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/flows` | `packages/smithers/flows` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/patterns` | `packages/smithers/flows/patterns` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/plan` | `packages/smithers/flows/plan` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/plan-store` | `packages/smithers/flows/plan-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/platform-browser` | `packages/smithers/flows/platform-browser` | Full | Pending | Filesystem, subprocess, durable storage and host services used in browser deployments. |
+| `@smthrs/platform-bun` | `packages/smithers/flows/platform-bun` | Full | Pending | Host capability and lifecycle contracts currently provided by Bun. |
+| `@smthrs/platform-cloudflare` | `packages/smithers/flows/platform-cloudflare` | Full | Pending | Worker host, injected persistence and durable execution dispatch. |
+| `@smthrs/platform-node` | `packages/smithers/flows/platform-node` | Full | Pending | Host capability, process confinement and durability contracts currently provided by Node. |
+| `@smthrs/run-store` | `packages/smithers/flows/run-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/sandbox` | `packages/smithers/flows/sandbox` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+
+## Agents and integrations
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `@smthrs/chain` | `packages/smithers/agent/chain` | Full | Pending | ScriptRunner, journal, trampoline, outcome and replay contract. |
+| `@smthrs/evals` | `packages/smithers/agent/evals` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/fs` | `packages/smithers/agent/fs` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/eval-swebench` | `packages/smithers/agent/harness/benchmarks/swebench` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/harness` | `packages/smithers/agent/harness` | Full | Pending | Cell execution, host calls, budgets, checkpointing and recovery. |
+| `@smthrs/harness-detect` | `packages/smithers/agent/harness-detect` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/integrations` | `packages/smithers/agent/integrations` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/memory` | `packages/smithers/agent/memory` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/model` | `packages/smithers/agent/model` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/model-host` | `packages/smithers/agent/model-host` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/agent` | `packages/smithers/agent` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/plugin` | `packages/smithers/agent/plugin` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/registry` | `packages/smithers/agent/registry` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/eval-agent` | `packages/smithers/agent/regression` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/scorers` | `packages/smithers/agent/scorers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/std` | `packages/smithers/agent/std` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+
+## Build, control and distribution
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `@smthrs/app-core` | `packages/smithers/app-core` | Full | Pending | Principal-bound core and CLI, MCP, SDK and GUI-facing protocol projections. |
+| `@smthrs/app-state` | `packages/smithers/app-state` | Full | Pending | Shared plan tree, chat and shard-sync state machine and Lean specifications. |
+| `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/build-infra` | `packages/smithers/build/infra` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/build` | `packages/smithers/build` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/targets` | `packages/smithers/build/targets` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/control` | `packages/smithers/control` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/gateway` | `packages/smithers/gateway` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/mcp` | `packages/smithers/mcp` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/migrate` | `packages/smithers/migrate` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/notifications` | `packages/smithers/notifications` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/cli` | `packages/smithers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+
+## Applications, repository workflows and evaluation suites
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `@smthrs/coding` | `.smithers/flows/coding` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smithers/release-workflows` | `.smithers/flows` | Full | Pending | Repository development, release, deployment and operational flows. |
+| `@smthrs/review` | `.smithers/flows/review` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/eval-review-seeded-bugs` | `.smithers/flows/review/seeded-bugs` | Full | Pending | Review scoring contracts and fixture evidence. |
+| `@smthrs/bug-worker` | `apps/bug-worker` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/debugger` | `apps/debugger` | Headless surfaces | Pending | MCP server, script host, CLI and examples. The browser debugger is UI. |
+| `@smthrs/maintainer-site` | `apps/maintainer-site` | Headless surfaces | Pending | Queue HTTP and SSE APIs, checked file access, review-answer journal and content indexing. The site presentation and screenshot tools are UI. |
+| `@smthrs/mvp` | `apps/mvp` | Headless surfaces | Pending | Hosted workers, persistence and migrations, provider adapters, plugins, shared protocol and state, deployment, and headless conformance. The browser components are UI. |
+| `@smthrs/sh` | `apps/sh` | Headless surfaces | Pending | Hub, CLI, local server and store, sandbox and changeset protocols, terminal transport, CITC and MCP. The terminal web presentation is UI. |
+| `@smithers/site` | `apps/site` | Headless surfaces | Pending | The docs-redirect worker and API/reference generation and sync. The Astro presentation, marketing assets and site-rendering tooling are UI. |
+| `smithers-tui` | `apps/tui` | Headless surfaces | Pending | Headless `ask` entry point, worker durability, subprocess and session integration. The terminal renderer and presentation-specific utilities are UI. |
+| `@smthrs/vibelang-site` | `apps/vibelang` | Headless surfaces | Pending | Factory worker, CLI and MCP, account and sandbox orchestration, persistence and verification. The site presentation is UI. |
+| `@smthrs/eval-authoring` | `evals/authoring` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+
+## UI-specific packages
+
+| Package | Source | Scope | Status | Contract |
+| --- | --- | --- | --- | --- |
+| `@smthrs/ui` | `packages/smithers/ui` | UI-specific | Excluded | Shared visual components and their presentation adapters. |
+| `@smthrs/repo-view` | `packages/smithers/ui/repo-view` | UI-specific | Excluded | Repository browser, highlighted file and diff, and the Markdown editor. |
+| `@smthrs/terminal-frame` | `packages/smithers/ui/terminal-frame` | UI-specific | Excluded | xterm rendering and its opaque-origin presentation frame. The terminal transport lives in apps/sh. |
+| `@smthrs/ui-css` | `packages/smithers/ui/ui-css` | UI-specific | Excluded | Visual component CSS and token helpers. |
+| `@smthrs/ui-styleguide` | `packages/smithers/ui/ui-styleguide` | UI-specific | Excluded | Browser layout and CSS tokens. |
+| `@smthrs/views` | `packages/smithers/ui/views` | UI-specific | Excluded | Generated TSX presentation sandbox and frame bridge. Agent code execution has separate runner surfaces. |
+
+## Native crates and fuzz targets
+
+| Crate | Source | Status | Contract |
+| --- | --- | --- | --- |
+| `flows-jj` | `packages/smithers/flows/jj-wasm` | Pending | Cargo workspace member. WASI reactor ABI and repository behavior. |
+| `smithers-ffi` | `packages/smithers-ffi` | Pending | Cargo workspace member. C ABI, repository operations, and native fixture and export binaries. The source crate declares AGPL-3.0-or-later. |
+| `flows-jj-fuzz` | `packages/smithers/flows/jj-wasm/fuzz` | Pending | Standalone Cargo fuzz crate excluded from the workspace. Targets exercise the WASI repository implementation. |
+| `smithers-ffi-fuzz` | `packages/smithers-ffi/fuzz` | Pending | Standalone Cargo fuzz crate excluded from the workspace. Targets exercise native ABI and repository boundaries. |
+
+The root Cargo manifest pins the upstream `jj-lib` fork at [`1d7ce38a`](https://github.com/smithersai/jj/tree/1d7ce38af52f676c5190172773f9b9081816d985). Track Smithers-owned repository and ABI behavior in the rows above. Preserve the applicable upstream license and attribution when translating source. In particular, the native C ABI crate declares different terms from the root MIT license.
+
+The standalone `docs/flow-builder/mockups/source/package.json` describes a browser design mockup. Its React, flow-diagram, and animation dependencies support presentation and its manifest lies outside the workspace globs.
