@@ -22,18 +22,33 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
 pub const Context = struct {
     ids: record.SpanIdentity,
     sampled: bool = true,
+    trace_id_width: TraceIdWidth = .full,
+
+    pub const TraceIdWidth = enum { full, compact };
 
     pub fn external(trace_id: []const u8, span_id: []const u8, sampled: bool) error{InvalidSpanIdentity}!Context {
         if (trace_id.len != 32 or span_id.len != 16) return error.InvalidSpanIdentity;
         var result: Context = .{ .ids = undefined, .sampled = sampled };
         _ = std.fmt.hexToBytes(&result.ids.trace_id, trace_id) catch return error.InvalidSpanIdentity;
         _ = std.fmt.hexToBytes(&result.ids.span_id, span_id) catch return error.InvalidSpanIdentity;
-        if (!result.valid()) return error.InvalidSpanIdentity;
+        if (!result.isValid()) return error.InvalidSpanIdentity;
         return result;
     }
 
-    fn valid(context: Context) bool {
-        return !isZero(&context.ids.trace_id) and !isZero(&context.ids.span_id);
+    /// B3 admits 64-bit trace identifiers and retains that width when relaying
+    /// them. Durable trace identities keep their 128-bit zero-padded storage.
+    pub fn compact(trace_id: []const u8, span_id: []const u8, sampled: bool) error{InvalidSpanIdentity}!Context {
+        if (trace_id.len != 16 or span_id.len != 16) return error.InvalidSpanIdentity;
+        var result: Context = .{ .ids = .{ .trace_id = @splat(0), .span_id = undefined }, .sampled = sampled, .trace_id_width = .compact };
+        _ = std.fmt.hexToBytes(result.ids.trace_id[8..], trace_id) catch return error.InvalidSpanIdentity;
+        _ = std.fmt.hexToBytes(&result.ids.span_id, span_id) catch return error.InvalidSpanIdentity;
+        if (!result.isValid()) return error.InvalidSpanIdentity;
+        return result;
+    }
+
+    pub fn isValid(context: Context) bool {
+        return !isZero(&context.ids.trace_id) and !isZero(&context.ids.span_id) and
+            (context.trace_id_width == .full or isZero(context.ids.trace_id[0..8]));
     }
 
     /// Copy the current trace and span identifiers into a detached log record.
@@ -159,7 +174,7 @@ pub const Tracer = struct {
         };
         var ids: record.SpanIdentity = undefined;
         if (parent) |context| {
-            if (!context.valid()) return error.InvalidSpanIdentity;
+            if (!context.isValid()) return error.InvalidSpanIdentity;
             ids.trace_id = context.ids.trace_id;
         } else {
             tracer.ids.fill(tracer.ids.context, tracer.io, &ids.trace_id);
@@ -168,8 +183,9 @@ pub const Tracer = struct {
         const context: Context = .{
             .ids = ids,
             .sampled = options.sampled orelse ((parent == null or parent.?.sampled) and tracer.options.minimum.admits(options.level)),
+            .trace_id_width = if (parent) |context| context.trace_id_width else .full,
         };
-        if (!context.valid()) return error.InvalidSpanIdentity;
+        if (!context.isValid()) return error.InvalidSpanIdentity;
         if (parent) |ancestor| if (std.mem.eql(u8, &ancestor.ids.span_id, &ids.span_id)) return error.InvalidSpanIdentity;
 
         const start_ns = if (tracer.options.timing) try tracer.clock.now(tracer.clock.context, tracer.io) else 0;
@@ -295,7 +311,7 @@ pub const Span = struct {
         try span.mutex.lock(span.io);
         defer span.mutex.unlock(span.io);
         if (!span.recording or span.status == .ended) return .ignored;
-        if (!input.context.valid()) return error.InvalidSpanIdentity;
+        if (!input.context.isValid()) return error.InvalidSpanIdentity;
         if (span.links.items.len == span.limits.links) return drop(&span.dropped_links);
         var captured = (try span.capture(.{ .object = input.attributes }, span.limits.bytes - span.used)) orelse
             return drop(&span.dropped_links);

@@ -11,6 +11,7 @@ const Queue = @import("observability/queue.zig").Queue;
 
 pub const console = @import("observability/console.zig");
 pub const endpoint = @import("observability/endpoint.zig");
+pub const http_trace = @import("observability/http_trace.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
@@ -542,6 +543,7 @@ fn encodeEmbeddedJson(arena: Allocator, value: Json) journal.JournalError![]u8 {
 
 test {
     _ = endpoint;
+    _ = http_trace;
     _ = resource;
     _ = metric;
     _ = record;
@@ -594,4 +596,20 @@ test "tracing matches the pinned collector records and protects nested payloads"
 
 test "tracing releases captured telemetry when an injected allocation fails" {
     try @import("observability/trace_conformance.zig").failureOwnership();
+}
+
+test "HTTP trace context matches the pinned Effect W3C and B3 propagation oracle" {
+    try @import("observability/http_trace_conformance.zig").wireOracle();
+}
+
+test "HTTP trace context rejects ambiguous and unsafe carriers" {
+    try @import("observability/http_trace_conformance.zig").ambiguousAndUnsafe();
+}
+
+test "HTTP trace context scopes client and server hops without transport effects" {
+    try @import("observability/http_trace_conformance.zig").exchangeOracle();
+}
+
+test "HTTP trace header overlay releases ownership across allocation failures" {
+    try @import("observability/http_trace_conformance.zig").overlayOwnership();
 }
