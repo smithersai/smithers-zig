@@ -15,6 +15,7 @@ pub const http_trace = @import("observability/http_trace.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
+pub const otlp_runtime = @import("observability/otlp_runtime.zig");
 pub const otlp_scope = @import("observability/otlp_scope.zig");
 pub const trace = @import("observability/trace.zig");
 pub const Clock = common.Clock;
@@ -548,6 +549,7 @@ test {
     _ = metric;
     _ = record;
     _ = otlp;
+    _ = otlp_runtime;
     _ = trace;
 }
 test "durable journal allocates a fresh sequence for repeated log messages" {
@@ -612,4 +614,16 @@ test "HTTP trace context scopes client and server hops without transport effects
 
 test "HTTP trace header overlay releases ownership across allocation failures" {
     try @import("observability/http_trace_conformance.zig").overlayOwnership();
+}
+
+test "native OTLP runtime exports redacted scoped spans to a guarded loopback collector" {
+    try @import("observability/otlp_runtime_conformance.zig").loopback(@This(), journal);
+}
+
+test "native OTLP runtime refuses bad policy and pins before opening a connection" {
+    try @import("observability/otlp_runtime_conformance.zig").refusal(@This(), journal);
+}
+
+test "native OTLP transport closes redirects and stalled response heads without reading payloads" {
+    try @import("observability/otlp_runtime_conformance.zig").redirectAndTimeout(@This(), journal);
 }
