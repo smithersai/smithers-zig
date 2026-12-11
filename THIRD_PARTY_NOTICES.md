@@ -5,6 +5,12 @@ reproduced to satisfy the terms of the licenses those components are
 distributed under. They are in addition to, and do not replace, the project's
 own `LICENSE`.
 
+## Smithers native FFI
+
+The Zig ports under `ffi/` derive from `packages/smithers-ffi` at Smithers
+commit `22e35152356d4d1a9f46e8e93a26be620af7a1a6`. They retain the upstream
+crate's `AGPL-3.0-or-later` license. The full license is in `ffi/LICENSE`.
+
 ## Effect (`Effect-TS/effect`)
 
 `@smthrs/engine` is a fork of Effect's unstable durable-flow runtime and

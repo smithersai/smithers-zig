@@ -10,7 +10,10 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{ .root_module = library });
     const run = b.addRunArtifact(tests);
-    b.step("test", "Run Smithers tests").dependOn(&run.step);
+    const test_step = b.step("test", "Run Smithers tests");
+    test_step.dependOn(&run.step);
+    const ffi_checks = addFfiTests(b, target, optimize);
+    test_step.dependOn(ffi_checks.run);
     if (b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests")) |path| {
         const options = b.addOptions();
         options.addOption([]const u8, "path", path);
@@ -83,6 +86,49 @@ pub fn build(b: *std.Build) void {
     }
     const check = b.step("check", "Check formatting and compile the tests");
     check.dependOn(&tests.step);
+    check.dependOn(ffi_checks.compile);
     check.dependOn(&cli.step);
-    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test") }, .check = true }).step);
+    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi") }, .check = true }).step);
+}
+
+const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };
+
+fn addFfiTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) FfiChecks {
+    const lines = b.createModule(.{
+        .root_source_file = b.path("src/jj_wasm/lines.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ffi = b.addModule("smithers_ffi", .{
+        .root_source_file = b.path("ffi/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "smithers_status_lines", .module = lines }},
+    });
+    const tests = b.addTest(.{ .name = "smithers-ffi", .root_module = ffi });
+    const run = b.step("test-ffi", "Run native FFI contract and linkage tests");
+    run.dependOn(&b.addRunArtifact(tests).step);
+    const os = target.result.os.tag;
+    if (os == .linux or os == .macos) {
+        const fixture = b.addLibrary(.{
+            .name = "smithers-status-fixture",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("ffi/test/status_library.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "smithers_ffi", .module = ffi }},
+            }),
+        });
+        const smoke = b.addExecutable(.{
+            .name = "smithers-status-smoke",
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        });
+        smoke.root_module.addCSourceFile(.{ .file = b.path("ffi/test/status_smoke.c"), .flags = &.{"-std=c11"} });
+        smoke.root_module.addIncludePath(b.path("ffi"));
+        smoke.root_module.linkLibrary(fixture);
+        run.dependOn(&b.addRunArtifact(smoke).step);
+    }
+    return .{ .run = run, .compile = &tests.step };
 }
