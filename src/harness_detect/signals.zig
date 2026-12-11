@@ -52,7 +52,8 @@ const Reader = struct {
 
     fn exists(reader: Reader, path: []const u8) detect.Error!bool {
         if (!detect.absolute(reader.host.pathKind(), reader.host.home)) return false;
-        return reader.host.is_file(reader.host.context, reader.io, path) catch |err| switch (err) {
+        const is_account = reader.host.account_is_file orelse reader.host.is_file;
+        return is_account(reader.host.context, reader.io, path) catch |err| switch (err) {
             error.HostUnavailable => false,
             error.OutOfMemory, error.Canceled => |host_error| return host_error,
         };

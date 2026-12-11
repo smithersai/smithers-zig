@@ -1,6 +1,7 @@
 //! Host-injected detection of the pinned Smithers harness table.
 const std = @import("std");
 const display = @import("harness_detect/display.zig");
+const native = @import("harness_detect/native.zig");
 const signals = @import("harness_detect/signals.zig");
 const contract = @import("rpc/local_app.zig");
 
@@ -13,6 +14,9 @@ pub const version_max_output = 8192;
 pub const credential_max_bytes = 256 * 1024;
 pub const parseVersionLine = display.version;
 pub const sanitizeDisplayText = display.sanitize;
+pub const NativeHost = native.Host;
+pub const NativeAccounts = native.AccountReads;
+pub const NativeVersionProcess = native.VersionProcess;
 pub const Platform = enum { darwin, win32, posix };
 pub const Env = struct { name: []const u8, value: []const u8 };
 
@@ -23,6 +27,9 @@ pub const HarnessHost = struct {
     platform: ?Platform = null,
     list_dir: *const fn (?*anyopaque, Allocator, Io, []const u8) HostError![]const []const u8,
     is_file: *const fn (?*anyopaque, Io, []const u8) HostError!bool,
+    /// Hosts that separate binary discovery from credential inspection
+    /// supply a distinct account-presence callback.
+    account_is_file: ?*const fn (?*anyopaque, Io, []const u8) HostError!bool = null,
     read_text: *const fn (?*anyopaque, Allocator, Io, []const u8, usize) HostError!?[]const u8,
     /// The host enforces the deadline and output limit and uses this exact probe environment.
     version: *const fn (?*anyopaque, Io, []const u8, []const Env, u32, []u8) HostError!?usize,
@@ -373,4 +380,5 @@ fn newerVersion(_: void, left: VersionDir, right: VersionDir) bool {
 
 test {
     _ = @import("harness_detect/conformance.zig");
+    _ = @import("harness_detect/native_conformance.zig");
 }
