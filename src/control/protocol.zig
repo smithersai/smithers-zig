@@ -226,9 +226,15 @@ pub const DomainPage = union(enum) { page: json.Json, fail: ControlError };
 pub const ControlError = union(enum) {
     Unauthorized: void,
     RunNotFound: []const u8,
+    PlanNotFound: []const u8,
+    AlreadyResolved: []const u8,
+    PlanDigestMismatch: PlanMismatch,
+    EnvelopeMismatch: PlanMismatch,
     InvalidInput: []const u8,
     PersistenceError: []const u8,
     Unavailable: []const u8,
+
+    pub const PlanMismatch = struct { planId: []const u8, expected: []const u8, actual: []const u8 };
 
     pub fn encode(fault: ControlError, allocator: std.mem.Allocator) !json.Json {
         return switch (fault) {
@@ -239,6 +245,15 @@ pub const ControlError = union(enum) {
             }),
             .InvalidInput => |issue| objectFrom(allocator, .{ ._tag = "/control/InvalidInput", .code = "invalid_input", .issue = issue }),
             .RunNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/RunNotFound", .code = "run_not_found", .runId = id }),
+            .PlanNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/PlanNotFound", .code = "plan_not_found", .planId = id }),
+            .AlreadyResolved => |id| objectFrom(allocator, .{ ._tag = "/control/AlreadyResolved", .code = "already_resolved", .requestId = id }),
+            .PlanDigestMismatch, .EnvelopeMismatch => |values| objectFrom(allocator, .{
+                ._tag = if (fault == .PlanDigestMismatch) "/control/PlanDigestMismatch" else "/control/EnvelopeMismatch",
+                .code = if (fault == .PlanDigestMismatch) "plan_digest_mismatch" else "envelope_mismatch",
+                .planId = values.planId,
+                .expected = values.expected,
+                .actual = values.actual,
+            }),
             .PersistenceError => |operation| objectFrom(allocator, .{
                 ._tag = "/control/PersistenceError",
                 .code = "persistence_failed",

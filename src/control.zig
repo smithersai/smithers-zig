@@ -16,6 +16,8 @@ pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
 pub const plan_list = @import("control/plan_list.zig");
+pub const approval_authority = @import("control/approval_authority.zig");
+pub const plan_approval = @import("control/plan_approval.zig");
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
@@ -35,6 +37,7 @@ pub const Mount = struct {
     trigger_store: ?trigger_list.Store = null,
     execution_source: ?execution_list.Source = null,
     plan_source: ?plan_list.Source = null,
+    plan_decisions: ?plan_approval.Port = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -187,6 +190,18 @@ pub const Mount = struct {
     }
 
     fn unary(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request) !wire.Exit {
+        const decision: ?approval_authority.Decision = if (std.mem.eql(u8, request.tag, "Approve")) .approved else if (std.mem.eql(u8, request.tag, "Deny")) .denied else null;
+        if (decision) |value| {
+            const port = mount.plan_decisions orelse return failed(arena, .{ .Unavailable = request.tag });
+            const input = plan_approval.Input.decode(arena, request.payload, access.principal, value) catch |err| switch (err) {
+                error.InvalidPayload => return died(arena),
+                else => |host| return host,
+            };
+            return switch (try port.decide(port.context, arena, io, input)) {
+                .receipt => |result| .{ .success = if (request.discard) .null else result },
+                .fail => |fault| failed(arena, fault),
+            };
+        }
         if (std.mem.eql(u8, request.tag, "Cancel")) {
             const service = mount.cancel_service orelse return failed(arena, .{ .Unavailable = "Cancel" });
             const input = cancel.Request.decode(request.payload) catch return died(arena);
@@ -278,7 +293,7 @@ fn respond(arena: std.mem.Allocator, writer: *std.Io.Writer, request: wire.Reque
 }
 
 fn otherProcedure(tag: []const u8) bool {
-    for ([_][]const u8{ "Plan", "Run", "Approve", "Deny", "Steer", "Signal", "Cancel", "Pause", "Resume", "Watch" }) |known| {
+    for ([_][]const u8{ "Plan", "Run", "Steer", "Signal", "Pause", "Resume" }) |known| {
         if (std.mem.eql(u8, tag, known)) return true;
     }
     return false;
@@ -331,6 +346,7 @@ test {
     _ = @import("control/watch_global_conformance.zig");
     _ = flow_list;
     _ = execution_list;
+    _ = approval_authority;
     _ = watch;
 }
 
@@ -368,6 +384,15 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
             if (query.after) |key| if (key.compare(row.key, query.order) != .lt) return .{ .entries = &.{}, .has_more = false };
             return .{ .entries = &.{row}, .has_more = false };
         }
+        fn decide(_: *const anyopaque, scratch: std.mem.Allocator, _: std.Io, input: plan_approval.Input) plan_approval.Error!plan_approval.Result {
+            if (!std.mem.eql(u8, input.request.principal.actor.id, "owner") or input.request.decision != .approved)
+                return .{ .fail = .{ .Unauthorized = {} } };
+            const receipt = protocol.objectFrom(scratch, .{ ._tag = "Accepted", .receiptId = input.key }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidPayload,
+            };
+            return .{ .receipt = receipt };
+        }
     };
     const engine_store = @import("engine_store.zig");
     const journal = @import("journal.zig");
@@ -398,6 +423,7 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         .service = .{ .store = store, .catalog = catalog },
         .authenticator = auth_service.service(),
         .watch_service = .{ .source = events, .catalog = catalog },
+        .plan_decisions = .{ .context = &fixture, .decide = Fixture.decide },
     };
     const server = (try gateway.Gateway.init(.{}, .{
         .workspace_hash = "fixture",
@@ -462,6 +488,16 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
     try std.testing.expect(event.value == .chunk);
     try std.testing.expect(exit.value.exit.exit == .success);
     try std.testing.expect(lines.next() == null);
+
+    fixture.input = "{\"_tag\":\"Request\",\"id\":\"ok\",\"tag\":\"Approve\",\"headers\":[],\"payload\":" ++
+        "{\"target\":{\"_tag\":\"Plan\",\"planId\":\"fixture\",\"digest\":\"fixture-digest\",\"envelope\":{\"capabilities\":[],\"flows\":[],\"budget\":{}}}," ++
+        "\"scope\":\"once\",\"idempotencyKey\":\"fixture-decision\",\"principal\":{\"id\":\"forged-fixture\",\"kind\":\"operator\",\"stampedAt\":0}}}\n";
+    try server.handle(allocator, io, request, listener);
+    var decision = try wire.decodeServer(allocator, std.mem.trimEnd(u8, fixture.output[0..fixture.length], "\n"), .{});
+    defer decision.deinit();
+    const receipt = decision.value.exit.exit.success.object;
+    try std.testing.expectEqualStrings("Accepted", receipt.get("_tag").?.string);
+    try std.testing.expectEqualStrings("fixture-decision", receipt.get("receiptId").?.string);
 
     const builtin = @import("builtin");
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;

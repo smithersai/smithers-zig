@@ -14,6 +14,7 @@ const triggers = @import("../triggers.zig");
 const trigger_list = @import("trigger_list.zig");
 const execution_list = @import("execution_list.zig");
 const plan_list = @import("plan_list.zig");
+const approval = @import("plan_approval.zig");
 
 pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
 pub const sqliteExecutionConformance = @import("execution_sql_conformance.zig").sqliteConformance;
@@ -314,4 +315,86 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expect((try plan_list.list(scratch, io, reader, archive.service(), denied)).fail == .PersistenceError);
     const secret_plan = (try plan_list.list(scratch, io, restricted, archive.service(), denied)).page.object;
     try std.testing.expectEqual(@as(usize, 0), secret_plan.get("items").?.array.items.len);
+
+    const Decisions = struct {
+        fn seed(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            for ([_][]const u8{
+                "CREATE TABLE control_tokens(target_tag TEXT,run_id TEXT,target_id TEXT,token_id TEXT,target_json TEXT,resolved INTEGER," ++
+                    "decision_principal_json TEXT,decision_json TEXT,PRIMARY KEY(target_tag,run_id,target_id))",
+                "INSERT INTO control_tokens SELECT 'Plan','',plan_id,plan_id,json_extract(card_json,'$.approval.target'),0,NULL,NULL " ++
+                    "FROM control_plans WHERE plan_id IN ('z-first','a-second')",
+                "CREATE TABLE control_mutations(mutation_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,receipt_json TEXT NOT NULL)",
+                "CREATE TRIGGER fail_approval BEFORE INSERT ON flows_journal_events WHEN NEW.event_type='control.approval.approved' " ++
+                    "BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            }) |statement| _ = try tx.execute(statement, &.{}, null);
+        }
+
+        fn repair(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute("DROP TRIGGER fail_approval", &.{}, null);
+        }
+    };
+    var consensus: journal.NativeConsensus = .{ .digest = .standard };
+    var decision_history: journal.SqliteStore = .{ .writer = &writer, .consensus = consensus.service() };
+    try decision_history.initialize();
+    defer decision_history.deinit() catch |err| std.log.err("decision fixture history close failed: {t}", .{err});
+    try writer.write(.{ .context = null, .run = Decisions.seed });
+    const decisions: approval.SqliteService = .{
+        .history = &decision_history,
+        .policy = .local,
+        .digest = .standard,
+        .clock = store.clock,
+        .redactor = .structural,
+    };
+    const port = decisions.service();
+    const local: protocol.Principal = .{ .actor = .{ .id = "local", .kind = "operator" }, .stamped_at = 0 };
+    const submitted = card.get("approval").?;
+    const remote = try approval.Input.decode(scratch, submitted, reader.principal, .approved);
+    try std.testing.expect((try port.decide(port.context, scratch, io, remote)).fail == .Unauthorized);
+    const trusted = try approval.Input.decode(scratch, submitted, local, .approved);
+    try std.testing.expect((try port.decide(port.context, scratch, io, trusted)).fail == .PersistenceError);
+    const after_rollback = (try plan_list.list(scratch, io, reader, archive.service(), by_flow)).page.object.get("items").?.array.items[0].object;
+    try std.testing.expectEqualStrings("z-first", after_rollback.get("card").?.object.get("planId").?.string);
+    try writer.write(.{ .context = null, .run = Decisions.repair });
+
+    const accepted = (try port.decide(port.context, scratch, io, trusted)).receipt.object;
+    try std.testing.expectEqualStrings("Accepted", accepted.get("_tag").?.string);
+    const MatchingReceipt = struct {
+        found: bool = false,
+        fn read(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
+            const receipt: *@This() = @ptrCast(@alignCast(context orelse return error.Schema));
+            if (receipt.found or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1)
+                return error.Schema;
+            receipt.found = true;
+        }
+    };
+    var matching: MatchingReceipt = .{};
+    try writer.query("SELECT 1 FROM control_mutations WHERE mutation_key=?1 AND fingerprint=?2", &.{
+        .{ .text = "approved:actor:0829c72cd461579d030ed810aa336096662df97ca838cbc236e14f19b90445dd:request-fixture" },
+        .{ .text = "control-mutation:v2:e45c18e0ff2c096c741cafb2aa55ed8c8f88fdb20fc7b9574884a89df2419e81" },
+    }, .{ .context = &matching, .row = MatchingReceipt.read });
+    try std.testing.expect(matching.found);
+    const repeated = (try port.decide(port.context, scratch, io, trusted)).receipt.object;
+    try std.testing.expectEqualStrings("AlreadyApplied", repeated.get("_tag").?.string);
+    try std.testing.expectEqualStrings("request-fixture", repeated.get("receiptId").?.string);
+    const other = try protocol.objectFrom(scratch, .{ .target = trusted.target, .scope = "run", .idempotencyKey = trusted.key });
+    const conflicting = try approval.Input.decode(scratch, other, local, .approved);
+    try std.testing.expectEqualStrings("Conflict", (try port.decide(port.context, scratch, io, conflicting)).receipt.object.get("_tag").?.string);
+    const renewed = try protocol.objectFrom(scratch, .{ .target = trusted.target, .scope = "once", .idempotencyKey = "another-fixture" });
+    const renewed_input = try approval.Input.decode(scratch, renewed, local, .approved);
+    try std.testing.expect((try port.decide(port.context, scratch, io, renewed_input)).fail == .AlreadyResolved);
+
+    const denial = last_summary.get("card").?.object.get("approval").?;
+    const denied_input = try approval.Input.decode(scratch, denial, local, .denied);
+    try std.testing.expectEqualStrings("Accepted", (try port.decide(port.context, scratch, io, denied_input)).receipt.object.get("_tag").?.string);
+    const log: journal.Journal = .{ .io = io, .store = decision_history.service(), .digest = .standard, .redactor = .structural };
+    for ([_][]const u8{ "plan:z-first", "plan:a-second", "audit:approval" }, [_][]const u8{
+        "control.approval.approved",
+        "control.approval.denied",
+        "control.approval.refused",
+    }) |partition, event| {
+        var page = try log.entries(allocator, .{ .run_id = partition, .limit = 10 });
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.entries.len);
+        try std.testing.expectEqualStrings(event, page.entries[0].event_type);
+    }
 }

@@ -148,7 +148,7 @@ const Scan = struct {
     }
 };
 
-const ProjectionError = Allocator.Error || error{InvalidPayload};
+pub const ProjectionError = Allocator.Error || error{InvalidPayload};
 
 fn cardProjection(arena: Allocator, value: json.Json, id: []const u8) ProjectionError!json.Object {
     const card = try json.object(value);
@@ -219,12 +219,21 @@ fn envelope(arena: Allocator, value: json.Json) ProjectionError!json.Object {
     return output;
 }
 
-fn approval(arena: Allocator, value: json.Json) ProjectionError!json.Object {
+pub fn approval(arena: Allocator, value: json.Json) ProjectionError!json.Object {
     const fields = try json.object(value);
     const scope = try json.field(fields, "scope");
     if (!std.mem.eql(u8, scope, "once") and !std.mem.eql(u8, scope, "run") and !std.mem.eql(u8, scope, "remembered"))
         return error.InvalidPayload;
-    const original = try json.object(try json.require(fields, "target"));
+    const target = try approvalTarget(arena, try json.require(fields, "target"));
+    var output: json.Object = .empty;
+    try output.put(arena, "target", .{ .object = target });
+    try output.put(arena, "scope", .{ .string = scope });
+    try output.put(arena, "idempotencyKey", .{ .string = try json.field(fields, "idempotencyKey") });
+    return output;
+}
+
+pub fn approvalTarget(arena: Allocator, value: json.Json) ProjectionError!json.Object {
+    const original = try json.object(value);
     const tag = try json.field(original, "_tag");
     var target: json.Object = .empty;
     if (std.mem.eql(u8, tag, "Plan")) {
@@ -236,11 +245,7 @@ fn approval(arena: Allocator, value: json.Json) ProjectionError!json.Object {
     try target.put(arena, "_tag", .{ .string = tag });
     try target.put(arena, "digest", .{ .string = try json.field(original, "digest") });
     try target.put(arena, "envelope", .{ .object = try envelope(arena, try json.require(original, "envelope")) });
-    var output: json.Object = .empty;
-    try output.put(arena, "target", .{ .object = target });
-    try output.put(arena, "scope", .{ .string = scope });
-    try output.put(arena, "idempotencyKey", .{ .string = try json.field(fields, "idempotencyKey") });
-    return output;
+    return target;
 }
 
 fn decode(arena: Allocator, source: []const u8) database.DatabaseError!json.Json {
