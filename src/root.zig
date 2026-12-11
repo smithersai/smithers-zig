@@ -20,6 +20,7 @@ pub const evals = @import("evals.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
 pub const fs = @import("fs.zig");
+pub const integrations = @import("integrations.zig");
 pub const gateway = @import("gateway.zig");
 pub const grant_store = @import("grant_store.zig");
 pub const harness = @import("harness.zig");
@@ -84,6 +85,7 @@ test {
     _ = flow;
     _ = flow_runtime;
     _ = fs;
+    _ = integrations;
     _ = gateway;
     _ = grant_store;
     _ = harness;
