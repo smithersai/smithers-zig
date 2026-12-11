@@ -52,16 +52,18 @@ pub const SqlCatalog = struct {
         const catalog: *const SqlCatalog = @ptrCast(@alignCast(context));
         try io.checkCancel();
         if (catalog.writer.client.dialect != .sqlite) return error.PersistenceFailed;
-        if (launcher != null) return null;
         const address = run_store.storageKey(catalog.digest, id) catch |err| switch (err) {
             error.InvalidRun => return null,
             else => return error.PersistenceFailed,
         };
+        const scope = launcherArgs(launcher);
         var rows: Rows = .{ .arena = arena, .limit = 1 };
+        const statement = "WITH stored(document) AS (SELECT CAST(payload AS TEXT) " ++
+            "FROM smithers_native_state WHERE id = ?1), " ++ run_fields ++ values ++
+            "WHERE (?2 IS NULL OR actor_id = ?2) AND (?3 IS NULL OR actor_kind = ?3)";
         catalog.writer.query(
-            "SELECT json_extract(CAST(payload AS TEXT), '$.runId'), " ++
-                "json_extract(CAST(payload AS TEXT), '$.createdAtMs') FROM smithers_native_state WHERE id = ?1",
-            &.{.{ .text = &address }},
+            statement,
+            &.{ .{ .text = &address }, scope[0], scope[1] },
             .{ .context = &rows, .row = Rows.collect },
         ) catch |err| return map(err);
         if (rows.entries.items.len == 0) return null;
@@ -73,44 +75,29 @@ pub const SqlCatalog = struct {
         try io.checkCancel();
         if (catalog.writer.client.dialect != .sqlite or query.limit == 0 or query.limit > protocol.max_limit)
             return error.PersistenceFailed;
-        // Native engine rows have no control launch attribution. Only a
-        // reader with global visibility can access this backing catalog.
-        if (query.launcher != null) return .{ .entries = &.{}, .has_more = false };
-        if (query.after) |key| {
-            if (!key.valid()) return error.PersistenceFailed;
-            if (query.order == null and key.source == 1 and key.sequence != 0)
-                return .{ .entries = &.{}, .has_more = false };
-        }
+        if (query.after) |key| if (!key.valid()) return error.PersistenceFailed;
 
-        const initial = "WITH runs(run_id, created) AS (" ++
-            "SELECT json_extract(CAST(payload AS TEXT), '$.runId'), " ++
-            "json_extract(CAST(payload AS TEXT), '$.createdAtMs') FROM smithers_native_state " ++
-            "WHERE id >= 'run-store/' AND id < 'run-store0') " ++
-            "SELECT run_id, created FROM runs WHERE (?1 IS NULL OR created >= ?1) AND (?2 IS NULL OR created < ?2) ";
-        // Cursor tuples differ for an old control-source key at the exact same
-        // timestamp. All native keys have (source=1, sequence=0).
-        const tie_admitted = if (query.after) |key| key.source == 0 else false;
-        const statement = switch (query.order orelse .oldest) {
-            .oldest => initial ++ "AND (?3 IS NULL OR created > ?3 OR " ++
-                "(created = ?3 AND CASE ?5 WHEN 1 THEN 1 WHEN 2 THEN 0 ELSE run_id COLLATE BINARY > ?4 END)) " ++
-                "ORDER BY created ASC, run_id COLLATE BINARY ASC LIMIT ?6",
-            .newest => initial ++ "AND (?3 IS NULL OR created < ?3 OR " ++
-                "(created = ?3 AND CASE ?5 WHEN 1 THEN 1 WHEN 2 THEN 0 ELSE run_id COLLATE BINARY < ?4 END)) " ++
-                "ORDER BY created DESC, run_id COLLATE BINARY DESC LIMIT ?6",
-        };
-        var boundary: ?protocol.Key = query.after;
-        if (query.order == null and tie_admitted) boundary = null;
-        const tie_mode: i64 = if (boundary) |key| mode: {
-            if (key.source == 1 and key.sequence == 0) break :mode 0;
-            const newest = query.order == .newest;
-            break :mode if ((key.source == 1) == newest) 1 else 2;
-        } else 0;
+        const initial = "WITH stored(document) AS (SELECT CAST(payload AS TEXT) " ++
+            "FROM smithers_native_state WHERE id >= 'run-store/' AND id < 'run-store0'), " ++
+            run_fields ++ values ++ "WHERE (?1 IS NULL OR created >= ?1) AND (?2 IS NULL OR created < ?2) " ++
+            "AND (?3 IS NULL OR actor_id = ?3) AND (?4 IS NULL OR actor_kind = ?4) ";
+        const statement = if (query.order) |order| switch (order) {
+            .oldest => initial ++ "AND (?5 IS NULL OR (created, source, sequence, run_id COLLATE BINARY) > (?5, ?6, ?7, ?8)) " ++
+                "ORDER BY created, source, sequence, run_id COLLATE BINARY LIMIT ?9",
+            .newest => initial ++ "AND (?5 IS NULL OR (created, source, sequence, run_id COLLATE BINARY) < (?5, ?6, ?7, ?8)) " ++
+                "ORDER BY created DESC, source DESC, sequence DESC, run_id COLLATE BINARY DESC LIMIT ?9",
+        } else initial ++ "AND (?5 IS NULL OR (source, sequence, created, run_id COLLATE BINARY) > (?6, ?7, ?5, ?8)) " ++
+            "ORDER BY source, sequence, created, run_id COLLATE BINARY LIMIT ?9";
+        const scope = launcherArgs(query.launcher);
         const args: []const database.Value = &.{
             if (query.since) |time| .{ .real = time } else .null,
             if (query.until) |time| .{ .real = time } else .null,
-            if (boundary) |key| .{ .integer = @intCast(key.createdAt) } else .null,
-            if (boundary) |key| .{ .text = key.runId } else .null,
-            .{ .integer = tie_mode },
+            scope[0],
+            scope[1],
+            if (query.after) |key| .{ .integer = @intCast(key.createdAt) } else .null,
+            if (query.after) |key| .{ .integer = key.source } else .null,
+            if (query.after) |key| .{ .integer = @intCast(key.sequence) } else .null,
+            if (query.after) |key| .{ .text = key.runId } else .null,
             .{ .integer = @intCast(query.limit + 1) },
         };
         var rows: Rows = .{ .arena = arena, .limit = query.limit + 1 };
@@ -121,6 +108,21 @@ pub const SqlCatalog = struct {
         };
     }
 };
+
+// Launch identity comes from write-once row metadata. The executor-owned
+// stateJson document cannot confer authority, including for legacy rows.
+const is_engine_run = "COALESCE(json_type(document, '$.launch'), 'null') = 'null'";
+const run_fields = "runs AS (SELECT json_extract(document, '$.runId') AS run_id, " ++
+    "json_extract(document, '$.createdAtMs') AS created, CASE WHEN " ++ is_engine_run ++ " THEN 1 ELSE 0 END AS source, " ++
+    "CASE WHEN " ++ is_engine_run ++ " THEN 0 WHEN json_type(document, '$.launch.sequence') = 'integer' " ++
+    "THEN json_extract(document, '$.launch.sequence') END AS sequence, " ++
+    "json_extract(document, '$.launch.actor.id') AS actor_id, json_extract(document, '$.launch.actor.kind') AS actor_kind FROM stored) ";
+const values = "SELECT run_id, created, source, sequence, actor_id, actor_kind FROM runs ";
+
+fn launcherArgs(launcher: ?protocol.Launcher) [2]database.Value {
+    const scope = launcher orelse return .{ .null, .null };
+    return .{ .{ .text = scope.id }, if (scope.kind) |kind| .{ .text = kind } else .null };
+}
 
 const PlanRows = struct {
     arena: std.mem.Allocator,
@@ -157,15 +159,27 @@ const Rows = struct {
 
     fn collect(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
         const rows: *Rows = @ptrCast(@alignCast(context.?));
-        if (fields.len != 2 or fields[0].value != .text or fields[1].value != .integer or rows.entries.items.len >= rows.limit)
+        if (fields.len != 6 or fields[0].value != .text or fields[1].value != .integer or
+            fields[2].value != .integer or fields[3].value != .integer or rows.entries.items.len >= rows.limit)
             return error.Schema;
         const created = fields[1].value.integer;
-        if (created < 0) return error.Schema;
+        const source = fields[2].value.integer;
+        const sequence = fields[3].value.integer;
+        if (created < 0 or source < 0 or source > 1 or sequence < 0) return error.Schema;
         const id = fields[0].value.text;
-        var key: protocol.Key = .{ .source = 1, .sequence = 0, .createdAt = @intCast(created), .runId = id };
-        if (!key.valid()) return error.Schema;
+        var by: ?protocol.Actor = null;
+        const actor_id = fields[4].value;
+        const actor_kind = fields[5].value;
+        if (actor_id != .null or actor_kind != .null) {
+            if (source != 0 or actor_id != .text or actor_kind != .text) return error.Schema;
+            const actor: protocol.Actor = .{ .id = actor_id.text, .kind = actor_kind.text };
+            if (!actor.valid()) return error.Schema;
+            by = .{ .id = try rows.arena.dupe(u8, actor.id), .kind = try rows.arena.dupe(u8, actor.kind) };
+        }
+        var key: protocol.Key = .{ .source = @intCast(source), .sequence = @intCast(sequence), .createdAt = @intCast(created), .runId = id };
+        if (!key.valid() or (key.source == 0 and std.mem.startsWith(u8, id, "plan:"))) return error.Schema;
         key.runId = try rows.arena.dupe(u8, id);
-        try rows.entries.append(rows.arena, .{ .key = key });
+        try rows.entries.append(rows.arena, .{ .key = key, .launched_by = by });
     }
 };
 

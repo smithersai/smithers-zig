@@ -23,7 +23,7 @@ pub const Status = enum {
     }
 };
 pub const Order = enum { newest, oldest };
-pub const Actor = struct { id: []const u8, kind: []const u8 };
+pub const Actor = @import("../run_store.zig").LaunchActor;
 pub const Principal = struct { actor: Actor, stamped_at: i64 };
 pub const Access = struct { principal: Principal, sees_all_runs: bool = false };
 pub const Launcher = struct {

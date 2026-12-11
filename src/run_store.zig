@@ -33,6 +33,25 @@ pub const Waiting = struct {
     request: ?[]const u8 = null,
 };
 
+pub const LaunchActor = struct {
+    id: []const u8,
+    kind: []const u8,
+
+    pub fn valid(actor: LaunchActor) bool {
+        return validText(actor.id, 4096) and validText(actor.kind, 4096);
+    }
+};
+
+pub const Launch = struct {
+    sequence: u64,
+    actor: ?LaunchActor = null,
+
+    pub fn valid(launch: Launch) bool {
+        if (launch.sequence > (1 << 53) - 1) return false;
+        return if (launch.actor) |actor| actor.valid() else true;
+    }
+};
+
 pub const RunRow = struct {
     runId: []const u8,
     createdAtMs: i64,
@@ -45,6 +64,7 @@ pub const RunRow = struct {
     cancelAcknowledgedAtMs: ?i64 = null,
     stateJson: []const u8,
     waiting: ?Waiting = null,
+    launch: ?Launch = null,
     // A rewind suspends normal claims while retaining the prior wait for rollback.
     rewindAuditId: ?[]const u8 = null,
 };
@@ -92,9 +112,20 @@ pub const RunStore = struct {
     clock: Clock,
 
     pub fn create(store: RunStore, id: []const u8, state_json: []const u8) RunStoreError!void {
+        return store.createRow(id, state_json, null);
+    }
+
+    /// The Control admission service supplies its authenticated actor and sequence.
+    /// Mutable executor state is stored separately from this write-once evidence.
+    pub fn createLaunched(store: RunStore, id: []const u8, state_json: []const u8, launch: Launch) RunStoreError!void {
+        if (!launch.valid() or std.mem.startsWith(u8, id, "plan:")) return error.InvalidRun;
+        return store.createRow(id, state_json, launch);
+    }
+
+    fn createRow(store: RunStore, id: []const u8, state_json: []const u8, launch: ?Launch) RunStoreError!void {
         try validateState(store.allocator, state_json);
         const created = try store.now();
-        const row: RunRow = .{ .runId = id, .createdAtMs = created, .stateJson = state_json };
+        const row: RunRow = .{ .runId = id, .createdAtMs = created, .stateJson = state_json, .launch = launch };
         if (!try store.replace(null, row)) return error.Constraint;
     }
 
@@ -109,6 +140,12 @@ pub const RunStore = struct {
         if (!std.mem.eql(u8, parsed.value.runId, id)) {
             parsed.deinit();
             return error.DecodeFailed;
+        }
+        if (parsed.value.launch) |launch| {
+            if (!launch.valid() or std.mem.startsWith(u8, id, "plan:")) {
+                parsed.deinit();
+                return error.DecodeFailed;
+            }
         }
         return .{ .revision = data.revision, .parsed = parsed };
     }

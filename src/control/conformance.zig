@@ -118,4 +118,64 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     var private = (try watching.open(allocator, restricted, .{ .follow = false })).stream;
     defer private.deinit();
     try std.testing.expectEqual(.done, try private.next(.none));
+
+    const user: run_store.LaunchActor = .{ .id = "operator", .kind = "user" };
+    const peer: run_store.LaunchActor = .{ .id = "operator", .kind = "service" };
+    const flow = "{\"flowName\":\"discovered\"}";
+    try store.createLaunched("run-owned", flow, .{ .sequence = 42, .actor = user });
+    try store.createLaunched("run-peer", flow, .{ .sequence = 43, .actor = peer });
+    try store.createLaunched("run-unstamped", flow, .{ .sequence = 44 });
+    try std.testing.expectError(error.InvalidRun, store.createLaunched("plan:foreign", flow, .{ .sequence = 44, .actor = user }));
+    try std.testing.expectError(error.Constraint, store.createLaunched("run-owned", flow, .{ .sequence = 45, .actor = peer }));
+    try std.testing.expectEqual(.activated, try store.claimAndOwn("run-owned", .{}, owner, 200, null));
+    try std.testing.expectEqual(.transitioned, try store.transitionOwned("run-owned", owner, .completed, "{\"flowName\":\"replaced\"}", .cancel_absent));
+
+    // The pre-attribution wire format may omit launch entirely. An executor
+    // document naming a principal cannot make the row visible to that actor.
+    const forged_key = try store.key("run-v0");
+    _ = try backing.service().commit(allocator, io, &forged_key, null, "{\"runId\":\"run-v0\",\"createdAtMs\":100,\"stateJson\":\"{\\\"flowName\\\":\\\"old\\\",\\\"launchedBy\\\":{\\\"id\\\":\\\"operator\\\",\\\"kind\\\":\\\"user\\\"}}\"}");
+    var legacy = try store.get("run-v0");
+    defer legacy.deinit();
+    try std.testing.expect(legacy.row().launch == null);
+
+    const visible = (try service.list(scratch, io, restricted, .{ .limit = 1 })).ok;
+    try std.testing.expectEqual(@as(usize, 1), visible.items.len);
+    try std.testing.expectEqualStrings("run-owned", visible.items[0].runId);
+    try std.testing.expectEqualStrings("replaced", visible.items[0].flowId);
+    try std.testing.expectEqualStrings("user", visible.items[0].launchedBy.?.kind);
+    try std.testing.expect(visible.nextCursor == null);
+    for ([_][]const u8{ "run-peer", "run-v0", "run-unstamped" }) |id| {
+        const absent = (try service.list(scratch, io, restricted, .{ .filters = .{ .runId = id } })).ok;
+        try std.testing.expectEqual(@as(usize, 0), absent.items.len);
+        const denied = (try watching.open(allocator, restricted, .{ .run_id = id, .follow = false })).fail;
+        try std.testing.expect(denied == .RunNotFound);
+        try std.testing.expectEqualStrings(id, denied.RunNotFound);
+    }
+    const both = (try service.list(scratch, io, reader, .{ .filters = .{ .principalId = user.id } })).ok;
+    try std.testing.expectEqual(@as(usize, 2), both.items.len);
+    try std.testing.expectEqualStrings("run-peer", both.items[1].runId);
+
+    const orders = [_]?protocol.Order{ null, .oldest, .newest };
+    const sorted = [orders.len][7][]const u8{
+        .{ "run-owned", "run-peer", "run-unstamped", "run-a", "run-b", "run-v0", "run-c" },
+        .{ "run-a", "run-b", "run-v0", "run-owned", "run-peer", "run-unstamped", "run-c" },
+        .{ "run-c", "run-unstamped", "run-peer", "run-owned", "run-v0", "run-b", "run-a" },
+    };
+    for (orders, sorted) |order, ids| {
+        var paged: protocol.List = .{ .order = order, .limit = 1 };
+        for (ids) |id| {
+            const next = (try service.list(scratch, io, reader, paged)).ok;
+            try std.testing.expectEqualStrings(id, next.items[0].runId);
+            paged.cursor = next.nextCursor;
+        }
+        try std.testing.expect(paged.cursor == null);
+    }
+
+    for ([_][]const u8{ "run-owned", "run-peer", "run-v0", "run-unstamped" }) |id| {
+        _ = try source.emitDurableUnfenced(allocator, .{ .run_id = id, .source_id = "fixture", .event_type = "ready", .payload = .null });
+    }
+    var scoped_watch = (try watching.open(allocator, restricted, .{ .follow = false })).stream;
+    defer scoped_watch.deinit();
+    try std.testing.expectEqualStrings("run-owned", (try scoped_watch.next(.none)).event.runId);
+    try std.testing.expectEqual(.done, try scoped_watch.next(.none));
 }
