@@ -42,6 +42,25 @@ pub const NativeRead = struct {
         try native.writer.query(sql, &.{}, .{ .context = null, .row = noRows });
     }
 
+    pub fn hasTable(native: *NativeRead, name: []const u8) !bool {
+        const Probe = struct {
+            found: bool = false,
+
+            fn read(context: ?*anyopaque, fields: []const smithers.database.Field) smithers.database.DatabaseError!void {
+                const probe: *@This() = @ptrCast(@alignCast(context orelse return error.Schema));
+                if (probe.found or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1)
+                    return error.Schema;
+                probe.found = true;
+            }
+        };
+        var probe: Probe = .{};
+        try native.writer.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1", &.{.{ .text = name }}, .{
+            .context = &probe,
+            .row = Probe.read,
+        });
+        return probe.found;
+    }
+
     pub fn service(native: *NativeRead) smithers.control.ReadService {
         return .{
             .store = .{

@@ -221,6 +221,8 @@ pub const ListResponse = struct {
     nextCursor: ?[]const u8 = null,
 };
 
+pub const DomainPage = union(enum) { page: json.Json, fail: ControlError };
+
 pub const ControlError = union(enum) {
     Unauthorized: void,
     RunNotFound: []const u8,

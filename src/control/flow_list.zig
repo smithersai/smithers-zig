@@ -19,7 +19,7 @@ pub const Page = struct {
     warnings: ?[]const registry.Warning = null,
     nextCursor: ?[]const u8 = null,
 };
-pub const Result = union(enum) { page: json.Json, fail: protocol.ControlError };
+pub const Result = protocol.DomainPage;
 pub const ReadError = Allocator.Error || Io.Cancelable || error{DiscoveryUnavailable};
 
 /// The caller grants a registry projection for this authenticated principal.

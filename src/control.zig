@@ -13,6 +13,7 @@ pub const read = @import("control/read.zig");
 pub const watch = @import("control/watch.zig");
 pub const cancel = @import("control/cancel.zig");
 pub const flow_list = @import("control/flow_list.zig");
+pub const trigger_list = @import("control/trigger_list.zig");
 const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
@@ -28,6 +29,7 @@ pub const Mount = struct {
     watch_service: ?watch.Service = null,
     cancel_service: ?cancel.Port = null,
     flow_source: ?flow_list.Source = null,
+    trigger_store: ?trigger_list.Store = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -206,8 +208,14 @@ pub const Mount = struct {
             const fields = request.payload.object;
             if (fields.get("_tag")) |tag| {
                 if (tag == .string) {
-                    if (std.mem.eql(u8, tag.string, "flows")) {
-                        const result = flow_list.list(arena, io, access, mount.flow_source, fields) catch |err| switch (err) {
+                    const domain: ?(anyerror!protocol.DomainPage) = if (std.mem.eql(u8, tag.string, "flows"))
+                        flow_list.list(arena, io, access, mount.flow_source, fields)
+                    else if (std.meta.stringToEnum(trigger_list.Kind, tag.string)) |kind|
+                        trigger_list.list(arena, io, access, mount.trigger_store, mount.service.catalog, kind, fields)
+                    else
+                        null;
+                    if (domain) |response| {
+                        const result = response catch |err| switch (err) {
                             error.InvalidPayload => return died(arena),
                             else => return err,
                         };
@@ -269,7 +277,7 @@ fn otherProcedure(tag: []const u8) bool {
 }
 
 fn otherListKind(kind: []const u8) bool {
-    for ([_][]const u8{ "executions", "triggers", "fires", "plans" }) |other| {
+    for ([_][]const u8{ "executions", "plans" }) |other| {
         if (std.mem.eql(u8, kind, other)) return true;
     }
     return false;

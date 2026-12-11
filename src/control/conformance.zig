@@ -10,6 +10,8 @@ const plan = @import("../plan.zig");
 const plan_store = @import("../plan_store.zig");
 const watch = @import("watch.zig");
 const journal = @import("../journal.zig");
+const triggers = @import("../triggers.zig");
+const trigger_list = @import("trigger_list.zig");
 
 pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
 const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
@@ -180,4 +182,63 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     defer scoped_watch.deinit();
     try std.testing.expectEqualStrings("run-owned", (try scoped_watch.next(.none)).event.runId);
     try std.testing.expectEqual(.done, try scoped_watch.next(.none));
+
+    const schedules: triggers.SqlStore = .{ .writer = &writer, .clock = .{ .context = &clock, .now = Fixture.now } };
+    try schedules.initialize();
+    const names = [_][]const u8{ "owning-trigger", "foreign-trigger", "claimed-trigger" };
+    for (names, 1..) |id, index| {
+        const declaration = try protocol.objectFrom(scratch, .{
+            .id = id,
+            .flowId = "fixture",
+            .input = .{ .probe = true },
+            .cron = "* * * * *",
+            .enabled = true,
+        });
+        const registration = (try schedules.register(scratch, declaration)).admitted;
+        const occurrence: i64 = @as(i64, @intCast(index)) * 60_000;
+        var claim = try schedules.claimFire(allocator, .{ .trigger_id = id, .occurrence = occurrence, .expected_revision = registration.revision });
+        defer claim.deinit();
+        if (index != 3) try schedules.recordResult(.{ .trigger_id = id, .result = .{
+            .occurrence = occurrence,
+            .outcome = .launched,
+            .reservation_id = claim.claim.fire.reservation_id,
+            .run_id = if (index == 1) "run-owned" else "run-peer",
+        } });
+    }
+    try schedules.heartbeat("fixture", 198);
+    const limit = (try protocol.objectFrom(scratch, .{ .limit = 1 })).object;
+    const options = (try trigger_list.list(scratch, io, reader, schedules, catalog.service(), .triggers, limit)).page.object;
+    try std.testing.expectEqualStrings("triggers", options.get("_tag").?.string);
+    try std.testing.expectEqualStrings("1", options.get("nextCursor").?.string);
+    const first_trigger = options.get("items").?.array.items[0].object;
+    try std.testing.expectEqualStrings("claimed-trigger", first_trigger.get("triggerId").?.string);
+    try std.testing.expect(first_trigger.get("activeRunId") == null);
+    try std.testing.expectEqual(@as(i64, 198), first_trigger.get("schedulerLastTickMs").?.integer);
+    const next_five = first_trigger.get("nextOccurrencesMs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), next_five.len);
+    for (next_five, 1..) |next, index| try std.testing.expectEqual(@as(i64, @intCast(index * 60_000)), next.integer);
+    const hidden_triggers = (try trigger_list.list(scratch, io, restricted, schedules, catalog.service(), .triggers, limit)).page.object;
+    try std.testing.expectEqual(@as(usize, 0), hidden_triggers.get("items").?.array.items.len);
+    const newest_fire = (try trigger_list.list(scratch, io, reader, schedules, catalog.service(), .fires, limit)).page.object;
+    const reserved = newest_fire.get("items").?.array.items[0].object;
+    try std.testing.expect(reserved.get("outcome").? == .null);
+    try std.testing.expect(reserved.get("runId") == null);
+
+    const Seed = struct {
+        fn run(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<128) " ++
+                    "INSERT INTO flows_trigger_fires (trigger_id,occurrence_at_ms,outcome,run_id) " ++
+                    "SELECT 'foreign-trigger',180000+n,'launched','run-peer' FROM rows",
+                &.{},
+                null,
+            );
+        }
+    };
+    try writer.write(.{ .context = null, .run = Seed.run });
+    const admitted_fires = (try trigger_list.list(scratch, io, restricted, schedules, catalog.service(), .fires, limit)).page.object;
+    const admitted_items = admitted_fires.get("items").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), admitted_items.len);
+    try std.testing.expectEqualStrings("run-owned", admitted_items[0].object.get("runId").?.string);
+    try std.testing.expect(admitted_fires.get("nextCursor") == null);
 }
