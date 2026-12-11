@@ -1,0 +1,11 @@
+//! Native workspace install planning, version checks, and manager composition.
+pub const Install = @import("build/install.zig");
+pub const PackageManager = @import("build/package_manager.zig");
+pub const Runtime = @import("build/runtime.zig");
+pub const Workspace = @import("build/workspace.zig");
+pub const BunLockfile = @import("build/bun_lockfile.zig");
+pub const Toml = @import("build/config.zig").Toml;
+
+test {
+    _ = @import("build/conformance.zig");
+}

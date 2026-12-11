@@ -6,6 +6,7 @@ pub const attempt_store = @import("attempt_store.zig");
 pub const canonical = @import("canonical.zig");
 pub const claimed_runtime = @import("claimed_runtime.zig");
 pub const bounded_json = @import("bounded_json.zig");
+pub const build = @import("build.zig");
 pub const build_infra = @import("build_infra.zig");
 pub const capability = @import("capability.zig");
 pub const control = @import("control.zig");
@@ -79,6 +80,7 @@ test {
     _ = canonical;
     _ = claimed_runtime;
     _ = bounded_json;
+    _ = build;
     _ = build_infra;
     _ = capability;
     _ = control;
