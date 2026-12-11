@@ -40,6 +40,23 @@ pub const Claim = struct { owner: runs.OwnerId, evidence: ?runs.ownership.Livene
 pub const Renderer = struct {
     context: ?*anyopaque,
     render: *const fn (?*anyopaque, Allocator, Io, registry.Descriptor, []const u8, Json) AgentSessionError![]const u8,
+
+    pub const markdown: Renderer = .{ .context = null, .render = renderMarkdown };
+
+    fn renderMarkdown(_: ?*anyopaque, allocator: Allocator, _: Io, descriptor: registry.Descriptor, body: []const u8, payload: Json) AgentSessionError![]const u8 {
+        const schema = registry.descriptor.field(descriptor.value, "input") orelse return error.InvalidDescriptor;
+        const tag = try registry.descriptor.requiredString(schema, "_tag");
+        if (!equal(tag, "MarkdownArgs") or descriptor.body_kind != .Markdown) return error.InvalidDescriptor;
+        if (payload != .object) return error.InvalidLaunch;
+        const args = payload.object.get("args") orelse return error.InvalidLaunch;
+        if (args != .string) return error.InvalidLaunch;
+        const resource = registry.descriptor.field(descriptor.value, "body") orelse return error.InvalidDescriptor;
+        const directory = try registry.descriptor.requiredString(resource, "baseDirectory");
+        return registry.markdown.render(allocator, body, directory, args.string) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidPrompt => error.LaunchFailed,
+        };
+    }
 };
 
 pub const Seat = struct {

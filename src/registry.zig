@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const Descriptor = descriptor.Descriptor;
 pub const discovery = @import("registry/discovery.zig");
+pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
 pub const DiscoveryError = Allocator.Error || std.Io.Cancelable || error{ RootMissing, ReadFailed, InvalidRoot, LimitExceeded, Unknown };
 pub const RegistryError = Allocator.Error || std.Io.Cancelable || error{
@@ -269,6 +270,7 @@ pub const Registry = struct {
 
 test {
     _ = LocalDiscovery;
+    _ = markdown;
 }
 
 test {

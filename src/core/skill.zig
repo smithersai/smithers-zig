@@ -159,7 +159,7 @@ pub fn validateSkillFrontmatter(
     return .{ .ok = .{
         .name = raw_name.string,
         .description = raw_description.string,
-        .allowed_tools = try tools(arena, raw_tools.string),
+        .allowed_tools = try splitWords(arena, raw_tools.string),
         .extra = extra,
     } };
 }
@@ -270,8 +270,10 @@ fn allWhitespace(text: []const u8) bool {
     return true;
 }
 
-fn tools(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const []const u8 {
+/// Splits validated UTF-8 using the upstream frontmatter whitespace grammar.
+pub fn splitWords(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const []const u8 {
     var output: std.ArrayList([]const u8) = .empty;
+    errdefer output.deinit(arena);
     var iterator = std.unicode.Utf8View.initUnchecked(text).iterator();
     var start: ?usize = null;
     while (iterator.i < text.len) {
@@ -285,6 +287,20 @@ fn tools(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]c
     }
     if (start) |index| try output.append(arena, text[index..]);
     return output.toOwnedSlice(arena);
+}
+
+pub fn trimWhitespace(text: []const u8) []const u8 {
+    const view = std.unicode.Utf8View.init(text) catch return text;
+    var iterator = view.iterator();
+    var first: ?usize = null;
+    var last: usize = 0;
+    while (iterator.nextCodepointSlice()) |part| {
+        const point = std.unicode.utf8Decode(part) catch unreachable;
+        if (whitespace(point)) continue;
+        if (first == null) first = iterator.i - part.len;
+        last = iterator.i;
+    }
+    return text[(first orelse last)..last];
 }
 
 fn whitespace(point: u21) bool {
