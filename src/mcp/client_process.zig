@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const client = @import("client.zig");
 const stdio = @import("client_stdio.zig");
+const stderr = @import("client_stderr.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,6 +23,46 @@ pub const Options = struct {
     cwd: Io.Dir,
     /// Process environment is replaced with this map. A null map is empty.
     environment: ?*const Environ.Map = null,
+    /// Enabled only with a trusted `client.Options.diagnostics` reporter.
+    /// The allocator and the stderr redactor must support concurrent, prompt calls.
+    max_stderr_bytes: usize = stderr.default_tail_bytes,
+    reaper: Reaper = .posix,
+};
+
+/// Owns only termination of the direct child returned to this connection.
+pub const Reaper = struct {
+    context: ?*anyopaque,
+    stop: *const fn (?*anyopaque, Io, *Child) void,
+
+    pub const posix: Reaper = .{ .context = null, .stop = forceReap };
+
+    fn forceReap(_: ?*anyopaque, io: Io, child: *Child) void {
+        if (comptime !supported) return;
+        const pid = child.id orelse return;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        // Threaded Child.kill sends TERM then waits without a deadline. Own the
+        // PID until wait reaps it, and force the stopped direct child first.
+        if (pid > 0) std.posix.kill(pid, .KILL) catch {
+            releaseChild(io, child);
+            return;
+        } else {
+            releaseChild(io, child);
+            return;
+        }
+        _ = child.wait(io) catch {
+            releaseChild(io, child);
+            return;
+        };
+    }
+
+    fn releaseChild(io: Io, child: *Child) void {
+        for ([_]?Io.File{ child.stdin, child.stdout, child.stderr }) |pipe| if (pipe) |file| file.close(io);
+        child.stdin = null;
+        child.stdout = null;
+        child.stderr = null;
+        child.id = null;
+    }
 };
 
 pub const Connection = struct {
@@ -33,11 +74,17 @@ pub const Connection = struct {
     pub fn open(allocator: Allocator, io: Io, options: Options, settings: client.Options) Error!Connection {
         if (comptime !supported) return error.SpawnFailed;
         try settings.validate();
+        if (options.max_stderr_bytes == 0) return error.ProtocolError;
         if (options.argv.len == 0 or !std.fs.path.isAbsolutePosix(options.argv[0])) return error.SpawnFailed;
         for (options.argv) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.SpawnFailed;
         const process = try allocator.create(Process);
         errdefer allocator.destroy(process);
-        process.* = .{ .allocator = allocator, .io = io };
+        process.* = .{ .allocator = allocator, .io = io, .reaper = options.reaper };
+        if (settings.diagnostics) |reporter|
+            process.stderr_drain = stderr.Drain.start(allocator, io, settings.server, reporter, options.max_stderr_bytes) catch |err| switch (err) {
+                error.ConcurrencyUnavailable, error.OutOfMemory => null,
+            };
+        errdefer if (process.stderr_drain) |drain| drain.destroy();
         process.session = try stdio.Session.init(allocator, io, process.channel(), .{
             .context = null,
             .milliseconds = milliseconds,
@@ -51,14 +98,21 @@ pub const Connection = struct {
             .environ_map = options.environment orelse &empty,
             .stdin = .pipe,
             .stdout = .pipe,
-            .stderr = .ignore,
+            .stderr = if (process.stderr_drain == null) .ignore else .pipe,
         }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.SpawnFailed,
+            else => {
+                if (settings.diagnostics) |reporter| reporter.report(allocator, settings.server, .spawn, .{ .string = "SpawnFailed" });
+                return error.SpawnFailed;
+            },
         };
+        if (process.stderr_drain) |drain| {
+            drain.attached(process.child.?.stderr);
+            process.child.?.stderr = null;
+        }
         return .{
-            .client = try client.McpClient.connect(allocator, io, settings, process.session.transport()),
+            .client = try client.McpClient.connect(allocator, io, settings, process.transport()),
             .process = process,
         };
     }
@@ -68,6 +122,7 @@ pub const Connection = struct {
         connection.client.deinit();
         const process = connection.process;
         process.session.deinit();
+        if (process.stderr_drain) |drain| drain.destroy();
         process.allocator.destroy(process);
         connection.* = undefined;
     }
@@ -78,7 +133,42 @@ const Process = struct {
     io: Io,
     child: ?Child = null,
     disconnected: bool = false,
+    terminal_io: bool = false,
+    stderr_drain: ?*stderr.Drain = null,
+    reaper: Reaper,
     session: stdio.Session = undefined,
+
+    fn transport(process: *Process) client.Transport {
+        return .{ .context = process, .exchange = exchange, .notify = notify, .close = closeTransport };
+    }
+
+    fn exchange(context: *anyopaque, allocator: Allocator, io: Io, request: client.Request) Error![]u8 {
+        const process: *Process = @ptrCast(@alignCast(context));
+        const inner = process.session.transport();
+        return inner.exchange(inner.context, allocator, io, request) catch |err| {
+            process.reportTimeout(err);
+            return err;
+        };
+    }
+
+    fn notify(context: *anyopaque, io: Io, bytes: []const u8, timeout_ms: u64) Error!void {
+        const process: *Process = @ptrCast(@alignCast(context));
+        const inner = process.session.transport();
+        inner.notify(inner.context, io, bytes, timeout_ms) catch |err| {
+            process.reportTimeout(err);
+            return err;
+        };
+    }
+
+    fn closeTransport(context: *anyopaque, io: Io) void {
+        const process: *Process = @ptrCast(@alignCast(context));
+        const inner = process.session.transport();
+        inner.close(inner.context, io);
+    }
+
+    fn reportTimeout(process: *Process, err: Error) void {
+        if (err == error.Timeout) if (process.stderr_drain) |drain| drain.report();
+    }
 
     fn channel(process: *Process) stdio.Channel {
         return .{ .context = process, .read = read, .write = write, .try_send = trySend, .close = close };
@@ -87,11 +177,16 @@ const Process = struct {
     fn read(context: *anyopaque, io: Io, target: []u8, remaining: u64) Error!usize {
         const process: *Process = @ptrCast(@alignCast(context));
         const file = stdout(process) orelse return error.ConnectionClosed;
-        const result = try timed(io, .{ .file_read_streaming = .{ .file = file, .data = &.{target} } }, deadline(io, remaining));
-        return result.file_read_streaming catch |err| switch (err) {
-            error.EndOfStream => 0,
-            else => error.ConnectionClosed,
+        const result = timed(io, .{ .file_read_streaming = .{ .file = file, .data = &.{target} } }, deadline(io, remaining)) catch |err| {
+            if (err == error.ConnectionClosed) process.terminal_io = true;
+            return err;
         };
+        const count = result.file_read_streaming catch |err| {
+            process.terminal_io = true;
+            return if (err == error.EndOfStream) 0 else error.ConnectionClosed;
+        };
+        if (count == 0) process.terminal_io = true;
+        return count;
     }
 
     fn write(context: *anyopaque, io: Io, bytes: []const u8, remaining: u64) Error!void {
@@ -102,9 +197,18 @@ const Process = struct {
         while (rest.len != 0) {
             if (timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
             const chunk = rest[0..@min(rest.len, pipe_chunk)];
-            const result = try timed(io, .{ .file_write_streaming = .{ .file = file, .data = &.{chunk} } }, timeout);
-            const count = result.file_write_streaming catch return error.ConnectionClosed;
-            if (count == 0 or count > chunk.len) return error.ConnectionClosed;
+            const result = timed(io, .{ .file_write_streaming = .{ .file = file, .data = &.{chunk} } }, timeout) catch |err| {
+                if (err == error.ConnectionClosed) process.terminal_io = true;
+                return err;
+            };
+            const count = result.file_write_streaming catch {
+                process.terminal_io = true;
+                return error.ConnectionClosed;
+            };
+            if (count == 0 or count > chunk.len) {
+                process.terminal_io = true;
+                return error.ConnectionClosed;
+            }
             rest = rest[count..];
         }
     }
@@ -118,11 +222,15 @@ const Process = struct {
             error.WouldBlock => return false,
             else => {
                 process.disconnected = true;
+                process.terminal_io = true;
                 return false;
             },
         };
         if (count == bytes.len) return true;
-        if (count != 0) process.disconnected = true;
+        if (count != 0) {
+            process.disconnected = true;
+            process.terminal_io = true;
+        }
         return false;
     }
 
@@ -138,7 +246,12 @@ const Process = struct {
 
     fn close(context: *anyopaque, _: Io) void {
         const process: *Process = @ptrCast(@alignCast(context));
-        if (process.child) |*child| child.kill(process.io);
+        if (process.stderr_drain) |drain| {
+            if (process.terminal_io) drain.awaitTerminal();
+            drain.stop();
+            if (process.terminal_io) drain.report();
+        }
+        if (process.child) |*child| process.reaper.stop(process.reaper.context, process.io, child);
         process.child = null;
         process.disconnected = true;
     }
