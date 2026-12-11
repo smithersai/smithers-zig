@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "Cloudflare routing holds one read snapshot across concurrent SQLite commits" {
+    try smithers.platform_cloudflare.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "headless sh reads the pinned Hub schema and scopes sandbox visibility" {
     try smithers.sh_headless.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

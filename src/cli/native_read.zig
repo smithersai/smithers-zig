@@ -1,0 +1,71 @@
+//! Read-only native SQLite state shared by local control CLI commands.
+const std = @import("std");
+const smithers = @import("smithers");
+
+pub const NativeRead = struct {
+    library: smithers.sqlite.Library,
+    connection: smithers.sqlite.Connection,
+    writer: smithers.database.DurableWriter,
+    snapshots: smithers.engine_store_sql.SqlStore,
+    catalog: smithers.control.SqlCatalog,
+
+    /// Initialize in the caller's final storage so client and catalog pointers stay valid.
+    pub fn init(native: *NativeRead, allocator: std.mem.Allocator, io: std.Io, state: []const u8, sqlite_library: []const u8) !void {
+        native.library = try smithers.sqlite.Library.open(sqlite_library);
+        errdefer native.library.close();
+        const path = try allocator.dupeSentinel(u8, state, 0);
+        defer allocator.free(path);
+        native.connection = try smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = true });
+        errdefer native.closeConnection();
+        native.writer = .{
+            .client = native.connection.service(),
+            .io = io,
+            .allocator = allocator,
+            .observer = .{ .context = null, .event = databaseFailure },
+        };
+        try native.require("SELECT id, revision, payload FROM smithers_native_state LIMIT 0");
+        native.snapshots = .{ .writer = &native.writer };
+        native.catalog = .{ .writer = &native.writer, .digest = .standard };
+    }
+
+    pub fn deinit(native: *NativeRead) void {
+        native.closeConnection();
+        native.library.close();
+        native.* = undefined;
+    }
+
+    pub fn require(native: *NativeRead, sql: []const u8) !void {
+        try native.writer.query(sql, &.{}, .{ .context = null, .row = noRows });
+    }
+
+    pub fn service(native: *NativeRead) smithers.control.ReadService {
+        return .{
+            .store = .{
+                .allocator = native.writer.allocator,
+                .io = native.writer.io,
+                .backend = native.snapshots.service(),
+                .digest = .standard,
+                .clock = clock,
+            },
+            .catalog = native.catalog.service(),
+        };
+    }
+
+    fn closeConnection(native: *NativeRead) void {
+        native.connection.close() catch |err| std.log.err("closing read-only SQLite state failed: {t}", .{err});
+    }
+};
+
+pub const clock: smithers.run_store.Clock = .{ .context = null, .now_ms = now };
+
+fn now(_: ?*anyopaque, io: std.Io) i64 {
+    return std.Io.Clock.real.now(io).toMilliseconds();
+}
+
+fn noRows(_: ?*anyopaque, _: []const smithers.database.Field) smithers.database.DatabaseError!void {
+    return error.Schema;
+}
+
+fn databaseFailure(_: ?*anyopaque, event: smithers.database.WriteObserver.Event, err: smithers.database.DatabaseError) void {
+    std.log.warn("read-only state database {t} {t}", .{ event, err });
+}

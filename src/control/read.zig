@@ -34,9 +34,18 @@ pub const Catalog = struct {
 
 pub const Result = union(enum) { ok: protocol.ListResponse, fail: protocol.ControlError };
 
+/// Presentation-only liveness evidence. The durable run record stays untouched.
+pub const ExecutorObserver = struct {
+    local: ?struct {
+        claimant: run_store.OwnerId,
+        liveness: run_store.ownership.LivenessCheck,
+    } = null,
+};
+
 pub const ReadService = struct {
     store: run_store.RunStore,
     catalog: Catalog,
+    executor_observer: ?ExecutorObserver = null,
 
     /// Returned summary text and cursors borrow the caller's result arena.
     pub fn list(service: ReadService, arena: Allocator, io: std.Io, access: protocol.Access, request: protocol.List) (Allocator.Error || std.Io.Cancelable)!Result {
@@ -180,6 +189,7 @@ pub const ReadService = struct {
         if (!matchesText(filters.flowId, flow)) return null;
         const updated = @max(row.createdAtMs, row.startedAtMs orelse 0, row.finishedAtMs orelse 0, row.snapshot.heartbeatAtMs orelse 0, row.cancelRequestedAtMs orelse 0, row.cancelAcknowledgedAtMs orelse 0);
         if (updated > protocol.max_safe_integer) return error.PersistenceFailed;
+        const reason = if (wait) |value| value.reason else try service.executorReason(row, status, updated);
         return .{
             .runId = try arena.dupe(u8, row.runId),
             .flowId = try arena.dupe(u8, flow),
@@ -193,8 +203,26 @@ pub const ReadService = struct {
             .launchedBy = if (entry.launched_by) |by| .{ .id = try arena.dupe(u8, by.id), .kind = try arena.dupe(u8, by.kind) } else null,
             .parentRunId = try duplicate(arena, entry.parent_run_id),
             .lineageId = try duplicate(arena, entry.lineage_id),
-            .waitingReason = try duplicate(arena, if (wait) |value| value.reason else null),
+            .waitingReason = try duplicate(arena, reason),
         };
+    }
+
+    fn executorReason(service: ReadService, row: *const run_store.RunRow, status: protocol.Status, updated: i64) std.Io.Cancelable!?[]const u8 {
+        const observer = service.executor_observer orelse return null;
+        if (status != .accepted or row.waiting != null) return null;
+        const io = service.store.io;
+        const clock = service.store.clock;
+        const now = clock.now_ms(clock.context, io);
+        if (now -| updated < 5_000) return null;
+        const owner = row.snapshot.owner orelse row.claim orelse return "executor";
+        const local = observer.local orelse return null;
+        if (!run_store.ownership.sameHostIncarnation(owner, local.claimant)) return null;
+        if (try local.liveness.probe(local.liveness.context, io, owner, .{
+            .claimant = local.claimant,
+            .heartbeat_at_ms = null,
+            .now_ms = now,
+        })) return null;
+        return "executor";
     }
 };
 

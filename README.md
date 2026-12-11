@@ -4,7 +4,7 @@ A native Zig port of the headless Smithers packages. [PORTING.md](PORTING.md) pi
 
 ## Build
 
-Use Zig 0.17.1. The library uses the Zig standard library. The Linux and macOS CLI uses the host C runtime to load SQLite for `serve`.
+Use Zig 0.17.1. The library uses the Zig standard library. The Linux and macOS CLI uses the host C runtime to load SQLite for local control commands.
 
 ```sh
 zig build check
@@ -18,6 +18,8 @@ printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key
 ```
 
 The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The default test suite runs without SQLite.
+
+Run `zig build test-ffi` for the native C ABI and atomic framing checks. The FFI port retains the [upstream AGPL license](ffi/LICENSE).
 
 Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
 
@@ -61,6 +63,15 @@ curl http://127.0.0.1:3000/health
 `POST /rpc` accepts NDJSON `List` requests for runs and `Watch` requests for individual runs. Followed watches stream events and idle heartbeats with the last delivered cursor. The gateway opens SQLite read-only and closes a connection after one request or five minutes. A Watch client can reconnect with its last cursor.
 
 When `SMITHERS_TOKEN` is set, RPC requests require its bearer credential. A non-loopback bind requires an explicit `--listen` and `SMITHERS_TOKEN`.
+
+`runs list`, `ps`, and `runs count` query an existing native SQLite database locally and print JSON. A list can resume with `--cursor` and the previous page's `nextCursor`. The same filters apply to a count, which reads every page in one SQLite snapshot.
+
+```sh
+zig-out/bin/smithers-zig runs list --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so --status running --sort newest --limit 25
+zig-out/bin/smithers-zig runs count --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so --since 2026-12-01
+```
 
 ## Zig Code Mode
 

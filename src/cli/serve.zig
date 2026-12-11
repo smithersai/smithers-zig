@@ -1,6 +1,7 @@
 //! Opens the read-only native control gateway for an existing SQLite workspace.
 const std = @import("std");
 const smithers = @import("smithers");
+const native_read = @import("native_read.zig");
 
 const Arguments = struct {
     state: []const u8,
@@ -51,42 +52,24 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const io = init.io;
     const allocator = init.gpa;
     const digest: smithers.crypto.Digest = .standard;
-    const clock: smithers.run_store.Clock = .{ .context = null, .now_ms = now };
+    const clock = native_read.clock;
     const credential = init.environ_map.get("SMITHERS_TOKEN") orelse "";
     var bearer = if (credential.len == 0) null else try smithers.control.BearerAuthenticator.init(credential, .{ .id = "gateway", .kind = "bearer" }, true, digest, clock);
     if (bearer) |*auth| arguments.options.authorizer = .{ .context = auth, .accept = authorize };
     if (arguments.options.bindRefusal(false)) |refusal| return refused(output, refusal);
 
-    var library = try smithers.sqlite.Library.open(arguments.sqlite_library);
-    defer library.close();
-    const path = try allocator.dupeSentinel(u8, arguments.state, 0);
-    defer allocator.free(path);
-    var connection = try smithers.sqlite.Connection.open(&library, io, path, .{ .read_only = true });
-    defer connection.close() catch |err| std.log.err("gateway SQLite connection close failed: {t}", .{err});
-    var writer: smithers.database.DurableWriter = .{
-        .client = connection.service(),
-        .io = io,
-        .allocator = allocator,
-        .observer = .{ .context = null, .event = databaseFailure },
-    };
-    const schema_checks = [_][]const u8{
-        "SELECT id, revision, payload FROM smithers_native_state LIMIT 0",
-        "SELECT run_id, seq FROM flows_journal_events LIMIT 0",
-        "SELECT run_id, seq FROM flows_journal_checkpoints LIMIT 0",
-    };
-    for (schema_checks) |sql| try writer.query(sql, &.{}, .{ .context = null, .row = noRows });
-    const snapshots: smithers.engine_store_sql.SqlStore = .{ .writer = &writer };
+    var native: native_read.NativeRead = undefined;
+    try native.init(allocator, io, arguments.state, arguments.sqlite_library);
+    defer native.deinit();
+    try native.require("SELECT run_id, seq FROM flows_journal_events LIMIT 0");
+    try native.require("SELECT run_id, seq FROM flows_journal_checkpoints LIMIT 0");
     var fence: smithers.journal.NativeConsensus = .{ .digest = digest };
-    var history: smithers.journal.SqliteStore = .{ .writer = &writer, .consensus = fence.service() };
+    var history: smithers.journal.SqliteStore = .{ .writer = &native.writer, .consensus = fence.service() };
     defer history.deinit() catch |err| std.log.err("gateway journal close failed: {t}", .{err});
-    const catalog: smithers.control.SqlCatalog = .{ .writer = &writer, .digest = digest };
     var control: smithers.control.Mount = .{
-        .service = .{
-            .store = .{ .allocator = allocator, .io = io, .backend = snapshots.service(), .digest = digest, .clock = clock },
-            .catalog = catalog.service(),
-        },
+        .service = native.service(),
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
-        .watch_service = .{ .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest }, .catalog = catalog.service() },
+        .watch_service = .{ .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest }, .catalog = native.catalog.service() },
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);
@@ -131,18 +114,6 @@ fn authorize(context: ?*anyopaque, io: std.Io, request: smithers.gateway.Request
 fn anonymous(_: ?*const anyopaque, _: std.mem.Allocator, io: std.Io, _: smithers.control.auth.Call) smithers.control.auth.AuthError!smithers.control.protocol.Access {
     try io.checkCancel();
     return .{ .principal = .{ .actor = .{ .id = "loopback", .kind = "anonymous" }, .stamped_at = 0 }, .sees_all_runs = true };
-}
-
-fn now(_: ?*anyopaque, io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toMilliseconds();
-}
-
-fn noRows(_: ?*anyopaque, _: []const smithers.database.Field) smithers.database.DatabaseError!void {
-    return error.Schema;
-}
-
-fn databaseFailure(_: ?*anyopaque, event: smithers.database.WriteObserver.Event, err: smithers.database.DatabaseError) void {
-    std.log.warn("gateway database {t} {t}", .{ event, err });
 }
 
 fn requestFailure(_: ?*anyopaque, stage: smithers.gateway.http.Stage, err: anyerror) void {
