@@ -4,6 +4,8 @@ const database = @import("../database.zig");
 const json = @import("../rpc/json.zig");
 const protocol = @import("protocol.zig");
 const offset = @import("offset.zig");
+const inventory = @import("plan_watch_sql.zig");
+const watch = @import("watch.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -55,6 +57,10 @@ pub const SqliteSource = struct {
 
     pub fn service(store: *const SqliteSource) Source {
         return .{ .context = store, .read = read };
+    }
+
+    pub fn watchInventory(store: *const SqliteSource) watch.PlanInventory {
+        return inventory.port(store.writer);
     }
 
     fn read(context: *const anyopaque, allocator: Allocator, io: Io, request: Request) Error!json.Json {
@@ -195,7 +201,13 @@ pub fn envelope(arena: Allocator, value: json.Json) ProjectionError!json.Object 
         for (list_value.array.items) |item| _ = try json.string(item);
         try output.put(arena, name, list_value);
     }
-    const raw_budget = try json.object(try json.require(fields, "budget"));
+    try output.put(arena, "budget", .{ .object = try budgetProjection(arena, try json.require(fields, "budget")) });
+    if (try json.optional(fields, "host")) |host| try output.put(arena, "host", .{ .string = host });
+    return output;
+}
+
+pub fn budgetProjection(arena: Allocator, raw: json.Json) ProjectionError!json.Object {
+    const raw_budget = try json.object(raw);
     var budget: json.Object = .empty;
     for ([_][]const u8{ "tokens", "milliseconds", "usd" }) |name| {
         const amount = raw_budget.get(name) orelse continue;
@@ -214,9 +226,7 @@ pub fn envelope(arena: Allocator, value: json.Json) ProjectionError!json.Object 
         if (std.meta.stringToEnum(enum { fail, warn, @"skip-remaining", park }, policy) == null) return error.InvalidPayload;
         try budget.put(arena, "onExceeded", .{ .string = policy });
     }
-    try output.put(arena, "budget", .{ .object = budget });
-    if (try json.optional(fields, "host")) |host| try output.put(arena, "host", .{ .string = host });
-    return output;
+    return budget;
 }
 
 pub fn approval(arena: Allocator, value: json.Json) ProjectionError!json.Object {

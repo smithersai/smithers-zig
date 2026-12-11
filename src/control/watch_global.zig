@@ -11,13 +11,14 @@ const max_partitions = 100_000;
 
 pub const PlanInventory = struct {
     context: *const anyopaque,
+    order: enum { plan_id, row_id } = .plan_id,
     /// Return ordered IDs after the key and through the pinned high water.
     /// The first page selects the high water with the rows it observed.
     page: *const fn (*const anyopaque, Allocator, Io, PlanQuery) read.CatalogError!PlanPage,
 };
 
 pub const PlanQuery = struct { after: ?[]const u8, through: ?[]const u8, limit: usize };
-pub const PlanPage = struct { ids: []const []const u8, has_more: bool, through: ?[]const u8 };
+pub const PlanPage = struct { ids: []const []const u8, has_more: bool, through: ?[]const u8, next: ?[]const u8 = null };
 
 pub const Stream = struct {
     allocator: Allocator,
@@ -228,13 +229,25 @@ pub const Stream = struct {
         var prior: ?[]const u8 = stream.after_plan;
         for (page.ids, keys) |id, *partition| {
             if (id.len == 0 or id.len > 4096) return error.PersistenceFailed;
-            if (prior) |value| if (std.mem.order(u8, value, id) != .lt) return error.PersistenceFailed;
-            if (std.mem.order(u8, id, through) == .gt) return error.PersistenceFailed;
+            if (port.order == .plan_id) {
+                if (prior) |value| if (std.mem.order(u8, value, id) != .lt) return error.PersistenceFailed;
+                if (std.mem.order(u8, id, through) == .gt) return error.PersistenceFailed;
+            }
             prior = id;
             partition.* = try std.mem.concat(arena, u8, &.{ "plan:", id });
         }
-        if (page.ids.len != 0 and page.has_more) {
-            const key = try stream.allocator.dupe(u8, page.ids[page.ids.len - 1]);
+        if (page.has_more) {
+            const position = switch (port.order) {
+                .plan_id => page.ids[page.ids.len - 1],
+                .row_id => page.next orelse return error.PersistenceFailed,
+            };
+            if (port.order == .row_id) {
+                const id = try rowId(position);
+                const limit = try rowId(through);
+                if (id >= limit) return error.PersistenceFailed;
+                if (stream.after_plan) |old| if (id <= try rowId(old)) return error.PersistenceFailed;
+            }
+            const key = try stream.allocator.dupe(u8, position);
             if (stream.after_plan) |old| stream.allocator.free(old);
             stream.after_plan = key;
         }
@@ -316,4 +329,12 @@ pub const Stream = struct {
 
 fn remaining(io: Io, time: Io.Clock.Timestamp) i96 {
     return time.durationFromNow(io).raw.nanoseconds;
+}
+
+fn rowId(value: []const u8) read.CatalogError!u64 {
+    if (value.len == 0 or value.len > 16) return error.PersistenceFailed;
+    for (value) |digit| if (!std.ascii.isDigit(digit)) return error.PersistenceFailed;
+    const position = std.fmt.parseInt(u64, value, 10) catch return error.PersistenceFailed;
+    if (position > protocol.max_safe_integer) return error.PersistenceFailed;
+    return position;
 }

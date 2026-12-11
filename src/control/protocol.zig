@@ -226,6 +226,7 @@ pub const DomainPage = union(enum) { page: json.Json, fail: ControlError };
 pub const ControlError = union(enum) {
     Unauthorized: void,
     RunNotFound: []const u8,
+    FlowNotFound: []const u8,
     PlanNotFound: []const u8,
     PlanDenied: []const u8,
     LaunchFailed: []const u8,
@@ -247,6 +248,7 @@ pub const ControlError = union(enum) {
             }),
             .InvalidInput => |issue| objectFrom(allocator, .{ ._tag = "/control/InvalidInput", .code = "invalid_input", .issue = issue }),
             .RunNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/RunNotFound", .code = "run_not_found", .runId = id }),
+            .FlowNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/FlowNotFound", .code = "flow_not_found", .flowId = id }),
             .PlanNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/PlanNotFound", .code = "plan_not_found", .planId = id }),
             .PlanDenied => |id| objectFrom(allocator, .{ ._tag = "/control/PlanDenied", .code = "plan_denied", .planId = id }),
             .LaunchFailed => |id| objectFrom(allocator, .{ ._tag = "/control/LaunchFailed", .code = "launch_failed", .runId = id, .message = "The host could not admit the approved execution" }),
@@ -266,6 +268,10 @@ pub const ControlError = union(enum) {
                     "Could not record durable cancellation"
                 else if (std.mem.eql(u8, operation, "NativeExecutionRead"))
                     "Cannot observe native executions"
+                else if (std.mem.eql(u8, operation, "plan"))
+                    "Could not commit the plan and its creation entry"
+                else if (std.mem.eql(u8, operation, "run"))
+                    "Could not commit the native run and its launch receipt"
                 else
                     "Could not read durable run state",
             }),

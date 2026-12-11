@@ -9,6 +9,7 @@ const journal = @import("../journal.zig");
 const json = @import("../rpc/json.zig");
 const approval = @import("plan_approval.zig");
 const launch = @import("launch.zig");
+const cards = @import("plan_card.zig");
 const protocol = @import("protocol.zig");
 
 pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, decisions: approval.Port) !void {
@@ -66,20 +67,20 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
         .flows = [_][]const u8{},
         .budget = @as(json.Json, .{ .object = .empty }),
     });
-    const target = try protocol.objectFrom(scratch, .{ ._tag = "Plan", .planId = ID, .digest = "review-fixture", .envelope = envelope });
-    const decision = try protocol.objectFrom(scratch, .{ .target = target, .scope = "once", .idempotencyKey = "review-once" });
-    const card = try protocol.objectFrom(scratch, .{
-        .planId = ID,
-        .flowId = "review-native",
-        .digest = "review-fixture",
-        .executionDigest = "execution-fixture",
-        .inputSummary = "A native launch fixture",
+    const payload = try std.json.parseFromSliceLeaky(json.Json, scratch, "{\"trigger\":{\"event\":\"fixture\"},\"payload\":7}", .{});
+    const card = try cards.make(scratch, .standard, .{
+        .id = ID,
+        .flow = "review-native",
+        .payload = payload,
         .envelope = envelope,
-        .approval = decision,
-        .deployClass = false,
-        .nodes = [_]json.Json{},
-        .plan = graph,
+        .deploy = false,
+        .execution_digest = "execution-fixture",
+        .compiled = graph,
+        .key = "review-once",
     });
+    const review_digest = try json.field(card.object, "digest");
+    const target = card.object.get("approval").?.object.get("target").?;
+    const decision = card.object.get("approval").?;
     var seed: Seed = .{
         .card = try std.json.Stringify.valueAlloc(scratch, card, .{}),
         .request = try std.json.Stringify.valueAlloc(scratch, target, .{}),
@@ -148,7 +149,7 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     const principal: protocol.Principal = .{ .actor = .{ .id = "local", .kind = "operator" }, .stamped_at = 0 };
     const input = try launch.Input.decode(scratch, (try protocol.objectFrom(scratch, .{
         .planId = ID,
-        .digest = "review-fixture",
+        .digest = review_digest,
         .idempotencyKey = "launch-once",
         .envelope = envelope,
     })).object);
@@ -202,9 +203,12 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
         }
     };
     var receipt: Receipt = .{};
+    const fingerprint_wire = try std.fmt.allocPrint(scratch, "{{\"actor\":{{\"id\":\"local\",\"kind\":\"operator\"}},\"intent\":{{\"_tag\":\"Plan\",\"digest\":\"{s}\",\"envelope\":{{\"budget\":{{}},\"capabilities\":[\"fs:read:fixture/**\"],\"flows\":[]}},\"idempotencyKey\":\"launch-once\",\"planId\":\"launch-fixture\"}},\"operation\":\"run\"}}", .{review_digest});
+    const fingerprint_digest = try @import("../crypto.zig").Digest.standard.digest(fingerprint_wire);
+    const fingerprint = try std.fmt.allocPrint(scratch, "control-mutation:v2:{s}", .{&fingerprint_digest});
     try history.writer.query("SELECT 1 FROM control_mutations WHERE mutation_key=?1 AND fingerprint=?2", &.{
         .{ .text = "run:actor:0829c72cd461579d030ed810aa336096662df97ca838cbc236e14f19b90445dd:launch-once" },
-        .{ .text = "control-mutation:v2:7d38e7600838cbe0e18cbc43171ff1baf3a019a5d5e9aea6c375ae26ea9f8916" },
+        .{ .text = fingerprint },
     }, .{ .context = &receipt, .row = Receipt.read });
     try std.testing.expect(receipt.found);
     const log: journal.Journal = .{ .io = io, .store = history.service(), .digest = .standard, .redactor = .structural };

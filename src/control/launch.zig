@@ -13,12 +13,13 @@ const runs = @import("../run_store.zig");
 const json = @import("../rpc/json.zig");
 const protocol = @import("protocol.zig");
 const plans = @import("plan_list.zig");
+const cards = @import("plan_card.zig");
+const sql = @import("mutation_sql.zig");
 const MutationIdentity = @import("mutation_identity.zig").Identity;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const SqlError = database.DatabaseError;
-const max_document = 4 * 1024 * 1024;
 
 pub const Error = Allocator.Error || Io.Cancelable;
 pub const Result = union(enum) { receipt: json.Json, fail: protocol.ControlError };
@@ -50,6 +51,8 @@ pub const Port = struct {
 pub const Review = struct {
     plan_id: []const u8,
     flow: []const u8,
+    digest: []const u8,
+    deploy_class: bool,
     execution_digest: ?[]const u8,
     envelope: json.Json,
     payload: json.Json,
@@ -96,6 +99,16 @@ pub const NativeAdmission = struct {
         defer plan.deinit();
         if (!std.mem.eql(u8, plan.flow, review.flow) or !std.mem.eql(u8, plan.plan_id, review.plan_id))
             return error.LaunchFailed;
+        const plan_digest = plan.digest.text();
+        const card_digest = cards.reviewDigest(allocator, digest, .{
+            .id = review.plan_id,
+            .flow = review.flow,
+            .payload = review.payload,
+            .envelope = review.envelope,
+            .deploy = review.deploy_class,
+            .execution_digest = review.execution_digest,
+        }, review.envelope, .{ .string = &plan_digest }) catch |err| return admissionError(err);
+        if (!std.mem.eql(u8, review.digest, &card_digest)) return error.LaunchFailed;
         const envelope = json.object(review.envelope) catch return error.LaunchFailed;
         const budget = json.object(envelope.get("budget") orelse return error.LaunchFailed) catch return error.LaunchFailed;
         if (budget.count() != 0 or envelope.contains("host")) return error.LaunchFailed;
@@ -233,24 +246,24 @@ const Operation = struct {
         op.wake_id = null;
         const arena = op.arena;
 
-        const prior = try readTextRow(2, tx, arena, "SELECT fingerprint, receipt_json FROM control_mutations WHERE mutation_key=?1", op.identity.key);
+        const prior = try sql.readTextRow(2, tx, arena, "SELECT fingerprint, receipt_json FROM control_mutations WHERE mutation_key=?1", op.identity.key);
         if (prior) |row| {
             try op.replay(tx, row);
             return;
         }
-        const row = try readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", op.input.plan_id) orelse {
+        const row = try sql.readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", op.input.plan_id) orelse {
             op.result = .{ .fail = .{ .PlanNotFound = op.input.plan_id } };
             return;
         };
-        const card = plans.cardProjection(arena, try decode(arena, row[0]), op.input.plan_id) catch |err| return sqlError(err);
+        const card = plans.cardProjection(arena, try sql.decode(arena, row[0]), op.input.plan_id) catch |err| return sql.sqlError(err);
         const digest = json.field(card, "digest") catch return error.Schema;
         if (!std.mem.eql(u8, op.input.digest, digest)) {
             op.result = .{ .fail = .{ .PlanDigestMismatch = .{ .planId = op.input.plan_id, .expected = digest, .actual = op.input.digest } } };
             return;
         }
         const expected = json.require(card, "envelope") catch return error.Schema;
-        const expected_bytes = canonical.serialize(arena, expected) catch |err| return sqlError(err);
-        const actual_bytes = canonical.serialize(arena, op.input.envelope) catch |err| return sqlError(err);
+        const expected_bytes = canonical.serialize(arena, expected) catch |err| return sql.sqlError(err);
+        const actual_bytes = canonical.serialize(arena, op.input.envelope) catch |err| return sql.sqlError(err);
         if (!std.mem.eql(u8, expected_bytes, actual_bytes)) {
             op.result = .{ .fail = .{ .EnvelopeMismatch = .{ .planId = op.input.plan_id, .expected = expected_bytes, .actual = actual_bytes } } };
             return;
@@ -275,9 +288,11 @@ const Operation = struct {
         const review: Review = .{
             .plan_id = op.input.plan_id,
             .flow = json.field(card, "flowId") catch return error.Schema,
+            .digest = json.field(card, "digest") catch return error.Schema,
+            .deploy_class = (card.get("deployClass") orelse return error.Schema).bool,
             .execution_digest = json.optional(card, "executionDigest") catch return error.Schema,
             .envelope = expected,
-            .payload = try decode(arena, row[1]),
+            .payload = try sql.decode(arena, row[1]),
             .compiled = card.get("plan"),
         };
         const approval = op.store.approval;
@@ -286,14 +301,7 @@ const Operation = struct {
     }
 
     fn admit(op: *Operation, tx: *database.Transaction, review: Review) SqlError!void {
-        var sequence: Sequence = .{};
-        _ = try tx.execute(
-            "INSERT INTO control_sequences(name,value) VALUES('run',1) " ++
-                "ON CONFLICT(name) DO UPDATE SET value=value+1 WHERE value>=0 AND value<9007199254740991 RETURNING value",
-            &.{},
-            .{ .context = &sequence, .row = Sequence.read },
-        );
-        const serial = sequence.value orelse return error.Constraint;
+        const serial = try sql.nextSequence(tx, "run");
         const arena = op.arena;
         const id = try std.fmt.allocPrint(arena, "run-{d}", .{serial});
         const identity: runs.Launch = .{
@@ -332,7 +340,7 @@ const Operation = struct {
             op.result = .{ .receipt = try project(arena, .{ ._tag = "Conflict", .message = message }) };
             return;
         }
-        const receipt = json.object(try decode(arena, prior[1])) catch return error.Schema;
+        const receipt = json.object(try sql.decode(arena, prior[1])) catch return error.Schema;
         const tag = json.field(receipt, "_tag") catch return error.Schema;
         if (!std.mem.eql(u8, tag, "Accepted") and !std.mem.eql(u8, tag, "AlreadyApplied")) return error.Schema;
         const key = json.field(receipt, "receiptId") catch return error.Schema;
@@ -360,9 +368,9 @@ const Operation = struct {
 
     fn authorizeReplay(op: *Operation, tx: *database.Transaction, id: []const u8, pin: runs.LaunchReview) SqlError!void {
         const arena = op.arena;
-        const row = try readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", pin.planId) orelse return error.Schema;
+        const row = try sql.readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", pin.planId) orelse return error.Schema;
         if (!std.mem.eql(u8, row[2], "approved")) return error.Schema;
-        const card = plans.cardProjection(arena, try decode(arena, row[0]), pin.planId) catch |err| return sqlError(err);
+        const card = plans.cardProjection(arena, try sql.decode(arena, row[0]), pin.planId) catch |err| return sql.sqlError(err);
         const current = json.optional(card, "executionDigest") catch return error.Schema;
         const reviewed: runs.LaunchReview = .{
             .planId = pin.planId,
@@ -370,15 +378,17 @@ const Operation = struct {
             .executionDigest = current,
         };
         const envelope = json.require(card, "envelope") catch return error.Schema;
-        const have = canonical.serialize(arena, envelope) catch |err| return sqlError(err);
-        const need = canonical.serialize(arena, op.input.envelope) catch |err| return sqlError(err);
+        const have = canonical.serialize(arena, envelope) catch |err| return sql.sqlError(err);
+        const need = canonical.serialize(arena, op.input.envelope) catch |err| return sql.sqlError(err);
         if (!pin.eql(reviewed) or !std.mem.eql(u8, have, need)) return op.reject(error.LaunchFailed, id);
         const review: Review = .{
             .plan_id = pin.planId,
             .flow = json.field(card, "flowId") catch return error.Schema,
+            .digest = json.field(card, "digest") catch return error.Schema,
+            .deploy_class = (card.get("deployClass") orelse return error.Schema).bool,
             .execution_digest = current,
             .envelope = envelope,
-            .payload = try decode(arena, row[1]),
+            .payload = try sql.decode(arena, row[1]),
             .compiled = card.get("plan"),
         };
         const approval = op.store.approval;
@@ -394,7 +404,7 @@ const Operation = struct {
             .digest = op.store.digest,
             .clock = op.store.clock,
         };
-        return store.get(id) catch |err| return sqlError(err);
+        return store.get(id) catch |err| return sql.sqlError(err);
     }
 
     fn emitAccepted(op: *Operation, tx: *database.Transaction, id: []const u8, row: *const runs.RunRow, review: Review) SqlError!void {
@@ -430,8 +440,8 @@ const Operation = struct {
             .source_id = "control",
             .event_type = "control.run.accepted",
             .payload = payload,
-        }) catch |err| return sqlError(err);
-        _ = op.store.history.appendInTransaction(tx, prepared, .unfenced, history.fingerprint()) catch |err| return sqlError(err);
+        }) catch |err| return sql.sqlError(err);
+        _ = op.store.history.appendInTransaction(tx, prepared, .unfenced, history.fingerprint()) catch |err| return sql.sqlError(err);
     }
 
     fn reject(op: *Operation, err: AdmissionError, address: []const u8) SqlError {
@@ -446,52 +456,6 @@ const Operation = struct {
     }
 };
 
-const Sequence = struct {
-    value: ?u64 = null,
-
-    fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
-        const state: *Sequence = @ptrCast(@alignCast(context orelse return error.Schema));
-        if (state.value != null or fields.len != 1 or fields[0].value != .integer) return error.Schema;
-        const value = fields[0].value.integer;
-        if (value < 1 or value > protocol.max_safe_integer) return error.Schema;
-        state.value = @intCast(value);
-    }
-};
-
-fn readTextRow(comptime columns: usize, tx: *database.Transaction, arena: Allocator, statement: []const u8, bind: []const u8) SqlError!?[columns][]const u8 {
-    const Reader = struct {
-        arena: Allocator,
-        value: ?[columns][]const u8 = null,
-
-        fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
-            const state: *@This() = @ptrCast(@alignCast(context orelse return error.Schema));
-            if (state.value != null or fields.len != columns) return error.Schema;
-            var result: [columns][]const u8 = undefined;
-            for (fields, &result) |field, *target| {
-                if (field.value != .text or field.value.text.len > max_document) return error.Schema;
-                target.* = try state.arena.dupe(u8, field.value.text);
-            }
-            state.value = result;
-        }
-    };
-    var state: Reader = .{ .arena = arena };
-    _ = try tx.execute(statement, &.{.{ .text = bind }}, .{ .context = &state, .row = Reader.read });
-    return state.value;
-}
-
-fn decode(arena: Allocator, source: []const u8) SqlError!json.Json {
-    json.preflight(arena, source, .{ .max_frame = max_document, .max_depth = 64, .max_tokens = 250_000 }) catch |err| return sqlError(err);
-    return std.json.parseFromSliceLeaky(json.Json, arena, source, .{}) catch |err| return sqlError(err);
-}
-
 fn project(arena: Allocator, value: anytype) SqlError!json.Json {
-    return protocol.objectFrom(arena, value) catch |err| return sqlError(err);
-}
-
-fn sqlError(err: anyerror) SqlError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Canceled,
-        else => error.Schema,
-    };
+    return protocol.objectFrom(arena, value) catch |err| return sql.sqlError(err);
 }

@@ -16,6 +16,7 @@ pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
 pub const plan_list = @import("control/plan_list.zig");
+pub const plan_write = @import("control/plan_write.zig");
 pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
@@ -39,6 +40,7 @@ pub const Mount = struct {
     trigger_store: ?trigger_list.Store = null,
     execution_source: ?execution_list.Source = null,
     plan_source: ?plan_list.Source = null,
+    planner: ?plan_write.Port = null,
     plan_decisions: ?plan_approval.Port = null,
     run_admission: ?launch.Port = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
@@ -205,6 +207,17 @@ pub const Mount = struct {
                 .fail => |fault| failed(arena, fault),
             };
         }
+        if (std.mem.eql(u8, request.tag, "Plan")) {
+            const port = mount.planner orelse return failed(arena, .{ .Unavailable = "Plan" });
+            const input = plan_write.Input.decode(arena, request.payload) catch |err| switch (err) {
+                error.InvalidPayload => return died(arena),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            return switch (try port.plan(port.context, arena, io, input)) {
+                .card => |result| .{ .success = if (request.discard) .null else result },
+                .fail => |fault| failed(arena, fault),
+            };
+        }
         if (std.mem.eql(u8, request.tag, "Run")) {
             const port = mount.run_admission orelse return failed(arena, .{ .Unavailable = "Run" });
             const fields = rpc_json.object(request.payload) catch return died(arena);
@@ -312,7 +325,7 @@ fn respond(arena: std.mem.Allocator, writer: *std.Io.Writer, request: wire.Reque
 }
 
 fn otherProcedure(tag: []const u8) bool {
-    for ([_][]const u8{ "Plan", "Steer", "Signal", "Pause", "Resume" }) |known| {
+    for ([_][]const u8{ "Steer", "Signal", "Pause", "Resume" }) |known| {
         if (std.mem.eql(u8, tag, known)) return true;
     }
     return false;

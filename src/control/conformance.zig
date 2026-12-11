@@ -433,10 +433,29 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
         try std.testing.expectEqual(@as(usize, 1), page.entries.len);
         try std.testing.expectEqualStrings(event, page.entries[0].event_type);
     }
+    const ordering = archive.watchInventory();
+    const first_archived = try ordering.page(ordering.context, scratch, io, .{ .after = null, .through = null, .limit = 1 });
+    try std.testing.expectEqualStrings("z-first", first_archived.ids[0]);
+    try std.testing.expectEqualStrings("1", first_archived.next.?);
+    try @import("plan_write_conformance.zig").verify(allocator, io, &decision_history, port);
+    const original_end = try ordering.page(ordering.context, scratch, io, .{
+        .after = first_archived.through,
+        .through = first_archived.through,
+        .limit = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 0), original_end.ids.len);
+    const newly_added = try ordering.page(ordering.context, scratch, io, .{ .after = first_archived.through, .through = null, .limit = 1 });
+    try std.testing.expectEqualStrings("plan-1", newly_added.ids[0]);
     try @import("launch_conformance.zig").verify(allocator, io, store, &decision_history, port);
+    const archive_watch: watch.Service = .{ .source = log, .catalog = catalog.service(), .plans = ordering };
+    var global = (try archive_watch.open(allocator, reader, .{ .follow = false })).stream;
+    defer global.deinit();
+    try std.testing.expectEqualStrings("plan:z-first", (try global.next(.none)).event.runId);
+    try std.testing.expectEqualStrings("plan:a-second", (try global.next(.none)).event.runId);
+    try std.testing.expectEqualStrings("plan:plan-1", (try global.next(.none)).event.runId);
     const launched = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-1" } })).ok.items[0];
     try std.testing.expectEqualStrings("launch-fixture", launched.planId.?);
-    try std.testing.expectEqualStrings("review-fixture", launched.planDigest.?);
+    _ = try @import("../crypto.zig").parseDigest(launched.planDigest.?);
     try std.testing.expectEqualStrings("execution-fixture", launched.executionDigest.?);
     try std.testing.expectEqualStrings("operator", launched.launchedBy.?.kind);
 }
