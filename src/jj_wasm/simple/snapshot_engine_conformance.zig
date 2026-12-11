@@ -262,6 +262,13 @@ test "native root reactor initializes and snapshots one fresh preopened workspac
     const recovered = try fixture.dir.readFileAlloc(io, "native.txt", allocator, .limited(64));
     defer allocator.free(recovered);
     try std.testing.expectEqualStrings("new\n", recovered);
+
+    const missing = try call.callJson(allocator, io, "{\"op\":\"workspaceForget\",\"root\":\"/fixture\",\"name\":\"absent\"}");
+    defer allocator.free(missing);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", missing);
+    const own = try call.callJson(allocator, io, "{\"op\":\"workspaceForget\",\"root\":\"/fixture\",\"name\":\"default\"}");
+    defer allocator.free(own);
+    try std.testing.expect(std.mem.containsAtLeast(u8, own, 1, "forgetting it would leave no working copy"));
 }
 
 const CheckoutFault = struct {

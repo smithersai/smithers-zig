@@ -18,6 +18,8 @@ const publication = @import("publication.zig");
 const store = @import("store.zig");
 const working = @import("working_write.zig");
 const restore = @import("restore_engine.zig");
+const forget = @import("workspace_forget_engine.zig");
+const forget_plan = @import("workspace_forget_plan.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -176,6 +178,7 @@ pub const Root = struct {
     init_options: init_publish.Options = .{},
     capture_options: capture.Options = .{},
     publication_options: publication.Options = .{},
+    forget_options: forget.Options = .{},
     snapshot_sync: working.Sync = .{},
     limits: store.Limits = .{},
     repository: wire.Engine,
@@ -191,7 +194,7 @@ pub const Root = struct {
         try io.checkCancel();
         switch (request.operation) {
             .init => return root.init(allocator, io),
-            .snapshot, .status, .diff, .restore, .opRestore => {},
+            .snapshot, .status, .diff, .restore, .opRestore, .workspaceForget => {},
             else => return root.repository.apply(root.repository.context, allocator, io, request),
         }
         const openers = root.readers.openers;
@@ -225,6 +228,37 @@ pub const Root = struct {
             .checkout_sync = root.checkout_sync,
             .repository = root.repository,
         };
+        var forget_options = root.forget_options;
+        forget_options.digest = root.digest;
+        forget_options.publication = root.publication_options;
+        const registry: forget.Engine = .{ .reader = &reader, .working = working_dir, .options = forget_options };
+        if (repo.statFile(io, forget.intent_name, .{ .follow_symlinks = false })) |_| {
+            _ = registry.recover(allocator) catch |err| return .{ .err = try repoError(err) };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return .{ .err = try repoError(err) },
+        }
+        if (request.operation == .workspaceForget) {
+            const args = request.operation.workspaceForget;
+            var restorer: restore.Restorer = .{
+                .driver = snapshots.snapshots,
+                .workspace = root.workspace_name,
+                .rename = root.checkout_rename,
+                .sync = root.checkout_sync,
+            };
+            restorer.recover(allocator) catch |err| return .{ .err = try repoError(err) };
+            const timing = try root.clock.metadata(root.clock.context, allocator, io);
+            _ = registry.forget(allocator, .{ .value = args.name }, .{
+                .start_time = timing.start_time,
+                .end_time = timing.end_time,
+                .hostname = timing.hostname,
+                .username = timing.username,
+            }) catch |err| switch (err) {
+                error.CannotForgetCurrentWorkspace => return .{ .err = .{ .code = .unknown, .message = try forget_plan.selfRefusalMessage(allocator, .{ .value = args.name }) } },
+                else => return .{ .err = try repoError(err) },
+            };
+            return .{ .ok = .unit };
+        }
         const service_binding = snapshots.service();
         return service_binding.apply(service_binding.context, allocator, io, request);
     }

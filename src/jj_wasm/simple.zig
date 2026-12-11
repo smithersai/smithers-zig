@@ -32,6 +32,7 @@ pub const working_copy_encode = @import("simple/working_copy_encode.zig");
 pub const working_write = @import("simple/working_write.zig");
 pub const workspace_add_plan = @import("simple/workspace_add_plan.zig");
 pub const workspace_capture = @import("simple/workspace_capture.zig");
+pub const workspace_forget_engine = @import("simple/workspace_forget_engine.zig");
 pub const workspace_forget_plan = @import("simple/workspace_forget_plan.zig");
 pub const workspace_index_publish = @import("simple/workspace_index_publish.zig");
 pub const workspace_index_write = @import("simple/workspace_index_write.zig");
@@ -124,6 +125,7 @@ test {
     _ = workspace_index_publish;
     _ = workspace_index_write;
     _ = workspace_add_plan;
+    _ = workspace_forget_engine;
     _ = workspace_forget_plan;
     _ = reader_index;
     _ = snapshot_engine;

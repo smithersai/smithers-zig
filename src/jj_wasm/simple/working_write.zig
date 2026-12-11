@@ -9,6 +9,7 @@ const object = @import("object.zig");
 const snapshot = @import("snapshot_intent.zig");
 const checkout_journal = @import("checkout_journal.zig");
 const wc = @import("working_copy.zig");
+const forget = @import("workspace_forget_engine.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,6 +23,7 @@ pub const Error = directory.HeadsError || lock.Error || snapshot.Error || checko
     SnapshotCommitUncertain,
     InvalidSnapshotTarget,
     CheckoutRecoveryRequired,
+    WorkspaceMutationRecoveryRequired,
 };
 
 pub const Sync = struct {
@@ -66,7 +68,9 @@ pub const Session = struct {
         if (!std.mem.eql(u8, marker, "simple_op_heads_store")) return error.UnsupportedStore;
         const heads = try openers.iterable_directory(openers.context, io, op_heads, "heads");
         errdefer heads.close(io);
-        const heads_lock = try lock.Lock.acquire(io, heads, .operation_heads, options.opener);
+        var heads_lock = try lock.Lock.acquire(io, heads, .operation_heads, options.opener);
+        errdefer heads_lock.release();
+        try guardRegistryIntent(reader);
         return .{ .reader = reader, .working = root, .heads = heads, .working_lock = working_lock, .heads_lock = heads_lock, .options = options };
     }
 
@@ -294,6 +298,16 @@ pub const Session = struct {
         try session.syncDir(dir);
     }
 };
+
+fn guardRegistryIntent(reader: *const directory.Reader) Error!void {
+    if (reader.repo.statFile(reader.io, forget.intent_name, .{ .follow_symlinks = false })) |_| {
+        return error.WorkspaceMutationRecoveryRequired;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.Canceled => return error.Canceled,
+        else => return error.ReadFailed,
+    }
+}
 
 pub fn freeMetadata(allocator: Allocator, files: snapshot.Metadata) void {
     allocator.free(files.checkout);
