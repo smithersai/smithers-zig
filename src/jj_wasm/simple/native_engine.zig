@@ -7,6 +7,15 @@ const simple = @import("../simple.zig");
 const render = @import("../render.zig");
 const object = @import("object.zig");
 const op = @import("snapshot_operation.zig");
+const directory = @import("directory.zig");
+const init_plan = @import("init_plan.zig");
+const init_publish = @import("init_publish.zig");
+const index_compact = @import("index_compact.zig");
+const crypto = @import("../../crypto.zig");
+const capture = @import("workspace_capture.zig");
+const publication = @import("publication.zig");
+const store = @import("store.zig");
+const working = @import("working_write.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -116,3 +125,101 @@ fn revisionRefusal(allocator: Allocator, symbol: []const u8, issue: simple.Archi
         .divergent => std.fmt.allocPrint(allocator, "change id \"{s}\" is divergent", .{symbol}),
     };
 }
+
+pub const Init = struct {
+    context: ?*anyopaque,
+    input: *const fn (?*anyopaque, Allocator, Io) wire.HostError!init_plan.Input,
+};
+
+/// Mount a single preopened workspace. Requests never choose filesystem
+/// descriptors. The factory opens only the fixed embedded metadata folders.
+pub const Root = struct {
+    io: Io,
+    path: []const u8,
+    workspace: Io.Dir,
+    workspace_name: []const u8 = "default",
+    digest: crypto.Digest,
+    clock: Clock,
+    initialize: Init,
+    readers: directory.Options = .{},
+    init_options: init_publish.Options = .{},
+    capture_options: capture.Options = .{},
+    publication_options: publication.Options = .{},
+    snapshot_sync: working.Sync = .{},
+    limits: store.Limits = .{},
+    repository: wire.Engine,
+
+    pub fn service(root: *Root) wire.Engine {
+        return .{ .context = root, .apply = apply };
+    }
+
+    fn apply(context: ?*anyopaque, allocator: Allocator, io: Io, request: wire.Request) wire.HostError!wire.Result {
+        const root: *const Root = @ptrCast(@alignCast(context orelse return .{ .err = unavailable }));
+        if (root.io.vtable != io.vtable or root.io.userdata != io.userdata or
+            !std.mem.eql(u8, root.path, request.root)) return .{ .err = unavailable };
+        try io.checkCancel();
+        switch (request.operation) {
+            .init => return root.init(allocator, io),
+            .snapshot, .status, .diff => {},
+            else => return root.repository.apply(root.repository.context, allocator, io, request),
+        }
+        const openers = root.readers.openers;
+        const meta = openers.directory(openers.context, io, root.workspace, ".jj") catch |err|
+            return .{ .err = try repoError(err) };
+        defer meta.close(io);
+        const repo = openers.directory(openers.context, io, meta, "repo") catch |err|
+            return .{ .err = try repoError(err) };
+        defer repo.close(io);
+        const working_dir = openers.directory(openers.context, io, meta, "working_copy") catch |err|
+            return .{ .err = try repoError(err) };
+        defer working_dir.close(io);
+        var reader = directory.Reader.open(io, repo, root.readers) catch |err|
+            return .{ .err = try repoError(err) };
+        defer reader.deinit();
+        var snapshots: Binding = .{
+            .root = root.path,
+            .workspace = root.workspace_name,
+            .snapshots = .{
+                .reader = &reader,
+                .workspace = root.workspace,
+                .working_copy = working_dir,
+                .digest = root.digest,
+                .capture_options = root.capture_options,
+                .publication_options = root.publication_options,
+                .sync = root.snapshot_sync,
+                .limits = root.limits,
+            },
+            .clock = root.clock,
+            .repository = root.repository,
+        };
+        const service_binding = snapshots.service();
+        return service_binding.apply(service_binding.context, allocator, io, request);
+    }
+
+    fn init(root: *const Root, allocator: Allocator, io: Io) wire.HostError!wire.Result {
+        var input = try root.initialize.input(root.initialize.context, allocator, io);
+        input.workspace_name = .{ .value = root.workspace_name };
+        var plan = init_plan.plan(allocator, input) catch |err| return .{ .err = try repoError(err) };
+        defer plan.deinit();
+        var index_root = index_compact.root(allocator) catch |err| return .{ .err = try repoError(err) };
+        defer index_root.deinit();
+        var initial = index_compact.initial(allocator, plan.commit.id, input.change_id) catch |err|
+            return .{ .err = try repoError(err) };
+        defer initial.deinit();
+        const indexes: init_publish.PreparedIndex = .{
+            .root = .{
+                .segment_id = index_root.segment_id,
+                .segment_bytes = index_root.segment_bytes orelse return .{ .err = unavailable },
+                .association_bytes = &index_root.association_bytes,
+            },
+            .initial = .{
+                .segment_id = initial.segment_id,
+                .segment_bytes = initial.segment_bytes orelse return .{ .err = unavailable },
+                .association_bytes = &initial.association_bytes,
+            },
+        };
+        _ = init_publish.publish(allocator, io, root.workspace, &plan, indexes, root.init_options) catch |err|
+            return .{ .err = try repoError(err) };
+        return .{ .ok = .unit };
+    }
+};

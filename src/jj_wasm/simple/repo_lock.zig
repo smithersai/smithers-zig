@@ -28,6 +28,8 @@ pub const Open = struct {
 pub const Lock = struct {
     io: Io,
     file: File,
+    directory: Dir,
+    kind: Kind,
 
     /// The caller pins the working-copy state directory or the heads directory.
     pub fn acquire(io: Io, dir: Dir, kind: Kind, opener: Open) Error!Lock {
@@ -47,14 +49,39 @@ pub const Lock = struct {
             defer if (!keep) file.close(io);
             if (!try lockNamed(io, dir, name, file, named)) continue;
             keep = true;
-            return .{ .io = io, .file = file };
+            return .{ .io = io, .file = file, .directory = dir, .kind = kind };
         }
         return error.RepositoryBusy;
     }
 
     pub fn release(lock: *Lock) void {
-        lock.file.close(lock.io);
-        lock.* = undefined;
+        const io = lock.io;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        defer {
+            lock.file.close(io);
+            lock.* = undefined;
+        }
+        lock.unlink() catch |err| std.log.warn("Jujutsu {s} lock release failed: {t}", .{ lock.kind.name(), err });
+    }
+
+    fn unlink(lock: Lock) Error!void {
+        const name = lock.kind.name();
+        const pinned = lock.file.stat(lock.io) catch |err| return mapError(err);
+        if (pinned.nlink == 0) return;
+        try regular(pinned);
+        const named = lock.directory.statFile(lock.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return mapError(err),
+        };
+        try regular(named);
+        if (pinned.inode != named.inode) return error.UnsafeLock;
+        // Remove the lock name while still holding flock, as native Jujutsu
+        // does. The WASI backend acquires by exclusive file creation.
+        lock.directory.deleteFile(lock.io, name) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return mapError(err),
+        };
     }
 };
 
@@ -119,6 +146,8 @@ test "native Jujutsu lock shares the pinned filename and refuses another owner" 
         var head_lease = try Lock.acquire(io, dir, .operation_heads, .{});
         defer head_lease.release();
     }
+    try std.testing.expectError(error.FileNotFound, dir.statFile(io, "working_copy.lock", .{ .follow_symlinks = false }));
+    try std.testing.expectError(error.FileNotFound, dir.statFile(io, "lock", .{ .follow_symlinks = false }));
     var again = try Lock.acquire(io, dir, .working_copy, .{});
     defer again.release();
     const stat = try dir.statFile(io, "working_copy.lock", .{ .follow_symlinks = false });

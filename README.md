@@ -23,6 +23,8 @@ Run `zig build test-ffi` for the native C ABI and atomic framing checks. The FFI
 
 Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
 
+The native `jj_wasm.simple.native_engine.Root` service accepts a preopened POSIX workspace, injected metadata and an allocator. It initializes embedded SimpleBackend repositories and runs snapshot, status and diff through the reactor request contract. Snapshot publication validates its content addresses and can recover interrupted operation-head and working-copy writes.
+
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.

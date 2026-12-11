@@ -7,6 +7,7 @@ pub const ignore = @import("simple/ignore.zig");
 pub const index_append = @import("simple/index_append.zig");
 pub const index_compact = @import("simple/index_compact.zig");
 pub const init_plan = @import("simple/init_plan.zig");
+pub const init_publish = @import("simple/init_publish.zig");
 pub const native_engine = @import("simple/native_engine.zig");
 pub const object = @import("simple/object.zig");
 pub const op_store = @import("simple/op_store.zig");
@@ -99,6 +100,7 @@ test {
     _ = index_append;
     _ = index_compact;
     _ = init_plan;
+    _ = init_publish;
     _ = repo_lock;
     _ = publication;
     _ = reader_index;

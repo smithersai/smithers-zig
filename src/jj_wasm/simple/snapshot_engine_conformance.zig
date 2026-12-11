@@ -156,3 +156,61 @@ test "native snapshot from a pinned WASI repository reproduces operation and com
     try std.testing.expect(std.mem.containsAtLeast(u8, delegated, 1, "injected repository"));
     try std.testing.expectEqual(@as(usize, 4), clock.snapshots);
 }
+
+test "native root reactor initializes and snapshots one fresh preopened workspace" {
+    const Fixture = struct {
+        fn allow(_: ?*anyopaque, _: std.Io, _: wire.Request) wire.HostError!bool {
+            return true;
+        }
+
+        fn seed(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io) wire.HostError!simple.init_plan.Input {
+            return .{
+                .change_id = @splat(0xef),
+                .signature = .{ .name = "Flows", .email = "flows@localhost", .timestamp = .{ .millis = 300 } },
+                .operation = .{
+                    .start_time = .{ .millis_since_epoch = 300 },
+                    .end_time = .{ .millis_since_epoch = 301 },
+                    .hostname = "flows",
+                    .username = "flows",
+                },
+            };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var clock: WireFixture = .{ .selected = .{
+        .committer = .{ .name = "Flows", .email = "flows@localhost", .timestamp = .{ .millis = 500 } },
+        .start_time = .{ .millis_since_epoch = 500 },
+        .end_time = .{ .millis_since_epoch = 501 },
+        .hostname = "flows",
+        .username = "flows",
+    } };
+    var root: simple.native_engine.Root = .{
+        .io = io,
+        .path = "/fixture",
+        .workspace = fixture.dir,
+        .digest = .standard,
+        .clock = .{ .context = &clock, .metadata = WireFixture.clock },
+        .initialize = .{ .context = null, .input = Fixture.seed },
+        .repository = .{ .context = null, .apply = WireFixture.delegate },
+    };
+    const call: wire.Call = .{ .authority = .{ .context = null, .admit = Fixture.allow }, .engine = root.service() };
+    const invalid = try call.callJson(allocator, io, "{\"op\":\"init\",\"root\":\"/elsewhere\"}");
+    defer allocator.free(invalid);
+    try std.testing.expect(std.mem.containsAtLeast(u8, invalid, 1, "repository binding unavailable"));
+    try std.testing.expectError(error.FileNotFound, fixture.dir.statFile(io, ".jj", .{}));
+    for (0..2) |_| {
+        const initialized = try call.callJson(allocator, io, "{\"op\":\"init\",\"root\":\"/fixture\"}");
+        defer allocator.free(initialized);
+        try std.testing.expectEqualStrings("{\"ok\":{}}", initialized);
+    }
+    try fixture.dir.writeFile(io, .{ .sub_path = "native.txt", .data = "new\n" });
+    const status = try call.callJson(allocator, io, "{\"op\":\"status\",\"root\":\"/fixture\"}");
+    defer allocator.free(status);
+    try std.testing.expect(std.mem.containsAtLeast(u8, status, 1, "A native.txt"));
+    const again = try call.callJson(allocator, io, "{\"op\":\"status\",\"root\":\"/fixture\"}");
+    defer allocator.free(again);
+    try std.testing.expectEqualStrings(status, again);
+}
