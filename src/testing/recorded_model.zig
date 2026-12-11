@@ -1,5 +1,6 @@
-//! In-memory recording snapshots and one-shot replay of typed model events.
+//! Owned recording snapshots and one-shot replay of typed model events.
 const std = @import("std");
+pub const file = @import("recorded_file.zig");
 const fixture_request = @import("fixture_request.zig");
 const route = @import("../model/route.zig");
 const model_failure = @import("../model/failure.zig");
@@ -228,3 +229,7 @@ pub const RecordedModel = struct {
         }
     }
 };
+
+test {
+    _ = file;
+}
