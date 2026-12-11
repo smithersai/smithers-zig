@@ -195,7 +195,8 @@ fn bytesLess(_: void, left: []const u8, right: []const u8) bool {
 fn descriptor(arena: Allocator, name: []const u8, description: []const u8, input: Json, identity: []const u8) Error!registry.Descriptor {
     const path = try std.fmt.allocPrint(arena, "binding://{s}", .{name});
     const none = .{ ._tag = "None" };
-    const record = .{ .type = "object" };
+    const Shape = struct { type: []const u8 };
+    const record: Shape = .{ .type = "object" };
     const output = .{
         .dialect = "draft-2020-12",
         .schema = .{
@@ -203,7 +204,7 @@ fn descriptor(arena: Allocator, name: []const u8, description: []const u8, input
             .properties = .{
                 .content = .{ .type = "array", .items = record },
                 .isError = .{ .type = "boolean" },
-                .structuredContent = record,
+                .structuredContent = .{ .anyOf = [_]Shape{ record, .{ .type = "null" } } },
             },
             .required = [_][]const u8{ "content", "isError" },
             .additionalProperties = false,
@@ -242,8 +243,12 @@ fn invoke(context: ?*anyopaque, allocator: Allocator, io: Io, payload: Json, _: 
     try state.gate.lock(io);
     defer state.gate.unlock(io);
     const remote = state.remote orelse return .{ .failure = .{ .message = "The MCP client scope is closed" } };
-    if (payload != .object) return .{ .failure = .{ .message = "MCP tool arguments must be an object" } };
-    var result = remote.callTool(allocator, bound.tool, payload) catch |err| switch (err) {
+    const args: Json = switch (payload) {
+        .null => .{ .object = .empty },
+        .object => payload,
+        else => return .{ .failure = .{ .message = "MCP tool arguments must be an object" } },
+    };
+    var result = remote.callTool(allocator, bound.tool, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         error.ToolNotFound => return .{ .failure = .{ .message = "The MCP server offers no requested tool" } },

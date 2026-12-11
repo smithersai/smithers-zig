@@ -2,7 +2,6 @@
 const std = @import("std");
 const json = @import("../rpc/json.zig");
 const bounded_json = @import("../bounded_json.zig");
-const encoding = @import("../journal/encoding.zig");
 const rpc = @import("client_rpc.zig");
 const text = @import("client_unicode.zig");
 const schema = @import("client_schema.zig");
@@ -80,6 +79,7 @@ pub const McpClient = struct {
     server: []const u8,
     protocol: []const u8,
     tools: []const ToolDescription,
+    documents: []bounded_json.Result,
     validators: []const ?*const schema.Validator,
     by_name: std.StringHashMapUnmanaged(usize),
     connection: Connection,
@@ -114,6 +114,7 @@ pub const McpClient = struct {
         try connection.notify(scratch, "notifications/initialized", options.handshake_timeout_ms);
 
         var catalog: Catalog = .{ .remaining_bytes = options.max_catalog_document_bytes };
+        errdefer releaseDocuments(catalog.documents.items);
         var cursors: std.StringHashMapUnmanaged(void) = .empty;
         var cursor: ?[]const u8 = null;
         for (0..options.max_catalog_pages) |page_index| {
@@ -124,7 +125,7 @@ pub const McpClient = struct {
                 try connection.call(page_arena, "tools/list", .{ .cursor = value }, options.handshake_timeout_ms)
             else
                 try connection.call(page_arena, "tools/list", Json{ .object = .{} }, options.handshake_timeout_ms);
-            const next = (try catalog.addPage(arena, page_arena, page, options)) orelse break;
+            const next = (try catalog.addPage(allocator, arena, io, page, options)) orelse break;
             if (page_index + 1 == options.max_catalog_pages or cursors.contains(next)) return error.InvalidResponse;
             const key = try scratch.dupe(u8, next);
             try cursors.put(scratch, key, {});
@@ -140,6 +141,7 @@ pub const McpClient = struct {
             .server = server,
             .protocol = protocol,
             .tools = catalog.tools.items,
+            .documents = catalog.documents.items,
             .validators = validators,
             .by_name = catalog.by_name,
             .connection = connection,
@@ -155,6 +157,7 @@ pub const McpClient = struct {
 
     pub fn deinit(client: *McpClient) void {
         client.close();
+        releaseDocuments(client.documents);
         destroyArena(client.arena);
         client.* = undefined;
     }
@@ -255,13 +258,15 @@ const Connection = struct {
 const Catalog = struct {
     remaining_bytes: usize,
     tools: std.ArrayList(ToolDescription) = .empty,
+    documents: std.ArrayList(bounded_json.Result) = .empty,
     by_name: std.StringHashMapUnmanaged(usize) = .empty,
 
-    fn addPage(catalog: *Catalog, arena: Allocator, scratch: Allocator, page: Json, options: Options) McpError!?[]const u8 {
+    fn addPage(catalog: *Catalog, allocator: Allocator, arena: Allocator, io: std.Io, page: Json, options: Options) McpError!?[]const u8 {
         const record = json.object(page) catch return error.InvalidResponse;
         const entries = record.get("tools") orelse return error.InvalidResponse;
         if (entries != .array or entries.array.items.len > options.max_tools - catalog.tools.items.len) return error.InvalidResponse;
         for (entries.array.items) |entry| {
+            try io.checkCancel();
             const tool = json.object(entry) catch return error.InvalidResponse;
             const name = json.field(tool, "name") catch return error.InvalidResponse;
             if (!text.validName(name, options.max_tool_name_bytes) or catalog.by_name.contains(name)) return error.InvalidResponse;
@@ -276,19 +281,20 @@ const Catalog = struct {
             const max_document = @min(options.max_tool_document_bytes, catalog.remaining_bytes);
             const description_len = if (description) |value| value.len else 0;
             if (description_len >= max_document) return error.InvalidResponse;
-            const input_bytes = try encodeDocument(scratch, input, max_document - description_len);
-            catalog.remaining_bytes -= input_bytes.len + description_len;
-            const output: ?json.Object = if (tool.get("outputSchema")) |value| block: {
-                if (value != .object) return error.InvalidResponse;
-                const bytes = try encodeDocument(scratch, value, options.max_frame_bytes);
-                break :block try copyDocument(arena, bytes);
-            } else null;
+            const owned_input = try catalog.copyDocument(allocator, arena, input, max_document - description_len);
+            catalog.remaining_bytes -= owned_input.bytes + description_len;
+            // The frame already bounds the output schema. Only the input
+            // document and description count toward the catalog byte budget.
+            const output: ?json.Object = if (tool.get("outputSchema")) |value|
+                (try catalog.copyDocument(allocator, arena, value, null)).value.object
+            else
+                null;
             const key = try arena.dupe(u8, name);
             try catalog.by_name.put(arena, key, catalog.tools.items.len);
             try catalog.tools.append(arena, .{
                 .name = key,
                 .description = description,
-                .input_schema = try copyDocument(arena, input_bytes),
+                .input_schema = owned_input.value.object,
                 .output_schema = output,
             });
         }
@@ -296,21 +302,25 @@ const Catalog = struct {
         if (next != .string or next.string.len == 0) return error.InvalidResponse;
         return next.string;
     }
+
+    fn copyDocument(catalog: *Catalog, allocator: Allocator, arena: Allocator, value: Json, max_bytes: ?usize) McpError!bounded_json.Admitted {
+        if (value != .object) return error.InvalidResponse;
+        const limits: json.Limits = .{};
+        var document = try bounded_json.admit(allocator, value, .{
+            .max_bytes = max_bytes,
+            .max_depth = limits.max_depth,
+            .max_members = limits.max_tokens,
+            .max_nodes = limits.max_tokens,
+        }, .{});
+        errdefer document.deinit();
+        if (document == .refused) return error.InvalidResponse;
+        try catalog.documents.append(arena, document);
+        return document.ok;
+    }
 };
 
-fn encodeDocument(scratch: Allocator, value: Json, max_bytes: usize) McpError![]const u8 {
-    return encoding.serialize(scratch, value, max_bytes) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidResponse,
-    };
-}
-
-fn copyDocument(arena: Allocator, encoded: []const u8) McpError!json.Object {
-    const value = std.json.parseFromSliceLeaky(Json, arena, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidResponse,
-    };
-    return json.object(value) catch error.InvalidResponse;
+fn releaseDocuments(documents: []bounded_json.Result) void {
+    for (documents) |*document| document.deinit();
 }
 
 fn negotiated(value: Json) McpError![]const u8 {

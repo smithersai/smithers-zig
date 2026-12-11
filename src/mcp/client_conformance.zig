@@ -143,6 +143,47 @@ test "outbound MCP closes failed handshake and repeated cursors exactly once" {
     try std.testing.expectEqual(@as(usize, 1), repeats.closes);
 }
 
+test "outbound MCP admits frame-bounded output documents separately from the input document budget" {
+    var page: std.Io.Writer.Allocating = .init(allocator);
+    defer page.deinit();
+    try page.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"documents\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\",\"examples\":[",
+    );
+    // JSON.stringify expands each number spelling to 0.000001. An artificial
+    // compact output byte limit could exceed the original whole frame length.
+    for (0..128) |index| {
+        if (index != 0) try page.writer.writeByte(',');
+        try page.writer.writeAll("1e-6");
+    }
+    try page.writer.writeAll("]}}]}}");
+    const input_bytes = "{\"type\":\"object\"}".len;
+    var limits: client.Options = .{
+        .server = "fixture",
+        .max_frame_bytes = page.written().len,
+        .max_tool_document_bytes = input_bytes,
+        .max_catalog_document_bytes = input_bytes,
+    };
+    const steps: []const Step = &.{
+        .{ .method = "initialize", .reply = initialized },
+        .{ .method = "tools/list", .reply = page.written() },
+        .{ .method = "tools/call", .reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"structuredContent\":{}}}" },
+    };
+    var fixture: Fixture = .{ .steps = steps };
+    var opened = try client.McpClient.connect(allocator, io, limits, fixture.transport());
+    defer opened.deinit();
+    const examples = opened.tools[0].output_schema.?.get("examples").?.array.items;
+    try std.testing.expectEqual(@as(usize, 128), examples.len);
+    try std.testing.expectEqual(@as(f64, 0.000001), examples[127].float);
+    var result = try opened.callTool(allocator, "documents", empty);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 0), result.structured_content.?.count());
+
+    limits.max_catalog_document_bytes = input_bytes - 1;
+    var refused: Fixture = .{ .steps = steps };
+    try std.testing.expectError(error.InvalidResponse, client.McpClient.connect(allocator, io, limits, refused.transport()));
+    try std.testing.expectEqual(@as(usize, 1), refused.closes);
+}
+
 test "outbound MCP retains terminal failure across later calls while a timeout can recover" {
     var fixture: Fixture = .{ .steps = &.{
         .{ .method = "initialize", .reply = initialized },
