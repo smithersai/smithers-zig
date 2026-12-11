@@ -25,10 +25,20 @@ pub const capabilities: [action_names.len][]const u8 = claims: {
     break :claims names;
 };
 
+pub const BodyIdentity = enum {
+    native,
+    /// Reproduce the pinned Smithers declaration fingerprint. Select this for
+    /// a catalog whose bindings the host considers equivalent. Journal records
+    /// still require the same script, declaration, and payload identities.
+    smithers_declaration,
+};
+
 pub const Projection = struct {
     include: ?[]const []const u8 = null,
     exclude: []const []const u8 = &.{},
     prefix: ?[]const u8 = null,
+    body_identity: BodyIdentity = .native,
+    /// An explicit host version takes precedence over the default identity.
     body_digest: ?[64]u8 = null,
 };
 
@@ -123,7 +133,10 @@ fn build(allocator: Allocator, io: Io, digest: crypto.Digest, remote: *client.Mc
         if (!validPrefix(value)) return error.ProtocolError;
         break :use try arena.dupe(u8, value);
     } else try std.fmt.allocPrint(arena, "mcp/{s}", .{remote.server});
-    const identity = options.body_digest orelse (digest.digestText("smithers-zig/mcp-tool-binding-v1") catch return error.DigestFailed);
+    const fixed_identity: ?[64]u8 = options.body_digest orelse switch (options.body_identity) {
+        .native => digest.digestText("smithers-zig/mcp-tool-binding-v1") catch return error.DigestFailed,
+        .smithers_declaration => null,
+    };
     const state = try arena.create(State);
     state.* = .{ .io = io, .remote = remote, .lease = lease };
     var declarations: std.ArrayList(registry.Descriptor) = .empty;
@@ -139,6 +152,7 @@ fn build(allocator: Allocator, io: Io, digest: crypto.Digest, remote: *client.Mc
             })
         else
             try std.fmt.allocPrint(arena, "MCP tool \"{s}\" on server \"{s}\"", .{ tool.name, remote.server });
+        const identity = fixed_identity orelse try smithersBodyDigest(allocator, digest, name, shown);
         const schema: Json = .{ .object = tool.input_schema };
         const parsed = try descriptor(arena, name, shown, schema, &identity);
         try declarations.append(arena, parsed);
@@ -190,6 +204,27 @@ fn validPrefix(prefix: []const u8) bool {
 
 fn bytesLess(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
+}
+
+fn smithersBodyDigest(allocator: Allocator, digest: crypto.Digest, name: []const u8, description: []const u8) Error![64]u8 {
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    const bytes = try std.json.Stringify.valueAlloc(scratch, .{
+        .capabilities = capabilities,
+        .description = description,
+        .effects = effects,
+        .name = name,
+    }, .{});
+    const value = std.json.parseFromSliceLeaky(Json, scratch, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidDescriptor,
+    };
+    const material = canonical.serialize(scratch, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidDescriptor,
+    };
+    return digest.digest(material);
 }
 
 fn descriptor(arena: Allocator, name: []const u8, description: []const u8, input: Json, identity: []const u8) Error!registry.Descriptor {
