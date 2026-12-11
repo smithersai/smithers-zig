@@ -17,9 +17,12 @@ pub const TransactionFailed = store.TransactionFailed;
 pub const MutationRefused = store.MutationRefused;
 pub const LoadFailed = store.LoadFailed;
 pub const Limits = store.Limits;
+pub const sqlite = @import("effect_tanstack_db/sqlite.zig");
+pub const sqlite_testing = @import("effect_tanstack_db/sqlite_conformance.zig");
 pub const query = @import("effect_tanstack_db/query.zig");
 
 test {
     _ = @import("effect_tanstack_db/conformance.zig");
     _ = query;
+    _ = @import("effect_tanstack_db/sqlite_wire.zig");
 }

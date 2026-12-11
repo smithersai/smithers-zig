@@ -256,3 +256,7 @@ test "SQLite migration ledger admits lower-block appends and retains previous na
 test "native authenticated flow proxy joins, scopes and durably requests cancellation" {
     try smithers.flows.testing.proxyConformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "local TanStack SQLite receipts and migrations commit on the pinned schema" {
+    try smithers.effect_tanstack_db.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
+}
