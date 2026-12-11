@@ -38,6 +38,9 @@ pub const Dependency = struct {
 
 pub const Declaration = struct {
     name: []const u8,
+    rule: ?[]const u8 = null,
+    summary: ?[]const u8 = null,
+    featured: bool = false,
     kinds: []const Kind = &.{},
     dependencies: []const Dependency = &.{},
     hosts: ?[]const []const u8 = null,
@@ -58,6 +61,9 @@ pub const IndexedTarget = struct {
     label: []const u8,
     package_path: []const u8,
     name: []const u8,
+    rule: []const u8,
+    summary: ?[]const u8,
+    featured: bool,
     kinds: Kinds,
     dependencies: []const Dependency,
     hosts: ?[]const []const u8,
@@ -151,6 +157,9 @@ pub const PackageIndex = struct {
                     .label = display,
                     .package_path = path,
                     .name = name,
+                    .rule = if (target.rule) |rule| try arena.dupe(u8, rule) else name,
+                    .summary = if (target.summary) |summary| try arena.dupe(u8, summary) else null,
+                    .featured = target.featured,
                     .kinds = kindsOf(target.kinds),
                     .dependencies = dependencies,
                     .hosts = try cloneHosts(arena, target.hosts),
@@ -181,6 +190,14 @@ pub const PackageIndex = struct {
         var pattern = try parseRequested(allocator, input, current_package);
         defer pattern.deinit(allocator);
         return index.resolvePattern(allocator, pattern);
+    }
+
+    /// Returns a declared target's deduplicated edges for introspection.
+    pub fn edgesFor(index: *const PackageIndex, allocator: Allocator, target: *const IndexedTarget, detail: ?*Diagnostic) GraphError![]const Edge {
+        if (target.id >= index.rows.len or target != &index.rows[target.id]) return error.UnknownLabel;
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        return index.expand(allocator, scratch.allocator(), target, detail);
     }
 
     fn resolvePattern(index: *const PackageIndex, allocator: Allocator, pattern: label.Pattern) GraphError![]const *const IndexedTarget {

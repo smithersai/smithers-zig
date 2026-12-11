@@ -3,6 +3,8 @@ const smithers = @import("smithers");
 
 const help =
     \\Usage: smithers-zig canonical | key | codemode <source.zig>
+    \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
+    \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
     \\canonical and key accept JSON on stdin.
     \\codemode requires SMITHERS_ZIG_ROOT, SMITHERS_BUBBLEWRAP and SMITHERS_CODEMODE_SCRATCH.
     \\
@@ -34,8 +36,44 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
         try codeMode(init, output, args[1]);
         return 0;
     }
+    if (std.meta.stringToEnum(smithers.target_commands.Command, args[0])) |command| {
+        try targetCommand(init, output, command, args[1..]);
+        return 0;
+    }
     try output.writeAll(help);
     return 2;
+}
+
+fn targetCommand(init: std.process.Init, output: *std.Io.Writer, command: smithers.target_commands.Command, args: []const []const u8) !void {
+    var file: ?[]const u8 = null;
+    var pattern: ?[]const u8 = null;
+    var json = false;
+    var mermaid = false;
+    var position: usize = 0;
+    while (position < args.len) : (position += 1) {
+        const arg = args[position];
+        if (std.mem.eql(u8, arg, "--packages")) {
+            if (file != null or position + 1 >= args.len) return error.InvalidPackageArgument;
+            position += 1;
+            file = args[position];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--mermaid")) {
+            mermaid = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-") or pattern != null) return error.InvalidTargetArgument;
+        pattern = arg;
+    }
+    const source = file orelse return error.PackageManifestRequired;
+    const format: smithers.target_commands.Format = if (json) (if (mermaid) .json_mermaid else .json) else (if (mermaid) .mermaid else .text);
+    const allocator = init.arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, source, allocator, .limited(smithers.target_commands.max_manifest_bytes));
+    try smithers.target_commands.write(init.gpa, output, bytes, command, pattern orelse "//...", format);
 }
 
 fn jsonCommand(init: std.process.Init, output: *std.Io.Writer, derive: bool) !void {

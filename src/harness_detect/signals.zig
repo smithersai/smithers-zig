@@ -187,7 +187,7 @@ const Reader = struct {
 };
 
 fn accountValue(allocator: Allocator, value: []const u8) Allocator.Error!?[]const u8 {
-    const clean = display.trim(display.limit(try display.sanitize(allocator, value), 256));
+    const clean = display.trim(display.limit(try display.sanitize(allocator, value), detect.account_max_length));
     return if (clean.len == 0) null else clean;
 }
 

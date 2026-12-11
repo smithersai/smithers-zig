@@ -21,6 +21,31 @@ The database library accepts an injected SQL driver. To test the SQLite adapter 
 
 Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
 
+## Target inspection
+
+The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
+
+```json
+{
+  "version": 1,
+  "packages": [
+    {
+      "path": "app",
+      "targets": [
+        { "name": "compile", "rule": "ZigBuild", "kinds": ["build"] },
+        { "name": "test", "rule": "ZigTest", "kinds": ["test"],
+          "dependencies": [{ "pattern": ":compile" }] }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+zig-out/bin/smithers-zig index --packages packages.json '//app:*' --json
+zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
+```
+
 ## Zig Code Mode
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.

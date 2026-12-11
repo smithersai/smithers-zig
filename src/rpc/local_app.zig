@@ -19,12 +19,14 @@ pub const HarnessId = enum {
     pi,
 };
 
+pub const HarnessStatus = enum { @"signed-in", @"api-key", @"binary-only", unavailable };
+
 pub const Harness = struct {
     id: HarnessId,
     displayName: []const u8,
     binary: ?[]const u8,
     version: ?[]const u8,
-    status: enum { @"signed-in", @"api-key", @"binary-only", unavailable },
+    status: HarnessStatus,
     account: ?struct { email: ?[]const u8 = null, label: ?[]const u8 = null },
     launch: struct { argv: []const []const u8 },
     models: ?struct { suggestions: []const []const u8, listable: bool } = null,

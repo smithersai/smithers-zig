@@ -95,7 +95,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | --- | --- | --- | --- | --- |
 | `@smthrs/app-core` | `packages/smithers/app-core` | Full | Pending | Principal-bound core and CLI, MCP, SDK and GUI-facing protocol projections. |
 | `@smthrs/app-state` | `packages/smithers/app-state` | Full | Pending | Shared plan tree, chat and shard-sync state machine and Lean specifications. |
-| `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Partial | Cross-platform target labels, selection and graph planning over injected package declarations. Package discovery, rule execution, caching and CLI commands remain. |
+| `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Partial | Cross-platform target labels, selection, graph planning, and text, JSON and Mermaid inspection over native package declarations. Package discovery, private graph edges, rule execution, caching and remaining commands remain. |
 | `@smthrs/build-infra` | `packages/smithers/build/infra` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/build` | `packages/smithers/build` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/targets` | `packages/smithers/build/targets` | Full | Partial | Native package and target declarations with dependency planning and validation. Private target ownership, package loading and rule lifecycle remain. |
@@ -104,7 +104,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/mcp` | `packages/smithers/mcp` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/migrate` | `packages/smithers/migrate` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/notifications` | `packages/smithers/notifications` | Full | Partial | Durable queue admission, coalescing, edit cutoff, boundary promotion, steering codecs and transactional SQLite journal rows. Cached fold, PostgreSQL, inbox, alerts and channel adapters remain. |
-| `@smthrs/cli` | `packages/smithers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/cli` | `packages/smithers` | Full | Partial | Native CLI exposes bounded Zig Code Mode and target graph and index commands with explicit manifest input. Workspace discovery, server startup, control, history, credential, and remaining command surfaces remain. |
 
 ## Applications, repository workflows and evaluation suites
 

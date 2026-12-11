@@ -2,6 +2,7 @@
 const std = @import("std");
 const display = @import("harness_detect/display.zig");
 const signals = @import("harness_detect/signals.zig");
+const contract = @import("rpc/local_app.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -32,8 +33,9 @@ pub const HarnessHost = struct {
     }
 };
 
-pub const Id = enum { claude, codex, gemini, kimi, opencode, @"opencode-kimi", @"opencode-cerebras", crush, amp, @"cursor-agent", hermes, pi };
-pub const Status = enum { @"signed-in", @"api-key", @"binary-only", unavailable };
+pub const Id = contract.HarnessId;
+pub const Status = contract.HarnessStatus;
+pub const account_max_length = contract.account_max_length;
 pub const Account = struct {
     email: ?[]const u8 = null,
     label: ?[]const u8 = null,
