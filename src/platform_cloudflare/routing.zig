@@ -17,11 +17,13 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
 
 pub const Round = struct { id: []const u8, status: runs.RunStatus, state_json: []const u8 };
 pub const Links = enum { children, parents };
+pub const Position = struct { source: [32]u8, revision: u64 };
 
 /// All read methods share one held database snapshot. Returned data stays
 /// live for that snapshot or its supplied arena, whichever ends first.
 pub const Snapshot = struct {
     context: ?*anyopaque,
+    position: ?Position = null,
     lineage: *const fn (?*anyopaque, Allocator, Io, []const u8) Error![]const Round,
     links: *const fn (?*anyopaque, Allocator, Io, []const u8, Links) Error![]const []const u8,
     latest: *const fn (?*anyopaque, Allocator, Io, []const u8) Error!?Round,
@@ -167,12 +169,12 @@ fn addLinks(allocator: Allocator, io: Io, tx: Snapshot, family: []const Round, k
     }
 }
 
-fn identifier(value: []const u8) bool {
+pub fn identifier(value: []const u8) bool {
     const count = json.utf16Length(value) orelse return false;
     return count > 0 and count <= 1024 and std.mem.findScalar(u8, value, 0) == null;
 }
 
-fn decodeState(allocator: Allocator, data: []const u8) Error!json.Json {
+pub fn decodeState(allocator: Allocator, data: []const u8) Error!json.Json {
     json.preflight(allocator, data, .{ .max_frame = 8 * 1024 * 1024 }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidRouteState,
@@ -185,11 +187,11 @@ fn decodeState(allocator: Allocator, data: []const u8) Error!json.Json {
     return wire;
 }
 
-fn field(value: json.Json, name: []const u8) ?json.Json {
+pub fn field(value: json.Json, name: []const u8) ?json.Json {
     return if (value == .object) value.object.get(name) else null;
 }
 
-fn optionalId(value: json.Json, name: []const u8) Error!?[]const u8 {
+pub fn optionalId(value: json.Json, name: []const u8) Error!?[]const u8 {
     if (value == .null) return null;
     if (value != .object) return error.InvalidRouteState;
     const id = field(value, name) orelse return null;

@@ -49,13 +49,10 @@ pub const SqliteStore = struct {
         errdefer store.rollback(io);
         // SQLite's deferred BEGIN pins its view on the first read. Anchor it
         // even when the caller has not requested any of the snapshot rows yet.
-        var generation: Generation = .{};
-        try session.query(io, allocator, "SELECT source, revision FROM flows_run_source WHERE singleton = 1", &.{}, .{
-            .context = &generation,
-            .row = Generation.read,
-        });
-        if (!generation.found) return error.InvalidRouteState;
-        return .{ .context = session, .lineage = Session.lineage, .links = Session.links, .latest = Session.latest, .next_wake = Session.nextWake, .close = Session.close };
+        var generation: SourceRead = .{};
+        try session.query(io, allocator, source_query, &.{}, generation.sink());
+        const position = generation.position orelse return error.InvalidRouteState;
+        return .{ .context = session, .position = position, .lineage = Session.lineage, .links = Session.links, .latest = Session.latest, .next_wake = Session.nextWake, .close = Session.close };
     }
 
     fn rollback(store: *SqliteStore, io: Io) void {
@@ -74,21 +71,31 @@ pub const SqliteStore = struct {
     }
 };
 
-const Generation = struct {
-    found: bool = false,
+pub const source_query = "SELECT source, revision FROM flows_run_source WHERE singleton = 1";
+
+pub const SourceRead = struct {
+    position: ?routing.Position = null,
+
+    pub fn sink(read_state: *SourceRead) db.RowSink {
+        return .{ .context = read_state, .row = read };
+    }
 
     fn read(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
-        const generation: *Generation = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-        if (generation.found or fields.len != 2) return error.InvalidStatement;
+        const generation: *SourceRead = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (generation.position != null or fields.len != 2) return error.InvalidStatement;
         const source = try text(fields[0].value);
-        if (source.len != 32) return error.InvalidStatement;
-        for (source) |byte| {
-            if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.InvalidStatement;
-        }
-        _ = try stamp(fields[1].value);
-        generation.found = true;
+        if (!validSource(source)) return error.InvalidStatement;
+        generation.position = .{ .source = source[0..32].*, .revision = @intCast(try stamp(fields[1].value)) };
     }
 };
+
+pub fn validSource(source: []const u8) bool {
+    if (source.len != 32) return false;
+    for (source) |byte| {
+        if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+    }
+    return true;
+}
 
 const Session = struct {
     store: *SqliteStore,

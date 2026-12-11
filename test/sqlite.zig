@@ -264,3 +264,7 @@ test "local TanStack SQLite receipts and migrations commit on the pinned schema"
 test "continuous trigger hosts fence leases and resume durable checkpoints across SQLite connections" {
     try smithers.triggers.testing.sqliteHostConformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "Cloudflare routing persists scoped writes and receipts across SQLite connections" {
+    try smithers.platform_cloudflare.testing.sqliteWriterConformance(std.testing.allocator, std.testing.io, lib);
+}
