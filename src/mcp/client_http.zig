@@ -4,6 +4,7 @@ const json = @import("../rpc/json.zig");
 const secret = @import("../secrets/binding.zig");
 const rpc = @import("client_rpc.zig");
 const events = @import("client_events.zig");
+const cancellation = @import("client_http_cancel.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -69,7 +70,8 @@ pub const Transport = struct {
     /// release of the body or the request allocator, whichever comes first.
     send: *const fn (?*anyopaque, Allocator, Io, Request) Error!Response,
     /// May copy and enqueue bounded cancellation within the caller's egress
-    /// scope. This call never waits or performs a credential lookup.
+    /// scope. This call never waits or performs a credential lookup. Its host
+    /// owns cancellation lifetime when overriding the session's native queue.
     cancel: ?*const fn (?*anyopaque, Io, Cancellation) bool = null,
 };
 
@@ -97,6 +99,8 @@ pub const Options = struct {
     authorization: ?Token = null,
     limits: Limits = .{},
     diagnostics: ?Diagnostics = null,
+    /// Queue capacity when egress provides no cancellation override. Zero disables it.
+    cancellation_capacity: usize = cancellation.default_capacity,
 };
 
 pub const Session = struct {
@@ -105,19 +109,32 @@ pub const Session = struct {
     egress: Transport,
     settings: Options,
     endpoint: []u8,
+    background: ?*cancellation.Queue = null,
     session_id: ?[]u8 = null,
     protocol: ?[]u8 = null,
     terminal: ?Error = null,
     closed: bool = false,
+    operation: Io.Mutex = .init,
+    lifetime: Io.Mutex = .init,
+    closing: bool = false,
+    waiter: ?*Io.Event = null,
 
-    /// The session and egress live until the owning McpClient is closed.
+    /// Keep the session and egress alive until the owning McpClient and all
+    /// callers have joined. Concurrent-capable I/O shares the supplied allocator,
+    /// authorization and egress ports across scoped calls and advisory cancellation.
     pub fn init(allocator: Allocator, io: Io, egress: Transport, settings: Options) Error!Session {
         if (!settings.limits.valid() or !admitEndpoint(settings.endpoint, settings.authorization != null))
             return error.ProtocolError;
+        if (settings.cancellation_capacity > cancellation.maximum_capacity) return error.ProtocolError;
         const endpoint = try allocator.dupe(u8, settings.endpoint);
+        errdefer allocator.free(endpoint);
+        const queue = if (egress.cancel == null and settings.cancellation_capacity != 0)
+            try cancellation.Queue.init(allocator, io, egress, Redacted.init(endpoint), settings.authorization, settings.cancellation_capacity)
+        else
+            null;
         var owned = settings;
         owned.endpoint = endpoint;
-        return .{ .allocator = allocator, .io = io, .egress = egress, .settings = owned, .endpoint = endpoint };
+        return .{ .allocator = allocator, .io = io, .egress = egress, .settings = owned, .endpoint = endpoint, .background = queue };
     }
 
     pub fn transport(session: *Session) rpc.Transport {
@@ -126,6 +143,7 @@ pub const Session = struct {
 
     pub fn deinit(session: *Session) void {
         session.end();
+        if (session.background) |queue| queue.destroy();
         if (session.session_id) |value| session.clearSecret(value);
         if (session.protocol) |text| session.allocator.free(text);
         session.clearSecret(session.endpoint);
@@ -135,11 +153,13 @@ pub const Session = struct {
     fn exchange(context: *anyopaque, allocator: Allocator, io: Io, request: rpc.Request) Error![]u8 {
         const session: *Session = @ptrCast(@alignCast(context));
         if (!session.sameIo(io) or request.id > json.max_safe_integer) return error.ProtocolError;
+        try session.operation.lock(io);
+        defer session.operation.unlock(io);
         try session.active();
         const timeout = try deadline(io, request.timeout_ms);
         var dispatched = false;
-        return session.receive(allocator, request, timeout, &dispatched) catch |err| {
-            if (err == error.ProtocolError) session.terminal = err;
+        return session.bounded(receive, .{ session, allocator, request, timeout, &dispatched }, allocator, timeout, true, freeFrame) catch |err| {
+            if (err == error.ProtocolError) session.latch(err);
             if ((err == error.Timeout or err == error.Canceled) and dispatched and
                 !std.mem.eql(u8, request.method, "initialize")) session.cancel(request.id, request.timeout_ms);
             return err;
@@ -149,10 +169,12 @@ pub const Session = struct {
     fn notify(context: *anyopaque, io: Io, bytes: []const u8, timeout_ms: u64) Error!void {
         const session: *Session = @ptrCast(@alignCast(context));
         if (!session.sameIo(io)) return error.ProtocolError;
+        try session.operation.lock(io);
+        defer session.operation.unlock(io);
         try session.active();
         const timeout = try deadline(io, timeout_ms);
-        session.deliver(bytes, timeout) catch |err| {
-            if (err == error.ProtocolError) session.terminal = err;
+        session.bounded(deliver, .{ session, bytes, timeout }, session.allocator, timeout, true, keepVoid) catch |err| {
+            if (err == error.ProtocolError) session.latch(err);
             return err;
         };
     }
@@ -162,10 +184,96 @@ pub const Session = struct {
         if (session.sameIo(io)) session.end();
     }
 
-    fn active(session: *const Session) Error!void {
-        if (session.closed) return error.ConnectionClosed;
+    fn active(session: *Session) Error!void {
+        if (session.closed or session.isClosing()) return error.ConnectionClosed;
+        session.observeBackground();
         if (session.terminal) |err| return err;
         try session.io.checkCancel();
+    }
+
+    fn observeBackground(session: *Session) void {
+        const queue = session.background orelse return;
+        const signal = queue.terminal() orelse return;
+        switch (signal) {
+            .expired => {
+                session.forgetSession();
+                if (session.terminal == null) session.terminal = error.ConnectionClosed;
+            },
+            .redirected => {
+                session.forgetSession();
+                if (session.terminal == null) session.terminal = error.ProtocolError;
+            },
+            .protocol => if (session.terminal == null) {
+                session.terminal = error.ProtocolError;
+            },
+        }
+    }
+
+    fn latch(session: *Session, err: Error) void {
+        if (session.terminal == null) session.terminal = err;
+        if (session.background) |queue| queue.stop();
+        session.observeBackground();
+    }
+
+    fn isClosing(session: *Session) bool {
+        session.lifetime.lockUncancelable(session.io);
+        defer session.lifetime.unlock(session.io);
+        return session.closing;
+    }
+
+    fn watch(session: *Session, wake: *Io.Event) Error!void {
+        session.lifetime.lockUncancelable(session.io);
+        defer session.lifetime.unlock(session.io);
+        if (session.closing) return error.ConnectionClosed;
+        session.waiter = wake;
+    }
+
+    fn unwatch(session: *Session) void {
+        session.lifetime.lockUncancelable(session.io);
+        defer session.lifetime.unlock(session.io);
+        session.waiter = null;
+    }
+
+    fn startClosing(session: *Session) void {
+        session.lifetime.lockUncancelable(session.io);
+        defer session.lifetime.unlock(session.io);
+        session.closing = true;
+        if (session.background) |queue| queue.seal();
+        if (session.waiter) |event| event.set(session.io);
+    }
+
+    fn bounded(session: *Session, comptime run: anytype, args: std.meta.ArgsTuple(@TypeOf(run)), allocator: Allocator, timeout: Io.Timeout, watch_close: bool, comptime discard: anytype) @typeInfo(@TypeOf(run)).@"fn".return_type.? {
+        const Args = std.meta.ArgsTuple(@TypeOf(run));
+        const Result = @typeInfo(@TypeOf(run)).@"fn".return_type.?;
+        const Task = struct {
+            fn execute(event: *Io.Event, runtime: Io, values: Args) Result {
+                defer event.set(runtime);
+                return @call(.auto, run, values);
+            }
+        };
+        const io = session.io;
+        var wake: Io.Event = .unset;
+        if (watch_close) try session.watch(&wake);
+        defer if (watch_close) session.unwatch();
+        var task = io.concurrent(Task.execute, .{ &wake, io, args }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                const result = @call(.auto, run, args);
+                if (watch_close and session.isClosing()) {
+                    if (result) |value| discard(allocator, value) else |_| {}
+                    return error.ConnectionClosed;
+                }
+                return result;
+            },
+        };
+        wake.waitTimeout(io, timeout) catch |err| {
+            if (task.cancel(io)) |value| discard(allocator, value) else |_| {}
+            return if (watch_close and session.isClosing()) error.ConnectionClosed else err;
+        };
+        if (watch_close and session.isClosing()) {
+            if (task.cancel(io)) |value| discard(allocator, value) else |_| {}
+            return error.ConnectionClosed;
+        }
+        return task.await(io);
     }
 
     fn sameIo(session: *const Session, io: Io) bool {
@@ -212,17 +320,18 @@ pub const Session = struct {
     fn post(session: *Session, allocator: Allocator, bytes: []const u8, timeout: Io.Timeout, dispatched: ?*bool) Error!Response {
         try session.active();
         const request = try session.prepare(allocator, .post, bytes, timeout);
+        try session.active();
         if (dispatched) |sent| sent.* = true;
         const response = try session.egress.send(session.egress.context, allocator, session.io, request);
         errdefer finish(session.io, response.body, false);
         if (response.status == 404 and request.headers.session != null) {
             session.forgetSession();
-            session.terminal = error.ConnectionClosed;
+            session.latch(error.ConnectionClosed);
             return error.ConnectionClosed;
         }
         if (response.status == 0 or (response.status >= 300 and response.status < 400)) {
             session.forgetSession();
-            session.terminal = error.ProtocolError;
+            session.latch(error.ProtocolError);
             return error.ProtocolError;
         }
         if (response.status < 200 or response.status > 299) return error.ProtocolError;
@@ -354,45 +463,62 @@ pub const Session = struct {
     }
 
     fn cancel(session: *Session, id: u64, timeout_ms: u64) void {
-        if (session.closed or session.terminal != null) return;
-        const queue = session.egress.cancel orelse return;
+        if (session.closed or session.isClosing() or session.terminal != null) return;
+        session.observeBackground();
+        if (session.terminal != null) return;
         var buffer: [150]u8 = undefined;
         const frame = rpc.cancellation(&buffer, id) catch return;
         if (frame.len > session.settings.limits.outbound) return;
         const timeout = deadline(session.io, timeout_ms) catch return;
         const protection = session.io.swapCancelProtection(.blocked);
         defer _ = session.io.swapCancelProtection(protection);
-        _ = queue(session.egress.context, session.io, .{
+        const work: Cancellation = .{
             .endpoint = Redacted.init(session.endpoint),
             .headers = session.headers(),
             .authorization = session.settings.authorization,
             .body = frame,
             .deadline = timeout,
-        });
+        };
+        if (session.egress.cancel) |offer| {
+            _ = offer(session.egress.context, session.io, work);
+        } else if (session.background) |queue| {
+            _ = queue.offer(work);
+        }
     }
 
     fn end(session: *Session) void {
+        session.startClosing();
+        session.operation.lockUncancelable(session.io);
+        defer session.operation.unlock(session.io);
         if (session.closed) return;
         session.closed = true;
+        if (session.background) |queue| queue.stop();
+        session.observeBackground();
         if (session.session_id == null) return;
         defer session.forgetSession();
         const protection = session.io.swapCancelProtection(.blocked);
         defer _ = session.io.swapCancelProtection(protection);
-        session.delete() catch |err| {
+        const timeout = deadline(session.io, close_ms) catch return;
+        session.bounded(delete, .{ session, timeout }, session.allocator, timeout, false, keepVoid) catch |err| {
             if (session.settings.diagnostics) |port| port.close_failed(port.context, err);
         };
     }
 
-    fn delete(session: *Session) Error!void {
+    fn delete(session: *Session, timeout: Io.Timeout) Error!void {
         var arena = std.heap.ArenaAllocator.init(session.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const timeout = try deadline(session.io, close_ms);
         const request = try session.prepare(scratch, .delete, &.{}, timeout);
         const response = try session.egress.send(session.egress.context, scratch, session.io, request);
         finish(session.io, response.body, response.body == null);
     }
 };
+
+fn freeFrame(allocator: Allocator, bytes: []u8) void {
+    allocator.free(bytes);
+}
+
+fn keepVoid(_: Allocator, _: void) void {}
 
 const Messages = struct {
     id: u64,
@@ -451,4 +577,5 @@ fn finish(io: Io, body: ?Body, complete: bool) void {
 
 test {
     _ = @import("client_http_conformance.zig");
+    _ = @import("client_http_cancel_conformance.zig");
 }
