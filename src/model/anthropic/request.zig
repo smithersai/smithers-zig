@@ -2,12 +2,14 @@
 const std = @import("std");
 const json = @import("../../rpc/json.zig");
 const route = @import("../route.zig");
+const tools_wire = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const Error = route.ProtocolError;
 const default_budget = 4096;
 pub const redacted_prefix = "redacted:";
+pub const supportsDeferred = tools_wire.supportsDeferred;
 
 pub const Effort = enum { low, medium, high, xhigh, max };
 pub const Support = struct { max: Effort, xhigh: bool, adaptive: bool };
@@ -26,6 +28,10 @@ pub const Catalog = struct {
 
 /// The request arena owns the resulting body and its parsed tool arguments.
 pub fn lower(allocator: Allocator, raw: Json, catalog: Catalog) Error!Json {
+    return lowerWithDeferred(allocator, raw, catalog, true);
+}
+
+pub fn lowerWithDeferred(allocator: Allocator, raw: Json, catalog: Catalog, native: bool) Error!Json {
     const model = try requiredText(raw, "modelId");
     if (model.len == 0) return error.InvalidRequest;
     const params = field(raw, "params") orelse return error.InvalidRequest;
@@ -39,14 +45,22 @@ pub fn lower(allocator: Allocator, raw: Json, catalog: Catalog) Error!Json {
         for (parameter_names) |name| if (field(params, name) != null) return error.InvalidRequest;
     }
 
-    const objects = try lowerTranscript(allocator, try requiredArray(raw, "messages"), try optionalNat(raw, "cacheBoundary"));
-    if (objects.items.len == 0 or equal(try requiredText(objects.items[0], "role"), "assistant")) return error.InvalidRequest;
+    try tools_wire.validateServerTools(raw);
+    var temp: std.heap.ArenaAllocator = .init(allocator);
+    defer temp.deinit();
+    const scratch = temp.allocator();
+    const messages = try requiredArray(raw, "messages");
+    const declarations = try requiredArray(raw, "tools");
+    var resolution = try tools_wire.resolve(scratch, raw, declarations, messages, native and supportsDeferred(model));
+    const objects = try lowerTranscript(allocator, scratch, messages, try optionalNat(raw, "cacheBoundary"), &resolution);
+    if (objects.items.len != 0 and equal(try requiredText(objects.items[0], "role"), "assistant")) return error.InvalidRequest;
     var system = try lowerText(allocator, try requiredArray(raw, "system"), true);
-    var tools = try lowerTools(allocator, raw);
+    var tools: std.json.Array = .init(allocator);
+    const immediate = try tools_wire.declare(allocator, resolution, &tools);
     if (system.items.len != 0) {
         try mark(allocator, &system.items[system.items.len - 1]);
-    } else if (tools.items.len != 0) {
-        try mark(allocator, &tools.items[tools.items.len - 1]);
+    } else if (immediate != 0) {
+        try mark(allocator, &tools.items[immediate - 1]);
     }
     const count = policy.max_output_tokens orelse default_budget;
     var max_tokens = explicit_max orelse count;
@@ -103,29 +117,10 @@ fn lowerText(allocator: Allocator, parts: []const Json, system: bool) Error!std.
     return content;
 }
 
-fn lowerTools(allocator: Allocator, raw: Json) Error!std.json.Array {
-    var tools: std.json.Array = .init(allocator);
-    const declarations = try requiredArray(raw, "tools");
-    if (try optionalText(raw, "toolChoice")) |choice| {
-        if (!equal(choice, "none")) return error.InvalidRequest;
-        return tools;
-    }
-    for (declarations) |definition| {
-        const schema = field(definition, "parameters") orelse return error.InvalidRequest;
-        if (schema != .object) return error.InvalidRequest;
-        try tools.append(try object(allocator, .{
-            .name = try requiredText(definition, "name"),
-            .description = try requiredText(definition, "description"),
-            .input_schema = schema,
-        }));
-    }
-    return tools;
-}
-
-fn lowerTranscript(allocator: Allocator, messages: []const Json, boundary: ?u64) Error!std.json.Array {
+fn lowerTranscript(allocator: Allocator, scratch: Allocator, messages: []const Json, boundary: ?u64, resolution: *tools_wire.Resolution) Error!std.json.Array {
     var wire: std.json.Array = .init(allocator);
     var dropped: std.StringHashMapUnmanaged(void) = .empty;
-    defer dropped.deinit(allocator);
+    defer dropped.deinit(scratch);
     var stable: usize = 0;
     const until = boundary orelse messages.len;
     for (messages, 0..) |message, index| {
@@ -134,11 +129,11 @@ fn lowerTranscript(allocator: Allocator, messages: []const Json, boundary: ?u64)
         const parts = try requiredArray(message, "content");
         const assistant_role = equal(role, "assistant");
         const body = if (assistant_role)
-            try assistant(allocator, message, parts, &dropped)
+            try assistant(allocator, scratch, message, parts, &dropped)
         else if (equal(role, "user"))
             try lowerText(allocator, parts, false)
         else if (equal(role, "tool"))
-            try toolResults(allocator, parts, &dropped)
+            try toolResults(allocator, scratch, parts, &dropped, resolution)
         else
             return error.InvalidRequest;
         if (body.items.len != 0) try wire.append(try object(allocator, .{
@@ -163,7 +158,7 @@ fn lowerTranscript(allocator: Allocator, messages: []const Json, boundary: ?u64)
     return wire;
 }
 
-fn assistant(allocator: Allocator, message: Json, parts: []const Json, dropped: *std.StringHashMapUnmanaged(void)) Error!std.json.Array {
+fn assistant(allocator: Allocator, scratch: Allocator, message: Json, parts: []const Json, dropped: *std.StringHashMapUnmanaged(void)) Error!std.json.Array {
     var body: std.json.Array = .init(allocator);
     const reason = std.meta.stringToEnum(route.StopReason, try requiredText(message, "stopReason")) orelse return error.InvalidRequest;
     const omitted = reason == .aborted or reason == .@"error";
@@ -173,7 +168,7 @@ fn assistant(allocator: Allocator, message: Json, parts: []const Json, dropped: 
         if (equal(kind, "tool-call")) {
             const id = try requiredText(part, "id");
             if (omitted) {
-                try dropped.put(allocator, id, {});
+                try dropped.put(scratch, id, {});
                 continue;
             }
             _ = dropped.remove(id);
@@ -214,13 +209,19 @@ fn assistant(allocator: Allocator, message: Json, parts: []const Json, dropped: 
     return body;
 }
 
-fn toolResults(allocator: Allocator, parts: []const Json, dropped: *const std.StringHashMapUnmanaged(void)) Error!std.json.Array {
+fn toolResults(allocator: Allocator, scratch: Allocator, parts: []const Json, dropped: *const std.StringHashMapUnmanaged(void), resolution: *tools_wire.Resolution) Error!std.json.Array {
     var body: std.json.Array = .init(allocator);
     for (parts) |part| {
         if (!equal(try requiredText(part, "type"), "tool-result")) return error.InvalidRequest;
         const id = try requiredText(part, "toolCallId");
+        const content = try requiredText(part, "content");
+        const names = try tools_wire.activationNames(part);
         if (dropped.contains(id)) continue;
-        try body.append(try object(allocator, .{ .type = "tool_result", .tool_use_id = id, .content = try requiredText(part, "content") }));
+        try body.append(try object(allocator, .{
+            .type = "tool_result",
+            .tool_use_id = id,
+            .content = try tools_wire.lowerResult(allocator, scratch, resolution, content, names),
+        }));
     }
     return body;
 }

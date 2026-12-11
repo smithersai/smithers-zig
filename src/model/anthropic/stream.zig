@@ -48,7 +48,7 @@ const Event = struct {
     @"error": ?struct { type: ?[]const u8 = null, message: ?[]const u8 = null } = null,
 };
 
-const Kind = enum { text, thinking, tool };
+const Kind = enum { text, thinking, tool, provider_managed };
 const Block = struct {
     kind: Kind,
     id: []const u8,
@@ -126,6 +126,8 @@ const State = struct {
             .thinking
         else if (equal(content.type, "tool_use"))
             .tool
+        else if (serverManaged(content.type))
+            .provider_managed
         else
             return;
         if (state.blocks.items.len >= max_blocks or state.active.contains(index)) return error.InvalidProviderOutput;
@@ -134,6 +136,7 @@ const State = struct {
             .text => try std.fmt.allocPrint(allocator, "text-{d}", .{index}),
             .thinking => try std.fmt.allocPrint(allocator, "thinking-{d}", .{index}),
             .tool => try state.copyId(content.id orelse return error.InvalidProviderOutput),
+            .provider_managed => "",
         } };
         try state.blocks.append(allocator, block);
         try state.active.put(allocator, index, block);
@@ -157,6 +160,7 @@ const State = struct {
                 if ((try state.tool_ids.getOrPut(allocator, block.id)).found_existing) return error.InvalidProviderOutput;
                 try emit(sink, .{ .@"tool-call-start" = .{ .id = block.id, .name = name } });
             },
+            .provider_managed => {},
         }
     }
 
@@ -178,6 +182,7 @@ const State = struct {
                     try emit(sink, .{ .@"tool-call-delta" = .{ .id = block.id, .arguments = fragment } });
                 }
             },
+            .provider_managed => {},
         }
     }
 
@@ -267,7 +272,14 @@ fn end(sink: Sink, block: *Block, aborted: bool) !void {
             .id = block.id,
             .arguments = if (block.arguments.items.len == 0 and !aborted) "{}" else block.arguments.items,
         } }),
+        .provider_managed => {},
     }
+}
+
+fn serverManaged(kind: []const u8) bool {
+    // Reserve the index through block_stop so these opaque frames cannot
+    // attach arguments to a caller-owned tool on the same index.
+    return equal(kind, "server_tool_use") or equal(kind, "mcp_tool_use") or std.mem.endsWith(u8, kind, "_tool_result");
 }
 
 fn validArguments(allocator: Allocator, args: []const u8) Allocator.Error!bool {

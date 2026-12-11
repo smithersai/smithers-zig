@@ -10,9 +10,11 @@ const calendar = @import("../triggers/calendar.zig");
 pub const Catalog = request.Catalog;
 pub const ModelPolicy = request.Policy;
 pub const EffortSupport = request.Support;
+pub const supportsDeferred = request.supportsDeferred;
 
 pub const Options = struct {
     catalog: Catalog = .pinned,
+    native_deferred: bool = true,
 
     pub fn protocol(options: *const Options) route.Protocol {
         return .{
@@ -30,7 +32,7 @@ pub const standard: Options = .{};
 
 fn lower(context: ?*anyopaque, allocator: std.mem.Allocator, body: json.Json) route.ProtocolError!json.Json {
     const options: *const Options = @ptrCast(@alignCast(context orelse return error.InvalidRequest));
-    return request.lower(allocator, body, options.catalog);
+    return request.lowerWithDeferred(allocator, body, options.catalog, options.native_deferred);
 }
 
 fn classifyError(_: ?*anyopaque, allocator: std.mem.Allocator, status: u16, body: []const u8) std.mem.Allocator.Error!failure.ModelErrorCode {
