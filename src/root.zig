@@ -31,6 +31,7 @@ pub const chain = @import("codemode/chain.zig");
 pub const journal = @import("journal.zig");
 pub const jj = @import("jj.zig");
 pub const linux_sandbox = @import("codemode/linux.zig");
+pub const mcp = @import("mcp.zig");
 pub const merge_queue = @import("merge_queue.zig");
 pub const memory = @import("memory.zig");
 pub const migrations = @import("migrations.zig");
@@ -93,6 +94,7 @@ test {
     _ = journal;
     _ = jj;
     _ = linux_sandbox;
+    _ = mcp;
     _ = merge_queue;
     _ = memory;
     _ = migrations;

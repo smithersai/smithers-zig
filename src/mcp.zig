@@ -1,0 +1,23 @@
+//! Native Smithers MCP server core and progressive read-only tool discovery.
+const server = @import("mcp/server.zig");
+const catalog = @import("mcp/catalog.zig");
+const stdio = @import("mcp/stdio.zig");
+
+pub const wire = @import("mcp/wire.zig");
+pub const McpError = server.McpError;
+pub const Protocol = server.Protocol;
+pub const Info = server.Info;
+pub const Server = server.Server;
+pub const Session = server.Session;
+pub const Principal = catalog.Principal;
+pub const Catalog = catalog.Catalog;
+pub const Tool = catalog.Tool;
+pub const ToolError = catalog.ToolError;
+pub const Invocation = catalog.Invocation;
+pub const Authorizer = catalog.Authorizer;
+pub const Stdio = stdio.Stdio;
+pub const StdioError = stdio.Error;
+
+test {
+    _ = @import("mcp/conformance.zig");
+}
