@@ -1,4 +1,5 @@
 pub const artifacts = @import("artifacts.zig");
+pub const attempt_store = @import("attempt_store.zig");
 pub const canonical = @import("canonical.zig");
 pub const bounded_json = @import("bounded_json.zig");
 pub const capability = @import("capability.zig");
@@ -32,6 +33,7 @@ pub const trampoline = @import("trampoline.zig");
 
 test {
     _ = artifacts;
+    _ = attempt_store;
     _ = canonical;
     _ = bounded_json;
     _ = capability;
