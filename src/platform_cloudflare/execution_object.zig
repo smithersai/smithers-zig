@@ -353,8 +353,7 @@ pub const ExecutionObject = struct {
     }
 
     fn identify(object: *const ExecutionObject, intent: Intent) Error![64]u8 {
-        if (!validText(intent.flow) or !validText(intent.executionId) or !validStamp(intent.requestedAtMs)) return error.InvalidIntent;
-        if (intent.origin) |origin| if (!validText(origin.door) or !validText(origin.actor)) return error.InvalidIntent;
+        try validateIntentMetadata(intent);
         const payload = canonical.serialize(object.allocator, intent.payload) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidIntent,
@@ -425,6 +424,11 @@ fn backoff(attempt: u32) i64 {
         3 => 4000,
         else => 5000,
     };
+}
+
+pub fn validateIntentMetadata(intent: Intent) error{InvalidIntent}!void {
+    if (!validText(intent.flow) or !validText(intent.executionId) or !validStamp(intent.requestedAtMs)) return error.InvalidIntent;
+    if (intent.origin) |origin| if (!validText(origin.door) or !validText(origin.actor)) return error.InvalidIntent;
 }
 
 fn validStamp(value: ?i64) bool {

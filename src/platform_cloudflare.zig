@@ -1,5 +1,6 @@
 //! Cloudflare host-neutral execution object lifecycle and durable scheduling contract.
 pub const execution_object = @import("platform_cloudflare/execution_object.zig");
+pub const execution_transport = @import("platform_cloudflare/execution_transport.zig");
 pub const routing = @import("platform_cloudflare/routing.zig");
 pub const routing_sql = @import("platform_cloudflare/routing_sql.zig");
 pub const routing_sql_writer = @import("platform_cloudflare/routing_sql_writer.zig");
@@ -13,8 +14,10 @@ pub const IntentConflict = error{IntentConflict};
 pub const Outcome = execution_object.Outcome;
 
 test {
+    _ = execution_transport;
     _ = routing_sql;
     _ = routing_sql_writer;
     _ = @import("platform_cloudflare/conformance.zig");
+    _ = @import("platform_cloudflare/execution_transport_conformance.zig");
     _ = @import("platform_cloudflare/routing_conformance.zig");
 }

@@ -6,6 +6,8 @@ const runs = @import("../run_store.zig");
 const routing = @import("routing.zig");
 const reader = @import("routing_sql.zig");
 const native = @import("routing_sql_writer.zig");
+const transport = @import("execution_transport.zig");
+const wire = @import("execution_wire.zig");
 
 const Allocator = std.mem.Allocator;
 const source: [32]u8 = "0123456789abcdef0123456789abcdef".*;
@@ -143,6 +145,7 @@ pub fn sqliteConformance(allocator: Allocator, io: std.Io, library_path: []const
         try std.testing.expectEqualStrings("cleanup", routes.starts[1].executionId);
         try std.testing.expectEqual(@as(usize, 1), routes.wakes.len);
         try std.testing.expectEqualStrings("parent", routes.wakes[0]);
+        try sendProjectedRoutes(allocator, io, routes);
     }
 
     const parent: native.SqliteWriter = .{ .writer = &writer_a, .digest = .standard, .scope = .{ .source = source, .execution_id = "parent" } };
@@ -160,6 +163,56 @@ pub fn sqliteConformance(allocator: Allocator, io: std.Io, library_path: []const
     try fixtureSql(&writer_a, "UPDATE flows_run_source SET source = 'fedcba9876543210fedcba9876543210' WHERE singleton=1");
     try std.testing.expectError(error.SourceChanged, restarted.publish(allocator, io, initial));
     try std.testing.expectError(error.SourceChanged, restarted.initialize());
+}
+
+fn sendProjectedRoutes(allocator: Allocator, io: std.Io, routes: routing.Routes) !void {
+    const Endpoint = struct {
+        starts: usize = 0,
+        wakes: usize = 0,
+
+        fn auth(_: ?*anyopaque, _: std.Io, target: transport.Target, action: transport.Action, proof: transport.Proof) (Allocator.Error || std.Io.Cancelable || error{AuthorizationUnavailable})!transport.Decision {
+            if (proof == null or !std.mem.eql(u8, target.namespace, "EXECUTION")) return .denied;
+            return switch (action) {
+                .start => if (std.mem.eql(u8, target.execution_id, "child") or std.mem.eql(u8, target.execution_id, "cleanup"))
+                    .authorized
+                else
+                    .denied,
+                .wake => if (std.mem.eql(u8, target.execution_id, "parent")) .authorized else .denied,
+                else => .denied,
+            };
+        }
+
+        fn send(context: ?*anyopaque, alloc: Allocator, _: std.Io, message: transport.Outbound) (Allocator.Error || std.Io.Cancelable || error{RouteFailed})!u16 {
+            const endpoint: *@This() = @ptrCast(@alignCast(context orelse return error.RouteFailed));
+            if (std.mem.eql(u8, message.url, "https://object/start")) {
+                var intent = wire.decode(alloc, message.body orelse return error.RouteFailed, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.RouteFailed,
+                };
+                defer intent.deinit();
+                if (!std.mem.eql(u8, intent.value.flow, "fixture") or
+                    !std.mem.eql(u8, intent.value.executionId, message.target.execution_id) or
+                    intent.value.payload != .integer or intent.value.payload.integer != 9) return error.RouteFailed;
+                endpoint.starts += 1;
+            } else if (std.mem.eql(u8, message.url, "https://object/wake") and message.body == null) {
+                endpoint.wakes += 1;
+            } else return error.RouteFailed;
+            return 200;
+        }
+    };
+    var endpoint: Endpoint = .{};
+    const router: transport.Router = .{
+        .allocator = allocator,
+        .namespace = "EXECUTION",
+        .transport = .{ .context = &endpoint, .send = Endpoint.send },
+        .authorization = .{ .context = null, .check = Endpoint.auth },
+        .proof = &endpoint,
+    };
+    const service = router.service();
+    for (routes.starts) |intent| try service.start(service.context, io, intent);
+    for (routes.wakes) |id| try service.wake(service.context, io, id);
+    try std.testing.expectEqual(@as(usize, 2), endpoint.starts);
+    try std.testing.expectEqual(@as(usize, 1), endpoint.wakes);
 }
 
 fn racingReceipts(allocator: Allocator, io: std.Io, a: *db.DurableWriter, b: *db.DurableWriter, expected: routing.Position) !void {
