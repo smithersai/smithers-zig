@@ -11,6 +11,7 @@ pub const protocol = @import("control/protocol.zig");
 pub const auth = @import("control/auth.zig");
 pub const read = @import("control/read.zig");
 pub const watch = @import("control/watch.zig");
+const follow = @import("control/follow.zig");
 pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
 pub const SqlCatalog = @import("control/sql_catalog.zig").SqlCatalog;
@@ -44,37 +45,40 @@ pub const Mount = struct {
         const decoded = decoder.push(routed.body, .{ .context = &requests, .receive = Frames.accept });
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
+        var batch: follow.Batch = .{ .millis = routed.heartbeat_millis };
+        defer batch.deinit();
         if (decoded) {
-            const follow: ?FollowTransport = if (requests.values.items.len == 1 and listener.stream != null)
-                .{ .listener = listener, .millis = routed.heartbeat_millis }
-            else
-                null;
-            // Effect's finite HTTP transport decodes complete lines and leaves
-            // an incomplete suffix held in the NDJSON frame parser.
+            const live = if (listener.stream != null) &batch else null;
+            var ended = false;
+            // The HTTP transport admits complete input frames before starting the response.
             for (requests.values.items) |message| switch (message.value) {
                 .request => |request| {
+                    if (ended or batch.has(request.id)) continue;
                     var call_arena: std.heap.ArenaAllocator = .init(mount.service.store.allocator);
                     defer call_arena.deinit();
-                    const scratch = call_arena.allocator();
-                    if (try mount.procedure(scratch, io, &output, routed.request.authorization, request, follow) == .streamed) return;
+                    try mount.procedure(call_arena.allocator(), io, &output, routed.request.authorization, request, live);
                 },
-                .ping => try wire.writeServer(allocator, &output.writer, .pong),
-                .ack, .interrupt, .eof => {},
+                .ping => if (!ended) try wire.writeServer(allocator, &output.writer, .pong),
+                .interrupt => |id| {
+                    const active = batch.interrupt(id);
+                    if (active or !ended)
+                        try wire.writeServer(allocator, &output.writer, .{ .exit = .{ .id = id, .exit = .{ .failure = &.{.{ .interrupt = null }} } } });
+                },
+                .eof => ended = true,
+                .ack => {},
             };
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => try wire.writeServer(allocator, &output.writer, .{ .defect = try defect(allocator) }),
         }
-        return listener.send(listener.context, io, .{
-            .status = .ok,
-            .content_type = framing.content_type,
-            .cache_control = "no-store",
-            .body = output.written(),
-        });
+        var reply: gateway.Reply = .{ .status = .ok, .content_type = framing.content_type, .cache_control = "no-store" };
+        if (batch.count != 0) {
+            batch.initial = output.written();
+            return listener.stream.?(listener.context, io, reply, batch.producer());
+        }
+        reply.body = output.written();
+        return listener.send(listener.context, io, reply);
     }
-
-    const FollowTransport = struct { listener: gateway.Listener, millis: u64 };
-    const Response = enum { buffered, streamed };
 
     fn flowHttp(mount: *const Mount, arena: std.mem.Allocator, io: std.Io, routed: gateway.Routed, listener: gateway.Listener) !void {
         const flows = mount.flows orelse return listener.send(listener.context, io, .{ .status = .not_found });
@@ -114,10 +118,10 @@ pub const Mount = struct {
         return listener.send(listener.context, io, .{ .status = status, .cache_control = "no-store", .content_type = "application/json", .body = body });
     }
 
-    fn procedure(mount: Mount, arena: std.mem.Allocator, io: std.Io, output: *std.Io.Writer.Allocating, transport: ?[]const u8, request: wire.Request, follow: ?FollowTransport) !Response {
+    fn procedure(mount: Mount, arena: std.mem.Allocator, io: std.Io, output: *std.Io.Writer.Allocating, transport: ?[]const u8, request: wire.Request, batch: ?*follow.Batch) !void {
         const credential = auth.select(transport, request.headers) catch {
             try respond(arena, &output.writer, request, try failed(arena, .{ .Unauthorized = {} }));
-            return .buffered;
+            return;
         };
         const access = mount.authenticator.authenticate(mount.authenticator.context, arena, io, .{
             .authorization = credential,
@@ -126,55 +130,48 @@ pub const Mount = struct {
         }) catch |err| switch (err) {
             error.Unauthorized => {
                 try respond(arena, &output.writer, request, try failed(arena, .{ .Unauthorized = {} }));
-                return .buffered;
+                return;
             },
             error.AuthenticationFailed => {
                 try respond(arena, &output.writer, request, try died(arena));
-                return .buffered;
+                return;
             },
             else => |host| return host,
         };
         if (std.mem.eql(u8, request.tag, "Watch")) {
-            if (follow) |live| {
-                if (try mount.followRequest(arena, io, access, request, live)) return .streamed;
+            if (batch) |live| {
+                if (try mount.followRequest(arena, &output.writer, access, request, live)) return;
             }
             try mount.watchRequest(arena, output, access, request);
         } else {
             try respond(arena, &output.writer, request, try mount.unary(arena, io, access, request));
         }
-        return .buffered;
     }
 
-    fn followRequest(mount: Mount, allocator: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request, live: FollowTransport) !bool {
+    fn followRequest(mount: Mount, arena: std.mem.Allocator, output: *std.Io.Writer, access: protocol.Access, request: wire.Request, batch: *follow.Batch) !bool {
         if (request.notification) return false;
         const service = mount.watch_service orelse return false;
         const filter = watch.Filter.decode(request.payload) catch return false;
         if (!filter.follow) return false;
-        if (live.millis == 0 or live.millis > protocol.max_safe_integer) return error.InvalidHeartbeat;
-        const opened = try service.open(mount.service.store.allocator, access, filter);
-        if (opened == .fail) {
-            var output: std.Io.Writer.Allocating = .init(allocator);
-            defer output.deinit();
-            try watch.writeExit(allocator, &output.writer, request.id, opened.fail);
-            try live.listener.send(live.listener.context, io, .{ .status = .ok, .content_type = framing.content_type, .cache_control = "no-store", .body = output.written() });
-            return true;
+        if (batch.millis == 0 or batch.millis > protocol.max_safe_integer) return error.InvalidHeartbeat;
+        var opened = try service.open(mount.service.store.allocator, access, filter);
+        switch (opened) {
+            .fail => |fault| try watch.writeExit(arena, output, request.id, fault),
+            .stream => |*stream| batch.add(.{
+                .stream = stream.*,
+                .allocator = mount.service.store.allocator,
+                .clock = mount.service.store.clock,
+                .id = request.id,
+                .discard = request.discard,
+                .cursor = filter.after_cursor orelse if (filter.after_sequence) |sequence| .{ .sequence = sequence } else null,
+                .max_frame = @min(mount.limits.max_frame, mount.max_watch_bytes),
+            }) catch |err| switch (err) {
+                error.TooManyWatches => {
+                    stream.deinit();
+                    try watch.writeExit(arena, output, request.id, .{ .Unavailable = "concurrent watch limit" });
+                },
+            },
         }
-        var state: Follow = .{
-            .stream = opened.stream,
-            .allocator = mount.service.store.allocator,
-            .clock = mount.service.store.clock,
-            .id = request.id,
-            .discard = request.discard,
-            .cursor = filter.after_cursor orelse if (filter.after_sequence) |sequence| .{ .sequence = sequence } else null,
-            .millis = live.millis,
-            .max_frame = @min(mount.limits.max_frame, mount.max_watch_bytes),
-        };
-        defer state.stream.deinit();
-        const send = live.listener.stream orelse return error.StreamingUnavailable;
-        try send(live.listener.context, io, .{ .status = .ok, .content_type = framing.content_type, .cache_control = "no-store" }, .{
-            .context = &state,
-            .produce = Follow.produce,
-        });
         return true;
     }
 
@@ -231,49 +228,6 @@ pub const Mount = struct {
                 .fail => |fault| return watch.writeExit(arena, &output.writer, request.id, fault),
                 .timeout => return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "finite watch timed out" }),
             }
-        }
-    }
-};
-
-const Follow = struct {
-    stream: watch.Stream,
-    allocator: std.mem.Allocator,
-    clock: @import("run_store.zig").Clock,
-    id: wire.Id,
-    discard: bool,
-    cursor: ?watch.Cursor,
-    millis: u64,
-    max_frame: usize,
-
-    fn produce(context: ?*anyopaque, io: std.Io, sink: gateway.ChunkSink) !void {
-        const follow: *Follow = @ptrCast(@alignCast(context orelse return error.StreamingUnavailable));
-        const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(follow.millis)) } };
-        while (true) {
-            var frame: std.Io.Writer.Allocating = .init(follow.allocator);
-            defer frame.deinit();
-            const next = try follow.stream.next(timeout);
-            switch (next) {
-                .event => |event| {
-                    follow.cursor = event.cursor;
-                    if (follow.discard) continue;
-                    try watch.writeEvent(follow.allocator, &frame.writer, follow.id, event);
-                },
-                .timeout => {
-                    if (follow.discard) continue;
-                    const stamp = follow.clock.now_ms(follow.clock.context, io);
-                    const partition = if (follow.stream.run_id.len != 0) follow.stream.run_id else null;
-                    try watch.writeHeartbeat(follow.allocator, &frame.writer, follow.id, partition, follow.cursor, @intCast(@max(0, stamp)));
-                },
-                .done => try watch.writeExit(follow.allocator, &frame.writer, follow.id, null),
-                .fail => |fault| try watch.writeExit(follow.allocator, &frame.writer, follow.id, fault),
-            }
-            if (frame.written().len > follow.max_frame) {
-                frame.clearRetainingCapacity();
-                try watch.writeExit(follow.allocator, &frame.writer, follow.id, .{ .Unavailable = "watch response limit" });
-                return sink.write(sink.context, io, frame.written());
-            }
-            try sink.write(sink.context, io, frame.written());
-            if (next == .done or next == .fail) return;
         }
     }
 };
@@ -523,6 +477,64 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         }
         try std.testing.expectEqualStrings("mine", beat.get("runId").?.string);
         try std.testing.expectEqual(loaded.get("cursor").?.object.get("sequence").?.integer, beat.get("cursor").?.object.get("sequence").?.integer);
+    }
+    {
+        var serving = try io.concurrent(gateway.http.Server.serveOne, .{ &native, allocator, io });
+        defer serving.cancel(io) catch |err| switch (err) {
+            error.Canceled, error.WriteFailed => {},
+            else => std.debug.panic("native batch Watch fixture ended with {s}", .{@errorName(err)}),
+        };
+        var client: std.http.Client = .{ .allocator = allocator, .io = io };
+        defer client.deinit();
+        const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/rpc", .{native.address().getPort()});
+        defer allocator.free(url);
+        var live = try client.request(.POST, try std.Uri.parse(url), .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "authorization", .value = "Bearer credential-fixture" }},
+        });
+        defer live.deinit();
+        var batch_input = ("{\"_tag\":\"Request\",\"id\":\"aborted\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{\"runId\":\"mine\"}}\n" ++
+            "{\"_tag\":\"Interrupt\",\"requestId\":\"aborted\"}\n" ++
+            "{\"_tag\":\"Request\",\"id\":\"global\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{}}\n" ++
+            "{\"_tag\":\"Request\",\"id\":\"one\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{\"runId\":\"mine\"}}\n" ++
+            "{\"_tag\":\"Request\",\"id\":\"list\",\"tag\":\"List\",\"headers\":[],\"payload\":{\"_tag\":\"runs\",\"filters\":{\"runId\":\"mine\"}}}\n" ++
+            "{\"_tag\":\"Ping\"}\n").*;
+        try live.sendBodyComplete(&batch_input);
+        var response = try live.receiveHead(&.{});
+        try std.testing.expectEqual(.ok, response.head.status);
+        var buffer: [4096]u8 = undefined;
+        const incoming = response.reader(&buffer);
+        for ([_][]const u8{ "aborted", "list" }) |id| {
+            const line = try incoming.takeDelimiterInclusive('\n');
+            const result = try wire.decodeServer(allocator, line[0 .. line.len - 1], .{});
+            defer result.deinit();
+            try std.testing.expectEqualStrings(id, result.value.exit.id.text);
+            if (std.mem.eql(u8, id, "aborted")) {
+                try std.testing.expect(result.value.exit.exit.failure[0] == .interrupt);
+            } else {
+                try std.testing.expectEqualStrings("mine", result.value.exit.exit.success.object.get("items").?.array.items[0].object.get("runId").?.string);
+            }
+        }
+        const pong_line = try incoming.takeDelimiterInclusive('\n');
+        const pong = try wire.decodeServer(allocator, pong_line[0 .. pong_line.len - 1], .{});
+        defer pong.deinit();
+        try std.testing.expectEqual(.pong, pong.value);
+
+        var global_ready = false;
+        var named_ready = false;
+        for (0..24) |_| {
+            const line = try incoming.takeDelimiterInclusive('\n');
+            const result = try wire.decodeServer(allocator, line[0 .. line.len - 1], .{});
+            defer result.deinit();
+            const chunk = result.value.chunk;
+            const named = chunk.id.eql(.{ .text = "one" });
+            try std.testing.expect(named or chunk.id.eql(.{ .text = "global" }));
+            if (std.mem.eql(u8, chunk.values[0].object.get("kind").?.string, "control.gateway.heartbeat")) continue;
+            try std.testing.expectEqualStrings("mine", chunk.values[0].object.get("runId").?.string);
+            if (named) named_ready = true else global_ready = true;
+            if (named_ready and global_ready) break;
+        }
+        try std.testing.expect(named_ready and global_ready);
     }
     try std.testing.expectEqual(@as(u16, 0), history.subscribers);
 }
