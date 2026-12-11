@@ -1,6 +1,7 @@
 //! RFC 8785 canonical serialization of the Zig JSON value model.
 const std = @import("std");
 const unicode = @import("canonical/unicode.zig");
+const document_parser = @import("canonical/document.zig");
 pub const issue_path = @import("canonical/issue_path.zig");
 pub const ReadonlyMap = @import("canonical/readonly_map.zig").ReadonlyMap;
 
@@ -70,12 +71,15 @@ pub fn isRecord(value: std.json.Value) bool {
 
 /// Parse the native JSON document representation into an owned value.
 pub fn parseDocument(allocator: std.mem.Allocator, document: []const u8) (std.mem.Allocator.Error || error{CanonicalMalformed})!std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, document, .{
-        .allocate = .alloc_always,
-        .duplicate_field_behavior = .use_last,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.CanonicalMalformed,
+    return document_parser.parseStrict(allocator, document);
+}
+
+/// Parse UTF-8 JSON with the selected surrogate policy. Escape mode preserves
+/// unpaired `\u` escapes as WTF-8 keys or values. Pairs decode to UTF-8 scalars.
+pub fn parseDocumentWith(allocator: std.mem.Allocator, document: []const u8, options: Options) document_parser.Error!std.json.Parsed(std.json.Value) {
+    return switch (options.lone_surrogates) {
+        .reject => parseDocument(allocator, document),
+        .escape => document_parser.parseLegacy(allocator, document),
     };
 }
 
@@ -397,4 +401,5 @@ test "canonical serialization refuses malformed and non-finite data" {
 
 test {
     _ = @import("canonical/conformance.zig");
+    _ = @import("canonical/document_conformance.zig");
 }
