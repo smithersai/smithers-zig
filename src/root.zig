@@ -23,6 +23,7 @@ pub const journal = @import("journal.zig");
 pub const jj = @import("jj.zig");
 pub const linux_sandbox = @import("codemode/linux.zig");
 pub const migrations = @import("migrations.zig");
+pub const model = @import("model.zig");
 pub const observability = @import("observability.zig");
 pub const patterns = @import("patterns.zig");
 pub const plan = @import("plan.zig");
@@ -61,6 +62,7 @@ test {
     _ = jj;
     _ = linux_sandbox;
     _ = migrations;
+    _ = model;
     _ = observability;
     _ = patterns;
     _ = plan;

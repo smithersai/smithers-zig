@@ -79,7 +79,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/harness-detect` | `packages/smithers/agent/harness-detect` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/integrations` | `packages/smithers/agent/integrations` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/memory` | `packages/smithers/agent/memory` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/model` | `packages/smithers/agent/model` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/model` | `packages/smithers/agent/model` | Full | Partial | Deterministic endpoint and request preparation, public and signed header separation, typed model failures and events, bounded SSE and NDJSON, and injected authorization, transport, and one-time credential refresh. Provider protocol implementations, quota timing, retries, tracing and pricing remain. |
 | `@smthrs/model-host` | `packages/smithers/agent/model-host` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/agent` | `packages/smithers/agent` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/plugin` | `packages/smithers/agent/plugin` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
