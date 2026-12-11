@@ -369,7 +369,7 @@ fn publicHeaders(allocator: Allocator, headers: []const Header, specific: []cons
     return results;
 }
 
-fn validHeader(header: Header) bool {
+pub fn validHeader(header: Header) bool {
     if (header.name.len == 0) return false;
     for (header.name) |c| {
         if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_|~", c) == null and c != 0x60)
@@ -379,7 +379,7 @@ fn validHeader(header: Header) bool {
     return true;
 }
 
-fn transportHeader(name: []const u8) bool {
+pub fn transportHeader(name: []const u8) bool {
     for ([_][]const u8{ "host", "connection", "content-length", "transfer-encoding", "upgrade", "trailer", "te" }) |field| {
         if (std.ascii.eqlIgnoreCase(name, field)) return true;
     }
