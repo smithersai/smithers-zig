@@ -4,7 +4,7 @@ const journal = @import("journal.zig");
 const cache = @import("step_cache.zig");
 
 const Allocator = std.mem.Allocator;
-const max_safe_integer = (1 << 53) - 1;
+pub const max_safe_integer = (1 << 53) - 1;
 pub const default_max_history_entries = 100_000;
 pub const default_page_size = 100;
 pub const fork_created_event_type = "flows.time-travel.fork-created";
@@ -74,6 +74,12 @@ pub const ForkCreated = struct {
     fork_journal_offset: journal.Seq,
     child_run_id: journal.RunId,
 };
+pub const TimeTravelStore = @import("time_travel/fork_store.zig").TimeTravelStore;
+pub const SqlTimeTravelStore = @import("time_travel/fork_store.zig").SqlTimeTravelStore;
+pub const ForkIntent = @import("time_travel/fork_store.zig").ForkIntent;
+pub const ForkIntents = @import("time_travel/fork_store.zig").ForkIntents;
+pub const ForkCommitStatus = @import("time_travel/fork_store.zig").ForkCommitStatus;
+pub const testing = if (@import("builtin").is_test) @import("time_travel/store_conformance.zig") else void;
 
 pub const ReplayOptions = struct {
     page_size: ?usize = null,
@@ -274,4 +280,5 @@ fn versioned(event_type: []const u8) bool {
 
 test {
     _ = @import("time_travel/conformance.zig");
+    _ = testing;
 }

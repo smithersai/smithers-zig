@@ -8,6 +8,10 @@ test "attempt lifecycle and owner fencing share the SQLite write transaction" {
     try smithers.attempt_store.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "time travel reserves, reclaims, and fences durable fork intents" {
+    try smithers.time_travel.testing.sqliteStoreConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

@@ -65,7 +65,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Partial | Scoped placeholders, binding validation, echo scrubbing and audited egress through injected services. Live transports and sandbox host bindings remain. |
 | `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
 | `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect, replay, and compaction checkpoints over injected journal and cache services. Fork, rewind, durable recovery, compensation and workspace restoration remain. |
+| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, compaction checkpoints, and SQL fork intent reservation, reclamation and fencing. Fork and rewind orchestration, compensation, workspace restoration and live PostgreSQL remain. |
 
 ## Agents and integrations
 
