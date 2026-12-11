@@ -7,6 +7,7 @@ pub const ReplacementError = replacement.Error;
 pub const Entropy = replacement.Entropy;
 pub const Observer = replacement.Observer;
 pub const GuardedFileSystem = node.GuardedFileSystem;
+pub const RemoveOptions = node.RemoveOptions;
 
 test {
     _ = @import("platform_bun/conformance.zig");

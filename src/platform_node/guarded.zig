@@ -1,4 +1,4 @@
-//! Capability-checked metadata and regular-file rename for the native Node/Bun host.
+//! Capability-checked metadata, rename, and removal for the native Node/Bun host.
 const std = @import("std");
 const builtin = @import("builtin");
 const capability = @import("../capability.zig");
@@ -7,13 +7,14 @@ const filesystem = @import("filesystem.zig");
 const metadata = @import("metadata.zig");
 const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
+const removal = @import("removal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const eql = std.mem.eql;
 
-pub const Error = publication.Error || error{ NotFound, AlreadyExists };
+pub const Error = removal.Error || error{AlreadyExists};
 
 pub const Rename = struct {
     context: ?*anyopaque,
@@ -57,6 +58,7 @@ pub const GuardedFileSystem = struct {
     probe: metadata.Probe = .native,
     mutator: mutation.Port = .native,
     renamer: Rename = .native,
+    remover: removal.Remover = .native,
     directory_sync: publication.DirectorySync = .native,
     observer: ?publication.Observer = null,
 
@@ -121,6 +123,51 @@ pub const GuardedFileSystem = struct {
         mutator.sync(mutator.context, io, parent, file) catch return service.uncertain(.flush);
         service.verifyBoundary(io) catch return service.uncertain(.validate);
         _ = service.verify(allocator, io, path, entry) catch return service.uncertain(.validate);
+    }
+
+    /// A file needs only its write grant. An empty directory can be removed
+    /// with a nonrecursive request. Force applies to verified absent paths.
+    pub fn remove(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, options: removal.Options) Error!void {
+        const path = try service.absolute(allocator, name);
+        defer allocator.free(path);
+        if (eql(u8, path, service.root.rootPath())) return error.PermissionDenied;
+        try service.verifyBoundary(io);
+        var entry = try service.locateRemoval(allocator, io, path);
+        defer entry.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:write", entry.resource);
+
+        try io.checkCancel();
+        const shield = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(shield);
+        try service.verifyBoundary(io);
+        var verified = service.locateRemoval(allocator, io, path) catch |err| switch (err) {
+            error.InvalidResource => return error.PermissionDenied,
+            else => return err,
+        };
+        defer verified.deinit(allocator, io);
+        if (!entry.sameLocation(verified) or !sameEntry(entry.info, verified.info)) return error.PermissionDenied;
+        const info = verified.info orelse {
+            if (options.force) return;
+            return error.NotFound;
+        };
+        const kind: removal.Remover.Kind = switch (info.kind) {
+            .file => .file,
+            .directory => if (options.recursive) return error.PermissionDenied else .directory,
+            else => return error.PermissionDenied,
+        };
+        const parent = try publication.syncable(try filesystem.pinnedDirectory(entry.parent), io);
+        defer parent.close(io);
+        try publication.verifyDirectory(parent, io, entry.parent.resource);
+        const leaf = std.posix.toPosixPath(std.fs.path.basename(entry.resource)) catch return error.ResourceLimit;
+        const basename = std.mem.sliceTo(&leaf, 0);
+        if (!sameEntry(info, try service.measure(io, parent, basename))) return error.PermissionDenied;
+        try service.remover.remove(service.remover.context, io, parent, basename, kind);
+
+        service.directory_sync.run(io, parent) catch return service.uncertain(.flush);
+        service.verifyBoundary(io) catch return service.uncertain(.validate);
+        var result = service.locateRemoval(allocator, io, entry.resource) catch return service.uncertain(.validate);
+        defer result.deinit(allocator, io);
+        if (!entry.sameLocation(result) or result.info != null) return service.uncertain(.validate);
     }
 
     pub fn rename(service: GuardedFileSystem, allocator: Allocator, io: Io, from: []const u8, to: []const u8) Error!void {
@@ -200,7 +247,57 @@ pub const GuardedFileSystem = struct {
             allocator.free(entry.resource);
             entry.* = undefined;
         }
+
+        fn sameLocation(entry: Entry, other: Entry) bool {
+            return eql(u8, entry.resource, other.resource) and sameIdentity(entry.parent_id, other.parent_id);
+        }
     };
+
+    fn locateRemoval(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
+        return service.locate(allocator, io, path) catch |err| switch (err) {
+            error.InvalidResource => service.locateMissingParent(allocator, io, path),
+            else => err,
+        };
+    }
+
+    // A missing parent is a normal force case. Prove the first absent
+    // component relative to a held directory instead of treating a generic
+    // path resolution failure as absence.
+    fn locateMissingParent(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
+        const relative = filesystem.relative(service.root.rootPath(), path) orelse return error.PermissionDenied;
+        var dir = service.root.root.openDir(io, ".", .{ .follow_symlinks = false }) catch |err| return publication.ioError(err);
+        defer dir.close(io);
+        var parts = std.mem.tokenizeScalar(u8, relative, '/');
+        var part = parts.next() orelse return error.PermissionDenied;
+        while (parts.next()) |next| {
+            const child = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return service.absentBelow(allocator, io, dir, path, part),
+                error.NotDir => return error.PermissionDenied,
+                else => return publication.ioError(err),
+            };
+            dir.close(io);
+            dir = child;
+            part = next;
+        }
+        // A parent is now present after the original resolution failed.
+        return error.PermissionDenied;
+    }
+
+    fn absentBelow(service: GuardedFileSystem, allocator: Allocator, io: Io, held: Dir, path: []const u8, first: []const u8) Error!Entry {
+        const start = @intFromPtr(first.ptr) - @intFromPtr(path.ptr);
+        const ancestor = std.fs.path.dirname(path[0 .. start + first.len]) orelse return error.InvalidResource;
+        const parent = try service.root.resolveForRead(allocator, io, ancestor);
+        errdefer parent.release(parent.context, io);
+        const named = filesystem.pinnedDirectory(parent) catch return error.PermissionDenied;
+        const info = (try service.measure(io, held, ".")) orelse return error.PermissionDenied;
+        if (info.kind != .directory or !sameEntry(info, try service.measure(io, named, "."))) return error.PermissionDenied;
+        const part = std.posix.toPosixPath(first) catch return error.ResourceLimit;
+        if (try service.measure(io, held, std.mem.sliceTo(&part, 0)) != null) return error.PermissionDenied;
+        const resource = try std.fs.path.join(allocator, &.{ parent.resource, path[start..] });
+        errdefer allocator.free(resource);
+        try filesystem.validateAbsolute(resource);
+        return .{ .parent = parent, .parent_id = info.identity, .resource = resource, .info = null };
+    }
 
     fn locate(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
         const root_entry = eql(u8, path, service.root.rootPath());
@@ -247,8 +344,7 @@ pub const GuardedFileSystem = struct {
             else => return err,
         };
         defer current.deinit(allocator, io);
-        if (!eql(u8, current.resource, entry.resource) or !sameIdentity(current.parent_id, entry.parent_id) or
-            !sameEntry(current.info, entry.info)) return error.PermissionDenied;
+        if (!current.sameLocation(entry) or !sameEntry(current.info, entry.info)) return error.PermissionDenied;
         return current.info;
     }
 

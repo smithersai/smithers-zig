@@ -6,6 +6,7 @@ const private_append = @import("platform_node/private_append.zig");
 const guarded = @import("platform_node/guarded.zig");
 const metadata = @import("platform_node/metadata.zig");
 const metadata_mutation = @import("platform_node/metadata_mutation.zig");
+const removal = @import("platform_node/removal.zig");
 
 pub const LocalFileSystem = local.LocalFileSystem;
 pub const FileSystemOptions = local.Options;
@@ -31,6 +32,8 @@ pub const MetadataProbe = metadata.Probe;
 pub const Rename = guarded.Rename;
 pub const FileMetadataMutator = metadata_mutation.Port;
 pub const FileMetadataChange = metadata_mutation.Change;
+pub const RemoveOptions = removal.Options;
+pub const Remover = removal.Remover;
 
 test {
     _ = @import("platform_node/conformance.zig");
@@ -38,4 +41,5 @@ test {
     _ = @import("platform_node/owner_private_append_conformance.zig");
     _ = @import("platform_node/guarded_conformance.zig");
     _ = @import("platform_node/metadata_mutation_conformance.zig");
+    _ = @import("platform_node/removal_conformance.zig");
 }
