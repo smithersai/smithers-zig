@@ -1,6 +1,7 @@
 //! A durable, checkpointed driver for compiled Smithers plans.
 const std = @import("std");
 const canonical = @import("canonical.zig");
+const capability = @import("capability.zig");
 const crypto = @import("crypto.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
@@ -8,6 +9,7 @@ const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
+const Ceiling = capability.CapabilitySet;
 pub const proxy = @import("flow_proxy.zig");
 
 pub const RuntimeError = storage.StoreError || plan.Error || error{
@@ -47,6 +49,23 @@ pub const State = struct {
     waiting: ?WaitingAnnotation = null,
     resumeValue: ?Json = null,
     hasResumeValue: bool = false,
+    capabilityCeilings: ?[]const Ceiling.Group = null,
+
+    pub fn jsonStringify(state: State, writer: *std.json.Stringify) std.Io.Writer.Error!void {
+        try writer.beginObject();
+        inline for (@typeInfo(State).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "capabilityCeilings")) {
+                if (state.capabilityCeilings != null) {
+                    try writer.objectField(field);
+                    try writer.write(state.capabilityCeilings.?);
+                }
+            } else {
+                try writer.objectField(field);
+                try writer.write(@field(state, field));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const Execution = struct {
@@ -72,6 +91,7 @@ pub const ActionRequest = struct {
     payload: Json,
     input: []const ?Json,
     resume_value: ?Json,
+    authority: ?*const Ceiling = null,
 };
 
 pub const Actions = struct {
@@ -106,6 +126,7 @@ pub const Runtime = struct {
     policy: retry.RetryPolicy,
     observer: Observer,
     lease_ms: i64 = 30_000,
+    authority: ?*const Ceiling = null,
 
     /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
     pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
@@ -113,18 +134,22 @@ pub const Runtime = struct {
         defer checked.deinit();
         const payload_digest = try canonicalKey(runtime.allocator, runtime.digest, payload);
         const plan_digest = checked.digest.text();
+        var sealed = if (runtime.authority) |authority| try copyCeiling(runtime.allocator, authority.groups) else null;
+        defer if (sealed) |*ceiling| ceiling.deinit();
         const state: State = .{
             .flowName = checked.flow,
             .planDigest = &plan_digest,
             .payload = payload,
             .payloadDigest = &payload_digest,
+            .capabilityCeilings = if (sealed) |ceiling| ceiling.groups else null,
         };
         _ = runtime.persist(id, null, state) catch |err| switch (err) {
             error.RevisionConflict => {
                 var previous = try runtime.poll(id);
                 defer previous.deinit();
                 if (!same(previous.state.flowName, state.flowName) or !same(previous.state.planDigest, &plan_digest) or
-                    !same(previous.state.payloadDigest, &payload_digest)) return error.ExecutionIdentityConflict;
+                    !same(previous.state.payloadDigest, &payload_digest) or
+                    !sameCeiling(previous.state.capabilityCeilings, state.capabilityCeilings)) return error.ExecutionIdentityConflict;
                 return previous.state.status;
             },
             else => |other| return other,
@@ -185,7 +210,9 @@ pub const Runtime = struct {
             _ = try runtime.persist(id, run.revision, state.*);
             return .suspended;
         }
-        return runtime.dispatch(id, compiled, &run, node, now);
+        var scoped = try runtime.dispatchCeiling(run.state.capabilityCeilings);
+        defer if (scoped) |*ceiling| ceiling.deinit();
+        return runtime.dispatch(id, compiled, &run, node, now, if (scoped) |*ceiling| ceiling else null);
     }
 
     pub fn wake(runtime: Runtime, id: []const u8, token: []const u8, value: Json) RuntimeError!void {
@@ -213,6 +240,23 @@ pub const Runtime = struct {
         return .cancelled;
     }
 
+    fn dispatchCeiling(runtime: Runtime, saved: ?[]const Ceiling.Group) RuntimeError!?Ceiling {
+        const stored = saved orelse {
+            if (runtime.authority) |current| return try copyCeiling(runtime.allocator, current.groups);
+            return null;
+        };
+        var ceiling = try copyCeiling(runtime.allocator, stored);
+        const current = runtime.authority orelse return ceiling;
+        defer ceiling.deinit();
+        try validateCeilings(current.groups);
+        if (stored.len + current.groups.len > 256) return error.CapabilityOutsideGrant;
+        const narrowed = ceiling.attenuate(runtime.allocator, current.groups) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CapabilityOutsideGrant,
+        };
+        return narrowed;
+    }
+
     fn dispatch(
         runtime: Runtime,
         id: []const u8,
@@ -220,7 +264,14 @@ pub const Runtime = struct {
         execution: *Execution,
         node: *const plan.PlanNode,
         now: i64,
+        authority: ?*const Ceiling,
     ) RuntimeError!Status {
+        if (authority) |ceiling| {
+            for (node.material.capabilities) |declaration| {
+                const required = capability.parsePattern(declaration) catch return error.CapabilityOutsideGrant;
+                if (!ceiling.allowsPattern(required)) return error.CapabilityOutsideGrant;
+            }
+        }
         const arena = execution.arena.allocator();
         const state = &execution.state;
         const input = try resolve(arena, compiled, state.settled, node.material.inputs);
@@ -238,6 +289,7 @@ pub const Runtime = struct {
             .payload = state.payload,
             .input = input,
             .resume_value = if (state.hasResumeValue) state.resumeValue orelse .null else null,
+            .authority = authority,
         });
         try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len);
         _ = try runtime.persist(id, revision, state.*);
@@ -294,6 +346,36 @@ pub const Runtime = struct {
         return revision;
     }
 };
+
+fn validateCeilings(groups: []const Ceiling.Group) RuntimeError!void {
+    if (groups.len > 256) return error.CapabilityOutsideGrant;
+    var remaining: usize = 16_384;
+    for (groups) |group| {
+        if (group.len > 256 or group.len > remaining) return error.CapabilityOutsideGrant;
+        remaining -= group.len;
+    }
+}
+
+fn copyCeiling(allocator: Allocator, groups: []const Ceiling.Group) RuntimeError!Ceiling {
+    try validateCeilings(groups);
+    return Ceiling.fromGroups(allocator, groups) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CapabilityOutsideGrant,
+    };
+}
+
+fn sameCeiling(left: ?[]const Ceiling.Group, right: ?[]const Ceiling.Group) bool {
+    const groups = left orelse return right == null;
+    const expected = right orelse return false;
+    if (groups.len != expected.len) return false;
+    for (groups, expected) |a, b| {
+        if (a.len != b.len) return false;
+        for (a, b) |have, want| {
+            if (have.action != want.action or !same(have.resource, want.resource)) return false;
+        }
+    }
+    return true;
+}
 
 fn canonicalKey(allocator: Allocator, digest: crypto.Digest, payload: Json) RuntimeError![64]u8 {
     const bytes = canonical.serialize(allocator, payload) catch |err| switch (err) {
@@ -424,4 +506,75 @@ test "a reopened driver retries, waits, fences stale wakes and replays a settled
     var finished = try runtime.poll("run");
     defer finished.deinit();
     try std.testing.expectEqual(@as(i64, 33), finished.state.result.?.integer);
+}
+
+test "durable admission seals authority into a run and dispatch intersects any current ceiling" {
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn action(context: ?*anyopaque, _: Allocator, _: std.Io, request: ActionRequest) RuntimeError!ActionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const authority = request.authority orelse return error.CapabilityOutsideGrant;
+            if (!authority.allows(.{ .action = .@"fs:read", .resource = "fixture/allowed" }) or
+                authority.allows(.{ .action = .@"fs:read", .resource = "fixture/foreign" })) return error.CapabilityOutsideGrant;
+            self.calls += 1;
+            return .{ .success = .{ .integer = 1 } };
+        }
+
+        fn now(_: ?*anyopaque, _: std.Io) i64 {
+            return 100;
+        }
+
+        fn changed(_: ?*anyopaque, _: []const u8, _: u64, _: Status, _: usize) void {}
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = std.testing.tmpDir(.{});
+    defer scratch.cleanup();
+    const files: storage.FileStore = .{ .directory = scratch.dir, .digest = .standard };
+    var fixture: Fixture = .{};
+    var random = std.Random.DefaultPrng.init(1);
+    var allowed = try Ceiling.fromPatterns(allocator, &.{try capability.parsePattern("fs:read:fixture/allowed")});
+    defer allowed.deinit();
+    var denied = try Ceiling.fromPatterns(allocator, &.{});
+    defer denied.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = files.service(),
+        .digest = .standard,
+        .actions = .{ .context = &fixture, .run = Fixture.action },
+        .clock = .{ .context = null, .now_ms = Fixture.now },
+        .observer = .{ .context = null, .transition = Fixture.changed },
+        .random = random.random(),
+        .policy = retry.default_policy,
+        .authority = &allowed,
+    };
+    var permitted = try plan.compile(allocator, .standard, .{
+        .plan_id = "permitted",
+        .flow = "permitted",
+        .nodes = &.{.{ .id = "step", .material = .{ .body = .null, .capabilities = &.{"fs:read:fixture/allowed"} } }},
+    });
+    defer permitted.deinit();
+    var refused = try plan.compile(allocator, .standard, .{
+        .plan_id = "refused",
+        .flow = "refused",
+        .nodes = &.{.{ .id = "step", .material = .{ .body = .null, .capabilities = &.{"fs:read:fixture/**"} } }},
+    });
+    defer refused.deinit();
+
+    try std.testing.expectEqual(.pending, try runtime.admit("first", permitted, .null));
+    try std.testing.expectEqual(.pending, try runtime.admit("second", refused, .null));
+    runtime.authority = &denied;
+    try std.testing.expectError(error.ExecutionIdentityConflict, runtime.admit("first", permitted, .null));
+    try std.testing.expectError(error.CapabilityOutsideGrant, runtime.advance("first", permitted));
+    runtime.authority = null;
+    try std.testing.expectError(error.CapabilityOutsideGrant, runtime.advance("second", refused));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    var snapshot = try runtime.poll("second");
+    defer snapshot.deinit();
+    try std.testing.expectEqual(.pending, snapshot.state.status);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.revision);
+    try std.testing.expectEqual(.completed, try runtime.advance("first", permitted));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }

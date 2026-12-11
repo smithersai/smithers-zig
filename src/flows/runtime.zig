@@ -1,5 +1,6 @@
 //! Platform-independent construction and owner-fenced use of a native flow runtime.
 const std = @import("std");
+const capability = @import("../capability.zig");
 const migrations = @import("../migrations.zig");
 const claimed = @import("../claimed_runtime.zig");
 const engine = @import("../engine.zig");
@@ -82,6 +83,7 @@ pub const Recovery = struct {
 
 pub const Services = struct {
     actions: engine.Actions,
+    authority: ?*const capability.CapabilitySet = null,
     execution_ids: flow.ExecutionIdSource,
     random: std.Random,
     transitions: engine.Observer,
@@ -163,6 +165,7 @@ pub const Runtime = struct {
             .random = services.random,
             .policy = policy.value,
             .lease_ms = options.lease_ms,
+            .authority = services.authority,
         };
         runtime.stores = stores;
         runtime.owner = .{
@@ -199,6 +202,18 @@ pub const Runtime = struct {
 
     /// Author the registered flow without effects, then durably admit it under its resolved identity.
     pub fn start(runtime: *const Runtime, tag: []const u8, payload: Json, explicit_id: ?[]const u8) Error!flow.Flow.Admission {
+        return runtime.startUsing(runtime.host, tag, payload, explicit_id);
+    }
+
+    pub fn startScoped(runtime: *const Runtime, tag: []const u8, payload: Json, execution_id: []const u8, authority: *const capability.CapabilitySet) Error!flow.Flow.Admission {
+        var narrowed = try runtime.narrow(authority);
+        defer if (narrowed) |*ceiling| ceiling.deinit();
+        var host = runtime.host;
+        host.authority = if (narrowed) |*ceiling| ceiling else authority;
+        return runtime.startUsing(host, tag, payload, execution_id);
+    }
+
+    fn startUsing(runtime: *const Runtime, runtime_host: claimed.ClaimedRuntime, tag: []const u8, payload: Json, explicit_id: ?[]const u8) Error!flow.Flow.Admission {
         const registered = runtime.registered.find(tag) orelse return error.FlowNotRegistered;
         const authored = registered.flow;
         const host = runtime.host.run_store;
@@ -210,7 +225,7 @@ pub const Runtime = struct {
         errdefer host.allocator.free(id);
         var compiled = try runtime.compile(authored, encoded);
         defer compiled.deinit();
-        return .{ .execution_id = id, .status = try runtime.host.admit(id, compiled, encoded) };
+        return .{ .execution_id = id, .status = try runtime_host.admit(id, compiled, encoded) };
     }
 
     pub fn poll(runtime: *const Runtime, execution_id: []const u8) Error!engine.Execution {
@@ -219,12 +234,32 @@ pub const Runtime = struct {
 
     /// Rebuild the registered plan from the durable input and verify the pinned digest before dispatch.
     pub fn advance(runtime: *const Runtime, execution_id: []const u8, evidence: ?runs.ownership.LivenessEvidence) Error!engine.Status {
+        return runtime.advanceUsing(runtime.host, execution_id, evidence);
+    }
+
+    pub fn advanceScoped(runtime: *const Runtime, execution_id: []const u8, authority: *const capability.CapabilitySet, evidence: ?runs.ownership.LivenessEvidence) Error!engine.Status {
+        var narrowed = try runtime.narrow(authority);
+        defer if (narrowed) |*ceiling| ceiling.deinit();
+        var host = runtime.host;
+        host.authority = if (narrowed) |*ceiling| ceiling else authority;
+        return runtime.advanceUsing(host, execution_id, evidence);
+    }
+
+    fn advanceUsing(runtime: *const Runtime, host: claimed.ClaimedRuntime, execution_id: []const u8, evidence: ?runs.ownership.LivenessEvidence) Error!engine.Status {
         var run = try runtime.poll(execution_id);
         defer run.deinit();
         if (terminal(run.state.status)) return run.state.status;
         var compiled = try runtime.compileRegistered(run.state);
         defer compiled.deinit();
-        return runtime.host.advance(execution_id, compiled, runtime.claim(evidence));
+        return host.advance(execution_id, compiled, runtime.claim(evidence));
+    }
+
+    fn narrow(runtime: *const Runtime, authority: *const capability.CapabilitySet) Error!?capability.CapabilitySet {
+        const parent = runtime.host.authority orelse return null;
+        return capability.CapabilitySet.intersect(runtime.host.run_store.allocator, parent, authority) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CapabilityOutsideGrant,
+        };
     }
 
     pub fn wake(runtime: *const Runtime, execution_id: []const u8, token: []const u8, value: Json, evidence: ?runs.ownership.LivenessEvidence) Error!void {

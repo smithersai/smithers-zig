@@ -13,7 +13,7 @@ const crypto = @import("../crypto.zig");
 
 pub const RuntimeConfigurationError = error{InvalidRuntimeConfiguration};
 pub const Diagnostic = struct { field: ?[]const u8 = null };
-pub const Error = RuntimeConfigurationError || migrations.MigrationError || snapshot.StoreError || journal.JournalError || attempts.AttemptStoreError;
+pub const Error = RuntimeConfigurationError || migrations.MigrationError || snapshot.StoreError || journal.JournalError || attempts.AttemptStoreError || cache.CacheStoreError;
 
 pub const Phase = enum { migrations, stores, engine, registry, registration, recovered };
 pub const PhaseEvent = struct { phase: Phase, duration_ms: u64, registrations: ?usize = null };
@@ -41,6 +41,7 @@ pub const Options = struct {
     journal_poll_interval_ms: u32 = 1000,
     max_state_bytes: usize = 32 * 1024 * 1024,
     attempt_options: attempts.Options = .{},
+    cache_backend: enum { snapshots, indexed_sqlite } = .snapshots,
 };
 
 pub const Storage = struct {
@@ -53,6 +54,7 @@ pub const Storage = struct {
     run_store: runs.RunStore,
     plan_store: plans.PlanStore,
     cache_adapter: cache.SnapshotStore,
+    indexed_cache: ?cache.SqliteStore,
     redactor: journal.Redactor,
 
     /// The caller keeps the injected writer and its connection alive through deinit.
@@ -90,6 +92,8 @@ pub const Storage = struct {
         result.run_store = .{ .allocator = allocator, .io = io, .backend = backend, .digest = options.digest, .clock = options.run_clock };
         result.plan_store = .{ .storage = backend, .digest = options.digest };
         result.cache_adapter = .{ .storage = backend, .namespace = "flows/runtime-cache/v1", .clock = options.cache_clock };
+        result.indexed_cache = if (options.cache_backend == .indexed_sqlite) .{ .writer = writer, .clock = options.cache_clock } else null;
+        if (result.indexed_cache) |*indexed| try indexed.initialize();
         observer.record(io, .stores, started_stores, null);
         return result;
     }
@@ -104,6 +108,7 @@ pub const Storage = struct {
     }
 
     pub fn cacheService(storage: *const Storage) cache.CacheStore {
+        if (storage.indexed_cache) |*indexed| return indexed.service();
         return storage.cache_adapter.service();
     }
 

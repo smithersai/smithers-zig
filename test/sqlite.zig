@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "indexed step cache preserves immutable provenance across SQLite writers and rollback" {
+    try smithers.step_cache.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "Cloudflare routing holds one read snapshot across concurrent SQLite commits" {
     try smithers.platform_cloudflare.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

@@ -53,6 +53,13 @@ pub const CapabilitySet = struct {
         return true;
     }
 
+    /// An action's declared capability can be wider than one concrete request.
+    /// Each group must prove it covers the entire declared resource pattern.
+    pub fn allowsPattern(set: *const CapabilitySet, request: capability.CapabilityPattern) bool {
+        for (set.groups) |group| if (!coversGroup(group, &.{request})) return false;
+        return true;
+    }
+
     pub fn equals(left: *const CapabilitySet, right: *const CapabilitySet) bool {
         if (left.groups.len != right.groups.len) return false;
         for (left.groups, right.groups) |a, b| if (compareGroup(a, b) != .eq) return false;

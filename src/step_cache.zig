@@ -28,6 +28,8 @@ pub const maximum_key_digest_length = model.maximum_key_digest_length;
 pub const maximum_recorded_run_id_length = model.maximum_recorded_run_id_length;
 
 pub const SnapshotStore = @import("step_cache/snapshot.zig");
+pub const SqliteStore = @import("step_cache/sql.zig").SqliteStore;
+pub const testing = @import("step_cache/sql_conformance.zig");
 pub const CombinedCacheStore = @import("step_cache/combined.zig");
 pub const RemoteCacheStore = @import("step_cache/remote.zig");
 pub const http = @import("step_cache/http.zig");

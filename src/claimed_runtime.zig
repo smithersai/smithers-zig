@@ -1,6 +1,7 @@
 //! Drives engine.Runtime under the durable RunStore ownership revision.
 const std = @import("std");
 const engine = @import("engine.zig");
+const capability = @import("capability.zig");
 const storage = @import("engine_store.zig");
 const runs = @import("run_store.zig");
 const plan = @import("plan.zig");
@@ -25,6 +26,7 @@ pub const ClaimedRuntime = struct {
     random: std.Random,
     policy: retry.RetryPolicy,
     lease_ms: i64 = 30_000,
+    authority: ?*const capability.CapabilitySet = null,
 
     pub fn admit(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value) Error!engine.Status {
         var progress: Progress = .{};
@@ -119,6 +121,7 @@ const Operation = struct {
             .random = operation.host.random,
             .observer = operation.host.observer,
             .lease_ms = operation.host.lease_ms,
+            .authority = operation.host.authority,
         };
     }
 

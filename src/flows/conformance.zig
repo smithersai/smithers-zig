@@ -138,7 +138,7 @@ const Fixture = struct {
             .flow = "fixture-flow",
             .plan_id = "fixture-plan",
             .nodes = &.{
-                .{ .id = "prepare", .material = .{ .body = payload } },
+                .{ .id = "prepare", .material = .{ .body = payload, .capabilities = &.{"fs:read:fixture/**"} } },
                 .{ .id = "approve", .material = .{ .body = .{ .bool = fixture.changed } } },
             },
         });
@@ -224,6 +224,15 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     defer other.deinit() catch |err| std.log.err("closing isolated flow runtime: {t}", .{err});
     try std.testing.expectError(error.FlowExecutionNotFound, other.poll("fixture-execution"));
     try std.testing.expect(other.stores.writer == &b);
+    var deny = try flows.Capability.CapabilitySet.fromPatterns(allocator, &.{});
+    defer deny.deinit();
+    var wider = try flows.Capability.CapabilitySet.fromGroups(allocator, &.{});
+    defer wider.deinit();
+    var guarded = try other.startScoped("fixture-flow", .{ .integer = 4 }, "guarded-fixture", &deny);
+    defer guarded.deinit(allocator);
+    try std.testing.expectError(error.CapabilityOutsideGrant, other.advanceScoped(guarded.execution_id, &wider, null));
+    try std.testing.expectError(error.CapabilityOutsideGrant, other.advance(guarded.execution_id, null));
+    try std.testing.expectEqual(@as(usize, 0), isolated.calls);
     var derived = try other.start("fixture-flow", .{ .integer = 4 }, null);
     defer derived.deinit(allocator);
     var duplicate_start = try other.start("fixture-flow", .{ .integer = 4 }, null);
@@ -242,8 +251,23 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqual(@as(usize, 0), duplicate.recoveries);
 
     var storage_only: Fixture = .{};
-    const stores = try rt.storage(storage_only.storageOptions(&b), &sets, storage_only.services(random.random()).phases, null);
+    var options = storage_only.storageOptions(&b);
+    options.cache_backend = .indexed_sqlite;
+    const stores = try rt.storage(options, &sets, storage_only.services(random.random()).phases, null);
     defer stores.deinit() catch |err| std.log.err("closing standalone flow storage: {t}", .{err});
     try std.testing.expectEqualSlices(rt.Phase, &.{ .migrations, .stores }, storage_only.events[0..storage_only.observed]);
     try std.testing.expect(stores.writer == &b);
+    const indexed = stores.cacheService();
+    const entry: flows.StepCache.CacheEntry = .{
+        .key_digest = "fixture-indexed-cache",
+        .result = .{ .integer = 9 },
+        .meta = .null,
+        .created_at_ms = 100,
+        .recorded_by = .{ .run_id = "fixture-run", .event_seq = 1 },
+    };
+    try std.testing.expectEqual(.inserted, try indexed.put(allocator, io, entry));
+    var replayed = (try indexed.get(allocator, io, entry.key_digest, .{ .recorded_by = entry.recorded_by })).?;
+    defer replayed.deinit();
+    try std.testing.expectEqual(@as(i64, 9), replayed.value.result.integer);
+    try std.testing.expect(try stores.cache_adapter.service().get(allocator, io, entry.key_digest, .{}) == null);
 }
