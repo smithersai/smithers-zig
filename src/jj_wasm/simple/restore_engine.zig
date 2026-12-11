@@ -8,6 +8,7 @@ const commits = @import("commit.zig");
 const directory = @import("directory.zig");
 const index = @import("reader_index.zig");
 const index_append = @import("index_append.zig");
+const ancestry = @import("op_ancestry.zig");
 const journal = @import("checkout_journal.zig");
 const object = @import("object.zig");
 const op_restore = @import("op_restore_plan.zig");
@@ -29,7 +30,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const Id = object.Id;
 pub const Error = tx.Error || snapshot.Error || checkout.Error || op_restore.Error || restore.Error ||
-    index.Error || publication.Error || directory.OperationPrefixError;
+    index.Error || publication.Error || directory.OperationPrefixError || ancestry.Error;
 pub const Request = union(enum) { change: []const u8, operation: []const u8 };
 pub const Refusal = union(enum) {
     revision: simple.Archive.RevisionIssue,
@@ -51,6 +52,17 @@ pub const Restorer = struct {
         const bytes = (try session.readCheckoutIntent(allocator)) orelse return;
         const intent = try journal.Intent.decode(&bytes);
         try restorer.verifyIntent(allocator, intent);
+        if (intent.origin == .forgotten) {
+            const heads = try session.readHeads(allocator);
+            defer allocator.free(heads);
+            if (heads.len == 1 and same(heads[0], intent.before_head)) {
+                const local = try session.readMetadata(allocator);
+                defer writer.freeMetadata(allocator, local);
+                var checked = try wc.decodeSnapshot(allocator, local.checkout, local.tree);
+                defer checked.deinit();
+                try restorer.verifyForgotten(allocator, intent.before_head, checked.value);
+            }
+        }
         var planned = try checkout.plan(allocator, restorer.driver.reader.io, restorer.store(), &.{intent.before_tree}, &.{intent.after_tree});
         defer planned.deinit();
         try tx.resumeCheckout(session, allocator, restorer.driver.workspace, bytes, planned, restorer.materializer());
@@ -61,29 +73,38 @@ pub const Restorer = struct {
         try restorer.recover(allocator);
         var driver = restorer.driver;
         driver.workspace_name = restorer.workspace;
-        const start = try driver.snapshot(allocator, capture_time);
+        const start: ?snapshot.Result = driver.snapshot(allocator, capture_time) catch |err| switch (err) {
+            error.WorkspaceNotFound => if (request == .operation) null else return err,
+            else => return err,
+        };
 
         var session = try restorer.acquire(allocator);
         defer session.deinit();
         const heads = try session.readHeads(allocator);
         defer allocator.free(heads);
-        if (heads.len != 1 or !same(heads[0], start.operation_id)) return error.CheckoutDiverged;
+        if (heads.len != 1) return error.CheckoutDiverged;
+        if (start) |anchored| if (!same(heads[0], anchored.operation_id)) return error.CheckoutDiverged;
         const bytes = try session.readMetadata(allocator);
         defer writer.freeMetadata(allocator, bytes);
         var observed = try wc.decodeSnapshot(allocator, bytes.checkout, bytes.tree);
         defer observed.deinit();
         if (!std.mem.eql(u8, observed.value.checkout.workspace_name.value, restorer.workspace))
             return error.CheckoutDiverged;
-        if (!same(observed.value.checkout.operation_id, heads[0])) return error.CheckoutDiverged;
         var current = try History.open(allocator, restorer.driver.reader.io, restorer.store(), restorer.driver.reader, heads[0], restorer.workspace);
         defer current.deinit();
         const roots = observed.value.tree_state.root.tree_ids;
-        if (roots.len != 1 or current.commit.value.root_trees.len != 1 or !same(roots[0], current.commit.value.root_trees[0]))
-            return error.CheckoutDiverged;
+        if (roots.len != 1) return error.CheckoutDiverged;
+        if (current.working) |active| {
+            if (start == null or !same(observed.value.checkout.operation_id, heads[0]) or
+                active.commit.value.root_trees.len != 1 or !same(roots[0], active.commit.value.root_trees[0])) return error.CheckoutDiverged;
+        } else {
+            if (start != null or request != .operation) return error.CheckoutDiverged;
+            try restorer.verifyForgotten(allocator, heads[0], observed.value);
+        }
         const base: state.Base = .{ .head = heads[0], .metadata = bytes };
         return switch (request) {
             .change => |revision| restorer.restoreChange(allocator, session, base, &current, observed.value.checkout, revision, mutation_time),
-            .operation => |revision| restorer.restoreOperation(allocator, session, base, &current, observed.value.checkout, revision, mutation_time),
+            .operation => |revision| restorer.restoreOperation(allocator, session, base, &current, observed.value.checkout, roots[0], revision, mutation_time),
         };
     }
 
@@ -99,15 +120,33 @@ pub const Restorer = struct {
         return simple.fromDirectory(restorer.driver.reader, restorer.driver.limits);
     }
 
+    fn verifyForgotten(restorer: *Restorer, allocator: Allocator, head: Id, local: wc.Snapshot) Error!void {
+        const tree_state = local.tree_state;
+        const stale = local.checkout.operation_id;
+        if (!std.mem.eql(u8, local.checkout.workspace_name.value, restorer.workspace) or
+            tree_state.root.tree_ids.len != 1 or tree_state.sparse_patterns.len != 1 or
+            tree_state.sparse_patterns[0].value.len != 0 or tree_state.watchman_clock != null or
+            same(stale, head)) return error.CheckoutDiverged;
+        const io = restorer.driver.reader.io;
+        const repo = restorer.store();
+        if (!try ancestry.isAncestor(allocator, io, repo, stale, head, .{})) return error.CheckoutDiverged;
+        const commit_id = try repo.workspaceCommit(allocator, io, stale, restorer.workspace);
+        var previous = try repo.readCommit(allocator, io, commit_id);
+        defer previous.deinit();
+        if (previous.value.root_trees.len != 1 or !same(previous.value.root_trees[0], tree_state.root.tree_ids[0]))
+            return error.CheckoutDiverged;
+    }
+
     fn restoreChange(restorer: *Restorer, allocator: Allocator, locked: writer.Session, base: state.Base, current: *const History, captured: wc.Checkout, reference: []const u8, timing: restore.Metadata) Error!Result {
         const io = restorer.driver.reader.io;
         const repo = restorer.store();
-        const resolved = try current.indexed.resolve(allocator, io, reference, current.commit_id, current.view.value.head_ids);
+        const working = current.working orelse return error.WorkspaceNotFound;
+        const resolved = try current.indexed.resolve(allocator, io, reference, working.id, current.view.value.head_ids);
         if (resolved != .found) return .{ .invalid_ref = .{ .revision = simple.Archive.revisionIssue(resolved) } };
         var source = try repo.readCommit(allocator, io, resolved.found);
         defer source.deinit();
 
-        const parents = current.commit.value.parents;
+        const parents = working.commit.value.parents;
         var parent = if (parents.len == 1 and !same(parents[0], object.root_commit))
             try repo.readCommit(allocator, io, parents[0])
         else
@@ -119,7 +158,7 @@ pub const Restorer = struct {
             .view = current.view.value,
             .operation_heads = &.{base.head},
             .checkout = captured,
-            .working = .{ .id = current.commit_id, .commit = current.commit.value },
+            .working = .{ .id = working.id, .commit = working.commit.value },
             .source = .{ .id = resolved.found, .commit = source.value },
             .metadata = timing,
             .commit_index = current.indexed.segment,
@@ -140,7 +179,7 @@ pub const Restorer = struct {
         return .restored;
     }
 
-    fn restoreOperation(restorer: *Restorer, allocator: Allocator, locked: writer.Session, base: state.Base, current: *const History, captured: wc.Checkout, reference: []const u8, timing: restore.Metadata) Error!Result {
+    fn restoreOperation(restorer: *Restorer, allocator: Allocator, locked: writer.Session, base: state.Base, current: *const History, captured: wc.Checkout, captured_tree: Id, reference: []const u8, timing: restore.Metadata) Error!Result {
         const reader = restorer.driver.reader;
         const io = reader.io;
         const repo = restorer.store();
@@ -159,7 +198,12 @@ pub const Restorer = struct {
             .metadata = .{ .start_time = timing.start_time, .end_time = timing.end_time, .hostname = timing.hostname, .username = timing.username },
         });
         defer planned.deinit();
-        const previous = planned.previous_root orelse return error.CheckoutDiverged;
+        const previous = planned.previous_root orelse captured_tree;
+        const origin: journal.Origin = if (planned.previous_root == null) .forgotten else .attached;
+        if (origin == .forgotten) {
+            const exact = try recordCheckout(restorer, allocator, io, restorer.driver.workspace, previous);
+            allocator.free(exact);
+        }
         var files = try checkout.plan(allocator, io, repo, &.{previous}, &.{planned.target_root});
         defer files.deinit();
         const indexed = current.indexed.segment.entryById(planned.workspace_commit) orelse return error.RequiresIndexMerge;
@@ -171,7 +215,7 @@ pub const Restorer = struct {
         try restorer.publish(allocator, .view, planned.view.id, planned.view.bytes);
         try restorer.publish(allocator, .operation, planned.operation.id, planned.operation.bytes);
         try restorer.publishIndex(allocator, current.indexed, planned.operation.id, &link);
-        try tx.start(locked, allocator, restorer.driver.workspace, base, planned.operation.id, files, restorer.materializer());
+        try tx.startWithOrigin(locked, allocator, restorer.driver.workspace, base, planned.operation.id, files, restorer.materializer(), origin);
         return .restored;
     }
 
@@ -200,19 +244,23 @@ pub const Restorer = struct {
         const operation = after.operation.value;
         if (operation.parents.len != 1 or !same(operation.parents[0], intent.before_head) or operation.metadata.is_snapshot)
             return error.InvalidSnapshotTarget;
-        const prior = before.commit.value.root_trees;
-        const next = after.commit.value.root_trees;
-        if (prior.len != 1 or next.len != 1 or !same(prior[0], intent.before_tree) or !same(next[0], intent.after_tree))
-            return error.InvalidSnapshotTarget;
+        const attached = after.working orelse return error.InvalidSnapshotTarget;
+        const next = attached.commit.value.root_trees;
+        if (next.len != 1 or !same(next[0], intent.after_tree)) return error.InvalidSnapshotTarget;
+        if (before.working) |active| {
+            const prior = active.commit.value.root_trees;
+            if (intent.origin != .attached or prior.len != 1 or !same(prior[0], intent.before_tree)) return error.InvalidSnapshotTarget;
+        } else if (intent.origin != .forgotten) return error.InvalidSnapshotTarget;
         const description = operation.metadata.description;
         const prefixes = .{ "restore into commit ", "restore to operation " };
         if (std.mem.startsWith(u8, description, prefixes[0])) {
-            const prior_hex = object.hex(before.commit_id);
+            const prior = before.working orelse return error.InvalidSnapshotTarget;
+            const prior_hex = object.hex(prior.id);
             if (!std.mem.eql(u8, description[prefixes[0].len..], &prior_hex)) return error.InvalidSnapshotTarget;
         } else if (std.mem.startsWith(u8, description, prefixes[1])) {
             const target = object.parseId(description[prefixes[1].len..]) catch return error.InvalidSnapshotTarget;
             const expected = try repo.workspaceCommit(allocator, io, target, restorer.workspace);
-            if (!same(expected, after.commit_id)) return error.InvalidSnapshotTarget;
+            if (!same(expected, attached.id)) return error.InvalidSnapshotTarget;
         } else return error.InvalidSnapshotTarget;
     }
 
@@ -237,31 +285,34 @@ pub const Restorer = struct {
 const History = struct {
     operation: op_store.DecodedOperation,
     view: op_store.DecodedView,
-    commit_id: Id,
-    commit: commits.OwnedCommit,
+    working: ?Working,
     indexed: index.Index,
+
+    const Working = struct { id: Id, commit: commits.OwnedCommit };
 
     fn open(allocator: Allocator, io: Io, repo: storage.Store, reader: *const directory.Reader, id: Id, workspace: []const u8) Error!History {
         var operation = try repo.readOperation(allocator, io, id);
         errdefer operation.deinit();
         var view = try repo.readView(allocator, io, operation.value.view_id);
         errdefer view.deinit();
-        const commit_id = try object.exact(Id, view.value.workspaceCommit(workspace) orelse return error.WorkspaceChangedAfterOperation);
-        var commit = try repo.readCommit(allocator, io, commit_id);
-        errdefer commit.deinit();
+        var working: ?Working = if (view.value.workspaceCommit(workspace)) |raw| found: {
+            const commit_id = try object.exact(Id, raw);
+            break :found .{ .id = commit_id, .commit = try repo.readCommit(allocator, io, commit_id) };
+        } else null;
+        errdefer if (working) |*active| active.commit.deinit();
         const indexed = try index.Index.open(allocator, reader, id);
-        return .{ .operation = operation, .view = view, .commit_id = commit_id, .commit = commit, .indexed = indexed };
+        return .{ .operation = operation, .view = view, .working = working, .indexed = indexed };
     }
 
     fn deinit(history: *History) void {
         history.indexed.deinit();
-        history.commit.deinit();
+        if (history.working) |*active| active.commit.deinit();
         history.view.deinit();
         history.operation.deinit();
     }
 
     fn forRestore(history: *const History, id: Id) op_restore.History {
-        return .{ .id = id, .operation = history.operation.value, .view = history.view.value, .index = history.indexed.segment, .working = history.commit.value };
+        return .{ .id = id, .operation = history.operation.value, .view = history.view.value, .index = history.indexed.segment, .working = if (history.working) |active| active.commit.value else null };
     }
 };
 

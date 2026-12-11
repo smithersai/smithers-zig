@@ -24,7 +24,11 @@ pub const Materializer = struct {
 };
 
 pub fn start(session: writer.Session, allocator: Allocator, workspace: Dir, base: metadata.Base, target: object.Id, planned: plan.Plan, materializer: Materializer) Error!void {
-    const intent = try journal.Intent.start(session.options.digest, base, planned.before, target, planned.after, planned.actions.len);
+    return startWithOrigin(session, allocator, workspace, base, target, planned, materializer, .attached);
+}
+
+pub fn startWithOrigin(session: writer.Session, allocator: Allocator, workspace: Dir, base: metadata.Base, target: object.Id, planned: plan.Plan, materializer: Materializer, origin: journal.Origin) Error!void {
+    const intent = try journal.Intent.startWithOrigin(session.options.digest, base, planned.before, target, planned.after, planned.actions.len, origin);
     const bytes = try intent.encode();
     try session.storeCheckoutIntent(allocator, null, bytes);
     try resumeCheckout(session, allocator, workspace, bytes, planned, materializer);

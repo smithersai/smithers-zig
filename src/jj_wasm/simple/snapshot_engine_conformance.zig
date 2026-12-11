@@ -271,7 +271,7 @@ test "native root reactor initializes and snapshots one fresh preopened workspac
     try std.testing.expect(std.mem.containsAtLeast(u8, own, 1, "forgetting it would leave no working copy"));
 }
 
-test "native root reactor adds an authorized workspace, recovers a durable add, and opens the resulting linked workspace" {
+test "native root reactor recovers workspace addition and reattaches a forgotten linked workspace" {
     if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const Harness = struct {
         const Io = std.Io;
@@ -417,6 +417,11 @@ test "native root reactor adds an authorized workspace, recovers a durable add, 
     const existing = try linked.callJson(allocator, io, init);
     defer allocator.free(existing);
     try std.testing.expectEqualStrings("{\"ok\":{}}", existing);
+    const earlier = try linked.callJson(allocator, io, "{\"op\":\"snapshot\",\"root\":\"/fixture\"}");
+    defer allocator.free(earlier);
+    var decoded = try std.json.parseFromSlice(std.json.Value, allocator, earlier, .{});
+    defer decoded.deinit();
+    const early_op = decoded.value.object.get("ok").?.object.get("operationId").?.string;
     try lane.writeFile(io, .{ .sub_path = "lane-only", .data = "lane\n" });
     const lane_status = try linked.callJson(allocator, io, status);
     defer allocator.free(lane_status);
@@ -426,7 +431,60 @@ test "native root reactor adds an authorized workspace, recovers a durable add, 
     const repeated = try service.callJson(allocator, io, request);
     defer allocator.free(repeated);
     try std.testing.expect(std.mem.indexOf(u8, repeated, "workspace 'lane' already exists") != null);
+
+    const forgotten = try service.callJson(allocator, io, "{\"op\":\"workspaceForget\",\"root\":\"/fixture\",\"name\":\"lane\"}");
+    defer allocator.free(forgotten);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", forgotten);
+    const detached = try linked.callJson(allocator, io, status);
+    defer allocator.free(detached);
+    try std.testing.expect(std.mem.indexOf(u8, detached, "WorkspaceNotFound") != null);
+    const reattach = try std.json.Stringify.valueAlloc(allocator, .{ .op = "opRestore", .root = "/fixture", .operationId = early_op }, .{});
+    defer allocator.free(reattach);
+    try lane.writeFile(io, .{ .sub_path = "lane-only", .data = "edited while forgotten\n" });
+    const dirty = try linked.callJson(allocator, io, reattach);
+    defer allocator.free(dirty);
+    if (std.mem.indexOf(u8, dirty, "CheckoutPostimageMismatch") == null)
+        try std.testing.expectEqualStrings("CheckoutPostimageMismatch", dirty);
+    try std.testing.expectError(error.FileNotFound, lane.statFile(io, ".jj/working_copy/smithers-checkout-intent.v1", .{}));
+    try lane.writeFile(io, .{ .sub_path = "lane-only", .data = "lane\n" });
+    try lane.writeFile(io, .{ .sub_path = "unrelated", .data = "keep\n" });
+    var failure: ReattachFault = .{};
+    linked_root.snapshot_sync = .{ .context = &failure, .directorySync = ReattachFault.sync };
+    const pending = try linked.callJson(allocator, io, reattach);
+    defer allocator.free(pending);
+    if (!failure.triggered) try std.testing.expectEqualStrings("interrupted after recording a checkout cursor", pending);
+    try std.testing.expect(std.mem.startsWith(u8, pending, "{\"err\":"));
+    _ = try lane.statFile(io, ".jj/working_copy/smithers-checkout-intent.v1", .{});
+    const rejoined = try linked.callJson(allocator, io, status);
+    defer allocator.free(rejoined);
+    if (!std.mem.startsWith(u8, rejoined, "{\"ok\":")) try std.testing.expectEqualStrings("{\"ok\":...}", rejoined);
+    try std.testing.expectError(error.FileNotFound, lane.statFile(io, "lane-only", .{}));
+    try std.testing.expectError(error.FileNotFound, lane.statFile(io, ".jj/working_copy/smithers-checkout-intent.v1", .{}));
+    const retained = try lane.readFileAlloc(io, "unrelated", allocator, .limited(32));
+    defer allocator.free(retained);
+    try std.testing.expectEqualStrings("keep\n", retained);
+    _ = try source.statFile(io, "source-only", .{});
 }
+
+const ReattachFault = struct {
+    const writer = @import("working_write.zig");
+    triggered: bool = false,
+
+    fn sync(context: ?*anyopaque, io: std.Io, dir: std.Io.Dir) writer.Error!void {
+        const fault: *ReattachFault = @ptrCast(@alignCast(context.?));
+        if (!fault.triggered) {
+            if (dir.statFile(io, writer.checkout_intent_name, .{ .follow_symlinks = false })) |_| {
+                fault.triggered = true;
+                return error.SnapshotCommitUncertain;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                error.Canceled => return error.Canceled,
+                else => return error.SnapshotCommitUncertain,
+            }
+        }
+        try (writer.Sync{}).directorySync(null, io, dir);
+    }
+};
 
 const CheckoutFault = struct {
     const ops = @import("checkout_apply.zig");

@@ -34,12 +34,16 @@ pub const Intent = struct {
         return prepareWith(allocator, digest, base, target, .checkout);
     }
 
-    fn prepareWith(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target, mode: enum { snapshot, checkout }) Error!Intent {
+    pub fn prepareReattach(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target) Error!Intent {
+        return prepareWith(allocator, digest, base, target, .reattach);
+    }
+
+    fn prepareWith(allocator: Allocator, digest: crypto.Digest, base: Base, target: Target, mode: enum { snapshot, checkout, reattach }) Error!Intent {
         var initial = try wc.decodeSnapshot(allocator, base.metadata.checkout, base.metadata.tree);
         defer initial.deinit();
         var desired = try wc.decodeSnapshot(allocator, target.metadata.checkout, target.metadata.tree);
         defer desired.deinit();
-        if (!sameId(initial.value.checkout.operation_id, base.head) or
+        if ((mode != .reattach and !sameId(initial.value.checkout.operation_id, base.head)) or
             !sameId(desired.value.checkout.operation_id, target.head) or
             !std.mem.eql(u8, initial.value.checkout.workspace_name.value, desired.value.checkout.workspace_name.value))
             return error.InvalidSnapshotIntent;
@@ -50,7 +54,7 @@ pub const Intent = struct {
         const same_head = sameId(base.head, target.head);
         switch (mode) {
             .snapshot => if (same_tree != same_head) return error.InvalidSnapshotIntent,
-            .checkout => if (same_head) return error.InvalidSnapshotIntent,
+            .checkout, .reattach => if (same_head) return error.InvalidSnapshotIntent,
         }
         if (same_head and !std.mem.eql(u8, base.metadata.checkout, target.metadata.checkout))
             return error.InvalidSnapshotIntent;

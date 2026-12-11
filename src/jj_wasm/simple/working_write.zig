@@ -171,10 +171,10 @@ pub const Session = struct {
         const state = try checkout_journal.Intent.decode(&bytes);
         if (state.cursor != state.actions or !std.mem.eql(u8, &state.before_head, &base.head) or
             !std.mem.eql(u8, &state.after_head, &target.head)) return error.InvalidCheckoutIntent;
-        return session.publishWith(allocator, base, target, .checkout);
+        return session.publishWith(allocator, base, target, if (state.origin == .forgotten) .reattach else .checkout);
     }
 
-    fn publishWith(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target, mode: enum { snapshot, checkout }) Error!void {
+    fn publishWith(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target, mode: enum { snapshot, checkout, reattach }) Error!void {
         if (try session.readIntent(allocator)) |pending| {
             allocator.free(pending);
             return error.SnapshotRecoveryRequired;
@@ -189,6 +189,7 @@ pub const Session = struct {
         const intent = switch (mode) {
             .snapshot => try snapshot.Intent.prepare(allocator, session.options.digest, base, target),
             .checkout => try snapshot.Intent.prepareCheckout(allocator, session.options.digest, base, target),
+            .reattach => try snapshot.Intent.prepareReattach(allocator, session.options.digest, base, target),
         };
         try session.verify(allocator, intent);
         const bytes = try intent.encode(allocator);
