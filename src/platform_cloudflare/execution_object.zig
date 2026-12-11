@@ -93,6 +93,18 @@ pub const Record = struct {
 pub const Status = struct { alarm_at: ?i64, has_intent: bool, cancellations: bool };
 pub const Start = enum { accepted, duplicate, cancelled };
 
+pub const IntentAddress = struct {
+    flow: []const u8,
+    execution_id: []const u8,
+    identity: [64]u8,
+    memory: []u8,
+
+    pub fn deinit(address: *IntentAddress, allocator: Allocator) void {
+        allocator.free(address.memory);
+        address.* = undefined;
+    }
+};
+
 const Snapshot = struct {
     revision: ?u64 = null,
     document: ?std.json.Parsed(Record) = null,
@@ -130,6 +142,21 @@ pub const ExecutionObject = struct {
         return .{ .alarm_at = row.alarm_at, .has_intent = row.intent != null, .cancellations = row.cancelled_at != null };
     }
 
+    /// Captures only the address and identity of the current durable intent.
+    pub fn observeIntent(object: *const ExecutionObject, allocator: Allocator) Error!?IntentAddress {
+        var snapshot = try object.load();
+        defer snapshot.deinit();
+        const row = snapshot.value();
+        const intent = row.intent orelse return null;
+        const memory = try std.mem.concat(allocator, u8, &.{ intent.flow, intent.executionId });
+        return .{
+            .flow = memory[0..intent.flow.len],
+            .execution_id = memory[intent.flow.len..],
+            .identity = row.identity.?,
+            .memory = memory,
+        };
+    }
+
     pub fn start(object: *const ExecutionObject, intent: Intent) Error!Start {
         const identity = try object.identify(intent);
         for (0..max_retries) |_| {
@@ -159,19 +186,28 @@ pub const ExecutionObject = struct {
     }
 
     pub fn wake(object: *const ExecutionObject) Error!bool {
-        return object.signal(false);
+        return object.signal(false, null);
     }
 
     pub fn cancel(object: *const ExecutionObject) Error!void {
-        _ = try object.signal(true);
+        _ = try object.signal(true, null);
     }
 
-    fn signal(object: *const ExecutionObject, cancel_requested: bool) Error!bool {
+    /// Wake only the intent whose input was durably recorded.
+    pub fn wakeObserved(object: *const ExecutionObject, identity: [64]u8) Error!bool {
+        return object.signal(false, identity);
+    }
+
+    fn signal(object: *const ExecutionObject, cancel_requested: bool, identity: ?[64]u8) Error!bool {
         for (0..max_retries) |_| {
             var prior = try object.load();
             defer prior.deinit();
             var row = prior.value();
             if (!cancel_requested and row.intent == null) return false;
+            if (identity) |expected| {
+                const stored = row.identity orelse return false;
+                if (!std.mem.eql(u8, &stored, &expected)) return false;
+            }
             const now = try object.timestamp();
             if (cancel_requested and row.cancelled_at == null) row.cancelled_at = now;
             if (row.intent != null) row.alarm_at = now;

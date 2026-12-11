@@ -272,3 +272,7 @@ test "continuous trigger hosts fence leases and resume durable checkpoints acros
 test "Cloudflare routing persists scoped writes and receipts across SQLite connections" {
     try smithers.platform_cloudflare.testing.sqliteWriterConformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "Cloudflare typed signals and answers commit scoped inbox receipts before waking" {
+    try smithers.platform_cloudflare.testing.sqliteInboxConformance(std.testing.allocator, std.testing.io, lib);
+}

@@ -3,11 +3,12 @@ const std = @import("std");
 const execution = @import("execution_object.zig");
 const routing = @import("routing.zig");
 const wire = @import("execution_wire.zig");
+const inbox = @import("execution_inbox.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const HostError = Allocator.Error || Io.Cancelable;
-pub const Error = execution.Error || wire.Error || error{ Unauthorized, Forbidden, AuthorizationUnavailable, ReadFailed };
+pub const Error = execution.Error || wire.Error || inbox.Error || error{ Unauthorized, Forbidden, AuthorizationUnavailable, ReadFailed };
 pub const Options = wire.Options;
 
 /// The namespace and name come from the host's resolved object binding.
@@ -21,7 +22,7 @@ pub const Target = struct {
     }
 };
 
-pub const Action = enum { start, wake, cancel, alarm, advance };
+pub const Action = enum { start, wake, cancel, alarm, advance, signal, answer };
 pub const Decision = enum { authorized, unauthenticated, denied };
 
 /// The evidence is opaque to this adapter. The host can bind a verified
@@ -78,6 +79,7 @@ pub const Binding = struct {
     target: Target,
     authorization: Authorization,
     options: Options = .{},
+    inputs: ?inbox.Inputs = null,
 
     /// The Workerd object fetch surface uses literal paths and text replies.
     /// Platform alarm and cancellation use their typed entry points below.
@@ -140,6 +142,88 @@ pub const Binding = struct {
         try binding.authorization.require(io, binding.target, .advance, proof);
         var result = try binding.object.alarm();
         result.deinit(binding.object.allocator);
+    }
+
+    /// Records a successful null completion before arming the same intent.
+    pub fn signal(binding: Binding, allocator: Allocator, io: Io, proof: Proof, name: []const u8) Error!void {
+        try binding.authorization.require(io, binding.target, .signal, proof);
+        if (!routing.identifier(name)) return error.InvalidSignal;
+        const inputs = binding.inputs orelse return error.InputUnavailable;
+        var observed = (try binding.object.observeIntent(allocator)) orelse return;
+        defer observed.deinit(allocator);
+        var input_scope: std.heap.ArenaAllocator = .init(allocator);
+        defer input_scope.deinit();
+        _ = try binding.inputAccess(inputs, input_scope.allocator(), io, proof, &observed, .signal, name);
+        _ = try inputs.store.put(inputs.store.context, allocator, io, .{
+            .address = .{ .flow_name = observed.flow, .execution_id = observed.execution_id, .deferred_name = name },
+            .value = .signal,
+        });
+        try io.checkCancel();
+        _ = try binding.object.wakeObserved(observed.identity);
+    }
+
+    /// Completes the approval observed for this task. A second submission to
+    /// the same open token succeeds with the original persisted answer.
+    pub fn answer(binding: Binding, allocator: Allocator, io: Io, proof: Proof, task: []const u8, value: std.json.Value) Error!bool {
+        try binding.authorization.require(io, binding.target, .answer, proof);
+        if (!routing.identifier(task)) return false;
+        const inputs = binding.inputs orelse return error.InputUnavailable;
+        var observed = (try binding.object.observeIntent(allocator)) orelse return false;
+        defer observed.deinit(allocator);
+        var input_scope: std.heap.ArenaAllocator = .init(allocator);
+        defer input_scope.deinit();
+        const principal = try binding.inputAccess(inputs, input_scope.allocator(), io, proof, &observed, .answer, task);
+        if (!inputs.registered(observed.flow)) return false;
+        const token = (try inputs.store.waiting(inputs.store.context, allocator, io, observed.execution_id)) orelse return false;
+        defer allocator.free(token);
+        var parsed = (try inbox.parseToken(allocator, token)) orelse return false;
+        defer parsed.deinit();
+        const address = parsed.address;
+        if (!inbox.validAddress(address) or !std.mem.eql(u8, address.flow_name, observed.flow) or
+            !std.mem.eql(u8, address.execution_id, observed.execution_id) or
+            !std.mem.eql(u8, inbox.taskFromDeferred(address.deferred_name) orelse return false, task) or
+            !try inbox.exactToken(allocator, address, token))
+            return false;
+
+        const encoded = (try inbox.encodeAnswer(allocator, value)) orelse return false;
+        defer allocator.free(encoded);
+        const result = try inputs.store.put(inputs.store.context, allocator, io, .{
+            .address = address,
+            .value = .{ .answer = .{ .token = token, .principal = principal, .json = encoded } },
+        });
+        if (result == .not_waiting) return false;
+        try io.checkCancel();
+        _ = try binding.object.wakeObserved(observed.identity);
+        return true;
+    }
+
+    fn inputAccess(
+        binding: Binding,
+        inputs: inbox.Inputs,
+        allocator: Allocator,
+        io: Io,
+        proof: Proof,
+        observed: *const execution.IntentAddress,
+        action: inbox.Action,
+        name: []const u8,
+    ) Error!?[]const u8 {
+        const target: Target = .{ .namespace = binding.target.namespace, .execution_id = observed.execution_id };
+        if (!std.mem.eql(u8, binding.target.execution_id, target.execution_id)) {
+            const required: Action = if (action == .answer) .answer else .signal;
+            try binding.authorization.require(io, target, required, proof);
+        }
+        const decision = try inputs.access.authorize(inputs.access.context, allocator, io, .{
+            .namespace = target.namespace,
+            .execution_id = target.execution_id,
+            .action = action,
+            .name = name,
+            .proof = proof,
+        });
+        try io.checkCancel();
+        return switch (decision) {
+            .allowed => |principal| principal,
+            .denied => error.Forbidden,
+        };
     }
 
     fn scope(binding: Binding, intent: execution.Intent) Error!void {
