@@ -207,7 +207,7 @@ fn decodeReply(value: Json) error{InvalidSqlProtocol}!Reply {
     } };
 }
 
-fn validRows(value: Json) bool {
+pub fn validRows(value: Json) bool {
     if (value != .array) return false;
     for (value.array.items) |row| {
         if (row != .object) return false;
