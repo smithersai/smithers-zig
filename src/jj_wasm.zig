@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const reactor = @import("jj_wasm_reactor.zig");
 pub const render = @import("jj_wasm/render.zig");
+pub const simple = @import("jj_wasm/simple.zig");
 pub const tree_engine = @import("jj_wasm/tree_engine.zig");
 pub const max_request_bytes = 1024 * 1024;
 pub const max_response_bytes = 16 * 1024 * 1024;
@@ -247,6 +248,7 @@ test "Jujutsu reactor response pointers use the pinned 32-bit packing law" {
     _ = reactor;
     _ = render;
     _ = tree_engine;
+    _ = simple;
     const buffer: Buffer = .{ .pointer = 120, .len = 32 };
     try std.testing.expectEqual(@as(u64, 515_396_075_552), buffer.pack());
     try std.testing.expectEqual(buffer, Buffer.unpack(buffer.pack(), 152).?);

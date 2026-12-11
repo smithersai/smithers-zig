@@ -11,6 +11,13 @@ The Zig ports under `ffi/` derive from `packages/smithers-ffi` at Smithers
 commit `22e35152356d4d1a9f46e8e93a26be620af7a1a6`. They retain the upstream
 crate's `AGPL-3.0-or-later` license. The full license is in `ffi/LICENSE`.
 
+## Jujutsu SimpleBackend
+
+The modules under `src/jj_wasm/simple/` port repository wire formats,
+content identity, and path handling from the Smithers-pinned Jujutsu fork
+at `1d7ce38af52f676c5190172773f9b9081816d985`. They retain the upstream
+Apache License 2.0, reproduced in `src/jj_wasm/simple/LICENSE`.
+
 ## Effect (`Effect-TS/effect`)
 
 `@smthrs/engine` is a fork of Effect's unstable durable-flow runtime and

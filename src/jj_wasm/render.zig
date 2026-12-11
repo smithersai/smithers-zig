@@ -1,6 +1,7 @@
 //! Jujutsu status and Git-format diff text over already materialized tree changes.
 const std = @import("std");
 const lines = @import("lines.zig");
+const repo_path = @import("simple/repo_path.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = lines.Error || error{ InvalidTreeDiff, DiffOutputLimit };
@@ -286,10 +287,10 @@ fn findChange(edits: []const lines.Edit, start: usize) ?usize {
 }
 
 fn validPath(path: []const u8) bool {
-    if (path.len == 0 or path.len > 65_536 or std.mem.findScalar(u8, path, 0) != null) return false;
+    if (path.len == 0 or path.len > 65_536) return false;
     var components = std.mem.splitScalar(u8, path, '/');
     while (components.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (!repo_path.isCanonicalComponent(part) or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
     }
     return true;
 }
