@@ -21,6 +21,7 @@ pub const Revision = union(enum) {
 pub const Index = struct {
     arena: std.heap.ArenaAllocator,
     segment: *const index.Segment,
+    has_changed_path_index: bool,
 
     /// Reads only the association for the selected operation. Each referenced
     /// segment is authenticated before its graph positions enter the index.
@@ -63,7 +64,11 @@ pub const Index = struct {
             segment.* = try index.decode(part.bytes, parent, part.id);
             parent = segment;
         }
-        return .{ .arena = arena, .segment = parent orelse return error.InvalidIndex };
+        return .{
+            .arena = arena,
+            .segment = parent orelse return error.InvalidIndex,
+            .has_changed_path_index = association.changed_path_start_commit_pos != null,
+        };
     }
 
     pub fn deinit(indexed: *Index) void {

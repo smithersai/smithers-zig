@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bind the native snapshot and archive readers to the Jujutsu reactor wire.
+const std = @import("std");
+const wire = @import("../../jj_wasm.zig");
+const engine = @import("snapshot_engine.zig");
+const simple = @import("../simple.zig");
+const render = @import("../render.zig");
+const object = @import("object.zig");
+const op = @import("snapshot_operation.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Clock = struct {
+    context: ?*anyopaque,
+    metadata: *const fn (?*anyopaque, Allocator, Io) wire.HostError!op.Metadata,
+};
+
+pub const Binding = struct {
+    root: []const u8,
+    workspace: []const u8,
+    snapshots: engine.Snapshotter,
+    clock: Clock,
+    repository: wire.Engine,
+
+    pub fn service(binding: *Binding) wire.Engine {
+        return .{ .context = binding, .apply = apply };
+    }
+
+    fn apply(context: ?*anyopaque, allocator: Allocator, io: Io, request: wire.Request) wire.HostError!wire.Result {
+        const binding: *const Binding = @ptrCast(@alignCast(context orelse return .{ .err = unavailable }));
+        if (!binding.permitted(io, request.root)) return .{ .err = unavailable };
+        const revision = switch (request.operation) {
+            .snapshot, .status, .diff => switch (try binding.snapshot(allocator, io)) {
+                .err => |err| return .{ .err = err },
+                .ok => |value| value,
+            },
+            else => return binding.repository.apply(binding.repository.context, allocator, io, request),
+        };
+        return switch (request.operation) {
+            .snapshot => .{ .ok = .{ .snapshot = .{
+                .commitId = try allocator.dupe(u8, &object.hex(revision.commit_id)),
+                .operationId = try allocator.dupe(u8, &object.hex(revision.operation_id)),
+                .changeId = try allocator.dupe(u8, &revision.change_id),
+            } } },
+            .status => binding.status(allocator, revision.operation_id),
+            .diff => |args| binding.diff(allocator, revision.operation_id, args.from, args.to),
+            else => return .{ .err = unavailable },
+        };
+    }
+
+    fn permitted(binding: Binding, io: Io, requested: []const u8) bool {
+        const own = binding.snapshots.reader.io;
+        return own.vtable == io.vtable and own.userdata == io.userdata and std.mem.eql(u8, binding.root, requested);
+    }
+
+    fn archive(binding: Binding) simple.Archive {
+        return .{ .reader = binding.snapshots.reader, .limits = binding.snapshots.limits };
+    }
+
+    const SnapshotRead = union(enum) { ok: engine.Result, err: wire.OpError };
+
+    fn snapshot(binding: Binding, allocator: Allocator, io: Io) wire.HostError!SnapshotRead {
+        const selected = try binding.clock.metadata(binding.clock.context, allocator, io);
+        var driver = binding.snapshots;
+        driver.workspace_name = binding.workspace;
+        const result = driver.snapshot(allocator, selected) catch |err|
+            return .{ .err = try repoError(err) };
+        return .{ .ok = result };
+    }
+
+    fn status(binding: Binding, allocator: Allocator, revision: object.Id) wire.HostError!wire.Result {
+        var recorded = binding.archive().statusAt(allocator, revision, binding.workspace) catch |err|
+            return .{ .err = try repoError(err) };
+        defer recorded.deinit();
+        const text = render.status(allocator, recorded.status.changes, &recorded.change_id) catch |err|
+            return .{ .err = try repoError(err) };
+        return .{ .ok = .{ .status = .{ .status = text } } };
+    }
+
+    fn diff(binding: Binding, allocator: Allocator, revision: object.Id, from: []const u8, to: []const u8) wire.HostError!wire.Result {
+        var comparison = binding.archive().diffAt(allocator, revision, binding.workspace, from, to) catch |err|
+            return .{ .err = try repoError(err) };
+        switch (comparison) {
+            .changes => |*entries| {
+                defer entries.deinit();
+                const text = render.gitDiff(allocator, entries.entries, wire.max_response_bytes) catch |err|
+                    return .{ .err = try repoError(err) };
+                return .{ .ok = .{ .diff = .{ .diff = text } } };
+            },
+            .invalid_ref => |refusal| {
+                const symbol = if (refusal.side == .from) from else to;
+                return .{ .err = .{ .code = .invalid_ref, .message = try revisionRefusal(allocator, symbol, refusal.issue) } };
+            },
+        }
+    }
+};
+
+const unavailable: wire.OpError = .{ .code = .unknown, .message = "repository binding unavailable" };
+
+fn repoError(err: anyerror) wire.HostError!wire.OpError {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnresolvedTree, error.RequiresParentTreeMerge => .{ .code = .conflict, .message = "repository has unresolved tree terms" },
+        else => .{ .code = .unknown, .message = @errorName(err) },
+    };
+}
+
+fn revisionRefusal(allocator: Allocator, symbol: []const u8, issue: simple.Archive.RevisionIssue) Allocator.Error![]u8 {
+    return switch (issue) {
+        .no_match => std.fmt.allocPrint(allocator, "revision \"{s}\" doesn't exist", .{symbol}),
+        .ambiguous_commit => std.fmt.allocPrint(allocator, "commit id prefix \"{s}\" is ambiguous", .{symbol}),
+        .ambiguous_change => std.fmt.allocPrint(allocator, "change id prefix \"{s}\" is ambiguous", .{symbol}),
+        .hidden => std.fmt.allocPrint(allocator, "revision \"{s}\" doesn't exist (the change is hidden)", .{symbol}),
+        .divergent => std.fmt.allocPrint(allocator, "change id \"{s}\" is divergent", .{symbol}),
+    };
+}
