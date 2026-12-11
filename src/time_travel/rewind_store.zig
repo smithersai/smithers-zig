@@ -99,7 +99,9 @@ pub const SqlRewindStore = struct {
             .detail = try optionalJson(allocator, patch.detail),
             .quarantine = store.quarantine,
         };
-        store.write(tx, .{ .context = &operation, .run = UpdateAudit.execute }) catch |err| return fromDatabase(err);
+        store.write(tx, .{ .context = &operation, .run = UpdateAudit.execute }) catch |err| {
+            return if (err == error.Constraint and operation.contended) error.Busy else fromDatabase(err);
+        };
         if (operation.missing) return error.NotFound;
     }
 
@@ -170,9 +172,11 @@ const UpdateAudit = struct {
     detail: db.Value,
     quarantine: RunQuarantine,
     missing: bool = false,
+    contended: bool = false,
 
     fn execute(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
         const operation: *UpdateAudit = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        operation.contended = false;
         const dialect = tx.writer.client.dialect;
         var current: AuditIdentity = .{ .allocator = operation.allocator };
         defer if (current.run_id) |id| operation.allocator.free(id);
@@ -189,12 +193,18 @@ const UpdateAudit = struct {
                 "detail_json = COALESCE(?4, detail_json) WHERE id = ?1",
             dialect,
         ), &(args ++ [_]db.Value{ .{ .text = @tagName(status) }, operation.rate, operation.detail }), null);
+        const port = operation.quarantine;
         const settlement: Settlement = switch (status) {
             .completed => .completed,
             .failed => .failed,
-            .in_progress => return,
+            .in_progress => {
+                if (current.status != .in_progress and try port.enter_fn(port.context, tx, run_id, operation.id) == .busy) {
+                    operation.contended = true;
+                    return error.Constraint;
+                }
+                return;
+            },
         };
-        const port = operation.quarantine;
         try port.settle_fn(port.context, tx, run_id, operation.id, settlement);
     }
 };

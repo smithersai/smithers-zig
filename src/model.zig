@@ -4,6 +4,7 @@ pub const endpoint = @import("model/endpoint.zig");
 pub const failure = @import("model/failure.zig");
 pub const framing = @import("model/framing.zig");
 pub const openai_chat = @import("model/openai_chat.zig");
+pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
 pub const Model = route.Model;
 pub const ModelError = failure.ModelError;
@@ -14,5 +15,6 @@ test {
     _ = failure;
     _ = framing;
     _ = openai_chat;
+    _ = retry;
     _ = route;
 }

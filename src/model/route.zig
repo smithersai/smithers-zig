@@ -5,6 +5,7 @@ const canonical = @import("../canonical.zig");
 const endpoint = @import("endpoint.zig");
 const failure = @import("failure.zig");
 const framing = @import("framing.zig");
+const retry = @import("retry.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
@@ -148,6 +149,7 @@ pub const Request = struct { public: *const PreparedRequest, signed: []const Hea
 pub const Response = struct {
     context: ?*anyopaque,
     status: u16,
+    headers: []const Header = &.{},
     /// Supplies at most buffer.len bytes, and returns zero only on EOF.
     read: *const fn (?*anyopaque, std.Io, []u8, std.Io.Timeout) RuntimeError!usize,
     close: *const fn (?*anyopaque, std.Io) void,
@@ -171,6 +173,7 @@ pub const Route = struct {
     format: framing.Format = .sse,
     limits: framing.Limits = .{},
     response_start: std.Io.Duration = .fromSeconds(60),
+    retries: retry.Policy = .{},
     headers: []const Header = &.{},
     extra_body: ?std.json.ObjectMap = null,
 
@@ -236,29 +239,62 @@ pub const Route = struct {
             for (signed) |header| if (!validHeader(header) or transportHeader(header.name))
                 return .{ .code = .invalid_request, .message = "Signed model header failed validation" };
 
-            const response = route.transport.send(route.transport.context, io, .{ .public = &prepared, .signed = signed }, .{
-                .duration = .{ .clock = .awake, .raw = route.response_start },
-            }) catch |err| return runtimeFailure(err);
-            var closed = false;
-            defer if (!closed) response.close(response.context, io);
-            if (response.status < 200 or response.status >= 300) {
-                const refusal = route.readError(scratch.allocator(), io, response) catch |err| return runtimeFailure(err);
-                if (refusal.code == .authentication and !refreshed) {
-                    if (route.auth.refreshRejected) |refresh| {
-                        response.close(response.context, io);
-                        closed = true;
-                        refresh(route.auth.context, io, signed) catch |err| return runtimeFailure(err);
-                        refreshed = true;
-                        continue;
+            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = signed })) {
+                .response => |response| {
+                    defer response.close(response.context, io);
+                    return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness);
+                },
+                .failure => |refusal| {
+                    if (refusal.code == .authentication and !refreshed) {
+                        if (route.auth.refreshRejected) |refresh| {
+                            refresh(route.auth.context, io, signed) catch |err| return runtimeFailure(err);
+                            refreshed = true;
+                            continue;
+                        }
                     }
-                }
-                return refusal;
+                    return refusal;
+                },
             }
-            return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness);
         }
     }
 
-    fn readError(route: *const Route, allocator: Allocator, io: std.Io, response: Response) RuntimeError!failure.ModelError {
+    const Open = union(enum) { response: Response, failure: failure.ModelError };
+
+    fn open(route: *const Route, allocator: Allocator, io: std.Io, request: Request) RuntimeError!Open {
+        const policy = route.retries;
+        const clock = policy.clock;
+        const started = clock.now(clock.context, io);
+        const timeout: std.Io.Timeout = if (route.response_start.nanoseconds == 0) .none else .{
+            .duration = .{ .clock = .awake, .raw = route.response_start },
+        };
+        var retries: usize = 0;
+        while (true) : (retries += 1) {
+            const sent_at = clock.now(clock.context, io);
+            policy.report(.{ .sent = .{ .at = sent_at } });
+            const opening = route.transport.send(route.transport.context, io, request, timeout);
+            const refusal: failure.ModelError = if (opening) |response| body: {
+                if (response.status >= 200 and response.status < 300) return .{ .response = response };
+                defer response.close(response.context, io);
+                var scratch: std.heap.ArenaAllocator = .init(allocator);
+                defer scratch.deinit();
+                break :body try route.readError(scratch.allocator(), io, response, clock.now(clock.context, io));
+            } else |err| switch (err) {
+                error.Transport => .{ .code = .transport, .message = "Model transport failed" },
+                error.CallTimeout => .{ .code = .transport, .message = "The provider did not start a response before its deadline" },
+                else => return err,
+            };
+            policy.report(.{ .failed = .{
+                .sent_at = sent_at,
+                .at = clock.now(clock.context, io),
+                .code = @tagName(refusal.code),
+                .http_status = refusal.httpStatus,
+            } });
+            const delay = retry.delay(policy, io, started, retries, refusal) orelse return .{ .failure = refusal };
+            try clock.sleep(clock.context, io, delay);
+        }
+    }
+
+    fn readError(route: *const Route, allocator: Allocator, io: std.Io, response: Response, now: i64) RuntimeError!failure.ModelError {
         const buffer = try allocator.alloc(u8, 65_536);
         const limit = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromSeconds(5), .clock = .awake });
         var length: usize = 0;
@@ -276,7 +312,15 @@ pub const Route = struct {
             try classifier(route.protocol.context, allocator, response.status, body)
         else
             try classifyError(allocator, response.status, body);
-        return .{ .code = code, .httpStatus = response.status, .message = "Provider request failed" };
+        const reset = retry.hint(headerValue(response.headers, "retry-after-ms"), headerValue(response.headers, "retry-after"), now);
+        return .{
+            .code = code,
+            .httpStatus = response.status,
+            .message = "Provider request failed",
+            .retryAfterMillis = if (reset) |value| value.delay else null,
+            .resetAtEpochMillis = if (reset) |value| value.epoch else null,
+            .resetSource = if (reset) |value| value.source else null,
+        };
     }
 };
 
@@ -340,6 +384,11 @@ fn transportHeader(name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(name, field)) return true;
     }
     return false;
+}
+
+fn headerValue(headers: []const Header, name: []const u8) ?[]const u8 {
+    for (headers) |header| if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    return null;
 }
 
 fn headerLessThan(_: void, lhs: Header, rhs: Header) bool {
@@ -581,4 +630,77 @@ test "public headers refuse credentials and model events keep source tag spellin
     const bytes = try std.json.Stringify.valueAlloc(allocator, event, .{});
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("{\"type\":\"tool-call-end\",\"id\":\"one\"}", bytes);
+}
+
+test "executor closes each failed response and spends only remaining retry budget" {
+    const Harness = struct {
+        now_millis: i64 = 100,
+        sends: usize = 0,
+        closes: usize = 0,
+        events: usize = 0,
+        waited: u32 = 0,
+
+        fn data(context: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(context.?));
+        }
+
+        fn now(context: ?*anyopaque, _: std.Io) i64 {
+            return data(context).now_millis;
+        }
+
+        fn sleep(context: ?*anyopaque, _: std.Io, millis: u32) std.Io.Cancelable!void {
+            const state = data(context);
+            state.waited += millis;
+            state.now_millis += millis;
+        }
+
+        fn entropy(_: ?*anyopaque, _: std.Io) f64 {
+            return 0.5;
+        }
+
+        fn notify(context: ?*anyopaque, _: retry.TryEvent) void {
+            data(context).events += 1;
+        }
+
+        fn send(context: ?*anyopaque, _: std.Io, _: Request, _: std.Io.Timeout) RuntimeError!Response {
+            const state = data(context);
+            if (state.sends != state.closes) return error.Transport;
+            state.sends += 1;
+            return .{
+                .context = state,
+                .status = 429,
+                .headers = &.{.{ .name = "Retry-After", .value = "45" }},
+                .read = read,
+                .close = close,
+            };
+        }
+
+        fn read(_: ?*anyopaque, _: std.Io, _: []u8, _: std.Io.Timeout) RuntimeError!usize {
+            return 0;
+        }
+
+        fn close(context: ?*anyopaque, _: std.Io) void {
+            data(context).closes += 1;
+        }
+    };
+    var harness: Harness = .{};
+    const clock: retry.Clock = .{
+        .context = &harness,
+        .now = Harness.now,
+        .sleep = Harness.sleep,
+        .random = Harness.entropy,
+    };
+    var route: Route = undefined;
+    route.protocol.classify = null;
+    route.transport = .{ .context = &harness, .send = Harness.send };
+    route.response_start = .fromSeconds(10);
+    route.retries = .{ .clock = clock, .observer = .{ .context = &harness, .notify = Harness.notify } };
+    const prepared: PreparedRequest = undefined;
+    const result = try route.open(std.testing.allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} });
+    try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, result.failure.code);
+    try std.testing.expectEqual(@as(?u64, 45_000), result.failure.retryAfterMillis);
+    try std.testing.expectEqual(@as(usize, 2), harness.sends);
+    try std.testing.expectEqual(@as(usize, 2), harness.closes);
+    try std.testing.expectEqual(@as(usize, 4), harness.events);
+    try std.testing.expectEqual(@as(u32, 45_000), harness.waited);
 }

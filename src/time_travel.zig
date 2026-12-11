@@ -81,11 +81,13 @@ pub const ForkIntents = @import("time_travel/fork_store.zig").ForkIntents;
 pub const ForkCommitStatus = @import("time_travel/fork_store.zig").ForkCommitStatus;
 pub const rewind_store = @import("time_travel/rewind_store.zig");
 pub const sql_run_quarantine = @import("time_travel/rewind_quarantine.zig").sql_run_quarantine;
+pub const NativeRunQuarantine = @import("time_travel/native_run_quarantine.zig").NativeRunQuarantine;
 pub const archive_store = @import("time_travel/archive_store.zig");
 pub const testing = if (@import("builtin").is_test) struct {
     pub const sqliteStoreConformance = @import("time_travel/store_conformance.zig").sqliteStoreConformance;
     pub const sqliteRewindConformance = @import("time_travel/rewind_conformance.zig").sqliteRewindConformance;
     pub const sqliteArchiveConformance = @import("time_travel/archive_conformance.zig").sqliteArchiveConformance;
+    pub const sqliteNativeQuarantineConformance = @import("time_travel/native_quarantine_conformance.zig").sqliteNativeQuarantineConformance;
 } else void;
 
 pub const ReplayOptions = struct {

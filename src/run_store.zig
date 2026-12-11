@@ -26,6 +26,13 @@ pub const RunSnapshot = struct {
     }
 };
 
+pub const Waiting = struct {
+    reason: []const u8,
+    wakeAt: ?i64 = null,
+    token: ?[]const u8 = null,
+    request: ?[]const u8 = null,
+};
+
 pub const RunRow = struct {
     runId: []const u8,
     createdAtMs: i64,
@@ -37,6 +44,9 @@ pub const RunRow = struct {
     cancelRequestedAtMs: ?i64 = null,
     cancelAcknowledgedAtMs: ?i64 = null,
     stateJson: []const u8,
+    waiting: ?Waiting = null,
+    // A rewind suspends normal claims while retaining the prior wait for rollback.
+    rewindAuditId: ?[]const u8 = null,
 };
 
 pub const Read = struct {
@@ -61,9 +71,10 @@ pub const ClaimOutcome = union(enum) {
     heartbeat_fresh,
     snapshot_changed,
     evidence_required,
+    quarantined,
 };
 
-pub const ActivateOutcome = enum { activated, claim_lost, snapshot_changed };
+pub const ActivateOutcome = enum { activated, claim_lost, snapshot_changed, quarantined };
 pub const HeartbeatOutcome = enum { updated, fence_lost, not_found };
 pub const TransitionOutcome = enum { transitioned, fence_lost, guard_failed, not_found };
 pub const RequestCancelOutcome = union(enum) { requested: i64, already_requested: i64, not_found, terminal: RunStatus };
@@ -110,6 +121,7 @@ pub const RunStore = struct {
         };
         defer record.deinit();
         const row = record.row();
+        if (row.rewindAuditId != null) return .quarantined;
         if (row.claim != null) return .already_claimed;
         if (!row.snapshot.eql(expected) or (row.snapshot.status != .pending and row.snapshot.status != .suspended)) {
             return .snapshot_changed;
@@ -127,6 +139,7 @@ pub const RunStore = struct {
         };
         defer record.deinit();
         const row = record.row();
+        if (row.rewindAuditId != null) return .quarantined;
         if (!sameOwner(row.claim, claimant) or row.claimedAtMs != stamp) return .claim_lost;
         if (!row.snapshot.eql(expected) or terminal(row.snapshot.status)) return .snapshot_changed;
         installOwner(row, claimant, try store.now());
@@ -141,6 +154,32 @@ pub const RunStore = struct {
         now_ms: i64,
         evidence: ?ownership.LivenessEvidence,
     ) RunStoreError!ClaimOutcome {
+        return store.claimOwned(id, expected, owner, now_ms, evidence, null);
+    }
+
+    /// Rewind recovery can acquire the run only under its exact open audit.
+    pub fn claimAndOwnForRewind(
+        store: RunStore,
+        id: []const u8,
+        expected: RunSnapshot,
+        owner: OwnerId,
+        now_ms: i64,
+        evidence: ?ownership.LivenessEvidence,
+        audit_id: []const u8,
+    ) RunStoreError!ClaimOutcome {
+        if (!validText(audit_id, 4096)) return error.InvalidRun;
+        return store.claimOwned(id, expected, owner, now_ms, evidence, audit_id);
+    }
+
+    fn claimOwned(
+        store: RunStore,
+        id: []const u8,
+        expected: RunSnapshot,
+        owner: OwnerId,
+        now_ms: i64,
+        evidence: ?ownership.LivenessEvidence,
+        audit_id: ?[]const u8,
+    ) RunStoreError!ClaimOutcome {
         try store.validateLease(now_ms, owner);
         var record = store.get(id) catch |err| switch (err) {
             error.NotFoundRow => return .not_found,
@@ -148,6 +187,7 @@ pub const RunStore = struct {
         };
         defer record.deinit();
         const row = record.row();
+        if (!permittedAudit(row.rewindAuditId, audit_id)) return .quarantined;
         if (row.claim != null) return .already_claimed;
         if (!row.snapshot.eql(expected) or terminal(row.snapshot.status)) return .snapshot_changed;
         if (row.snapshot.owner) |current| {
@@ -209,6 +249,34 @@ pub const RunStore = struct {
         state_json: ?[]const u8,
         guard: TransitionGuard,
     ) RunStoreError!TransitionOutcome {
+        return store.transition(id, owner, status, state_json, guard, null);
+    }
+
+    /// Suspends an owned run and records the waiting state used by the scheduler.
+    pub fn parkOwned(
+        store: RunStore,
+        id: []const u8,
+        owner: OwnerId,
+        state_json: ?[]const u8,
+        guard: TransitionGuard,
+        waiting: Waiting,
+    ) RunStoreError!TransitionOutcome {
+        if (!validText(waiting.reason, 4096)) return error.InvalidRun;
+        if (waiting.wakeAt) |stamp| if (stamp < 0 or stamp > (1 << 53) - 1) return error.InvalidRun;
+        if (waiting.token) |token| if (!validText(token, 4096)) return error.InvalidRun;
+        if (waiting.request) |request| if (request.len > 8 * 1024 * 1024 or !std.unicode.utf8ValidateSlice(request)) return error.InvalidRun;
+        return store.transition(id, owner, .suspended, state_json, guard, waiting);
+    }
+
+    fn transition(
+        store: RunStore,
+        id: []const u8,
+        owner: OwnerId,
+        status: RunStatus,
+        state_json: ?[]const u8,
+        guard: TransitionGuard,
+        waiting: ?Waiting,
+    ) RunStoreError!TransitionOutcome {
         if (status == .running or status == .pending) return error.InvalidRun;
         if (state_json) |state| try validateState(store.allocator, state);
         var record = store.get(id) catch |err| switch (err) {
@@ -220,8 +288,15 @@ pub const RunStore = struct {
         if (row.snapshot.status != .running or !sameOwner(row.snapshot.owner, owner)) return .fence_lost;
         if ((guard == .cancel_absent and row.cancelRequestedAtMs != null) or
             (guard == .cancel_present and row.cancelRequestedAtMs == null)) return .guard_failed;
+        if (waiting) |item| {
+            if (row.rewindAuditId != null) return .guard_failed;
+            row.waiting = item;
+        }
         row.snapshot = .{ .status = status };
-        if (terminal(status)) row.finishedAtMs = try store.now();
+        if (terminal(status)) {
+            row.finishedAtMs = try store.now();
+            if (row.rewindAuditId == null) row.waiting = null;
+        }
         if (state_json) |state| row.stateJson = state;
         return if (try store.replace(record.revision, row.*)) .transitioned else .fence_lost;
     }
@@ -253,6 +328,15 @@ pub const RunStore = struct {
             !std.unicode.utf8ValidateSlice(owner.nonce)) return error.InvalidRun;
     }
 };
+
+fn permittedAudit(active: ?[]const u8, requested: ?[]const u8) bool {
+    const id = active orelse return requested == null;
+    return std.mem.eql(u8, id, requested orelse return false);
+}
+
+fn validText(value: []const u8, limit: usize) bool {
+    return value.len != 0 and value.len <= limit and std.mem.indexOfScalar(u8, value, 0) == null and std.unicode.utf8ValidateSlice(value);
+}
 
 pub fn storageKey(digest: crypto.Digest, id: []const u8) RunStoreError![74]u8 {
     if (id.len == 0 or id.len > 4096 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidRun;
