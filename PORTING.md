@@ -29,7 +29,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/errors` | `packages/errors` | Full | Partial | Native error codes, documentation references, shallow details snapshots, stable JSON and structural decoding. VibeLang matcher and JavaScript subclass behavior are language-specific. |
 | `@smthrs/fuzz` | `packages/fuzz` | Full | Pending | Feedback-guided fuzzing and deterministic fiber simulation. |
 | `@smthrs/repo-targets` | `packages/repo-targets` | Full | Pending | Build defaults, target discovery and review rules. |
-| `@smthrs/rpc` | `packages/rpc` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/rpc` | `packages/rpc` | Full | Partial | Local identity, health, file, app, and LSP models, refusal codes, worker eligibility, Effect-compatible NDJSON envelopes, unary calls and resumable projection following. Remaining product schemas, concrete transports, multiplexed request handling, and typed durable projections remain. |
 | `smthrs` | `packages/smthrs-deprecation` | Full | Pending | Package migration and npx compatibility behavior. |
 | `@smthrs/testing` | `packages/testing` | Full | Pending | Test hosts, deterministic fixtures, conformance and fault injection. |
 
@@ -46,7 +46,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Partial | Static plan execution, checkpointed retries, bounded round handoffs, lineage deadlines and capability attenuation. Dynamic graph scheduling, transactional lineage journals and proxy protocols remain. |
 | `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Partial | Local atomic files and SQLite state with revision fencing. Existing SQL schema, transactional lifecycle evidence, disaster recovery and store migrations remain. |
 | `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Partial | Native flow admission and execution identity sources, retry evaluation, step identities, deferred tokens and first-writer completion. Typed authoring, dynamic waits, queue processing and host parity remain. |
-| `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Partial | Injected Jujutsu CLI, operation-pinned snapshot and diff, guarded restore, and a repository object port with content-addressed hashing and atomic ref updates. Workspace creation, revert, hosted object backends and native Wasm host remain. |
+| `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Partial | Injected Jujutsu CLI with operation-pinned snapshots and quoted diffs, guarded restore and revert, and pinned workspace creation. Content-addressed object memory service and atomic ref updates. Hosted object backends, native Wasm host and production platform trust adapters remain. |
 | `@smthrs/journal` | `packages/smithers/flows/journal` | Full | Partial | Injected journal port, memory adapter, wire ordering, dedupe, cursor reads and checkpoint compaction. SQL stores, shared transactions and full diagnostic redaction remain. |
 | `@smthrs/kernel` | `packages/smithers/flows/kernel` | Full | Partial | Permission-gated filesystem, subprocess, HTTP and Jujutsu interfaces. Grant stores, platform transports and remaining service decorators remain. |
 | `@smthrs/keys` | `packages/smithers/flows/keys` | Full | Partial | Stored-key text validation and derivation for native JSON. Verify composed schema interoperability and diagnostic parity. |
@@ -65,7 +65,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Partial | Scoped placeholders, binding validation, echo scrubbing and audited egress through injected services. Live transports and sandbox host bindings remain. |
 | `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
 | `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect, replay, and compaction checkpoints over injected journal and cache services. Fork, rewind, durable recovery, compensation and workspace restoration remain. |
 
 ## Agents and integrations
 

@@ -47,6 +47,22 @@ pub fn build(b: *std.Build) void {
         });
         b.step("test-codemode", "Verify native sandbox execution").dependOn(&b.addRunArtifact(sandbox_tests).step);
     }
+    if (b.option([]const u8, "jj-executable", "Absolute path to a trusted Jujutsu executable for integration tests")) |path| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "path", path);
+        const jj_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/jj.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "smithers", .module = library },
+                    .{ .name = "jj_options", .module = options.createModule() },
+                },
+            }),
+        });
+        b.step("test-jj", "Run the Jujutsu integration tests").dependOn(&b.addRunArtifact(jj_tests).step);
+    }
     const cli = b.addExecutable(.{
         .name = "smithers-zig",
         .root_module = b.createModule(.{

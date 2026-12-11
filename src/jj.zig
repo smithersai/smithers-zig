@@ -1,5 +1,6 @@
 //! Jujutsu repository operations over an injected, containment-aware command runner.
 const std = @import("std");
+const patch_paths = @import("jj_patch.zig");
 pub const repository = @import("repository.zig");
 
 const Allocator = std.mem.Allocator;
@@ -17,6 +18,7 @@ pub const JjError = Allocator.Error || std.Io.Cancelable || error{
     SnapshotRefused,
     StaleWorkspace,
     UnsupportedVersion,
+    HostUnavailable,
     Unknown,
 };
 
@@ -54,6 +56,13 @@ pub const RepositoryTrust = struct {
     verify: *const fn (?*anyopaque, std.Io, []const u8) JjError!void,
 };
 
+pub const WorkspaceHost = struct {
+    context: ?*anyopaque,
+    /// Resolves, authorizes, and creates missing parent directories. Returns the owned lane path.
+    prepare: *const fn (?*anyopaque, Allocator, std.Io, []const u8, []const u8) JjError![]u8,
+    cleanupFailed: *const fn (?*anyopaque, JjError) void,
+};
+
 const config = [_][]const u8{
     "--no-pager",
     "--color=never",
@@ -74,6 +83,7 @@ pub const Cli = struct {
     runner: Runner,
     mutations: RepositoryMutation,
     trust: RepositoryTrust,
+    workspace_host: ?WorkspaceHost = null,
     version_gate: std.Io.Mutex = .init,
     checked_version: bool = false,
     timeout: std.Io.Duration = .fromSeconds(30),
@@ -113,7 +123,14 @@ pub const Cli = struct {
         defer cli.allocator.free(operation);
         const pin = try std.fmt.allocPrint(cli.allocator, "--at-op={s}", .{operation});
         defer cli.allocator.free(pin);
-        return cli.run(cli.repository, &.{ "diff", "--from", from, "--to", to, pin, "--git" });
+        const args = [_][]const u8{ "diff", "--from", from, "--to", to, pin };
+        const patch = try cli.run(cli.repository, &(args ++ .{"--git"}));
+        defer cli.allocator.free(patch);
+        const names = try cli.run(cli.repository, &(args ++ .{
+            "--template", "json(source.path()) ++ \"\\n\" ++ json(target.path()) ++ \"\\n\"",
+        }));
+        defer cli.allocator.free(names);
+        return patch_paths.normalize(cli.allocator, patch, names) catch |err| patchError(err);
     }
 
     pub fn restore(cli: *Cli, revision: []const u8) JjError!void {
@@ -128,6 +145,42 @@ pub const Cli = struct {
         const lease = try cli.acquire(cli.repository);
         defer lease.release(lease.context, cli.io);
         return cli.runDiscard(cli.repository, &.{ "workspace", "forget", "--", name });
+    }
+
+    pub fn workspaceAdd(cli: *Cli, name: []const u8, path: []const u8, revision: ?[]const u8) JjError!void {
+        if (!wellFormed(name) or !wellFormed(path)) return error.InvalidRef;
+        if (revision) |id| if (!isRevision(id)) return error.InvalidRef;
+        const host = cli.workspace_host orelse return error.HostUnavailable;
+        const lease = try cli.acquire(cli.repository);
+        defer lease.release(lease.context, cli.io);
+        const lane = try host.prepare(host.context, cli.allocator, cli.io, cli.repository, path);
+        defer cli.allocator.free(lane);
+        if (!wellFormed(lane) or !std.fs.path.isAbsolute(lane)) return error.InvalidRef;
+        const flag = try std.fmt.allocPrint(cli.allocator, "--name={s}", .{name});
+        defer cli.allocator.free(flag);
+        const id = revision orelse return cli.runDiscard(cli.repository, &.{ "workspace", "add", flag, "--", lane });
+
+        const pinned = try cli.resolveCommit(id);
+        defer cli.allocator.free(pinned);
+        const parents = try std.fmt.allocPrint(cli.allocator, "--revision=parents({s})", .{pinned});
+        defer cli.allocator.free(parents);
+        try cli.runDiscard(cli.repository, &.{ "workspace", "add", flag, parents, "--", lane });
+        errdefer cli.cleanupWorkspace(host, name);
+        return cli.runDiscard(lane, &.{ "restore", "--from", pinned });
+    }
+
+    pub fn revert(cli: *Cli, revision: []const u8) JjError!patch_paths.Paths {
+        if (!isRevision(revision)) return error.InvalidRef;
+        const lease = try cli.acquire(cli.repository);
+        defer lease.release(lease.context, cli.io);
+        const pinned = try cli.resolveCommit(revision);
+        defer cli.allocator.free(pinned);
+        const bytes = try cli.run(cli.repository, &.{ "diff", "-r", pinned, "--template", "json(target.path()) ++ \"\\n\"" });
+        defer cli.allocator.free(bytes);
+        var paths = patch_paths.decodePaths(cli.allocator, bytes) catch |err| return patchError(err);
+        errdefer paths.deinit();
+        try cli.runDiscard(cli.repository, &.{ "revert", "-r", pinned, "--insert-before", "@" });
+        return paths;
     }
 
     /// `directory` is resolved by the caller's filesystem service before invoking the CLI.
@@ -162,6 +215,26 @@ pub const Cli = struct {
         const id = std.mem.trim(u8, operation, " \t\r\n");
         if (!hex(id)) return error.Unknown;
         return cli.allocator.dupe(u8, id);
+    }
+
+    fn resolveCommit(cli: *Cli, revision: []const u8) JjError![]u8 {
+        const operation = try cli.currentOperation();
+        defer cli.allocator.free(operation);
+        const pin = try std.fmt.allocPrint(cli.allocator, "--at-op={s}", .{operation});
+        defer cli.allocator.free(pin);
+        const selector = try std.fmt.allocPrint(cli.allocator, "exactly({s}, 1)", .{revision});
+        defer cli.allocator.free(selector);
+        const bytes = try cli.run(cli.repository, &.{ "log", pin, "-r", selector, "--no-graph", "-T", "commit_id" });
+        defer cli.allocator.free(bytes);
+        const id = std.mem.trim(u8, bytes, " \t\r\n");
+        if (!hex(id)) return error.Unknown;
+        return std.fmt.allocPrint(cli.allocator, "exactly(commit_id({s}), 1)", .{id});
+    }
+
+    fn cleanupWorkspace(cli: *Cli, host: WorkspaceHost, name: []const u8) void {
+        const previous = cli.io.swapCancelProtection(.blocked);
+        defer _ = cli.io.swapCancelProtection(previous);
+        cli.runDiscard(cli.repository, &.{ "workspace", "forget", "--", name }) catch |err| host.cleanupFailed(host.context, err);
     }
 
     fn acquire(cli: *Cli, directory: []const u8) JjError!RepositoryMutation.Held {
@@ -206,6 +279,10 @@ pub const Cli = struct {
         return result.stdout;
     }
 };
+
+fn patchError(err: patch_paths.Error) JjError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.Unknown;
+}
 
 pub fn isRevision(value: []const u8) bool {
     return std.mem.eql(u8, value, "@") or std.mem.eql(u8, value, "@-") or hex(value) or reverseHex(value);

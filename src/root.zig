@@ -25,11 +25,13 @@ pub const observability = @import("observability.zig");
 pub const plan = @import("plan.zig");
 pub const plan_store = @import("plan_store.zig");
 pub const retry_policy = @import("retry_policy.zig");
+pub const rpc = @import("rpc.zig");
 pub const run_store = @import("run_store.zig");
 pub const scope = @import("scope.zig");
 pub const secrets = @import("secrets.zig");
 pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
+pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 
 test {
@@ -58,10 +60,12 @@ test {
     _ = plan;
     _ = plan_store;
     _ = retry_policy;
+    _ = rpc;
     _ = run_store;
     _ = scope;
     _ = secrets;
     _ = step_cache;
     _ = step_identity;
+    _ = time_travel;
     _ = trampoline;
 }
