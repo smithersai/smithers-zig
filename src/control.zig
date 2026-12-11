@@ -254,18 +254,15 @@ const Follow = struct {
             const next = try follow.stream.next(timeout);
             switch (next) {
                 .event => |event| {
-                    if (follow.stream.run_id.len != 0) follow.cursor = event.cursor;
+                    follow.cursor = event.cursor;
                     if (follow.discard) continue;
                     try watch.writeEvent(follow.allocator, &frame.writer, follow.id, event);
                 },
                 .timeout => {
                     if (follow.discard) continue;
-                    if (follow.stream.run_id.len == 0) {
-                        try wire.writeServer(follow.allocator, &frame.writer, .pong);
-                    } else {
-                        const stamp = follow.clock.now_ms(follow.clock.context, io);
-                        try watch.writeHeartbeat(follow.allocator, &frame.writer, follow.id, follow.stream.run_id, follow.cursor, @intCast(@max(0, stamp)));
-                    }
+                    const stamp = follow.clock.now_ms(follow.clock.context, io);
+                    const partition = if (follow.stream.run_id.len != 0) follow.stream.run_id else null;
+                    try watch.writeHeartbeat(follow.allocator, &frame.writer, follow.id, partition, follow.cursor, @intCast(@max(0, stamp)));
                 },
                 .done => try watch.writeExit(follow.allocator, &frame.writer, follow.id, null),
                 .fail => |fault| try watch.writeExit(follow.allocator, &frame.writer, follow.id, fault),
@@ -514,15 +511,17 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         const heartbeat_line = try incoming.takeDelimiterInclusive('\n');
         const heartbeat = try wire.decodeServer(allocator, heartbeat_line[0 .. heartbeat_line.len - 1], .{});
         defer heartbeat.deinit();
-        if (all) {
-            try std.testing.expectEqual(.pong, heartbeat.value);
-            continue;
-        }
         const beat = heartbeat.value.chunk.values[0].object;
         try std.testing.expectEqualStrings("control.gateway.heartbeat", beat.get("kind").?.string);
-        try std.testing.expectEqualStrings("mine", beat.get("runId").?.string);
         try std.testing.expectEqual(@as(i64, 50), beat.get("occurredAt").?.integer);
         try std.testing.expect(beat.get("payload").? == .null);
+        try std.testing.expectEqual(loaded.get("sequence").?.integer, beat.get("sequence").?.integer);
+        if (all) {
+            try std.testing.expect(beat.get("runId") == null);
+            try std.testing.expect(beat.get("cursor") == null);
+            continue;
+        }
+        try std.testing.expectEqualStrings("mine", beat.get("runId").?.string);
         try std.testing.expectEqual(loaded.get("cursor").?.object.get("sequence").?.integer, beat.get("cursor").?.object.get("sequence").?.integer);
     }
     try std.testing.expectEqual(@as(u16, 0), history.subscribers);

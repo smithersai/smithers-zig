@@ -272,12 +272,12 @@ pub fn writeEvent(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire
     return writeChunk(allocator, writer, id, event);
 }
 
-pub fn writeHeartbeat(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire.Id, run_id: []const u8, cursor: ?Cursor, time: u64) !void {
+pub fn writeHeartbeat(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire.Id, run_id: ?[]const u8, cursor: ?Cursor, time: u64) !void {
     return writeChunk(allocator, writer, id, .{
         .kind = "control.gateway.heartbeat",
         .runId = run_id,
         .sequence = if (cursor) |checkpoint| checkpoint.sequence else 0,
-        .cursor = cursor,
+        .cursor = if (run_id != null) cursor else null,
         .occurredAt = @min(time, protocol.max_safe_integer),
         .payload = @as(wire.Json, .null),
     });
