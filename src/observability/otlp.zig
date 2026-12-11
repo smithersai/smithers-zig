@@ -78,7 +78,7 @@ fn decodedHeader(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
 
 pub const Transport = struct {
     context: *anyopaque,
-    /// Send a single POST. Do not follow redirects or consume the response body.
+    /// Send one cancelable POST before its deadline, with redirects disabled and no response-body read.
     post: *const fn (*anyopaque, std.Io, Request) SendError!Answer,
 
     pub const SendError = error{ Canceled, TimedOut, Temporary, Failed };
@@ -136,7 +136,15 @@ pub const Exporter = struct {
     in_flight: std.atomic.Value(usize) = .init(0),
     next_warning_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
 
-    pub const Receipt = struct { records_sent: usize = 0, records_dropped: usize = 0, successful_requests: usize = 0 };
+    pub const Receipt = struct {
+        records_sent: usize = 0,
+        records_dropped: usize = 0,
+        successful_requests: usize = 0,
+        transport_failure: bool = false,
+    };
+
+    /// An admitted, detached record owned by the exporter's allocator.
+    pub const Captured = struct { bytes: []u8 };
 
     pub fn init(
         allocator: Allocator,
@@ -212,26 +220,66 @@ pub const Exporter = struct {
         records: []const Json,
     ) (Allocator.Error || std.Io.Cancelable)!Receipt {
         var report: Receipt = .{};
-        if (records.len == 0) return report;
+        try exporter.exportBatch(io, signal, records, null, &report);
+        return report;
+    }
+
+    pub fn capture(exporter: *Exporter, io: std.Io, signal: Signal, record: Json, budget: usize) (Allocator.Error || std.Io.Cancelable)!?Captured {
+        const available = @min(budget, exporter.recordBudget(signal));
+        const privacy = exporter.privacy;
+        const encoded = privacy.encode(privacy.context, exporter.allocator, record, available) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |specific| return specific,
+            error.Oversized, error.InvalidTelemetry => {
+                exporter.loss(io, if (err == error.Oversized) .oversized else .transform, 0, null);
+                return null;
+            },
+        };
+        if (encoded.len > available) {
+            defer exporter.allocator.free(encoded);
+            exporter.loss(io, .oversized, encoded.len, null);
+            return null;
+        }
+        return .{ .bytes = encoded };
+    }
+
+    pub fn recordBudget(exporter: *const Exporter, signal: Signal) usize {
+        return exporter.options.max_bytes -| (std.fmt.count(envelope, exporter.envelopeArgs(signal)) + suffix.len);
+    }
+
+    /// Retains partial receipts on cancellation. Only pass records admitted by capture.
+    pub fn exportCaptured(exporter: *Exporter, io: std.Io, signal: Signal, records: []const Captured, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
+        return exporter.exportBatch(io, signal, records, deadline, report);
+    }
+
+    pub fn exportSnapshot(exporter: *Exporter, io: std.Io, signal: Signal, records: []const Json, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
+        return exporter.exportBatch(io, signal, records, deadline, report);
+    }
+
+    fn exportBatch(exporter: *Exporter, io: std.Io, signal: Signal, records: anytype, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
+        if (records.len == 0) return;
         if (!exporter.tryPermit()) {
             exporter.loss(io, .saturated, 0, null);
             report.records_dropped = records.len;
-            return report;
+            return;
         }
         defer _ = exporter.in_flight.fetchSub(1, .monotonic);
         const target = try exporter.endpoint.signalUrl(exporter.allocator, signal);
         defer exporter.allocator.free(target);
         var batch = try Batch.init(exporter, signal);
         defer batch.deinit(exporter.allocator);
-        for (records) |record| {
-            if (try exporter.enqueue(io, target, &batch, &report, record)) continue;
+        for (records) |item| {
+            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse {
+                report.records_dropped += 1;
+                continue;
+            };
+            defer if (@TypeOf(item) != Captured) exporter.allocator.free(captured.bytes);
+            if (try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) continue;
             report.records_dropped = records.len - report.records_sent;
-            return report;
+            return;
         }
-        if (!try exporter.flush(io, target, &batch, &report)) {
+        if (!try exporter.flush(io, target, &batch, report, deadline)) {
             report.records_dropped = records.len - report.records_sent;
         }
-        return report;
     }
 
     fn enqueue(
@@ -240,21 +288,10 @@ pub const Exporter = struct {
         target: []const u8,
         batch: *Batch,
         report: *Receipt,
-        record: Json,
+        encoded: []const u8,
+        deadline: ?std.Io.Clock.Timestamp,
     ) (Allocator.Error || std.Io.Cancelable)!bool {
         const available = exporter.options.max_bytes -| (batch.prefix.len + suffix.len);
-        const privacy = exporter.privacy;
-        const encoded = privacy.encode(privacy.context, exporter.allocator, record, available) catch |err| {
-            switch (err) {
-                error.OutOfMemory, error.Canceled => |specific| return specific,
-                error.Oversized, error.InvalidTelemetry => {
-                    exporter.loss(io, if (err == error.Oversized) .oversized else .transform, 0, null);
-                    report.records_dropped += 1;
-                    return true;
-                },
-            }
-        };
-        defer exporter.allocator.free(encoded);
         if (encoded.len > available) {
             exporter.loss(io, .oversized, encoded.len, null);
             report.records_dropped += 1;
@@ -262,7 +299,7 @@ pub const Exporter = struct {
         }
         const total = batch.bytes.items.len +| encoded.len +| suffix.len +| @intFromBool(batch.records != 0);
         if (batch.records >= exporter.options.max_records or total > exporter.options.max_bytes) {
-            if (!try exporter.flush(io, target, batch, report)) return false;
+            if (!try exporter.flush(io, target, batch, report, deadline)) return false;
         }
         if (batch.records != 0) try batch.bytes.append(exporter.allocator, ',');
         try batch.bytes.appendSlice(exporter.allocator, encoded);
@@ -276,10 +313,18 @@ pub const Exporter = struct {
         target: []const u8,
         batch: *Batch,
         report: *Receipt,
+        deadline: ?std.Io.Clock.Timestamp,
     ) (Allocator.Error || std.Io.Cancelable)!bool {
         if (batch.records == 0) return true;
         try batch.bytes.appendSlice(exporter.allocator, suffix);
-        if (!try exporter.deliver(io, target, batch.bytes.items)) return false;
+        switch (try exporter.deliver(io, target, batch.bytes.items, deadline)) {
+            .delivered => {},
+            .stalled => return false,
+            .failed => {
+                report.transport_failure = true;
+                return false;
+            },
+        }
         report.successful_requests += 1;
         report.records_sent += batch.records;
         batch.bytes.items.len = batch.prefix.len;
@@ -287,44 +332,62 @@ pub const Exporter = struct {
         return true;
     }
 
-    fn deliver(exporter: *Exporter, io: std.Io, target: []const u8, bytes: []const u8) std.Io.Cancelable!bool {
+    const Delivery = enum { delivered, stalled, failed };
+
+    fn deliver(exporter: *Exporter, io: std.Io, target: []const u8, bytes: []const u8, deadline: ?std.Io.Clock.Timestamp) std.Io.Cancelable!Delivery {
         for (0..attempts) |attempt| {
-            const timeout: std.Io.Timeout = .{
-                .duration = .{ .clock = .awake, .raw = .fromMilliseconds(request_timeout_ms) },
-            };
+            const transport_deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(request_timeout_ms) });
+            const timeout = if (deadline) |bound| blk: {
+                if (bound.untilNow(io).raw.nanoseconds >= 0) {
+                    exporter.loss(io, .stalled, bytes.len, null);
+                    return .stalled;
+                }
+                break :blk if (bound.raw.nanoseconds < transport_deadline.raw.nanoseconds) bound else transport_deadline;
+            } else transport_deadline;
             const response = exporter.transport.post(exporter.transport.context, io, .{
                 .url = target,
                 .headers = exporter.options.headers,
                 .body = bytes,
-                .timeout = timeout.toDeadline(io),
+                .timeout = .{ .deadline = timeout },
             }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.TimedOut => {
                     exporter.loss(io, .stalled, bytes.len, null);
-                    return false;
+                    return .stalled;
                 },
                 error.Temporary => {
                     if (attempt + 1 < attempts) {
-                        try exporter.clock.sleep(io, backoff(attempt, null));
+                        if (!try exporter.retryDelay(io, bytes, backoff(attempt, null), deadline)) return .stalled;
                         continue;
                     }
                     exporter.loss(io, .failed, bytes.len, null);
-                    return false;
+                    return .failed;
                 },
                 error.Failed => {
                     exporter.loss(io, .failed, bytes.len, null);
-                    return false;
+                    return .failed;
                 },
             };
-            if (response.status >= 200 and response.status < 300) return true;
+            if (response.status >= 200 and response.status < 300) return .delivered;
             if (transient(response.status) and attempt + 1 < attempts) {
-                try exporter.clock.sleep(io, backoff(attempt, response.retry_after_ms));
+                if (!try exporter.retryDelay(io, bytes, backoff(attempt, response.retry_after_ms), deadline)) return .stalled;
                 continue;
             }
             exporter.loss(io, .refused, bytes.len, response.status);
-            return false;
+            return .failed;
         }
-        return false;
+        return .failed;
+    }
+
+    fn retryDelay(exporter: *Exporter, io: std.Io, bytes: []const u8, duration: u32, deadline: ?std.Io.Clock.Timestamp) std.Io.Cancelable!bool {
+        if (deadline) |bound| {
+            if (bound.durationFromNow(io).raw.nanoseconds <= @as(i96, duration) * std.time.ns_per_ms) {
+                exporter.loss(io, .stalled, bytes.len, null);
+                return false;
+            }
+        }
+        try exporter.clock.sleep(io, duration);
+        return true;
     }
 
     fn tryPermit(exporter: *Exporter) bool {
@@ -335,7 +398,7 @@ pub const Exporter = struct {
         return false;
     }
 
-    fn loss(exporter: *Exporter, io: std.Io, reason: metrics.ExportLoss, bytes: usize, status: ?u16) void {
+    pub fn loss(exporter: *Exporter, io: std.Io, reason: metrics.ExportLoss, bytes: usize, status: ?u16) void {
         const dropped = exporter.registry.add(.observability_otlp_dropped, 1);
         const reporter = exporter.options.reporter orelse return;
         const now = exporter.clock.nowMillis(io);
@@ -358,9 +421,19 @@ pub const Exporter = struct {
             };
         }
     }
+
+    fn envelopeArgs(exporter: *const Exporter, signal: Signal) struct { []const u8, []const u8, []const u8, []const u8, []const u8 } {
+        const names = switch (signal) {
+            .logs => [3][]const u8{ "resourceLogs", "scopeLogs", "logRecords" },
+            .metrics => [3][]const u8{ "resourceMetrics", "scopeMetrics", "metrics" },
+            .traces => [3][]const u8{ "resourceSpans", "scopeSpans", "spans" },
+        };
+        return .{ names[0], exporter.resource_json, names[1], exporter.scope_json, names[2] };
+    }
 };
 
 const suffix = "]}]}]}";
+const envelope = "{{\"{s}\":[{{\"resource\":{s},\"{s}\":[{{\"scope\":{s},\"{s}\":[";
 
 const Batch = struct {
     prefix: []u8,
@@ -368,15 +441,7 @@ const Batch = struct {
     records: usize = 0,
 
     fn init(exporter: *Exporter, signal: Signal) Allocator.Error!Batch {
-        const names = switch (signal) {
-            .logs => [3][]const u8{ "resourceLogs", "scopeLogs", "logRecords" },
-            .metrics => [3][]const u8{ "resourceMetrics", "scopeMetrics", "metrics" },
-            .traces => [3][]const u8{ "resourceSpans", "scopeSpans", "spans" },
-        };
-        const shape = "{{\"{s}\":[{{\"resource\":{s},\"{s}\":[{{\"scope\":{s},\"{s}\":[";
-        const prefix = try std.fmt.allocPrint(exporter.allocator, shape, .{
-            names[0], exporter.resource_json, names[1], exporter.scope_json, names[2],
-        });
+        const prefix = try std.fmt.allocPrint(exporter.allocator, envelope, exporter.envelopeArgs(signal));
         errdefer exporter.allocator.free(prefix);
         var batch: Batch = .{ .prefix = prefix };
         try batch.bytes.appendSlice(exporter.allocator, prefix);

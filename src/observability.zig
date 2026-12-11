@@ -14,6 +14,7 @@ pub const endpoint = @import("observability/endpoint.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
+pub const otlp_scope = @import("observability/otlp_scope.zig");
 pub const Clock = common.Clock;
 pub const Signal = common.Signal;
 pub const Log = record.Log;
@@ -497,4 +498,16 @@ test "Effect JSON and pretty console channels match the pinned formatter" {
 
 test "Effect console formats remain protected and honor the injected minimum" {
     try @import("observability/conformance.zig").effectPrivacy(@This());
+}
+
+test "scoped OTLP flush delivers each staged signal and a fresh metric snapshot" {
+    try @import("observability/otlp_scope_conformance.zig").scopeLifecycle(@This(), journal);
+}
+
+test "scoped OTLP bounds capacity and cancels a stalled transport on shutdown" {
+    try @import("observability/otlp_scope_conformance.zig").queuedBackpressure(@This(), journal);
+}
+
+test "scoped OTLP cadence and per-signal disable window use the injected monotonic clock" {
+    try @import("observability/otlp_scope_conformance.zig").virtualInterval(@This(), journal);
 }

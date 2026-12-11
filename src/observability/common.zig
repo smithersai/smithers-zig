@@ -17,11 +17,16 @@ pub const Clock = struct {
     context: ?*anyopaque,
     now_fn: *const fn (?*anyopaque, std.Io) i64,
     sleep_fn: *const fn (?*anyopaque, std.Io, u32) std.Io.Cancelable!void,
+    monotonic_fn: ?*const fn (?*anyopaque, std.Io) i64 = null,
 
-    pub const standard: Clock = .{ .context = null, .now_fn = nowWall, .sleep_fn = sleepIo };
+    pub const standard: Clock = .{ .context = null, .now_fn = nowWall, .sleep_fn = sleepIo, .monotonic_fn = nowAwake };
 
     pub fn nowMillis(clock: Clock, io: std.Io) i64 {
         return clock.now_fn(clock.context, io);
+    }
+
+    pub fn monotonicMillis(clock: Clock, io: std.Io) i64 {
+        return (clock.monotonic_fn orelse clock.now_fn)(clock.context, io);
     }
 
     pub fn sleep(clock: Clock, io: std.Io, milliseconds: u32) std.Io.Cancelable!void {
@@ -30,6 +35,10 @@ pub const Clock = struct {
 
     fn nowWall(_: ?*anyopaque, io: std.Io) i64 {
         return std.Io.Clock.real.now(io).toMilliseconds();
+    }
+
+    fn nowAwake(_: ?*anyopaque, io: std.Io) i64 {
+        return std.Io.Clock.awake.now(io).toMilliseconds();
     }
 
     fn sleepIo(_: ?*anyopaque, io: std.Io, milliseconds: u32) std.Io.Cancelable!void {
