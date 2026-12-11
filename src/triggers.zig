@@ -1,0 +1,112 @@
+//! Trigger admission, civil-time evaluation, and transactional scheduling rules.
+const std = @import("std");
+const canonical = @import("canonical.zig");
+const common = @import("triggers/common.zig");
+const calendar = @import("triggers/calendar.zig");
+const policies = @import("triggers/schedule.zig");
+const cron = @import("triggers/cron.zig");
+const binding = @import("triggers/binding.zig");
+const Json = std.json.Value;
+const Allocator = std.mem.Allocator;
+
+pub const Clock = common.Clock;
+pub const Error = common.Error;
+pub const TriggerError = common.TriggerError;
+pub const TriggerErrorCode = common.Code;
+pub const Admission = common.Admission;
+pub const Timezone = @import("triggers/timezone.zig");
+pub const ClaimDecision = @import("triggers/claim.zig");
+pub const On = binding.On;
+pub const Binding = binding.Binding;
+
+pub const Cron = cron.Cron;
+pub const Schedule = policies.Schedule;
+pub const Services = policies.Services;
+pub const CatchUp = policies.CatchUp;
+pub const Overlap = policies.Overlap;
+pub const Action = policies.Action;
+pub const OverlapState = policies.OverlapState;
+pub const RegisteredSchedule = policies.Registered;
+pub const Due = policies.Due;
+pub const decideOverlap = policies.decideOverlap;
+pub const pendingAfter = policies.pendingAfter;
+pub const catchUpOccurrences = policies.catchUpOccurrences;
+pub const dueOccurrences = policies.due;
+pub const max_occurrences = cron.max_occurrences;
+pub const max_catch_up_limit = policies.max_catch_up_limit;
+
+pub const Trigger = struct {
+    id: []const u8,
+    flow_id: []const u8,
+    input: Json,
+    schedule: Schedule,
+    enabled: bool,
+
+    /// Admitted text and JSON borrow from the input. A store snapshots them at registration.
+    pub fn make(allocator: Allocator, services: Services, value: Json) Error!Admission(Trigger) {
+        if (value != .object) return refuse(null, "Expected a trigger object");
+        const id = policies.text(value.object.get("id")) orelse return refuse("id", "Expected a non-empty trigger id");
+        const flow = policies.text(value.object.get("flowId")) orelse return refuse("flowId", "Expected a flow id");
+        const input = value.object.get("input") orelse return refuse("input", "Expected JSON input");
+        var scratch: [512]u8 = undefined;
+        var discard: std.Io.Writer.Discarding = .init(&scratch);
+        canonical.write(allocator, &discard.writer, input) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse("input", "Expected JSON input"),
+        };
+        const enabled = value.object.get("enabled") orelse return refuse("enabled", "Expected a boolean");
+        if (enabled != .bool) return refuse("enabled", "Expected a boolean");
+        const schedule = try Schedule.decode(services, value, .invalid_trigger);
+        if (schedule == .refused) return .{ .refused = schedule.refused };
+        return .{ .admitted = .{
+            .id = id,
+            .flow_id = flow,
+            .input = input,
+            .schedule = schedule.admitted,
+            .enabled = enabled.bool,
+        } };
+    }
+
+    fn refuse(path: ?[]const u8, message: []const u8) Admission(Trigger) {
+        return .{ .refused = .{ .code = .invalid_trigger, .path = path, .message = message } };
+    }
+};
+
+/// The stable Control request id for a scheduled or manual occurrence.
+pub fn idempotencyKey(allocator: Allocator, trigger_id: []const u8, occurrence: i64) Error![]u8 {
+    const iso = try calendar.iso(allocator, occurrence);
+    defer allocator.free(iso);
+    return std.fmt.allocPrint(allocator, "{s}:{s}", .{ trigger_id, iso });
+}
+
+test {
+    std.testing.refAllDecls(@This());
+}
+
+test "trigger declaration defaults policies and reports field refusals without retaining payload" {
+    const Fixture = struct {
+        fn now(_: ?*anyopaque, _: std.Io) i64 {
+            return 0;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const services: Services = .{ .clock = .{ .now = Fixture.now }, .io = std.testing.io };
+    const raw =
+        \\{"id":"weekly","flowId":"review","cron":"0 0 * * 5","input":{"value":1},"enabled":true}
+    ;
+    var input = try std.json.parseFromSlice(Json, allocator, raw, .{});
+    defer input.deinit();
+    const trigger = (try Trigger.make(allocator, services, input.value)).admitted;
+    try std.testing.expect(trigger.enabled);
+    try std.testing.expectEqual(Overlap.skip, trigger.schedule.overlap);
+    try std.testing.expectEqual(CatchUp.none, trigger.schedule.catch_up);
+    try std.testing.expectEqual(@as(usize, 0), trigger.schedule.max_catch_up);
+    const occurrence = try trigger.schedule.cron.next(0);
+    const key = try idempotencyKey(allocator, trigger.id, occurrence);
+    defer allocator.free(key);
+    try std.testing.expectEqualStrings("weekly:1970-01-02T00:00:00.000Z", key);
+    input.value.object.getPtr("input").?.* = .{ .float = std.math.inf(f64) };
+    const refusal = (try Trigger.make(allocator, services, input.value)).refused;
+    try std.testing.expectEqual(TriggerErrorCode.invalid_trigger, refusal.code);
+    try std.testing.expectEqualStrings("input", refusal.path.?);
+}

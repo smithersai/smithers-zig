@@ -114,10 +114,12 @@ pub const PreparedRequest = struct {
     }
 };
 
+pub const Step = union(enum) { more, terminal, failure: failure.ModelError };
+
 pub const ProtocolSession = struct {
     context: ?*anyopaque,
     /// Accepts one bounded frame, delivers borrowed typed events and reports a terminal frame.
-    step: *const fn (?*anyopaque, Allocator, []const u8, EventSink) anyerror!bool,
+    step: *const fn (?*anyopaque, Allocator, []const u8, EventSink) anyerror!Step,
     finish: ?*const fn (?*anyopaque, EventSink) anyerror!void = null,
     close: *const fn (?*anyopaque, Allocator) void,
 };
@@ -370,12 +372,20 @@ const FrameContext = struct {
     session: ProtocolSession,
     sink: EventSink,
     terminal: bool = false,
+    refusal: ?failure.ModelError = null,
 
     fn frame(context: ?*anyopaque, text: []const u8) anyerror!void {
         const state: *FrameContext = @ptrCast(@alignCast(context.?));
         if (state.terminal) return error.StopFrameStream;
-        state.terminal = try state.session.step(state.session.context, state.allocator, text, state.sink);
-        if (state.terminal) return error.StopFrameStream;
+        switch (try state.session.step(state.session.context, state.allocator, text, state.sink)) {
+            .more => return,
+            .terminal => state.terminal = true,
+            .failure => |value| {
+                state.refusal = value;
+                state.terminal = true;
+            },
+        }
+        return error.StopFrameStream;
     }
 };
 
@@ -410,6 +420,7 @@ fn readEvents(
             if (err != error.StopFrameStream or !context.terminal) return frameFailure(err);
         };
     }
+    if (context.refusal) |refusal| return refusal;
     if (session.finish) |finish| try finish(session.context, sink);
     return null;
 }
@@ -507,14 +518,14 @@ test "route preparation is deterministic and signing refresh retries authorizati
 
         fn end(_: ?*anyopaque, _: Allocator) void {}
 
-        fn step(_: ?*anyopaque, _: Allocator, text: []const u8, sink: EventSink) anyerror!bool {
+        fn step(_: ?*anyopaque, _: Allocator, text: []const u8, sink: EventSink) anyerror!Step {
             if (std.mem.eql(u8, text, "delta")) {
                 try sink.receive(sink.context, .{ .@"text-delta" = .{ .id = "1", .text = "answer" } });
-                return false;
+                return .more;
             }
             if (!std.mem.eql(u8, text, "terminal")) return error.InvalidProviderOutput;
             try sink.receive(sink.context, .{ .settle = .{ .stopReason = .stop } });
-            return true;
+            return .terminal;
         }
 
         fn receive(context: ?*anyopaque, event: ModelEvent) anyerror!void {

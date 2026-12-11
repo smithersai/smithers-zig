@@ -37,6 +37,7 @@ pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
 pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
+pub const triggers = @import("triggers.zig");
 
 test {
     _ = artifacts;
@@ -76,4 +77,5 @@ test {
     _ = step_identity;
     _ = time_travel;
     _ = trampoline;
+    _ = triggers;
 }

@@ -16,6 +16,10 @@ test "rewind audit quarantine and compensation receipts are atomic and fenced" {
     try smithers.time_travel.testing.sqliteRewindConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "rewind archives the fenced journal suffix in the caller transaction" {
+    try smithers.time_travel.testing.sqliteArchiveConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

@@ -65,7 +65,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/secrets` | `packages/smithers/flows/secrets` | Full | Partial | Scoped placeholders, binding validation, echo scrubbing and audited egress through injected services. Live transports and sandbox host bindings remain. |
 | `@smthrs/step-cache` | `packages/smithers/flows/step-cache` | Full | Partial | Local snapshot store, immutable provenance, composed cache tiers and the shared HTTP protocol. Indexed SQL storage and cross-store transactions remain. |
 | `@smthrs/sync` | `packages/smithers/flows/sync` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, SQL fork intent fencing, rewind audits, compensation receipts and quarantine over the upstream run table. Fork and rewind orchestration, native run gating, archive/truncation, workspace restoration and live PostgreSQL remain. |
+| `@smthrs/time-travel` | `packages/smithers/flows/time-travel` | Full | Partial | Read-only inspect and replay, SQL fork intent fencing, rewind audits, compensation receipts, quarantine and transactional archive/truncation over the upstream tables. Fork and rewind orchestration, native run gating, workspace restoration and live PostgreSQL remain. |
 
 ## Agents and integrations
 
@@ -79,7 +79,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/harness-detect` | `packages/smithers/agent/harness-detect` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/integrations` | `packages/smithers/agent/integrations` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/memory` | `packages/smithers/agent/memory` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/model` | `packages/smithers/agent/model` | Full | Partial | Deterministic endpoint and request preparation, public and signed header separation, typed model failures and events, bounded SSE and NDJSON, and injected authorization, transport, and one-time credential refresh. Provider protocol implementations, quota timing, retries, tracing and pricing remain. |
+| `@smthrs/model` | `packages/smithers/agent/model` | Full | Partial | Deterministic endpoint and request preparation, signed header separation, typed failures and events, bounded SSE and NDJSON, OpenAI Chat Completions, and injected authorization, transport, and credential refresh. Other provider protocols, quota timing, retries, tracing and pricing remain. |
 | `@smthrs/model-host` | `packages/smithers/agent/model-host` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/agent` | `packages/smithers/agent` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/plugin` | `packages/smithers/agent/plugin` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
@@ -87,7 +87,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/eval-agent` | `packages/smithers/agent/regression` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/scorers` | `packages/smithers/agent/scorers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/std` | `packages/smithers/agent/std` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Schedule and event registration, cron with injected time-zone rules, due occurrence and overlap policy, and fenced claim and result transitions. Persistent stores, scheduler dispatch, system time zones and webhook transport remain. |
 
 ## Build, control and distribution
 

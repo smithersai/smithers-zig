@@ -19,6 +19,8 @@ printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key
 
 The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The SQLite adapter loads that library through the host C runtime. The base CLI and default test suite have no SQLite dependency.
 
+Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
+
 ## Zig Code Mode
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.
