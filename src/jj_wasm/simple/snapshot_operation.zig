@@ -139,8 +139,7 @@ pub fn planWithKind(allocator: Allocator, input: Input, kind: RewriteKind) Error
     rewritten.secure_signature = null;
 
     const new_commit_id = try rewritten.contentHash(allocator);
-    if (equal(new_commit_id, input.working_commit_id) or equal(new_commit_id, object.root_commit) or
-        index.contains(index.context, new_commit_id))
+    if (equal(new_commit_id, input.working_commit_id) or equal(new_commit_id, object.root_commit))
         return error.CommitAlreadyExists;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();

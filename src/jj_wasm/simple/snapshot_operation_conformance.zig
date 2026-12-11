@@ -104,7 +104,10 @@ test "snapshot replacement matches all three pinned WASI objects and preserves t
 
     const with_replacement: Index = .{ .ids = &.{ object.root_commit, prior_commit.id, next_commit.id } };
     input.commit_index = with_replacement.provider();
-    try std.testing.expectError(error.CommitAlreadyExists, snapshot.plan(allocator, input));
+    var retry = try snapshot.plan(allocator, input);
+    defer retry.deinit();
+    try std.testing.expectEqual(next_commit.id, retry.rewritten.commit.id);
+    try std.testing.expectEqualSlices(u8, next_op.bytes, retry.rewritten.operation.bytes);
     input.candidate_tree = current_commit.value.root_trees[0];
     var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = 0 });
     var unchanged = try snapshot.plan(failing.allocator(), input);

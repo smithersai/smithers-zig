@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native Jujutsu SimpleBackend object storage and immutable snapshot reads.
+pub const checkout_apply = @import("simple/checkout_apply.zig");
 pub const checkout_journal = @import("simple/checkout_journal.zig");
 pub const checkout_plan = @import("simple/checkout_plan.zig");
+pub const checkout_transaction = @import("simple/checkout_transaction.zig");
 pub const commit = @import("simple/commit.zig");
 pub const commit_index = @import("simple/commit_index.zig");
 pub const directory = @import("simple/directory.zig");
@@ -12,11 +14,13 @@ pub const init_plan = @import("simple/init_plan.zig");
 pub const init_publish = @import("simple/init_publish.zig");
 pub const native_engine = @import("simple/native_engine.zig");
 pub const object = @import("simple/object.zig");
+pub const op_ancestry = @import("simple/op_ancestry.zig");
 pub const op_restore_plan = @import("simple/op_restore_plan.zig");
 pub const op_store = @import("simple/op_store.zig");
 pub const publication = @import("simple/publication.zig");
 pub const reader_index = @import("simple/reader_index.zig");
 pub const repo_lock = @import("simple/repo_lock.zig");
+pub const restore_engine = @import("simple/restore_engine.zig");
 pub const restore_plan = @import("simple/restore_plan.zig");
 pub const snapshot_engine = @import("simple/snapshot_engine.zig");
 pub const snapshot_intent = @import("simple/snapshot_intent.zig");
@@ -82,7 +86,7 @@ pub const Archive = struct {
         return .{ .changes = try repo.diffCommits(allocator, io, before.found, after.found) };
     }
 
-    fn revisionIssue(revision: reader_index.Revision) RevisionIssue {
+    pub fn revisionIssue(revision: reader_index.Revision) RevisionIssue {
         return switch (revision) {
             .no_match, .found => .no_match,
             .ambiguous_commit => .ambiguous_commit,
@@ -111,8 +115,10 @@ test {
     _ = init_publish;
     _ = repo_lock;
     _ = publication;
+    _ = checkout_apply;
     _ = checkout_journal;
     _ = checkout_plan;
+    _ = op_ancestry;
     _ = op_restore_plan;
     _ = restore_plan;
     _ = workspace_index_publish;

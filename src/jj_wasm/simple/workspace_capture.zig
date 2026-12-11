@@ -31,6 +31,7 @@ pub const max_paths = 100_000;
 pub const Options = struct {
     /// Canonical repository paths already tracked in the current tree.
     tracked_paths: []const []const u8 = &.{},
+    tracked_only: bool = false,
     /// Optional ignore layers supplied by the caller before local files.
     base_ignore: ?*const ignore.GitIgnoreFile = null,
     openers: directory.Openers = .{},
@@ -90,7 +91,7 @@ pub fn capture(allocator: Allocator, io: Io, pinned_root: Dir, options: Options)
     };
     defer scan.path.deinit(allocator);
     const base = options.base_ignore orelse &ignore.GitIgnoreFile.empty;
-    const observation = try scan.scanDirectory(pinned_root, root, base, false, 0);
+    const observation = try scan.scanDirectory(pinned_root, root, base, options.tracked_only, 0);
     try scan.verifyDirectory(pinned_root, observation);
     std.mem.sortUnstable(Leaf, scan.leaves.items, {}, leafLess);
     if (scan.leaves.items.len > 1) {

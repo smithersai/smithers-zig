@@ -8,13 +8,14 @@ const lock = @import("repo_lock.zig");
 const object = @import("object.zig");
 const snapshot = @import("snapshot_intent.zig");
 const checkout_journal = @import("checkout_journal.zig");
+const wc = @import("working_copy.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const Id = object.Id;
 const intent_name = "smithers-snapshot-intent.v1";
-const checkout_intent_name = "smithers-checkout-intent.v1";
+pub const checkout_intent_name = "smithers-checkout-intent.v1";
 pub const Error = directory.HeadsError || lock.Error || snapshot.Error || checkout_journal.Error || error{
     SnapshotRecoveryRequired,
     SnapshotPublicationFailed,
@@ -128,6 +129,31 @@ pub const Session = struct {
         try session.syncDir(session.working);
         session.working.deleteFile(session.reader.io, checkout_intent_name) catch |err| return writeError(err);
         try session.syncDir(session.working);
+    }
+
+    /// Refresh a checkout proven by the caller to be an ancestor with the
+    /// same resolved working tree. Only the checkout record changes.
+    pub fn refreshCheckout(session: Session, allocator: Allocator, prior: snapshot.Metadata, head: Id, updated: []const u8) Error!void {
+        if (try session.readCheckoutIntent(allocator) != null) return error.CheckoutRecoveryRequired;
+        if (try session.readIntent(allocator)) |pending| {
+            allocator.free(pending);
+            return error.SnapshotRecoveryRequired;
+        }
+        const heads = try session.readHeads(allocator);
+        defer allocator.free(heads);
+        if (heads.len != 1 or !std.mem.eql(u8, &heads[0], &head)) return error.SnapshotDiverged;
+        const current = try session.readMetadata(allocator);
+        defer freeMetadata(allocator, current);
+        if (!std.mem.eql(u8, prior.tree, current.tree) or !std.mem.eql(u8, prior.checkout, current.checkout))
+            return error.SnapshotDiverged;
+        var old = try wc.decodeCheckout(allocator, prior.checkout);
+        defer old.deinit();
+        var refreshed = try wc.decodeCheckout(allocator, updated);
+        defer refreshed.deinit();
+        if (!std.mem.eql(u8, &head, &refreshed.value.operation_id) or
+            !std.mem.eql(u8, old.value.workspace_name.value, refreshed.value.workspace_name.value))
+            return error.InvalidSnapshotTarget;
+        try session.write(session.working, "checkout", updated, true);
     }
 
     pub fn publish(session: Session, allocator: Allocator, base: snapshot.Base, target: snapshot.Target) Error!void {

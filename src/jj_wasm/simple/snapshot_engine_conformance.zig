@@ -213,4 +213,74 @@ test "native root reactor initializes and snapshots one fresh preopened workspac
     const again = try call.callJson(allocator, io, "{\"op\":\"status\",\"root\":\"/fixture\"}");
     defer allocator.free(again);
     try std.testing.expectEqualStrings(status, again);
+
+    const capture_request = "{\"op\":\"snapshot\",\"root\":\"/fixture\"}";
+    const alpha = try call.callJson(allocator, io, capture_request);
+    defer allocator.free(alpha);
+    var first = try std.json.parseFromSlice(std.json.Value, allocator, alpha, .{});
+    defer first.deinit();
+    const first_result = first.value.object.get("ok") orelse return error.TestUnexpectedResult;
+    const first_commit = first_result.object.get("commitId").?.string;
+    try fixture.dir.writeFile(io, .{ .sub_path = "native.txt", .data = "beta\n" });
+    const beta = try call.callJson(allocator, io, capture_request);
+    defer allocator.free(beta);
+    var second = try std.json.parseFromSlice(std.json.Value, allocator, beta, .{});
+    defer second.deinit();
+    const second_result = second.value.object.get("ok") orelse return error.TestUnexpectedResult;
+    const second_operation = second_result.object.get("operationId").?.string;
+
+    const restore_request = try std.json.Stringify.valueAlloc(allocator, .{ .op = "restore", .root = "/fixture", .changeId = first_commit }, .{});
+    defer allocator.free(restore_request);
+    const restored = try call.callJson(allocator, io, restore_request);
+    defer allocator.free(restored);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", restored);
+    const first_bytes = try fixture.dir.readFileAlloc(io, "native.txt", allocator, .limited(64));
+    defer allocator.free(first_bytes);
+    try std.testing.expectEqualStrings("new\n", first_bytes);
+
+    const operation_request = try std.json.Stringify.valueAlloc(allocator, .{ .op = "opRestore", .root = "/fixture", .operationId = second_operation }, .{});
+    defer allocator.free(operation_request);
+    const rewound = try call.callJson(allocator, io, operation_request);
+    defer allocator.free(rewound);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", rewound);
+    const second_bytes = try fixture.dir.readFileAlloc(io, "native.txt", allocator, .limited(64));
+    defer allocator.free(second_bytes);
+    try std.testing.expectEqualStrings("beta\n", second_bytes);
+
+    var fault: CheckoutFault = .{};
+    root.checkout_rename = .{ .context = &fault, .rename = CheckoutFault.rename };
+    root.checkout_sync = .{ .context = &fault, .sync = CheckoutFault.sync };
+    const interrupted = try call.callJson(allocator, io, restore_request);
+    defer allocator.free(interrupted);
+    try std.testing.expect(fault.failed);
+    try std.testing.expect(std.mem.startsWith(u8, interrupted, "{\"err\":"));
+    _ = try fixture.dir.statFile(io, ".jj/working_copy/smithers-checkout-intent.v1", .{ .follow_symlinks = false });
+    const finished = try call.callJson(allocator, io, "{\"op\":\"status\",\"root\":\"/fixture\"}");
+    defer allocator.free(finished);
+    try std.testing.expect(std.mem.startsWith(u8, finished, "{\"ok\":"));
+    try std.testing.expectError(error.FileNotFound, fixture.dir.statFile(io, ".jj/working_copy/smithers-checkout-intent.v1", .{ .follow_symlinks = false }));
+    const recovered = try fixture.dir.readFileAlloc(io, "native.txt", allocator, .limited(64));
+    defer allocator.free(recovered);
+    try std.testing.expectEqualStrings("new\n", recovered);
 }
+
+const CheckoutFault = struct {
+    const ops = @import("checkout_apply.zig");
+    exchanged: bool = false,
+    failed: bool = false,
+
+    fn rename(context: ?*anyopaque, io: std.Io, from: std.Io.Dir, old: []const u8, to: std.Io.Dir, new: []const u8, kind: ops.RenameKind) ops.RenameError!void {
+        const fixture: *CheckoutFault = @ptrCast(@alignCast(context.?));
+        try (ops.Rename{}).rename(null, io, from, old, to, new, kind);
+        if (kind == .exchange) fixture.exchanged = true;
+    }
+
+    fn sync(context: ?*anyopaque, io: std.Io, dir: std.Io.Dir) ops.Error!void {
+        const fixture: *CheckoutFault = @ptrCast(@alignCast(context.?));
+        if (fixture.exchanged and !fixture.failed) {
+            fixture.failed = true;
+            return error.InputOutput;
+        }
+        try (ops.SyncDirectory{}).sync(null, io, dir);
+    }
+};

@@ -8,6 +8,7 @@ const index_compact = @import("index_compact.zig");
 const commit_index = @import("commit_index.zig");
 const object = @import("object.zig");
 const op = @import("snapshot_operation.zig");
+const ancestry = @import("op_ancestry.zig");
 const capture = @import("workspace_capture.zig");
 const directory = @import("directory.zig");
 const publication = @import("publication.zig");
@@ -22,7 +23,7 @@ const writer = @import("working_write.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Id = object.Id;
-pub const Error = op.Error || writer.Error || storage.Error || index.Error || index_append.Error || index_compact.Error ||
+pub const Error = op.Error || ancestry.Error || writer.Error || storage.Error || index.Error || index_append.Error || index_compact.Error ||
     tree.Error || capture.Error || publication.Error || encode_working.Error ||
     error{ UnsupportedWorkingCopy, SnapshotTreeMismatch };
 
@@ -59,15 +60,14 @@ pub const Snapshotter = struct {
         const heads = try session.readHeads(allocator);
         defer allocator.free(heads);
         if (heads.len != 1) return error.RequiresOperationReconciliation;
-        const seen = try session.readMetadata(allocator);
+        var seen = try session.readMetadata(allocator);
         defer writer.freeMetadata(allocator, seen);
         var snapshot_state = try working.decodeSnapshot(allocator, seen.checkout, seen.tree);
         defer snapshot_state.deinit();
-        const state = snapshot_state.value;
+        var state = snapshot_state.value;
         if (self.workspace_name) |expected| {
             if (!std.mem.eql(u8, expected, state.checkout.workspace_name.value)) return error.WorkspaceNotFound;
         }
-        if (!same(state.checkout.operation_id, heads[0])) return error.CheckoutNeedsRefresh;
         if (state.tree_state.sparse_patterns.len != 1 or state.tree_state.sparse_patterns[0].value.len != 0 or
             state.tree_state.watchman_clock != null) return error.UnsupportedWorkingCopy;
         if (state.tree_state.root.tree_ids.len != 1) return error.UnsupportedWorkingCopy;
@@ -84,6 +84,17 @@ pub const Snapshotter = struct {
 
         var indexed = try index.Index.open(allocator, self.reader, heads[0]);
         defer indexed.deinit();
+
+        if (!same(state.checkout.operation_id, heads[0])) {
+            if (!try ancestry.isAncestor(allocator, io, repo, state.checkout.operation_id, heads[0], .{}))
+                return error.CheckoutNeedsRefresh;
+            state.checkout.operation_id = heads[0];
+            const refreshed = try encode_working.encodeCheckout(allocator, state.checkout);
+            errdefer allocator.free(refreshed);
+            try session.refreshCheckout(allocator, seen, heads[0], refreshed);
+            allocator.free(seen.checkout);
+            seen.checkout = refreshed;
+        }
 
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
@@ -139,12 +150,7 @@ pub const Snapshotter = struct {
                 for (commit.value.parents, parents) |parent_id, *position| {
                     position.* = (indexed.segment.entryById(parent_id) orelse return error.CommitIndexMismatch).position;
                 }
-                if (indexed.has_changed_path_index) return error.UnsupportedIndexAssociation;
-                const segment = indexed.segment;
-                var appended = if (shouldCompact(segment))
-                    try index_compact.compactAppend(allocator, segment, replacement.commit.id, commit.value.change_id, parents)
-                else
-                    try index_append.build(allocator, segment, replacement.commit.id, commit.value.change_id, parents);
+                var appended = try prepareIndex(allocator, indexed, replacement.commit.id, commit.value.change_id, parents);
                 defer appended.deinit();
                 const next_checkout = try encode_working.encodeCheckout(allocator, .{
                     .operation_id = replacement.operation.id,
@@ -170,12 +176,12 @@ pub const Snapshotter = struct {
     }
 };
 
-const Tracked = struct {
+pub const Tracked = struct {
     remaining: storage.Limits,
     paths: std.ArrayList([]const u8) = .empty,
     copy_ids: std.StringHashMapUnmanaged([]const u8) = .empty,
 
-    fn collect(tracked: *Tracked, repo: storage.Store, arena: Allocator, io: Io, id: Id, prefix: []const u8, depth: usize) Error!void {
+    pub fn collect(tracked: *Tracked, repo: storage.Store, arena: Allocator, io: Io, id: Id, prefix: []const u8, depth: usize) Error!void {
         if (depth > 96) return error.SnapshotLimit;
         try io.checkCancel();
         var old = try repo.readTree(arena, io, id);
@@ -249,6 +255,14 @@ const Target = struct {
         }
     }
 };
+
+pub fn prepareIndex(allocator: Allocator, indexed: index.Index, id: Id, change: object.ChangeId, parents: []const u32) Error!index_append.OwnedAppend {
+    if (indexed.has_changed_path_index) return error.UnsupportedIndexAssociation;
+    return if (shouldCompact(indexed.segment))
+        index_compact.compactAppend(allocator, indexed.segment, id, change, parents)
+    else
+        index_append.build(allocator, indexed.segment, id, change, parents);
+}
 
 fn shouldCompact(current: *const commit_index.Segment) bool {
     if (current.depth == commit_index.max_chain_depth) return true;

@@ -13,9 +13,11 @@ const init_publish = @import("init_publish.zig");
 const index_compact = @import("index_compact.zig");
 const crypto = @import("../../crypto.zig");
 const capture = @import("workspace_capture.zig");
+const checkout_apply = @import("checkout_apply.zig");
 const publication = @import("publication.zig");
 const store = @import("store.zig");
 const working = @import("working_write.zig");
+const restore = @import("restore_engine.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -30,6 +32,8 @@ pub const Binding = struct {
     workspace: []const u8,
     snapshots: engine.Snapshotter,
     clock: Clock,
+    checkout_rename: checkout_apply.Rename = .{},
+    checkout_sync: checkout_apply.SyncDirectory = .{},
     repository: wire.Engine,
 
     pub fn service(binding: *Binding) wire.Engine {
@@ -39,6 +43,11 @@ pub const Binding = struct {
     fn apply(context: ?*anyopaque, allocator: Allocator, io: Io, request: wire.Request) wire.HostError!wire.Result {
         const binding: *const Binding = @ptrCast(@alignCast(context orelse return .{ .err = unavailable }));
         if (!binding.permitted(io, request.root)) return .{ .err = unavailable };
+        switch (request.operation) {
+            .restore => |args| return binding.restoreRequest(allocator, io, .{ .change = args.changeId }),
+            .opRestore => |args| return binding.restoreRequest(allocator, io, .{ .operation = args.operationId }),
+            else => {},
+        }
         const revision = switch (request.operation) {
             .snapshot, .status, .diff => switch (try binding.snapshot(allocator, io)) {
                 .err => |err| return .{ .err = err },
@@ -73,9 +82,27 @@ pub const Binding = struct {
         const selected = try binding.clock.metadata(binding.clock.context, allocator, io);
         var driver = binding.snapshots;
         driver.workspace_name = binding.workspace;
+        var restorer: restore.Restorer = .{ .driver = driver, .workspace = binding.workspace, .rename = binding.checkout_rename, .sync = binding.checkout_sync };
+        restorer.recover(allocator) catch |err| return .{ .err = try repoError(err) };
         const result = driver.snapshot(allocator, selected) catch |err|
             return .{ .err = try repoError(err) };
         return .{ .ok = result };
+    }
+
+    fn restoreRequest(binding: Binding, allocator: Allocator, io: Io, request: restore.Request) wire.HostError!wire.Result {
+        var restorer: restore.Restorer = .{ .driver = binding.snapshots, .workspace = binding.workspace, .rename = binding.checkout_rename, .sync = binding.checkout_sync };
+        const captured = try binding.clock.metadata(binding.clock.context, allocator, io);
+        const timing = try binding.clock.metadata(binding.clock.context, allocator, io);
+        const result = restorer.run(allocator, request, captured, timing) catch |err| return .{ .err = try repoError(err) };
+        return switch (result) {
+            .restored, .unchanged => .{ .ok = .unit },
+            .invalid_ref => |fault| .{ .err = .{ .code = .invalid_ref, .message = switch (fault) {
+                .revision => |issue| try revisionRefusal(allocator, request.change, issue),
+                .invalid_operation_id => "not an operation id",
+                .operation_not_found => "operation does not resolve",
+                .ambiguous_operation => "operation id is ambiguous",
+            } } },
+        };
     }
 
     fn status(binding: Binding, allocator: Allocator, revision: object.Id) wire.HostError!wire.Result {
@@ -112,6 +139,8 @@ fn repoError(err: anyerror) wire.HostError!wire.OpError {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.UnresolvedTree, error.RequiresParentTreeMerge => .{ .code = .conflict, .message = "repository has unresolved tree terms" },
+        error.WorkspaceChangedAfterOperation => .{ .code = .conflict, .message = "workspace(s) changed after operation" },
+        error.PreimageMismatch, error.ConcurrentCheckout, error.CheckoutDiverged => .{ .code = .conflict, .message = "working copy changed during restore" },
         else => .{ .code = .unknown, .message = @errorName(err) },
     };
 }
@@ -140,6 +169,8 @@ pub const Root = struct {
     workspace_name: []const u8 = "default",
     digest: crypto.Digest,
     clock: Clock,
+    checkout_rename: checkout_apply.Rename = .{},
+    checkout_sync: checkout_apply.SyncDirectory = .{},
     initialize: Init,
     readers: directory.Options = .{},
     init_options: init_publish.Options = .{},
@@ -160,7 +191,7 @@ pub const Root = struct {
         try io.checkCancel();
         switch (request.operation) {
             .init => return root.init(allocator, io),
-            .snapshot, .status, .diff => {},
+            .snapshot, .status, .diff, .restore, .opRestore => {},
             else => return root.repository.apply(root.repository.context, allocator, io, request),
         }
         const openers = root.readers.openers;
@@ -190,6 +221,8 @@ pub const Root = struct {
                 .limits = root.limits,
             },
             .clock = root.clock,
+            .checkout_rename = root.checkout_rename,
+            .checkout_sync = root.checkout_sync,
             .repository = root.repository,
         };
         const service_binding = snapshots.service();

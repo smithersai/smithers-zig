@@ -39,8 +39,7 @@ pub const Intent = struct {
 
     fn validate(state: Intent) Error!void {
         if (state.actions > max_actions or state.cursor > state.actions or
-            same(state.before_head, state.after_head) or same(state.after_head, object.root_commit) or
-            (state.actions == 0 and !same(state.before_tree, state.after_tree))) return error.InvalidCheckoutIntent;
+            same(state.before_head, state.after_head) or same(state.after_head, object.root_commit)) return error.InvalidCheckoutIntent;
     }
 
     pub fn encode(state: Intent) Error!Bytes {
