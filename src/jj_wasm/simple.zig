@@ -4,14 +4,20 @@ pub const commit = @import("simple/commit.zig");
 pub const commit_index = @import("simple/commit_index.zig");
 pub const directory = @import("simple/directory.zig");
 pub const ignore = @import("simple/ignore.zig");
+pub const index_append = @import("simple/index_append.zig");
+pub const init_plan = @import("simple/init_plan.zig");
 pub const object = @import("simple/object.zig");
 pub const op_store = @import("simple/op_store.zig");
 pub const repo_lock = @import("simple/repo_lock.zig");
 pub const reader_index = @import("simple/reader_index.zig");
+pub const snapshot_intent = @import("simple/snapshot_intent.zig");
+pub const snapshot_operation = @import("simple/snapshot_operation.zig");
 pub const snapshot_tree = @import("simple/snapshot_tree.zig");
 pub const store = @import("simple/store.zig");
 pub const working_copy = @import("simple/working_copy.zig");
 pub const working_copy_encode = @import("simple/working_copy_encode.zig");
+pub const working_write = @import("simple/working_write.zig");
+pub const workspace_capture = @import("simple/workspace_capture.zig");
 
 /// Scope the source to a live reader and the same I/O instance used to pin
 /// its directories. The caller keeps the reader alive through all operations.
@@ -86,12 +92,18 @@ const std = @import("std");
 test {
     _ = directory;
     _ = ignore;
+    _ = index_append;
+    _ = init_plan;
     _ = repo_lock;
     _ = reader_index;
+    _ = snapshot_intent;
+    _ = snapshot_operation;
     _ = snapshot_tree;
     _ = store;
     _ = working_copy;
     _ = working_copy_encode;
+    _ = working_write;
+    _ = workspace_capture;
 }
 
 test "pinned repository directories reproduce WASI status and diff without a subprocess" {

@@ -102,23 +102,7 @@ pub const Reader = struct {
         try checkMarker(reader.io, openers, store, "simple_op_heads_store");
         const folder = try openers.iterable_directory(openers.context, reader.io, store, "heads");
         defer folder.close(reader.io);
-        var iterator = folder.iterateAssumeFirstIteration();
-        var heads = std.ArrayList(Id).empty;
-        defer heads.deinit(allocator);
-        var seen: usize = 0;
-        while (iterator.next(reader.io) catch |err| return translate(err)) |entry| {
-            try reader.io.checkCancel();
-            if (seen == reader.options.max_head_entries) return error.OperationHeadsLimit;
-            seen += 1;
-            if (!std.unicode.utf8ValidateSlice(entry.name)) return error.InvalidOperationHead;
-            if (!isHexName(entry.name)) continue;
-            const id = object.parseId(entry.name) catch return error.InvalidOperationHead;
-            try heads.append(allocator, id);
-        }
-        try reader.io.checkCancel();
-        if (heads.items.len == 0) return error.NoOperationHeads;
-        std.mem.sortUnstable(Id, heads.items, {}, idLessThan);
-        return heads.toOwnedSlice(allocator);
+        return readHeadNames(reader.io, allocator, folder, reader.options.max_head_entries);
     }
 
     /// Reads the DefaultIndexStore operation-to-commit-index association.
@@ -146,14 +130,42 @@ pub const Reader = struct {
         const folder = try openers.directory(openers.context, reader.io, store, name);
         defer folder.close(reader.io);
         const hex = object.hex(id);
-        const opened = try openRegular(reader.io, openers, folder, &hex, limit);
-        defer opened.file.close(reader.io);
-        const result = try allocator.alloc(u8, @intCast(opened.stat.size));
-        errdefer allocator.free(result);
-        try readExact(reader.io, opened, result);
-        return result;
+        return readRegular(allocator, reader.io, openers, folder, &hex, limit);
     }
 };
+
+/// Read a fresh iterable handle pinned by the caller to the heads directory.
+pub fn readHeadNames(io: Io, allocator: Allocator, folder: Dir, max_entries: usize) HeadsError![]Id {
+    var iterator = folder.iterateAssumeFirstIteration();
+    var heads = std.ArrayList(Id).empty;
+    defer heads.deinit(allocator);
+    var seen: usize = 0;
+    while (iterator.next(io) catch |err| return translate(err)) |entry| {
+        try io.checkCancel();
+        if (seen == max_entries) return error.OperationHeadsLimit;
+        seen += 1;
+        if (!std.unicode.utf8ValidateSlice(entry.name)) return error.InvalidOperationHead;
+        if (!isHexName(entry.name)) continue;
+        const id = object.parseId(entry.name) catch return error.InvalidOperationHead;
+        try heads.append(allocator, id);
+    }
+    try io.checkCancel();
+    if (heads.items.len == 0) return error.NoOperationHeads;
+    std.mem.sortUnstable(Id, heads.items, {}, idLessThan);
+    return heads.toOwnedSlice(allocator);
+}
+
+/// Read a bounded, verified regular file from a pinned directory.
+pub fn readRegular(allocator: Allocator, io: Io, openers: Openers, folder: Dir, name: []const u8, maximum: usize) Error![]u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+        std.mem.findAny(u8, name, &.{ 0, '/', '\\' }) != null) return error.UnsafePath;
+    const opened = try openRegular(io, openers, folder, name, maximum);
+    defer opened.file.close(io);
+    const result = try allocator.alloc(u8, @intCast(opened.stat.size));
+    errdefer allocator.free(result);
+    try readExact(io, opened, result);
+    return result;
+}
 
 fn isHexName(name: []const u8) bool {
     if (name.len == 0 or name.len % 2 != 0) return false;
