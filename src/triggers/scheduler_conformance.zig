@@ -236,6 +236,7 @@ pub fn sqliteConformance(
     _ = (try port.register(allocator, declaration.value)).admitted;
     const Concurrent = struct {
         started: std.atomic.Value(usize) = .init(0),
+        startup_refusals: std.atomic.Value(usize) = .init(0),
         both: std.Io.Event = .unset,
 
         fn start(context: ?*anyopaque, scratch: std.mem.Allocator, runtime: std.Io, request: scheduler.StartInput) common.Error![]const u8 {
@@ -252,16 +253,60 @@ pub fn sqliteConformance(
         fn cancel(_: ?*anyopaque, _: std.Io, _: []const u8) common.Error!void {
             return error.Runner;
         }
+
+        fn observe(context: ?*anyopaque, event: scheduler.Observer.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event.stage == .worker_start and event.err == error.RunnerUnavailable) {
+                _ = self.startup_refusals.fetchAdd(1, .release);
+                return;
+            }
+            if (event.stage != .declaration) {
+                std.log.warn("parallel fixture: {s} at {d}, stage {t}, error {t}", .{
+                    event.trigger_id orelse "scheduler", event.occurrence orelse 0, event.stage, event.err,
+                });
+            }
+        }
     };
     var concurrent: Concurrent = .{};
     var parallel = service;
     parallel.runner = .{ .context = &concurrent, .start = Concurrent.start, .inspect = Concurrent.inspect, .cancel = Concurrent.cancel };
+    parallel.observer = .{ .context = &concurrent, .failure = Concurrent.observe };
     fixture.at = 420_000;
     options.concurrency = 2;
     options.since = refused.watermark;
-    const simultaneous = try parallel.tick(allocator, io, options);
+    {
+        var limited = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
+        defer limited.deinit();
+        writer.io = limited.io();
+        defer writer.io = io;
+        var larger = options;
+        larger.concurrency = 3;
+        try std.testing.expectError(error.RunnerUnavailable, parallel.tick(allocator, limited.io(), larger));
+    }
+    try std.testing.expectEqual(@as(usize, 1), concurrent.startup_refusals.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), concurrent.started.load(.acquire));
+    for ([_][]const u8{ "alpha", "beta" }) |id| {
+        var empty = try port.history(allocator, .{ .trigger_id = id, .limit = 1 });
+        defer empty.deinit();
+        try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+    }
+    // Force the same eager-async behavior as the one-CPU reproducer, on any host.
+    const simultaneous = blk: {
+        var eager = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
+        defer eager.deinit();
+        writer.io = eager.io();
+        defer writer.io = io;
+        break :blk try parallel.tick(allocator, eager.io(), options);
+    };
     try std.testing.expectEqual(@as(?i64, 420_000), simultaneous.watermark);
     try std.testing.expectEqual(@as(usize, 2), concurrent.started.load(.acquire));
+    for ([_][]const u8{ "alpha", "beta" }) |id| {
+        var history = try port.history(allocator, .{ .trigger_id = id, .limit = 1 });
+        defer history.deinit();
+        try std.testing.expectEqual(@as(usize, 1), history.items.len);
+        try std.testing.expectEqual(@as(i64, 420_000), history.items[0].fire.occurrence);
+        try std.testing.expectEqual(@as(?@import("claim.zig").Outcome, .launched), history.items[0].outcome);
+    }
     var first = try port.history(allocator, .{ .outcome = .launched, .limit = 1 });
     defer first.deinit();
     try std.testing.expectEqualStrings("beta", first.items[0].fire.trigger_id);

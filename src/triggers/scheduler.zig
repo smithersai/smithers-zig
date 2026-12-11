@@ -54,7 +54,7 @@ pub const Observer = struct {
     failure: *const fn (?*anyopaque, Event) void,
 
     pub const Event = struct {
-        stage: enum { heartbeat, prune, declaration, dispatch, launch, compensation, reconciliation },
+        stage: enum { heartbeat, prune, worker_start, declaration, dispatch, launch, compensation, reconciliation },
         err: Error,
         trigger_id: ?[]const u8 = null,
         occurrence: ?i64 = null,
@@ -102,10 +102,21 @@ pub fn Service(comptime Store: type) type {
             }
             var listing = try service.store.list(allocator);
             defer listing.deinit();
+            const count = @min(options.concurrency, listing.items.len);
+            if (count == 0) return .{ .at = at, .watermark = at };
             var work: Worker = .{ .service = service, .allocator = allocator, .io = io, .options = options, .rows = listing.items };
             var group: std.Io.Group = .init;
             defer group.cancel(io);
-            for (0..@min(options.concurrency, listing.items.len)) |_| group.async(io, Worker.run, .{&work});
+            // Reserve the worker slots before a worker can claim an occurrence.
+            // Group.async can run inline and block before its peers are started.
+            for (1..count) |_| {
+                group.concurrent(io, Worker.run, .{&work}) catch {
+                    service.report(.{ .stage = .worker_start, .err = error.RunnerUnavailable });
+                    return error.RunnerUnavailable;
+                };
+            }
+            work.ready.set(io);
+            try work.run();
             try group.await(io);
             if (work.canceled.load(.acquire)) return error.Canceled;
             return .{ .at = at, .watermark = if (work.clean.load(.acquire)) at else options.since };
@@ -117,11 +128,13 @@ pub fn Service(comptime Store: type) type {
             io: std.Io,
             options: Options,
             rows: []const Store.Listed,
+            ready: std.Io.Event = .unset,
             index: std.atomic.Value(usize) = .init(0),
             clean: std.atomic.Value(bool) = .init(true),
             canceled: std.atomic.Value(bool) = .init(false),
 
             fn run(work: *Worker) std.Io.Cancelable!void {
+                try work.ready.wait(work.io);
                 while (true) {
                     work.io.checkCancel() catch |err| {
                         work.canceled.store(true, .release);
