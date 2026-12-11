@@ -33,3 +33,10 @@ zig-out/bin/smithers-zig codemode examples/echo.zig
 ```
 
 The sample CLI registers `echo`. A caller embedding the library supplies the tool registry and enforces its authorization when dispatching each call.
+
+On Linux, run the sandbox integration suite with the same Zig and Bubblewrap paths.
+
+```sh
+zig build test-codemode -Dcodemode-zig-root="$SMITHERS_ZIG_ROOT" \
+  -Dcodemode-bubblewrap="$SMITHERS_BUBBLEWRAP"
+```

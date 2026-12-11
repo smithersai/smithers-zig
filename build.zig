@@ -28,6 +28,25 @@ pub fn build(b: *std.Build) void {
         });
         b.step("test-sqlite", "Run the native SQLite integration tests").dependOn(&b.addRunArtifact(sqlite_tests).step);
     }
+    const sandbox_zig = b.option([]const u8, "codemode-zig-root", "Zig distribution for sandbox integration tests");
+    const bubblewrap = b.option([]const u8, "codemode-bubblewrap", "Bubblewrap executable for sandbox integration tests");
+    if (sandbox_zig != null and bubblewrap != null) {
+        const options = b.addOptions();
+        options.addOption([]const u8, "zig_root", sandbox_zig.?);
+        options.addOption([]const u8, "bubblewrap", bubblewrap.?);
+        const sandbox_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/codemode.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "smithers", .module = library },
+                    .{ .name = "sandbox_options", .module = options.createModule() },
+                },
+            }),
+        });
+        b.step("test-codemode", "Verify native sandbox execution").dependOn(&b.addRunArtifact(sandbox_tests).step);
+    }
     const cli = b.addExecutable(.{
         .name = "smithers-zig",
         .root_module = b.createModule(.{

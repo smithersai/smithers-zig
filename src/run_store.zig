@@ -237,9 +237,8 @@ pub const RunStore = struct {
         return true;
     }
 
-    fn key(store: RunStore, id: []const u8) RunStoreError![74]u8 {
-        if (id.len == 0 or id.len > 4096 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidRun;
-        return "run-store/".* ++ (store.digest.digest(id) catch return error.PersistenceFailed);
+    pub fn key(store: RunStore, id: []const u8) RunStoreError![74]u8 {
+        return storageKey(store.digest, id);
     }
 
     fn now(store: RunStore) RunStoreError!i64 {
@@ -254,6 +253,11 @@ pub const RunStore = struct {
             !std.unicode.utf8ValidateSlice(owner.nonce)) return error.InvalidRun;
     }
 };
+
+pub fn storageKey(digest: crypto.Digest, id: []const u8) RunStoreError![74]u8 {
+    if (id.len == 0 or id.len > 4096 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidRun;
+    return "run-store/".* ++ (digest.digest(id) catch return error.PersistenceFailed);
+}
 
 fn installOwner(row: *RunRow, owner: OwnerId, at_ms: i64) void {
     row.snapshot = .{ .status = .running, .owner = owner, .heartbeatAtMs = at_ms };

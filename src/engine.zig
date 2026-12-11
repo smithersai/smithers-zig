@@ -11,6 +11,9 @@ const Json = std.json.Value;
 
 pub const RuntimeError = storage.StoreError || plan.Error || error{
     ActionDispatchFailed,
+    UnresolvedAction,
+    ImplementationVersionMismatch,
+    CapabilityOutsideGrant,
     ExecutionIdentityConflict,
     FlowExecutionNotFound,
     InvalidClock,

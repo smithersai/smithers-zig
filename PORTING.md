@@ -43,7 +43,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/core` | `packages/smithers/flows/core` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/crypto` | `packages/smithers/flows/crypto` | Full | Partial | Injected SHA-256 and UUID v5. Callback capture identity, WebCrypto binding, streaming and reusable digest prefixes remain. |
 | `@smthrs/database` | `packages/smithers/flows/database` | Full | Partial | Injected SQL client, durable writer, SQLite binding, savepoints, commit/rollback hooks and migration ledger. PostgreSQL drivers, package migration definitions, trigger controls and database metrics remain. |
-| `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Partial | Single-driver static plan execution, checkpointed retries and waking. Dynamic graph orchestration, lineage and proxy protocols remain. |
+| `@smthrs/engine` | `packages/smithers/flows/engine` | Full | Partial | Static plan execution, checkpointed retries, bounded round handoffs, lineage deadlines and capability attenuation. Dynamic graph scheduling, transactional lineage journals and proxy protocols remain. |
 | `@smthrs/engine-store` | `packages/smithers/flows/engine-store` | Full | Partial | Local atomic files and SQLite state with revision fencing. Existing SQL schema, transactional lifecycle evidence, disaster recovery and store migrations remain. |
 | `@smthrs/flow` | `packages/smithers/flows/flow` | Full | Partial | Native flow admission and execution identity sources, retry evaluation, step identities, deferred tokens and first-writer completion. Typed authoring, dynamic waits, queue processing and host parity remain. |
 | `@smthrs/jj` | `packages/smithers/flows/jj` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
@@ -55,7 +55,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/flows` | `packages/smithers/flows` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/patterns` | `packages/smithers/flows/patterns` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/plan` | `packages/smithers/flows/plan` | Full | Partial | Static DAG authoring, dependency and conflict validation, canonical wire keys and generation verification. Dynamic graph lowering and dispatch-time identities remain. |
-| `@smthrs/plan-store` | `packages/smithers/flows/plan-store` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/plan-store` | `packages/smithers/flows/plan-store` | Full | Partial | Verified plan generations over atomic CAS, with pinned build identity and one-way decisions. The existing SQL schema and Control token, grant and receipt behavior remain. |
 | `@smthrs/platform-browser` | `packages/smithers/flows/platform-browser` | Full | Pending | Filesystem, subprocess, durable storage and host services used in browser deployments. |
 | `@smthrs/platform-bun` | `packages/smithers/flows/platform-bun` | Full | Pending | Host capability and lifecycle contracts currently provided by Bun. |
 | `@smthrs/platform-cloudflare` | `packages/smithers/flows/platform-cloudflare` | Full | Pending | Worker host, injected persistence and durable execution dispatch. |

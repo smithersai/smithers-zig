@@ -11,6 +11,7 @@ pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
 pub const flow = @import("flow.zig");
+pub const flow_runtime = @import("flow_runtime.zig");
 pub const keys = @import("keys.zig");
 pub const codemode = @import("codemode/runner.zig");
 pub const chain = @import("codemode/chain.zig");
@@ -18,12 +19,14 @@ pub const journal = @import("journal.zig");
 pub const linux_sandbox = @import("codemode/linux.zig");
 pub const migrations = @import("migrations.zig");
 pub const plan = @import("plan.zig");
+pub const plan_store = @import("plan_store.zig");
 pub const retry_policy = @import("retry_policy.zig");
 pub const run_store = @import("run_store.zig");
 pub const scope = @import("scope.zig");
 pub const secrets = @import("secrets.zig");
 pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
+pub const trampoline = @import("trampoline.zig");
 
 test {
     _ = artifacts;
@@ -37,6 +40,7 @@ test {
     _ = engine_store;
     _ = errors;
     _ = flow;
+    _ = flow_runtime;
     _ = keys;
     _ = codemode;
     _ = chain;
@@ -44,10 +48,12 @@ test {
     _ = linux_sandbox;
     _ = migrations;
     _ = plan;
+    _ = plan_store;
     _ = retry_policy;
     _ = run_store;
     _ = scope;
     _ = secrets;
     _ = step_cache;
     _ = step_identity;
+    _ = trampoline;
 }
