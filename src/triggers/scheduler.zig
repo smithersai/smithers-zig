@@ -37,7 +37,7 @@ pub const Options = struct {
     inspect_timeout_ms: u32 = 30 * 1000,
     cancel_timeout_ms: u32 = 30 * 1000,
 
-    fn validate(options: Options) Error!void {
+    pub fn validate(options: Options) Error!void {
         if (!storage.validId(options.host) or options.concurrency == 0) return error.InvalidOptions;
         if (options.since) |since| if (@abs(since) > common.max_safe_integer) return error.InvalidOptions;
         if (options.fire_retention_ms <= 0 or options.fire_retention_ms > common.max_safe_integer or

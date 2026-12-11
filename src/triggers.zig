@@ -7,6 +7,7 @@ const cron = @import("triggers/cron.zig");
 const binding = @import("triggers/binding.zig");
 const store = @import("triggers/store.zig");
 const scheduler = @import("triggers/scheduler.zig");
+const host = @import("triggers/host.zig");
 const Json = std.json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -23,6 +24,18 @@ pub const SqlStore = store.SqlStore(@import("database.zig"), @import("crypto.zig
 pub const Registration = store.Registration;
 pub const Scheduler = scheduler.Service(SqlStore);
 pub const SchedulerFor = scheduler.Service;
+pub const SchedulerHost = host.Host(Scheduler);
+pub const SchedulerHostFor = host.Host;
+pub const SchedulerHostOptions = host.Options;
+pub const SchedulerHostObserver = host.Observer;
+pub const SchedulerWake = host.Wake;
+pub const SchedulerRoundStore = host.RoundStore;
+pub const SchedulerLease = host.Lease;
+pub const SchedulerLeaseClaim = host.Claim;
+pub const SchedulerCheckpoint = host.Checkpoint;
+pub const scheduler_tick_tag = host.tag;
+pub const SchedulerSqlStore = @import("triggers/host_store.zig").SqlStore;
+pub const schedulerTickExecutionId = host.tickExecutionId;
 pub const SchedulerOptions = scheduler.Options;
 pub const SchedulerObserver = scheduler.Observer;
 pub const Runner = scheduler.Runner;
@@ -49,6 +62,10 @@ pub const testing = struct {
             io,
             library,
         );
+    }
+
+    pub fn sqliteHostConformance(allocator: Allocator, io: std.Io, library: []const u8) !void {
+        try @import("triggers/host_conformance.zig").sqliteConformance(SqlStore, allocator, io, library);
     }
 };
 

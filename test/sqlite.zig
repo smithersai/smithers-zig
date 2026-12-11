@@ -260,3 +260,7 @@ test "native authenticated flow proxy joins, scopes and durably requests cancell
 test "local TanStack SQLite receipts and migrations commit on the pinned schema" {
     try smithers.effect_tanstack_db.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "continuous trigger hosts fence leases and resume durable checkpoints across SQLite connections" {
+    try smithers.triggers.testing.sqliteHostConformance(std.testing.allocator, std.testing.io, lib);
+}
