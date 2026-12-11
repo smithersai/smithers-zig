@@ -72,7 +72,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
 | `@smthrs/chain` | `packages/smithers/agent/chain` | Full | Partial | Linux Zig ScriptRunner, outcomes, tool catalog, injected authorization and per-link call replay. Authoring, full lineage trampoline, journal migration and other host integrations remain. |
-| `@smthrs/evals` | `packages/smithers/agent/evals` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/evals` | `packages/smithers/agent/evals` | Full | Partial | Suite and JSONL admission, ordered trial assembly, baseline comparison and regression gates with injected case execution. Runner dispatch, reporting, optimizer orchestration and devalue compatibility remain. |
 | `@smthrs/fs` | `packages/smithers/agent/fs` | Full | Partial | Unicode-normalized route metadata and trie, bounded shell-free command parsing, lazy loader and schema-directed invocation seams. Filesystem discovery and the full schema projection, directive and Incur adapters remain. |
 | `@smthrs/eval-swebench` | `packages/smithers/agent/harness/benchmarks/swebench` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/harness` | `packages/smithers/agent/harness` | Full | Partial | Zig cell admission, durable model authoring, exact-source recovery, tool-prefix replay, frame budgets, and revision-fenced park and wake. Context compaction, persistent realm semantics, full journaling, supervision and agent tool adapters remain. |

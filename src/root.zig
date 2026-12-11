@@ -14,6 +14,7 @@ pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
 pub const errors = @import("errors.zig");
+pub const evals = @import("evals.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
 pub const fs = @import("fs.zig");
@@ -68,6 +69,7 @@ test {
     _ = engine;
     _ = engine_store;
     _ = errors;
+    _ = evals;
     _ = flow;
     _ = flow_runtime;
     _ = fs;
