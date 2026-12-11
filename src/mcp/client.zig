@@ -45,7 +45,7 @@ pub const Options = struct {
     max_catalog_document_bytes: usize = 1024 * 1024,
     max_catalog_pages: usize = 32,
 
-    fn validate(options: Options) McpError!void {
+    pub fn validate(options: Options) McpError!void {
         if (!text.validName(options.server, default_max_tool_name_bytes)) return error.ProtocolError;
         if (options.handshake_timeout_ms == 0 or options.request_timeout_ms == 0 or options.max_frame_bytes == 0 or
             options.max_outbound_frame_bytes == 0 or options.max_tools == 0 or options.max_tool_name_bytes == 0 or
