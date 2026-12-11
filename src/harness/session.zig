@@ -166,6 +166,11 @@ pub const Session = struct {
         const source = state.pending orelse return error.InvalidState;
         const script = try runner.Script.make(session.digest, source.text);
         var result = session.evaluator.run(session.evaluator.context, session.allocator, session.io, id, state.frame, script) catch |err| {
+            if (err == error.ApprovalRequired) {
+                state.status = .parked;
+                state.wait = .{ .code = .approval, .message = "A tool call requires approval" };
+                return session.save(&key, revision, state);
+            }
             const rejection = cell.fromScriptFailure(err) orelse return err;
             return session.reject(&key, revision, state, rejection);
         };
@@ -204,7 +209,7 @@ pub const Session = struct {
         var state = snapshot.state();
         if (state.status != .parked or state.wait.?.code != reason) return error.InvalidWake;
         state.wait = null;
-        state.status = .awaiting_source;
+        state.status = if (state.pending == null) .awaiting_source else .source_admitted;
         if (session.remaining(state) == 0) return session.exhaust(&key, snapshot.revision, state);
         return session.save(&key, snapshot.revision, state);
     }
@@ -256,9 +261,11 @@ pub const Session = struct {
     }
 
     fn validate(session: Session, state: State) HarnessError!void {
+        const parked_source = state.status == .parked and state.pending != null and
+            state.wait != null and state.wait.?.code == .approval;
         if (state.version != 1 or !validText(state.task, 64 * 1024) or
             state.deadline < 0 or state.max_frames == 0 or state.frame > state.max_frames or
-            ((state.status == .source_admitted) != (state.pending != null)) or
+            ((state.status == .source_admitted or parked_source) != (state.pending != null)) or
             ((state.status == .parked) != (state.wait != null)) or
             (state.status != .completed and state.output != .null))
             return error.InvalidState;

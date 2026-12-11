@@ -1,0 +1,16 @@
+//! Headless agent launch and run ownership over the native cell harness.
+const session = @import("agent/session.zig");
+
+pub const AgentSession = session.AgentSession;
+pub const AgentSessionError = session.AgentSessionError;
+pub const Launch = session.Launch;
+pub const Acceptance = session.Acceptance;
+pub const SeatResolver = session.SeatResolver;
+pub const Seat = session.Seat;
+pub const Renderer = session.Renderer;
+pub const Claim = session.Claim;
+pub const Progress = session.Progress;
+
+test {
+    _ = @import("agent/conformance.zig");
+}

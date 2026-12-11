@@ -240,6 +240,37 @@ pub const RunStore = struct {
     }
 
     pub const TransitionGuard = enum { any, cancel_absent, cancel_present };
+    pub const OwnedState = union(enum) { written: u64, conflict, fence_lost, guard_failed, not_found };
+
+    /// Commits application state and its scheduler status with one owner-fenced CAS.
+    pub fn commitOwnedState(
+        store: RunStore,
+        id: []const u8,
+        owner: OwnerId,
+        expected: u64,
+        status: RunStatus,
+        state_json: []const u8,
+        waiting: ?Waiting,
+    ) RunStoreError!OwnedState {
+        if (status == .pending or status == .cancelled or (status == .suspended) != (waiting != null)) return error.InvalidRun;
+        if (waiting) |item| try validateWaiting(item);
+        try validateState(store.allocator, state_json);
+        var record = store.get(id) catch |err| switch (err) {
+            error.NotFoundRow => return .not_found,
+            else => |other| return other,
+        };
+        defer record.deinit();
+        const row = record.row();
+        if (row.snapshot.status != .running or !sameOwner(row.snapshot.owner, owner) or row.claim != null) return .fence_lost;
+        if (row.rewindAuditId != null or row.cancelRequestedAtMs != null) return .guard_failed;
+        if (record.revision != expected) return .conflict;
+        row.stateJson = state_json;
+        row.waiting = waiting;
+        if (status != .running) row.snapshot = .{ .status = status };
+        if (terminal(status)) row.finishedAtMs = try store.now();
+        const revision = (try store.commitRow(expected, row.*)) orelse return .conflict;
+        return .{ .written = revision };
+    }
 
     pub fn transitionOwned(
         store: RunStore,
@@ -261,10 +292,7 @@ pub const RunStore = struct {
         guard: TransitionGuard,
         waiting: Waiting,
     ) RunStoreError!TransitionOutcome {
-        if (!validText(waiting.reason, 4096)) return error.InvalidRun;
-        if (waiting.wakeAt) |stamp| if (stamp < 0 or stamp > (1 << 53) - 1) return error.InvalidRun;
-        if (waiting.token) |token| if (!validText(token, 4096)) return error.InvalidRun;
-        if (waiting.request) |request| if (request.len > 8 * 1024 * 1024 or !std.unicode.utf8ValidateSlice(request)) return error.InvalidRun;
+        try validateWaiting(waiting);
         return store.transition(id, owner, .suspended, state_json, guard, waiting);
     }
 
@@ -302,14 +330,17 @@ pub const RunStore = struct {
     }
 
     fn replace(store: RunStore, revision: ?u64, row: RunRow) RunStoreError!bool {
+        return (try store.commitRow(revision, row)) != null;
+    }
+
+    fn commitRow(store: RunStore, revision: ?u64, row: RunRow) RunStoreError!?u64 {
         const address = try store.key(row.runId);
         const bytes = try std.json.Stringify.valueAlloc(store.allocator, row, .{});
         defer store.allocator.free(bytes);
-        _ = store.backend.commit(store.allocator, store.io, &address, revision, bytes) catch |err| switch (err) {
-            error.RevisionConflict => return false,
+        return store.backend.commit(store.allocator, store.io, &address, revision, bytes) catch |err| switch (err) {
+            error.RevisionConflict => return null,
             else => return normalize(err),
         };
-        return true;
     }
 
     pub fn key(store: RunStore, id: []const u8) RunStoreError![74]u8 {
@@ -328,6 +359,13 @@ pub const RunStore = struct {
             !std.unicode.utf8ValidateSlice(owner.nonce)) return error.InvalidRun;
     }
 };
+
+fn validateWaiting(waiting: Waiting) RunStoreError!void {
+    if (!validText(waiting.reason, 4096)) return error.InvalidRun;
+    if (waiting.wakeAt) |stamp| if (stamp < 0 or stamp > (1 << 53) - 1) return error.InvalidRun;
+    if (waiting.token) |token| if (!validText(token, 4096)) return error.InvalidRun;
+    if (waiting.request) |request| if (request.len > 8 * 1024 * 1024 or !std.unicode.utf8ValidateSlice(request)) return error.InvalidRun;
+}
 
 fn permittedAudit(active: ?[]const u8, requested: ?[]const u8) bool {
     const id = active orelse return requested == null;

@@ -116,17 +116,23 @@ test "native code mode refuses compiler failures, unauthorized calls and exhaust
     try std.testing.expectEqual(@as(u32, 0), harness.complete);
 }
 
-test "a durable model-authored frame compiles and runs Zig through the guarded tool chain" {
+test "a durable agent compiles model-authored Zig and replays it after tool approval" {
     const Fixture = struct {
         calls: usize = 0,
         authorings: usize = 0,
+        approval: bool = false,
+        author: smithers.harness.session.Author = undefined,
+        evaluator: smithers.harness.session.Evaluator = undefined,
+        catalog: *const smithers.chain.catalog.Catalog = undefined,
+        const prompt = "Use the echo fixture.";
 
         fn cast(context: ?*anyopaque) *@This() {
             return @ptrCast(@alignCast(context.?));
         }
 
-        fn authorize(_: ?*anyopaque, _: std.Io, request: smithers.chain.Authorization) smithers.chain.AuthorizeError!void {
+        fn authorize(context: ?*anyopaque, _: std.Io, request: smithers.chain.Authorization) smithers.chain.AuthorizeError!void {
             if (!std.mem.eql(u8, request.name, "echo")) return error.Denied;
+            if (!cast(context).approval) return error.ApprovalRequired;
         }
 
         fn call(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, payload: std.json.Value, _: smithers.chain.catalog.CallSlot) runner.ScriptFailure!smithers.chain.catalog.Result {
@@ -152,6 +158,39 @@ test "a durable model-authored frame compiles and runs Zig through the guarded t
         }
 
         fn releaseFailed(_: ?*anyopaque, _: smithers.engine_store.StoreError) void {}
+
+        fn scan(_: ?*anyopaque, allocator: std.mem.Allocator, _: std.Io, _: smithers.registry.Source) smithers.registry.DiscoveryError!smithers.registry.SourceScan {
+            const digest = smithers.crypto.Digest.standard.digest(prompt) catch return error.Unknown;
+            const wire = try std.fmt.allocPrint(allocator,
+                \\{{"name":"echo-flow","description":"Echo the fixture","path":"/fixtures/echo/flow.mdx",
+                \\  "body":{{"_tag":"Markdown","path":"/fixtures/echo/flow.mdx","contentDigest":"{s}"}},
+                \\  "input":{{"_tag":"None"}},"output":{{"_tag":"None"}},"effects":{{}},"frontmatter":{{}},
+                \\  "flows":[],"capabilities":[],"model":{{"_id":"Option","_tag":"None"}},
+                \\  "placement":{{"_id":"Option","_tag":"None"}},"modelInvocable":true,
+                \\  "provenance":{{"root":"/fixtures","source":"local"}}}}
+            , .{&digest});
+            const entry = std.json.parseFromSliceLeaky(std.json.Value, allocator, wire, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.Unknown,
+            };
+            const values = try allocator.alloc(std.json.Value, 1);
+            values[0] = entry;
+            return .{ .entries = values };
+        }
+
+        fn read(_: ?*anyopaque, allocator: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: usize) smithers.registry.RegistryError![]u8 {
+            return allocator.dupe(u8, prompt);
+        }
+
+        fn render(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: smithers.registry.Descriptor, body: []const u8, _: std.json.Value) smithers.agent.AgentSessionError![]const u8 {
+            return body;
+        }
+
+        fn resolve(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, seat: []const u8, _: smithers.registry.Descriptor) smithers.agent.AgentSessionError!smithers.agent.Seat {
+            if (!std.mem.eql(u8, seat, "fixture")) return error.SeatUnresolved;
+            const fixture = cast(context);
+            return .{ .model_id = "test-model", .context_window_tokens = 32000, .author = fixture.author, .evaluator = fixture.evaluator, .tools = fixture.catalog };
+        }
     };
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -175,7 +214,7 @@ test "a durable model-authored frame compiles and runs Zig through the guarded t
         .interpreter = sandbox.runnerService(),
         .store = files.service(),
         .catalog = &catalog,
-        .authorize = .{ .context = null, .check = Fixture.authorize },
+        .authorize = .{ .context = &fixture, .check = Fixture.authorize },
         .digest = .standard,
     };
     const route: smithers.model.route.Route = .{
@@ -202,22 +241,47 @@ test "a durable model-authored frame compiles and runs Zig through the guarded t
         },
         .model_id = "test-model",
     };
-    const session: smithers.harness.Session = .{
-        .allocator = allocator,
-        .io = io,
-        .digest = .standard,
-        .store = files.service(),
-        .author = author.author(),
-        .evaluator = .durableChain(&chain),
-        .catalog = &catalog,
-        .clock = .standard,
+    fixture.author = author.author();
+    fixture.evaluator = .durableChain(&chain);
+    fixture.catalog = &catalog;
+    var registry = try smithers.registry.Registry.init(allocator, io, .standard, .{ .context = null, .scan = Fixture.scan }, .{ .context = null, .read = Fixture.read }, &.{.{ .name = "local", .root = "/fixtures" }});
+    defer registry.deinit();
+    var view = try registry.view();
+    defer view.deinit();
+    const digest = (try (try view.get("echo-flow")).executionDigest(allocator, .standard)).?;
+    const session: smithers.agent.AgentSession = .{
+        .run_store = .{
+            .allocator = allocator,
+            .io = io,
+            .digest = .standard,
+            .backend = files.service(),
+            .clock = .{ .context = null, .now_ms = smithers.harness.session.Clock.standard.now },
+        },
+        .registry = &registry,
+        .renderer = .{ .context = null, .render = Fixture.render },
+        .seats = .{ .context = &fixture, .resolve = Fixture.resolve },
     };
-    _ = try session.start("native-model-cell", "Use the echo fixture.", .{});
-    const progress = try session.advance("native-model-cell");
-    try std.testing.expectEqual(smithers.harness.session.Status.completed, progress.status);
-    var snapshot = (try session.inspect("native-model-cell")).?;
-    defer snapshot.deinit();
-    try std.testing.expectEqual(@as(i64, 17), snapshot.state().output.integer);
+    const id = "native-model-cell";
+    const claim: smithers.agent.Claim = .{ .owner = .{ .host_id = "fixture", .nonce = "first", .pid = 1 } };
+    try std.testing.expectEqual(.accepted, try session.launch(.{
+        .run_id = id,
+        .plan_id = "plan",
+        .flow = "echo-flow",
+        .execution_digest = digest,
+        .seat = "fixture",
+        .payload = .null,
+        .limits = .{},
+    }));
+    const parked = try session.advance(id, claim);
+    try std.testing.expectEqual(.suspended, parked.status);
+    try std.testing.expectEqual(.approval, parked.wait.?);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    fixture.approval = true;
+    _ = try session.wake(id, claim, parked.revision, .approval);
+    try std.testing.expectEqual(.completed, (try session.advance(id, claim)).status);
+    const result = (try session.result(id)).?;
+    defer result.deinit();
+    try std.testing.expectEqual(@as(i64, 17), result.value.integer);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.authorings);
     try std.testing.expectEqual(@as(u32, 1), sandbox_fixture.complete);
