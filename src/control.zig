@@ -7,6 +7,7 @@ const framing = @import("rpc/ndjson.zig");
 pub const protocol = @import("control/protocol.zig");
 pub const auth = @import("control/auth.zig");
 pub const read = @import("control/read.zig");
+pub const watch = @import("control/watch.zig");
 pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
 pub const SqlCatalog = @import("control/sql_catalog.zig").SqlCatalog;
@@ -17,6 +18,8 @@ pub const Mount = struct {
     authenticator: auth.Authenticator,
     fallback: ?gateway.Mounts = null,
     limits: wire.Limits = .{},
+    watch_service: ?watch.Service = null,
+    max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
         return .{ .context = mount, .dispatch = dispatch };
@@ -44,10 +47,7 @@ pub const Mount = struct {
                     var call_arena: std.heap.ArenaAllocator = .init(mount.service.store.allocator);
                     defer call_arena.deinit();
                     const scratch = call_arena.allocator();
-                    const exit = try mount.call(scratch, io, routed.request.authorization, request);
-                    if (!request.notification) {
-                        try wire.writeServer(scratch, &output.writer, .{ .exit = .{ .id = request.id, .exit = exit } });
-                    }
+                    try mount.procedure(scratch, io, &output, routed.request.authorization, request);
                 },
                 .ping => try wire.writeServer(allocator, &output.writer, .pong),
                 .ack, .interrupt, .eof => {},
@@ -64,17 +64,24 @@ pub const Mount = struct {
         });
     }
 
-    fn call(mount: Mount, arena: std.mem.Allocator, io: std.Io, transport: ?[]const u8, request: wire.Request) !wire.Exit {
-        const credential = auth.select(transport, request.headers) catch return failed(arena, .{ .Unauthorized = {} });
+    fn procedure(mount: Mount, arena: std.mem.Allocator, io: std.Io, output: *std.Io.Writer.Allocating, transport: ?[]const u8, request: wire.Request) !void {
+        const credential = auth.select(transport, request.headers) catch {
+            return respond(arena, &output.writer, request, try failed(arena, .{ .Unauthorized = {} }));
+        };
         const access = mount.authenticator.authenticate(mount.authenticator.context, arena, io, .{
             .authorization = credential,
             .tag = request.tag,
             .payload = request.payload,
         }) catch |err| switch (err) {
-            error.Unauthorized => return failed(arena, .{ .Unauthorized = {} }),
-            error.AuthenticationFailed => return died(arena),
+            error.Unauthorized => return respond(arena, &output.writer, request, try failed(arena, .{ .Unauthorized = {} })),
+            error.AuthenticationFailed => return respond(arena, &output.writer, request, try died(arena)),
             else => |host| return host,
         };
+        if (std.mem.eql(u8, request.tag, "Watch")) return mount.watchRequest(arena, output, access, request);
+        try respond(arena, &output.writer, request, try mount.unary(arena, io, access, request));
+    }
+
+    fn unary(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request) !wire.Exit {
         if (!std.mem.eql(u8, request.tag, "List")) {
             if (otherProcedure(request.tag)) return failed(arena, .{ .Unavailable = request.tag });
             return died(arena);
@@ -90,7 +97,40 @@ pub const Mount = struct {
             .ok => |page| return .{ .success = if (request.discard) .null else try protocol.objectFrom(arena, page) },
         }
     }
+
+    fn watchRequest(mount: Mount, arena: std.mem.Allocator, output: *std.Io.Writer.Allocating, access: protocol.Access, request: wire.Request) !void {
+        if (request.notification) return;
+        const service = mount.watch_service orelse return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "watch" });
+        const filter = watch.Filter.decode(request.payload) catch return respond(arena, &output.writer, request, try died(arena));
+        if (filter.follow) return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "live watch over buffered HTTP" });
+        const opened = try service.open(arena, access, filter);
+        if (opened == .fail) return watch.writeExit(arena, &output.writer, request.id, opened.fail);
+        var stream = opened.stream;
+        defer stream.deinit();
+        while (true) {
+            switch (try stream.next(.none)) {
+                .event => |event| {
+                    if (request.discard) continue;
+                    var frame_arena: std.heap.ArenaAllocator = .init(mount.service.store.allocator);
+                    defer frame_arena.deinit();
+                    var frame: std.Io.Writer.Allocating = .init(frame_arena.allocator());
+                    defer frame.deinit();
+                    try watch.writeEvent(frame_arena.allocator(), &frame.writer, request.id, event);
+                    if (frame.written().len > mount.max_watch_bytes -| output.written().len)
+                        return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "watch response limit" });
+                    try output.writer.writeAll(frame.written());
+                },
+                .done => return watch.writeExit(arena, &output.writer, request.id, null),
+                .fail => |fault| return watch.writeExit(arena, &output.writer, request.id, fault),
+                .timeout => return watch.writeExit(arena, &output.writer, request.id, .{ .Unavailable = "finite watch timed out" }),
+            }
+        }
+    }
 };
+
+fn respond(arena: std.mem.Allocator, writer: *std.Io.Writer, request: wire.Request, exit: wire.Exit) !void {
+    if (!request.notification) try wire.writeServer(arena, writer, .{ .exit = .{ .id = request.id, .exit = exit } });
+}
 
 fn otherProcedure(tag: []const u8) bool {
     for ([_][]const u8{ "Plan", "Run", "Approve", "Deny", "Steer", "Signal", "Cancel", "Pause", "Resume", "Watch" }) |known| {
@@ -141,6 +181,7 @@ test {
     _ = protocol;
     _ = auth;
     _ = @import("control/sql_catalog.zig");
+    _ = watch;
 }
 
 test "control gateway hides foreign actor kinds, serves observed status, and redacts private wait state" {
@@ -176,6 +217,7 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
         }
     };
     const engine_store = @import("engine_store.zig");
+    const journal = @import("journal.zig");
     const run_store = @import("run_store.zig");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -194,9 +236,15 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
     }));
     var auth_service = try BearerAuthenticator.init("credential-fixture", .{ .id = "owner", .kind = "user" }, false, .standard, clock);
     var fixture: Fixture = .{};
+    var history = journal.MemoryStore.init(allocator);
+    defer history.deinit();
+    const catalog: read.Catalog = .{ .context = &fixture, .find = Fixture.find, .scan = Fixture.scan };
+    const events: journal.Journal = .{ .io = io, .store = history.store(), .redactor = .structural, .digest = .standard };
+    _ = try events.emitDurableUnfenced(allocator, .{ .run_id = "mine", .source_id = "fixture", .event_type = "control.run.parked", .payload = .null });
     var mount: Mount = .{
-        .service = .{ .store = store, .catalog = .{ .context = &fixture, .find = Fixture.find, .scan = Fixture.scan } },
+        .service = .{ .store = store, .catalog = catalog },
         .authenticator = auth_service.service(),
+        .watch_service = .{ .source = events, .catalog = catalog },
     };
     const server = (try gateway.Gateway.init(.{}, .{
         .workspace_hash = "fixture",
@@ -241,4 +289,24 @@ test "control gateway hides foreign actor kinds, serves observed status, and red
     try std.testing.expect(std.mem.indexOf(u8, fixture.output[0..fixture.length], "/control/Unauthorized") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixture.output[0..fixture.length], "credential-fixture") == null);
     try std.testing.expect(std.mem.indexOf(u8, fixture.output[0..fixture.length], "conflicting-fixture") == null);
+
+    request.authorization = "Bearer credential-fixture";
+    const watch_input = "{\"_tag\":\"Request\",\"id\":\"w\",\"tag\":\"Watch\",\"headers\":[],\"payload\":{\"runId\":\"mine\",\"follow\":false}}\n";
+    fixture.input = watch_input;
+    try server.handle(allocator, io, request, listener);
+    const refused = fixture.output[0..fixture.length];
+    try std.testing.expect(std.mem.indexOf(u8, refused, "/control/RunNotFound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"_tag\":\"Chunk\"") == null);
+
+    auth_service.actor.kind = "user";
+    fixture.input = watch_input;
+    try server.handle(allocator, io, request, listener);
+    var lines = std.mem.tokenizeScalar(u8, fixture.output[0..fixture.length], '\n');
+    var event = try wire.decodeServer(allocator, lines.next().?, .{});
+    defer event.deinit();
+    var exit = try wire.decodeServer(allocator, lines.next().?, .{});
+    defer exit.deinit();
+    try std.testing.expect(event.value == .chunk);
+    try std.testing.expect(exit.value.exit.exit == .success);
+    try std.testing.expect(lines.next() == null);
 }
