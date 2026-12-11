@@ -11,6 +11,7 @@ const Arguments = struct {
     writable: bool,
     flow_root: ?[]const u8,
     zoneinfo: ?[]const u8,
+    execution_store: ?[]const u8,
 
     fn parse(args: []const []const u8) !Arguments {
         var state: ?[]const u8 = null;
@@ -19,6 +20,7 @@ const Arguments = struct {
         var port: ?[]const u8 = null;
         var flow_root: ?[]const u8 = null;
         var zoneinfo: ?[]const u8 = null;
+        var execution_store: ?[]const u8 = null;
         var network = false;
         var writable = false;
         var index: usize = 0;
@@ -35,8 +37,8 @@ const Arguments = struct {
                 writable = true;
                 continue;
             }
-            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo" };
-            const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo };
+            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store" };
+            const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store };
             const field = selected: {
                 for (flags, fields) |flag, field| {
                     if (std.mem.eql(u8, option, flag)) break :selected field;
@@ -53,6 +55,7 @@ const Arguments = struct {
             .writable = writable,
             .flow_root = flow_root,
             .zoneinfo = zoneinfo,
+            .execution_store = execution_store,
             .options = .{
                 .host = host orelse "127.0.0.1",
                 .port = if (port) |value| try std.fmt.parseInt(u16, value, 10) else 3000,
@@ -97,6 +100,20 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .clock = .system,
         .zones = if (zones) |*system| system.resolver() else .fixed_only,
     } else null;
+    const execution_path: ?[]const u8 = if (arguments.execution_store) |file| file else if (try native.hasTable("flows_run_source")) arguments.state else null;
+    var execution_db = if (execution_path) |file| try native.openExisting(allocator, io, file, true) else null;
+    defer if (execution_db) |*connection| connection.close() catch |err| std.log.err("closing execution database failed: {t}", .{err});
+    var execution_writer: ?smithers.database.DurableWriter = if (execution_db) |*connection| .{
+        .client = connection.service(),
+        .allocator = allocator,
+        .io = io,
+        .observer = native.writer.observer,
+    } else null;
+    const executions: ?smithers.control.SqlExecutions = if (execution_writer) |*writer| .{
+        .writer = writer,
+        .digest = digest,
+        .redactor = .structural,
+    } else null;
     var control: smithers.control.Mount = .{
         .service = service,
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
@@ -108,6 +125,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .cancel_service = if (arguments.writable) cancel.port() else null,
         .flow_source = if (arguments.flow_root != null) discovery.source() else null,
         .trigger_store = trigger_store,
+        .execution_source = if (executions) |*engine| engine.service() else null,
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);

@@ -243,7 +243,12 @@ pub const ControlError = union(enum) {
                 ._tag = "/control/PersistenceError",
                 .code = "persistence_failed",
                 .operation = operation,
-                .message = if (std.mem.eql(u8, operation, "cancel")) "Could not record durable cancellation" else "Could not read durable run state",
+                .message = if (std.mem.eql(u8, operation, "cancel"))
+                    "Could not record durable cancellation"
+                else if (std.mem.eql(u8, operation, "NativeExecutionRead"))
+                    "Cannot observe native executions"
+                else
+                    "Could not read durable run state",
             }),
             .Unavailable => |feature| objectFrom(allocator, .{
                 ._tag = "/control/Unavailable",

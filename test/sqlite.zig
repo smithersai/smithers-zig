@@ -52,6 +52,10 @@ test "control cancel atomically records authenticated requests and rolls back jo
     try smithers.control.testing.sqliteCancelConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "control observes execution ancestry and tombstones within one migrated SQLite snapshot" {
+    try smithers.control.testing.sqliteExecutionConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "notification queue admission, cutoff and promotions stay atomic across SQLite connections" {
     try smithers.notifications.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

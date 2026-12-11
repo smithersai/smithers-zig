@@ -17,9 +17,7 @@ pub const NativeRead = struct {
     pub fn initExisting(native: *NativeRead, allocator: std.mem.Allocator, io: std.Io, state: []const u8, sqlite_library: []const u8, read_only: bool) !void {
         native.library = try smithers.sqlite.Library.open(sqlite_library);
         errdefer native.library.close();
-        const path = try allocator.dupeSentinel(u8, state, 0);
-        defer allocator.free(path);
-        native.connection = try smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = read_only, .create = false });
+        native.connection = try native.openExisting(allocator, io, state, read_only);
         errdefer native.closeConnection();
         native.writer = .{
             .client = native.connection.service(),
@@ -36,6 +34,12 @@ pub const NativeRead = struct {
         native.closeConnection();
         native.library.close();
         native.* = undefined;
+    }
+
+    pub fn openExisting(native: *const NativeRead, allocator: std.mem.Allocator, io: std.Io, file: []const u8, read_only: bool) !smithers.sqlite.Connection {
+        const path = try allocator.dupeSentinel(u8, file, 0);
+        defer allocator.free(path);
+        return smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = read_only, .create = false });
     }
 
     pub fn require(native: *NativeRead, sql: []const u8) !void {

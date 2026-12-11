@@ -12,8 +12,10 @@ const watch = @import("watch.zig");
 const journal = @import("../journal.zig");
 const triggers = @import("../triggers.zig");
 const trigger_list = @import("trigger_list.zig");
+const execution_list = @import("execution_list.zig");
 
 pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConformance;
+pub const sqliteExecutionConformance = @import("execution_sql_conformance.zig").sqliteConformance;
 const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
 
 pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
@@ -158,6 +160,15 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     const both = (try service.list(scratch, io, reader, .{ .filters = .{ .principalId = user.id } })).ok;
     try std.testing.expectEqual(@as(usize, 2), both.items.len);
     try std.testing.expectEqualStrings("run-peer", both.items[1].runId);
+
+    const unavailable = (try protocol.objectFrom(scratch, .{ .runId = "run-owned", .executionIds = [_][]const u8{"run-owned"} })).object;
+    const no_engine = (try execution_list.list(scratch, io, restricted, service, null, unavailable)).page.object;
+    try std.testing.expect(no_engine.get("source").? == .null);
+    try std.testing.expect(no_engine.get("revision").? == .null);
+    try std.testing.expectEqualStrings("unsupported", no_engine.get("items").?.array.items[0].object.get("reason").?.string);
+    const foreign_root = (try protocol.objectFrom(scratch, .{ .runId = "run-peer", .executionIds = [_][]const u8{"run-peer"} })).object;
+    const refused_root = (try execution_list.list(scratch, io, restricted, service, null, foreign_root)).fail;
+    try std.testing.expect(refused_root == .RunNotFound);
 
     const orders = [_]?protocol.Order{ null, .oldest, .newest };
     const sorted = [orders.len][7][]const u8{
