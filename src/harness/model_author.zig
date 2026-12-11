@@ -92,6 +92,8 @@ pub fn requestJson(allocator: Allocator, model_id: []const u8, request: session.
         writer.writeAll("\n\nAvailable host tools\n") catch return error.OutOfMemory;
         for (request.tools) |tool| {
             writer.print("- {s}\n  {s}\n", .{ tool.name, tool.description }) catch return error.OutOfMemory;
+            if (tool.input_schema_json) |schema|
+                writer.print("  Input schema {s}\n", .{schema}) catch return error.OutOfMemory;
             if (task.written().len > 1024 * 1024) return error.ResourceLimit;
         }
     }

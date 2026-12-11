@@ -2,6 +2,7 @@
 const std = @import("std");
 const crypto = @import("../crypto.zig");
 const runner = @import("runner.zig");
+pub const max_tool_schema_bytes = 64 * 1024;
 
 pub const CallKey = struct {
     link: u32,
@@ -23,6 +24,7 @@ pub const Entry = struct {
     name: []const u8,
     description: []const u8,
     capabilities: ?[]const []const u8 = null,
+    input_schema_json: ?[]const u8 = null,
     digest: ?[]const u8 = null,
     context: ?*anyopaque = null,
     invoke: *const fn (?*anyopaque, std.mem.Allocator, std.Io, std.json.Value, CallSlot) runner.ScriptFailure!Result,
@@ -46,6 +48,11 @@ pub const Catalog = struct {
             if (source.name.len == 0 or source.name.len > 256) return error.InvalidEntry;
             entry.name = try text(arena, source.name);
             entry.description = try text(arena, source.description);
+            if (source.input_schema_json) |schema| {
+                if (schema.len == 0 or schema.len > max_tool_schema_bytes or std.mem.findScalar(u8, schema, '\n') != null)
+                    return error.InvalidEntry;
+                entry.input_schema_json = try text(arena, schema);
+            }
             if (source.capabilities) |claims| {
                 const copy = try arena.alloc([]const u8, claims.len);
                 for (claims, copy) |claim, *value| value.* = try text(arena, claim);
@@ -81,11 +88,19 @@ fn text(arena: std.mem.Allocator, value: []const u8) Catalog.Error![]const u8 {
 
 fn declarationDigest(allocator: std.mem.Allocator, digest: crypto.Digest, entry: Entry) Catalog.Error![64]u8 {
     // Field order is the RFC 8785 order for this three-field declaration.
-    const bytes = try std.json.Stringify.valueAlloc(allocator, .{
-        .capabilities = entry.capabilities,
-        .description = entry.description,
-        .name = entry.name,
-    }, .{});
+    const bytes = if (entry.input_schema_json) |schema|
+        try std.json.Stringify.valueAlloc(allocator, .{
+            .capabilities = entry.capabilities,
+            .description = entry.description,
+            .inputSchema = schema,
+            .name = entry.name,
+        }, .{})
+    else
+        try std.json.Stringify.valueAlloc(allocator, .{
+            .capabilities = entry.capabilities,
+            .description = entry.description,
+            .name = entry.name,
+        }, .{});
     defer allocator.free(bytes);
     return digest.digest(bytes);
 }
