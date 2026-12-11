@@ -150,7 +150,7 @@ const Scan = struct {
 
 pub const ProjectionError = Allocator.Error || error{InvalidPayload};
 
-fn cardProjection(arena: Allocator, value: json.Json, id: []const u8) ProjectionError!json.Object {
+pub fn cardProjection(arena: Allocator, value: json.Json, id: []const u8) ProjectionError!json.Object {
     const card = try json.object(value);
     const plan_id = try json.field(card, "planId");
     if (!std.mem.eql(u8, id, plan_id)) return error.InvalidPayload;
@@ -183,7 +183,7 @@ fn cardProjection(arena: Allocator, value: json.Json, id: []const u8) Projection
     return output;
 }
 
-fn envelope(arena: Allocator, value: json.Json) ProjectionError!json.Object {
+pub fn envelope(arena: Allocator, value: json.Json) ProjectionError!json.Object {
     const fields = try json.object(value);
     var output: json.Object = .empty;
     for ([_][]const u8{ "capabilities", "flows", "hostImports" }) |name| {

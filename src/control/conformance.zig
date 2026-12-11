@@ -397,4 +397,10 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
         try std.testing.expectEqual(@as(usize, 1), page.entries.len);
         try std.testing.expectEqualStrings(event, page.entries[0].event_type);
     }
+    try @import("launch_conformance.zig").verify(allocator, io, store, &decision_history, port);
+    const launched = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-1" } })).ok.items[0];
+    try std.testing.expectEqualStrings("launch-fixture", launched.planId.?);
+    try std.testing.expectEqualStrings("review-fixture", launched.planDigest.?);
+    try std.testing.expectEqualStrings("execution-fixture", launched.executionDigest.?);
+    try std.testing.expectEqualStrings("operator", launched.launchedBy.?.kind);
 }

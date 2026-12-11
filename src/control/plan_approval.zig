@@ -9,6 +9,7 @@ const json = @import("../rpc/json.zig");
 const authority = @import("approval_authority.zig");
 const plans = @import("plan_list.zig");
 const protocol = @import("protocol.zig");
+const MutationIdentity = @import("mutation_identity.zig").Identity;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -89,23 +90,15 @@ pub const SqliteService = struct {
             return persistence();
         const actor = request.principal.actor;
         if (!actor.valid()) return .{ .fail = .{ .Unauthorized = {} } };
-        const stable_actor = protocol.objectFrom(temp, actor) catch |err| return hostOrPersistence(err);
-        const actor_json = canonical.serialize(temp, stable_actor) catch |err| return hostOrPersistence(err);
-        const actor_hash = store.digest.digest(actor_json) catch return persistence();
-        const operation = @tagName(request.decision);
-        const key = try std.fmt.allocPrint(temp, "{s}:actor:{s}:{s}", .{ operation, &actor_hash, input.key });
-        const intent = protocol.objectFrom(temp, .{ .operation = operation, .actor = stable_actor, .intent = input.normalized }) catch |err| return hostOrPersistence(err);
-        const encoded = canonical.serialize(temp, intent) catch |err| return hostOrPersistence(err);
-        const hash = store.digest.digest(encoded) catch return persistence();
-        const fingerprint = try std.fmt.allocPrint(temp, "control-mutation:v2:{s}", .{&hash});
+        const identity = MutationIdentity.make(temp, store.digest, @tagName(request.decision), actor, input.key, input.normalized) catch |err| return hostOrPersistence(err);
         var change: Operation = .{
             .arena = arena,
             .io = io,
             .store = store,
             .input = input,
             .request = request,
-            .key = key,
-            .fingerprint = fingerprint,
+            .key = identity.key,
+            .fingerprint = identity.fingerprint,
         };
         writer.write(.{ .context = &change, .run = Operation.run }) catch |err| return hostOrPersistence(err);
         return change.result orelse persistence();

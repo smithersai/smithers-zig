@@ -42,20 +42,42 @@ pub const LaunchActor = struct {
     }
 };
 
+pub const LaunchReview = struct {
+    planId: []const u8,
+    planDigest: []const u8,
+    executionDigest: ?[]const u8 = null,
+
+    fn valid(review: LaunchReview) bool {
+        return validText(review.planId, 4096) and validText(review.planDigest, 4096) and
+            (if (review.executionDigest) |pin| validText(pin, 4096) else true);
+    }
+
+    pub fn eql(left: LaunchReview, right: LaunchReview) bool {
+        if (!std.mem.eql(u8, left.planId, right.planId) or !std.mem.eql(u8, left.planDigest, right.planDigest)) return false;
+        const pin = left.executionDigest orelse return right.executionDigest == null;
+        return std.mem.eql(u8, pin, right.executionDigest orelse return false);
+    }
+};
+
 pub const Launch = struct {
     sequence: u64,
     actor: ?LaunchActor = null,
+    review: ?LaunchReview = null,
 
     pub fn valid(launch: Launch) bool {
         if (launch.sequence > (1 << 53) - 1) return false;
-        return if (launch.actor) |actor| actor.valid() else true;
+        if (launch.actor) |actor| if (!actor.valid()) return false;
+        return if (launch.review) |review| review.valid() else true;
     }
 
     pub fn eql(left: Launch, right: Launch) bool {
         if (left.sequence != right.sequence) return false;
-        const actor = left.actor orelse return right.actor == null;
-        const other = right.actor orelse return false;
-        return std.mem.eql(u8, actor.id, other.id) and std.mem.eql(u8, actor.kind, other.kind);
+        if (left.actor) |actor| {
+            const other = right.actor orelse return false;
+            if (!std.mem.eql(u8, actor.id, other.id) or !std.mem.eql(u8, actor.kind, other.kind)) return false;
+        } else if (right.actor != null) return false;
+        const review = left.review orelse return right.review == null;
+        return review.eql(right.review orelse return false);
     }
 };
 

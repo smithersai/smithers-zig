@@ -227,6 +227,8 @@ pub const ControlError = union(enum) {
     Unauthorized: void,
     RunNotFound: []const u8,
     PlanNotFound: []const u8,
+    PlanDenied: []const u8,
+    LaunchFailed: []const u8,
     AlreadyResolved: []const u8,
     PlanDigestMismatch: PlanMismatch,
     EnvelopeMismatch: PlanMismatch,
@@ -246,6 +248,8 @@ pub const ControlError = union(enum) {
             .InvalidInput => |issue| objectFrom(allocator, .{ ._tag = "/control/InvalidInput", .code = "invalid_input", .issue = issue }),
             .RunNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/RunNotFound", .code = "run_not_found", .runId = id }),
             .PlanNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/PlanNotFound", .code = "plan_not_found", .planId = id }),
+            .PlanDenied => |id| objectFrom(allocator, .{ ._tag = "/control/PlanDenied", .code = "plan_denied", .planId = id }),
+            .LaunchFailed => |id| objectFrom(allocator, .{ ._tag = "/control/LaunchFailed", .code = "launch_failed", .runId = id, .message = "The host could not admit the approved execution" }),
             .AlreadyResolved => |id| objectFrom(allocator, .{ ._tag = "/control/AlreadyResolved", .code = "already_resolved", .requestId = id }),
             .PlanDigestMismatch, .EnvelopeMismatch => |values| objectFrom(allocator, .{
                 ._tag = if (fault == .PlanDigestMismatch) "/control/PlanDigestMismatch" else "/control/EnvelopeMismatch",

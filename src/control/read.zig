@@ -190,15 +190,16 @@ pub const ReadService = struct {
         const updated = @max(row.createdAtMs, row.startedAtMs orelse 0, row.finishedAtMs orelse 0, row.snapshot.heartbeatAtMs orelse 0, row.cancelRequestedAtMs orelse 0, row.cancelAcknowledgedAtMs orelse 0);
         if (updated > protocol.max_safe_integer) return error.PersistenceFailed;
         const reason = if (wait) |value| value.reason else try service.executorReason(row, status, updated);
+        const review = if (row.launch) |launch| launch.review else null;
         return .{
             .runId = try arena.dupe(u8, row.runId),
             .flowId = try arena.dupe(u8, flow),
             .status = status,
             .createdAt = entry.key.createdAt,
             .updatedAt = @intCast(updated),
-            .planId = try duplicate(arena, state.value.planId),
-            .planDigest = try duplicate(arena, state.value.planDigest),
-            .executionDigest = try duplicate(arena, state.value.executionDigest),
+            .planId = try duplicate(arena, if (review) |verified| verified.planId else state.value.planId),
+            .planDigest = try duplicate(arena, if (review) |verified| verified.planDigest else state.value.planDigest),
+            .executionDigest = try duplicate(arena, if (review) |verified| verified.executionDigest else state.value.executionDigest),
             .engineVersion = try duplicate(arena, state.value.engineVersion),
             .launchedBy = if (entry.launched_by) |by| .{ .id = try arena.dupe(u8, by.id), .kind = try arena.dupe(u8, by.kind) } else null,
             .parentRunId = try duplicate(arena, entry.parent_run_id),

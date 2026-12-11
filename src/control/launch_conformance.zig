@@ -1,0 +1,229 @@
+//! Exercises Control admission, its durable receipt and recovery against SQLite.
+const std = @import("std");
+const database = @import("../database.zig");
+const claimed = @import("../claimed_runtime.zig");
+const engine = @import("../engine.zig");
+const plan = @import("../plan.zig");
+const runs = @import("../run_store.zig");
+const journal = @import("../journal.zig");
+const json = @import("../rpc/json.zig");
+const approval = @import("plan_approval.zig");
+const launch = @import("launch.zig");
+const protocol = @import("protocol.zig");
+
+pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, decisions: approval.Port) !void {
+    var owned: std.heap.ArenaAllocator = .init(allocator);
+    defer owned.deinit();
+    const scratch = owned.allocator();
+    const Seed = struct {
+        card: []const u8,
+        request: []const u8,
+        pin: []const u8 = "execution-fixture",
+
+        fn install(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            const seed: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            _ = try tx.execute("CREATE TABLE control_sequences (name TEXT PRIMARY KEY,value INTEGER NOT NULL)", &.{}, null);
+            _ = try tx.execute("INSERT INTO control_sequences VALUES('run',0)", &.{}, null);
+            _ = try tx.execute("INSERT INTO control_plans VALUES('launch-fixture',?1,?2,'pending')", &.{
+                .{ .text = seed.card },
+                .{ .text = "{\"trigger\":{\"event\":\"fixture\"},\"payload\":7}" },
+            }, null);
+            _ = try tx.execute("INSERT INTO control_tokens VALUES('Plan','','launch-fixture','launch-fixture',?1,0,NULL,NULL)", &.{
+                .{ .text = seed.request },
+            }, null);
+            _ = try tx.execute(
+                "CREATE TRIGGER fail_admission BEFORE INSERT ON flows_journal_events WHEN NEW.event_type='control.run.accepted' " ++
+                    "BEGIN SELECT RAISE(ABORT,'fixture'); END",
+                &.{},
+                null,
+            );
+        }
+
+        fn repair(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute("DROP TRIGGER fail_admission", &.{}, null);
+        }
+
+        fn drift(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            const seed: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            const affected = try tx.execute(
+                "UPDATE control_plans SET card_json=json_set(card_json,'$.executionDigest',?1) WHERE plan_id='launch-fixture'",
+                &.{.{ .text = seed.pin }},
+                null,
+            );
+            if (affected != 1) return error.Constraint;
+        }
+    };
+
+    const ID = "launch-fixture";
+    var compiled = try plan.compile(scratch, .standard, .{
+        .flow = "review-native",
+        .plan_id = ID,
+        .nodes = &.{.{ .id = "step-fixture", .material = .{ .body = .null } }},
+    });
+    defer compiled.deinit();
+    const graph = try std.json.parseFromSliceLeaky(json.Json, scratch, try compiled.encode(scratch), .{});
+    const envelope = try protocol.objectFrom(scratch, .{
+        .capabilities = [_][]const u8{"fs:read:fixture/**"},
+        .flows = [_][]const u8{},
+        .budget = @as(json.Json, .{ .object = .empty }),
+    });
+    const target = try protocol.objectFrom(scratch, .{ ._tag = "Plan", .planId = ID, .digest = "review-fixture", .envelope = envelope });
+    const decision = try protocol.objectFrom(scratch, .{ .target = target, .scope = "once", .idempotencyKey = "review-once" });
+    const card = try protocol.objectFrom(scratch, .{
+        .planId = ID,
+        .flowId = "review-native",
+        .digest = "review-fixture",
+        .executionDigest = "execution-fixture",
+        .inputSummary = "A native launch fixture",
+        .envelope = envelope,
+        .approval = decision,
+        .deployClass = false,
+        .nodes = [_]json.Json{},
+        .plan = graph,
+    });
+    var seed: Seed = .{
+        .card = try std.json.Stringify.valueAlloc(scratch, card, .{}),
+        .request = try std.json.Stringify.valueAlloc(scratch, target, .{}),
+    };
+    try history.writer.write(.{ .context = &seed, .run = Seed.install });
+
+    const Fixture = struct {
+        store: runs.RunStore,
+        wakes: usize = 0,
+        calls: usize = 0,
+        transitions: usize = 0,
+        approvals: usize = 0,
+
+        fn approve(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, principal: protocol.Principal, reviewed: launch.Review) launch.ApprovalError!void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.Unauthorized));
+            fixture.approvals += 1;
+            if (!std.mem.eql(u8, principal.actor.id, "local") or !std.mem.eql(u8, principal.actor.kind, "operator"))
+                return error.Unauthorized;
+            if (!std.mem.eql(u8, reviewed.execution_digest orelse return error.Unauthorized, "execution-fixture") or
+                !std.mem.eql(u8, reviewed.flow, "review-native")) return error.Unauthorized;
+        }
+
+        fn wake(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, id: []const u8) launch.AdmissionError!void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.LaunchFailed));
+            var row = fixture.store.get(id) catch return error.LaunchFailed;
+            defer row.deinit();
+            if (row.row().snapshot.status != .pending) return error.LaunchFailed;
+            fixture.wakes += 1;
+            if (fixture.wakes == 1) return error.LaunchFailed;
+        }
+
+        fn run(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, action: engine.ActionRequest) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.ActionDispatchFailed));
+            fixture.calls += 1;
+            const rights = action.authority orelse return error.CapabilityOutsideGrant;
+            if (!rights.allows(.{ .action = .@"fs:read", .resource = "fixture/allowed" }) or
+                rights.allows(.{ .action = .@"fs:read", .resource = "outside" })) return error.CapabilityOutsideGrant;
+            return .{ .success = .{ .integer = 3 } };
+        }
+
+        fn observe(context: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            fixture.transitions += 1;
+        }
+    };
+    var fixture: Fixture = .{ .store = store };
+    var random = std.Random.DefaultPrng.init(1895);
+    const runtime: claimed.ClaimedRuntime = .{
+        .run_store = store,
+        .actions = .{ .context = &fixture, .run = Fixture.run },
+        .observer = .{ .context = &fixture, .transition = Fixture.observe },
+        .random = random.random(),
+        .policy = .{ .initial_ms = 10, .factor = 1, .max_ms = 10, .max_attempts = 2 },
+    };
+    const admission: launch.NativeAdmission = .{ .runtime = runtime };
+    const service: launch.SqliteService = .{
+        .history = history,
+        .clock = store.clock,
+        .digest = .standard,
+        .redactor = .structural,
+        .approval = .{ .context = &fixture, .authorize = Fixture.approve },
+        .admission = admission.service(),
+        .handoff = .{ .context = &fixture, .wake = Fixture.wake },
+    };
+    const port = service.service();
+    const principal: protocol.Principal = .{ .actor = .{ .id = "local", .kind = "operator" }, .stamped_at = 0 };
+    const input = try launch.Input.decode(scratch, (try protocol.objectFrom(scratch, .{
+        .planId = ID,
+        .digest = "review-fixture",
+        .idempotencyKey = "launch-once",
+        .envelope = envelope,
+    })).object);
+    const parked = (try port.launch(port.context, scratch, io, principal, input)).receipt.object;
+    try std.testing.expectEqualStrings("Parked", try json.field(parked, "_tag"));
+    try std.testing.expectEqualStrings("launch-once", try json.field(parked, "receiptId"));
+    try std.testing.expectEqual(@as(usize, 0), fixture.approvals);
+    try std.testing.expectError(error.NotFoundRow, store.get("run-1"));
+
+    const vote = try approval.Input.decode(scratch, decision, principal, .approved);
+    try std.testing.expectEqualStrings("Accepted", try json.field((try decisions.decide(decisions.context, scratch, io, vote)).receipt.object, "_tag"));
+    var changed = input;
+    changed.digest = "changed";
+    try std.testing.expect((try port.launch(port.context, scratch, io, principal, changed)).fail == .PlanDigestMismatch);
+    changed = input;
+    changed.envelope = try protocol.objectFrom(scratch, .{ .capabilities = [_][]const u8{}, .flows = [_][]const u8{}, .budget = @as(json.Json, .{ .object = .empty }) });
+    try std.testing.expect((try port.launch(port.context, scratch, io, principal, changed)).fail == .EnvelopeMismatch);
+    var foreign = principal;
+    foreign.actor.kind = "user";
+    try std.testing.expect((try port.launch(port.context, scratch, io, foreign, input)).fail == .Unauthorized);
+    try std.testing.expect((try port.launch(port.context, scratch, io, principal, input)).fail == .PersistenceError);
+    try std.testing.expectError(error.NotFoundRow, store.get("run-1"));
+    try std.testing.expectEqual(@as(usize, 0), fixture.wakes);
+    try history.writer.write(.{ .context = null, .run = Seed.repair });
+
+    const wake_failure = (try port.launch(port.context, scratch, io, principal, input)).fail;
+    try std.testing.expectEqualStrings("run-1", wake_failure.LaunchFailed);
+    seed.pin = "different-fixture";
+    try history.writer.write(.{ .context = &seed, .run = Seed.drift });
+    try std.testing.expect((try port.launch(port.context, scratch, io, principal, input)).fail == .LaunchFailed);
+    try std.testing.expectEqual(@as(usize, 1), fixture.wakes);
+    seed.pin = "execution-fixture";
+    try history.writer.write(.{ .context = &seed, .run = Seed.drift });
+    const repeated = (try port.launch(port.context, scratch, io, principal, input)).receipt.object;
+    try std.testing.expectEqualStrings("AlreadyApplied", try json.field(repeated, "_tag"));
+    try std.testing.expectEqualStrings("run-1", try json.field(repeated, "runId"));
+    try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 0), fixture.transitions);
+    try std.testing.expect((try port.launch(port.context, scratch, io, foreign, input)).fail == .Unauthorized);
+    try std.testing.expectEqualStrings("Conflict", try json.field((try port.launch(port.context, scratch, io, principal, changed)).receipt.object, "_tag"));
+    try std.testing.expectError(error.NotFoundRow, store.get("run-2"));
+
+    const Receipt = struct {
+        found: bool = false,
+
+        fn read(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
+            const receipt: *@This() = @ptrCast(@alignCast(context orelse return error.Schema));
+            if (receipt.found or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1) return error.Schema;
+            receipt.found = true;
+        }
+    };
+    var receipt: Receipt = .{};
+    try history.writer.query("SELECT 1 FROM control_mutations WHERE mutation_key=?1 AND fingerprint=?2", &.{
+        .{ .text = "run:actor:0829c72cd461579d030ed810aa336096662df97ca838cbc236e14f19b90445dd:launch-once" },
+        .{ .text = "control-mutation:v2:7d38e7600838cbe0e18cbc43171ff1baf3a019a5d5e9aea6c375ae26ea9f8916" },
+    }, .{ .context = &receipt, .row = Receipt.read });
+    try std.testing.expect(receipt.found);
+    const log: journal.Journal = .{ .io = io, .store = history.service(), .digest = .standard, .redactor = .structural };
+    var events = try log.entries(allocator, .{ .run_id = "run-1", .limit = 10 });
+    defer events.deinit();
+    try std.testing.expectEqual(@as(usize, 1), events.entries.len);
+    const entry = events.entries[0];
+    try std.testing.expectEqualStrings("control.run.accepted", entry.event_type);
+    const fact = (try std.json.parseFromSliceLeaky(json.Json, scratch, entry.payload_json, .{})).object;
+    try std.testing.expectEqualStrings("created", try json.field(fact, "baseline"));
+    try std.testing.expectEqualStrings("fixture", try json.field(fact.get("trigger").?.object, "event"));
+    const summary = fact.get("run").?.object;
+    try std.testing.expectEqualStrings("operator", try json.field(summary.get("launchedBy").?.object, "kind"));
+    try std.testing.expectEqualStrings("execution-fixture", try json.field(summary, "executionDigest"));
+
+    const result = try runtime.advance("run-1", compiled, .{ .owner = .{ .host_id = "fixture", .pid = 7, .nonce = "lease" } });
+    try std.testing.expectEqual(engine.Status.completed, result);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqualStrings("AlreadyApplied", try json.field((try port.launch(port.context, scratch, io, principal, input)).receipt.object, "_tag"));
+    try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
+}
