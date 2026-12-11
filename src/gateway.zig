@@ -4,6 +4,7 @@ const rpc = @import("rpc.zig");
 const json = @import("rpc/json.zig");
 const model = @import("gateway/model.zig");
 const authority = @import("gateway/authority.zig");
+const trace = @import("observability/trace.zig");
 pub const route = @import("gateway/route.zig");
 pub const tickets = @import("gateway/tickets.zig");
 pub const http = @import("gateway/http.zig");
@@ -35,6 +36,8 @@ pub const Request = struct {
     /// The scheme established by the transport. Forwarding headers are inert.
     scheme: ?Scheme = null,
     body: ?Body = null,
+    /// Detached parent for application telemetry under the active request.
+    trace_context: ?trace.Context = null,
 };
 
 pub const Authorizer = struct {

@@ -31,30 +31,42 @@ const Known = union(enum) {
 /// A recognized format with duplicate physical fields is ambiguous. It may
 /// fall through to another independently valid format.
 pub fn fromHeaders(headers: []const Header) ?Remote {
+    var decoder: Decoder = .{};
+    for (headers) |header| decoder.add(header);
+    return decoder.decode();
+}
+
+/// Borrows only recognized headers until decode copies their binary identity.
+pub const Decoder = struct {
     const known = std.enums.values(Field);
-    var fields: [known.len]Known = @splat(.absent);
-    for (headers) |header| {
+    fields: [known.len]Known = @splat(.absent),
+
+    pub fn add(decoder: *Decoder, header: Header) void {
         inline for (known) |field| {
             if (std.ascii.eqlIgnoreCase(header.name, @tagName(field))) {
-                const slot = &fields[@backingInt(field)];
+                const slot = &decoder.fields[@backingInt(field)];
                 slot.* = if (slot.* == .absent) .{ .present = header.value } else .ambiguous;
             }
         }
     }
-    if (fields[@backingInt(Field.traceparent)].value()) |value| {
-        if (w3c(value)) |context| return .{ .format = .w3c, .context = context };
+
+    pub fn decode(decoder: *const Decoder) ?Remote {
+        const fields = &decoder.fields;
+        if (fields[@backingInt(Field.traceparent)].value()) |value| {
+            if (w3c(value)) |context| return .{ .format = .w3c, .context = context };
+        }
+        if (fields[@backingInt(Field.b3)].value()) |value| {
+            if (b3(value)) |context| return .{ .format = .b3, .context = context };
+        }
+        const trace_id = fields[@backingInt(Field.@"x-b3-traceid")].value() orelse return null;
+        const span_id = fields[@backingInt(Field.@"x-b3-spanid")].value() orelse return null;
+        const sampled = fields[@backingInt(Field.@"x-b3-sampled")];
+        const flags = fields[@backingInt(Field.@"x-b3-flags")];
+        if (sampled == .ambiguous or flags == .ambiguous) return null;
+        const context = xb3(trace_id, span_id, sampled.value(), flags.value()) orelse return null;
+        return .{ .format = .xb3, .context = context };
     }
-    if (fields[@backingInt(Field.b3)].value()) |value| {
-        if (b3(value)) |context| return .{ .format = .b3, .context = context };
-    }
-    const trace_id = fields[@backingInt(Field.@"x-b3-traceid")].value() orelse return null;
-    const span_id = fields[@backingInt(Field.@"x-b3-spanid")].value() orelse return null;
-    const sampled = fields[@backingInt(Field.@"x-b3-sampled")];
-    const flags = fields[@backingInt(Field.@"x-b3-flags")];
-    if (sampled == .ambiguous or flags == .ambiguous) return null;
-    const context = xb3(trace_id, span_id, sampled.value(), flags.value()) orelse return null;
-    return .{ .format = .xb3, .context = context };
-}
+};
 
 pub fn w3c(value: []const u8) ?trace.Context {
     if (value.len != 55 or !std.mem.eql(u8, value[0..3], "00-") or
@@ -207,8 +219,12 @@ pub fn beginClient(tracer: trace.Tracer, inherited: ?trace.Context, method: std.
 }
 
 pub fn beginServer(tracer: trace.Tracer, inherited: ?trace.Context, method: std.http.Method, headers: []const Header, options: Options) trace.Error!Exchange {
-    const parent = if (options.policy == .propagated) fromHeaders(headers) else null;
-    return Exchange.begin(tracer, if (parent) |remote| remote.context else inherited, method, options, .server);
+    return beginServerRemote(tracer, inherited, method, if (options.policy == .propagated) fromHeaders(headers) else null, options);
+}
+
+pub fn beginServerRemote(tracer: trace.Tracer, inherited: ?trace.Context, method: std.http.Method, remote: ?Remote, options: Options) trace.Error!Exchange {
+    const parent = if (options.policy == .propagated) remote else null;
+    return Exchange.begin(tracer, if (parent) |selected| selected.context else inherited, method, options, .server);
 }
 
 /// A transport keeps this exchange at a stable address until its scope has
@@ -264,11 +280,17 @@ pub const Exchange = struct {
         return if (exchange.span) |*span| span.end(exit) else .suppressed;
     }
 
+    pub fn recordResponseStatus(exchange: *Exchange, status: std.http.Status) trace.Error!void {
+        if (exchange.span) |*span| {
+            _ = try span.attribute(.{ .key = "http.response.status_code", .value = .{ .integer = @backingInt(status) } });
+        }
+    }
+
     /// Reports native telemetry separately from the transport's response.
     pub fn response(exchange: *Exchange, status: std.http.Status) trace.Error!trace.Offer {
         const span = if (exchange.span) |*span| span else return .suppressed;
         const code = @backingInt(status);
-        _ = try span.attribute(.{ .key = "http.response.status_code", .value = .{ .integer = code } });
+        try exchange.recordResponseStatus(status);
         const client = exchange.kind == .client;
         if (code < (if (client) @as(u16, 400) else 500) or code >= 600) return span.end(.success);
         const label = "HTTP ".* ++ [_]u8{

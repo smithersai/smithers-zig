@@ -1,10 +1,12 @@
 //! Scoped native HTTP/1 transport for the headless gateway.
 const std = @import("std");
 const gateway = @import("../gateway.zig");
+const http_trace = @import("../observability/http_trace.zig");
+const trace = @import("../observability/trace.zig");
 const Io = std.Io;
 const Http = std.http;
 
-pub const Stage = enum { bind, accept, head, body, dispatch, write, deadline };
+pub const Stage = enum { bind, accept, head, body, dispatch, write, deadline, tracing };
 pub const Observer = struct {
     context: ?*anyopaque,
     failed: *const fn (?*anyopaque, Stage, anyerror) void,
@@ -14,6 +16,13 @@ pub const Options = struct {
     request_timeout: Io.Duration = .fromSeconds(300),
     kernel_backlog: u31 = 64,
     observer: ?Observer = null,
+    tracing: ?Tracing = null,
+};
+
+pub const Tracing = struct {
+    tracer: trace.Tracer,
+    /// Use local policy when trace identities from peers should be ignored.
+    policy: http_trace.Policy = .propagated,
 };
 
 pub const Server = struct {
@@ -130,48 +139,97 @@ pub const Server = struct {
             }
             return;
         };
-        var arena: std.heap.ArenaAllocator = .init(allocator);
-        defer arena.deinit();
-        var conn: Connection = .{ .request = &request, .observer = server.options.observer };
-        const ingress = conn.ingress(arena.allocator()) catch |err| switch (err) {
-            error.AmbiguousRequest => {
-                report(server.options.observer, .head, err);
-                return Connection.send(&conn, io, .{ .status = .bad_request });
-            },
-            error.UnsupportedExpectation => {
-                report(server.options.observer, .head, err);
-                return Connection.send(&conn, io, .{ .status = .expectation_failed });
-            },
-            error.UnsupportedEncoding => {
-                report(server.options.observer, .head, err);
-                return Connection.send(&conn, io, .{ .status = .unsupported_media_type });
-            },
-            else => return err,
-        };
-        server.gateway.handle(arena.allocator(), io, ingress, .{ .context = &conn, .send = Connection.send, .stream = Connection.startStream }) catch |err| {
-            if (err == error.Canceled) return error.Canceled;
-            if (input.err) |cause| if (cause == error.Canceled) return error.Canceled;
-            if (output.err) |cause| if (cause == error.Canceled) return error.Canceled;
-            report(server.options.observer, if (conn.sent) .write else .dispatch, @as(?anyerror, output.err) orelse err);
-            if (!conn.sent) try Connection.send(&conn, io, .{ .status = .internal_server_error });
-            return err;
-        };
-        if (!conn.sent) {
-            report(server.options.observer, .dispatch, error.MissingGatewayResponse);
-            try Connection.send(&conn, io, .{ .status = .internal_server_error });
-            return error.MissingGatewayResponse;
-        }
+        return serveHead(server.gateway, server.options, allocator, io, &request, .{ .input = &input.err, .output = &output.err });
     }
 };
+
+const WireErrors = struct {
+    input: ?*const ?Io.net.Stream.Reader.Error = null,
+    output: ?*const ?Io.net.Stream.Writer.Error = null,
+
+    fn checkCancel(wire: WireErrors) Io.Cancelable!void {
+        if (wire.input) |input| if (input.*) |err| if (err == error.Canceled) return error.Canceled;
+        if (wire.output) |output| if (output.*) |err| if (err == error.Canceled) return error.Canceled;
+    }
+};
+
+fn serveHead(host: gateway.Gateway, options: Options, allocator: std.mem.Allocator, io: Io, request: *Http.Server.Request, wire: WireErrors) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var conn: Connection = .{ .request = request, .observer = options.observer };
+    var decoder: http_trace.Decoder = .{};
+    const collect_peer = if (options.tracing) |tracing| tracing.policy == .propagated else false;
+    var ingress = conn.ingress(scratch, if (collect_peer) &decoder else null) catch |err| switch (err) {
+        error.AmbiguousRequest => {
+            report(options.observer, .head, err);
+            return Connection.send(&conn, io, .{ .status = .bad_request });
+        },
+        error.UnsupportedExpectation => {
+            report(options.observer, .head, err);
+            return Connection.send(&conn, io, .{ .status = .expectation_failed });
+        },
+        error.UnsupportedEncoding => {
+            report(options.observer, .head, err);
+            return Connection.send(&conn, io, .{ .status = .unsupported_media_type });
+        },
+        else => return err,
+    };
+    var exchange: ?http_trace.Exchange = null;
+    if (options.tracing) |tracing| {
+        if (tracing.policy != .disabled) {
+            exchange = http_trace.beginServerRemote(tracing.tracer, null, ingress.method, decoder.decode(), .{
+                .policy = tracing.policy,
+            }) catch |err| block: {
+                if (err != error.Canceled) report(options.observer, .tracing, err);
+                break :block null;
+            };
+        }
+    }
+    defer if (exchange) |*active| active.deinit();
+    if (exchange) |*active| ingress.trace_context = active.current();
+
+    const result = dispatchHead(host, scratch, io, ingress, &conn, wire);
+    if (exchange) |*active| completeTrace(active, options.tracing.?.tracer.io, options.observer, conn.status, result);
+    return result;
+}
+
+fn dispatchHead(host: gateway.Gateway, allocator: std.mem.Allocator, io: Io, ingress: gateway.Request, conn: *Connection, wire: WireErrors) !void {
+    host.handle(allocator, io, ingress, .{ .context = conn, .send = Connection.send, .stream = Connection.startStream }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        try wire.checkCancel();
+        const write_error = if (wire.output) |output| @as(?anyerror, output.*) else null;
+        report(conn.observer, if (conn.status != null) .write else .dispatch, write_error orelse err);
+        if (conn.status == null) try Connection.send(conn, io, .{ .status = .internal_server_error });
+        return err;
+    };
+    if (conn.status == null) {
+        report(conn.observer, .dispatch, error.MissingGatewayResponse);
+        try Connection.send(conn, io, .{ .status = .internal_server_error });
+        return error.MissingGatewayResponse;
+    }
+}
+
+fn completeTrace(exchange: *http_trace.Exchange, io: Io, observer: ?Observer, status: ?Http.Status, result: anyerror!void) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const finalized = if (result) |_| exchange.response(status orelse .internal_server_error) else |err| block: {
+        if (err != error.Canceled and status == .internal_server_error) break :block exchange.response(.internal_server_error);
+        if (status) |attempted| exchange.recordResponseStatus(attempted) catch |failure| report(observer, .tracing, failure);
+        if (err == error.Canceled) break :block exchange.finish(.interrupted);
+        break :block exchange.finish(.{ .failure = &.{.{ .name = @errorName(err), .message = @errorName(err) }} });
+    };
+    _ = finalized catch |err| report(observer, .tracing, err);
+}
 
 const Connection = struct {
     request: *Http.Server.Request,
     observer: ?Observer,
     input: ?*Io.Reader = null,
     body_buffer: [4096]u8 = undefined,
-    sent: bool = false,
+    status: ?Http.Status = null,
 
-    fn ingress(conn: *Connection, allocator: std.mem.Allocator) !gateway.Request {
+    fn ingress(conn: *Connection, allocator: std.mem.Allocator, decoder: ?*http_trace.Decoder) !gateway.Request {
         const head = conn.request.head;
         if (head.transfer_compression != .identity) return error.UnsupportedEncoding;
         var request: gateway.Request = .{
@@ -187,6 +245,7 @@ const Connection = struct {
         var expect = false;
         var headers = conn.request.iterateHeaders();
         while (headers.next()) |header| {
+            if (decoder) |trace_decoder| trace_decoder.add(header);
             if (std.ascii.eqlIgnoreCase(header.name, "host")) {
                 try setHeader(allocator, &request.host, header.value);
             } else if (std.ascii.eqlIgnoreCase(header.name, "origin")) {
@@ -255,7 +314,7 @@ const Connection = struct {
     }
 
     fn responseOptions(conn: *Connection, reply: gateway.Reply, headers: *[2]Http.Header) !Http.Server.Request.RespondOptions {
-        if (conn.sent or @backingInt(reply.status) < 200) return error.InvalidResponse;
+        if (conn.status != null or @backingInt(reply.status) < 200) return error.InvalidResponse;
         var len: usize = 0;
         if (reply.content_type) |value| {
             if (!safeHeader(value)) return error.InvalidResponse;
@@ -270,7 +329,7 @@ const Connection = struct {
         // Admission refused the request before reading its body. Do not invite
         // the upload by emitting a late 100 Continue with the final response.
         conn.request.head.expect = null;
-        conn.sent = true;
+        conn.status = reply.status;
         return .{ .version = conn.request.head.version, .status = reply.status, .extra_headers = headers[0..len], .keep_alive = false };
     }
 };
@@ -306,4 +365,8 @@ fn bindingFailed(message: []const u8) Server.Start {
 
 test {
     _ = @import("http_conformance.zig");
+}
+
+test "native gateway tracing keeps request authority and telemetry failures independent" {
+    try @import("trace_conformance.zig").syntheticTransport(serveHead);
 }
