@@ -151,6 +151,21 @@ test "restore change plan matches pinned WASI commit, view, operation and checko
     invalid.operation_id = invalid.operation.contentHash();
     invalid.checkout.operation_id = invalid.operation_id;
     invalid.operation_heads = &.{invalid.operation_id};
+    var separate_heads = try restore.plan(allocator, invalid);
+    defer separate_heads.deinit();
+    var restored_view = try op_store.decodeView(allocator, separate_heads.transaction.rewritten.view.bytes, .{});
+    defer restored_view.deinit();
+    try std.testing.expectEqual(@as(usize, 2), restored_view.value.head_ids.len);
+    try std.testing.expectEqualSlices(u8, &separate_heads.after.commit_id, restored_view.value.workspaceCommit("default").?);
+    try std.testing.expect(for (restored_view.value.head_ids) |id| {
+        if (std.mem.eql(u8, id, &source_id)) break true;
+    } else false);
+
+    invalid.view.head_ids = &.{ &old_commit_id, &object.root_commit };
+    invalid.operation.view_id = invalid.view.contentHash();
+    invalid.operation_id = invalid.operation.contentHash();
+    invalid.checkout.operation_id = invalid.operation_id;
+    invalid.operation_heads = &.{invalid.operation_id};
     try std.testing.expectError(error.RequiresCommitHeadReconciliation, restore.plan(allocator, invalid));
 
     var source_index = try compact.initial(allocator, source_id, source_commit.value.change_id);

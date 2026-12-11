@@ -20,6 +20,12 @@ const working = @import("working_write.zig");
 const restore = @import("restore_engine.zig");
 const forget = @import("workspace_forget_engine.zig");
 const forget_plan = @import("workspace_forget_plan.zig");
+const working_copy = @import("working_copy.zig");
+const add = @import("workspace_add_engine.zig");
+const add_intent = @import("workspace_add_intent.zig");
+const add_plan = @import("workspace_add_plan.zig");
+const workspace_index = @import("workspace_index_write.zig");
+const workspace_open = @import("workspace_open.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -162,8 +168,17 @@ pub const Init = struct {
     input: *const fn (?*anyopaque, Allocator, Io) wire.HostError!init_plan.Input,
 };
 
-/// Mount a single preopened workspace. Requests never choose filesystem
-/// descriptors. The factory opens only the fixed embedded metadata folders.
+pub const WorkspaceAdd = struct {
+    context: ?*anyopaque,
+    /// Grant a fresh owned handle to a preopened directory at this physical
+    /// path, with no filesystem mutations. Recovery also requires a grant.
+    destination: *const fn (?*anyopaque, Allocator, Io, []const u8) wire.HostError!?Io.Dir,
+    seeds: *const fn (?*anyopaque, Allocator, Io) wire.HostError!add.Seeds,
+    options: add.Options = .{},
+};
+
+/// Mount a preopened workspace. Opening a linked repository requires a
+/// directory capability from the caller's resolver.
 pub const Root = struct {
     io: Io,
     path: []const u8,
@@ -175,6 +190,8 @@ pub const Root = struct {
     checkout_sync: checkout_apply.SyncDirectory = .{},
     initialize: Init,
     readers: directory.Options = .{},
+    linked: ?workspace_open.LinkedResolver = null,
+    add_workspace: ?WorkspaceAdd = null,
     init_options: init_publish.Options = .{},
     capture_options: capture.Options = .{},
     publication_options: publication.Options = .{},
@@ -195,18 +212,18 @@ pub const Root = struct {
         switch (request.operation) {
             .init => return root.init(allocator, io),
             .snapshot, .status, .diff, .restore, .opRestore, .workspaceForget => {},
-            else => return root.repository.apply(root.repository.context, allocator, io, request),
+            .workspaceAdd => |args| {
+                workspace_index.validateName(.{ .value = args.name }) catch
+                    return .{ .err = .{ .code = .unknown, .message = "invalid workspace name" } };
+                add_plan.validateDestination(args.path) catch
+                    return .{ .err = .{ .code = .unknown, .message = "invalid workspace destination" } };
+            },
         }
-        const openers = root.readers.openers;
-        const meta = openers.directory(openers.context, io, root.workspace, ".jj") catch |err|
+        var opened = workspace_open.open(allocator, io, root.workspace, .{ .openers = root.readers.openers, .linked = root.linked }) catch |err|
             return .{ .err = try repoError(err) };
-        defer meta.close(io);
-        const repo = openers.directory(openers.context, io, meta, "repo") catch |err|
-            return .{ .err = try repoError(err) };
-        defer repo.close(io);
-        const working_dir = openers.directory(openers.context, io, meta, "working_copy") catch |err|
-            return .{ .err = try repoError(err) };
-        defer working_dir.close(io);
+        defer opened.deinit();
+        const repo = opened.repo;
+        const working_dir = opened.working_copy;
         var reader = directory.Reader.open(io, repo, root.readers) catch |err|
             return .{ .err = try repoError(err) };
         defer reader.deinit();
@@ -238,6 +255,52 @@ pub const Root = struct {
             error.FileNotFound => {},
             else => return .{ .err = try repoError(err) },
         }
+        if (repo.statFile(io, add.intent_name, .{ .follow_symlinks = false })) |_| {
+            const bytes = directory.readRegular(allocator, io, root.readers.openers, repo, add.intent_name, add_intent.max_bytes) catch |err|
+                return .{ .err = try repoError(err) };
+            defer allocator.free(bytes);
+            const intent = add_intent.Intent.decode(bytes) catch |err| return .{ .err = try repoError(err) };
+            workspace_index.validateName(.{ .value = intent.workspace }) catch
+                return .{ .err = try repoError(error.InvalidWorkspaceAddIntent) };
+            add_plan.validateDestination(intent.destination) catch
+                return .{ .err = try repoError(error.InvalidWorkspaceAddIntent) };
+            const access = root.add_workspace orelse return .{ .err = try repoError(error.WorkspaceAddRecoveryRequired) };
+            const destination = try access.destination(access.context, allocator, io, intent.destination) orelse
+                return .{ .err = try repoError(error.WorkspaceAddRecoveryRequired) };
+            if (root.aliases(destination, repo, working_dir, &reader))
+                return .{ .err = unavailable };
+            defer destination.close(io);
+            const recovered = root.runAdd(allocator, &reader, working_dir, access, .{ .dir = destination, .path = intent.destination }, null) catch |err|
+                return .{ .err = try repoError(err) };
+            if (recovered != null and request.operation == .workspaceAdd) {
+                const args = request.operation.workspaceAdd;
+                if (std.mem.eql(u8, args.name, intent.workspace) and std.mem.eql(u8, args.path, intent.destination))
+                    return .{ .ok = .unit };
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return .{ .err = try repoError(err) },
+        }
+        if (request.operation == .workspaceAdd) {
+            const args = request.operation.workspaceAdd;
+            const access = root.add_workspace orelse return .{ .err = unavailable };
+            const destination = try access.destination(access.context, allocator, io, args.path) orelse return .{ .err = unavailable };
+            if (root.aliases(destination, repo, working_dir, &reader)) return .{ .err = unavailable };
+            defer destination.close(io);
+            var physical: [Io.Dir.max_path_bytes]u8 = undefined;
+            const len = destination.realPath(io, &physical) catch |err| return .{ .err = try repoError(err) };
+            if (!std.mem.eql(u8, physical[0..len], args.path)) return .{ .err = try repoError(error.UnsafePath) };
+            switch (try snapshots.snapshot(allocator, io)) {
+                .ok => {},
+                .err => |err| return .{ .err = err },
+            }
+            _ = root.runAdd(allocator, &reader, working_dir, access, .{ .dir = destination, .path = args.path }, args.name) catch |err| switch (err) {
+                error.WorkspaceAlreadyExists => return workspaceExists(allocator, args.name),
+                error.DestinationNotEmpty => return .{ .err = .{ .code = .unknown, .message = try std.fmt.allocPrint(allocator, "destination path '{s}' exists and is not an empty directory", .{args.path}) } },
+                else => return .{ .err = try repoError(err) },
+            };
+            return .{ .ok = .unit };
+        }
         if (request.operation == .workspaceForget) {
             const args = request.operation.workspaceForget;
             var restorer: restore.Restorer = .{
@@ -263,7 +326,50 @@ pub const Root = struct {
         return service_binding.apply(service_binding.context, allocator, io, request);
     }
 
+    fn aliases(root: *const Root, dest: Io.Dir, repo: Io.Dir, work: Io.Dir, reader: *const directory.Reader) bool {
+        return dest.handle == root.workspace.handle or dest.handle == work.handle or dest.handle == repo.handle or
+            dest.handle == reader.repo.handle or dest.handle == reader.store.handle or dest.handle == reader.op_store.handle;
+    }
+
+    fn runAdd(
+        root: *const Root,
+        allocator: Allocator,
+        reader: *const directory.Reader,
+        working_dir: Io.Dir,
+        access: WorkspaceAdd,
+        destination: add.Destination,
+        name: ?[]const u8,
+    ) add.Error!?add.Result {
+        const io = reader.io;
+        var physical: [Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try reader.repo.realPath(io, &physical);
+        var options = access.options;
+        options.digest = root.digest;
+        options.publication = root.publication_options;
+        options.linked.openers = root.readers.openers;
+        options.limits = root.limits;
+        options.rename = root.checkout_rename;
+        options.checkout_sync = root.checkout_sync;
+        const driver: add.Engine = .{
+            .reader = reader,
+            .working = working_dir,
+            .destination = destination,
+            .repo_path = physical[0..len],
+            .options = options,
+        };
+        if (name) |value| {
+            const seeds = try access.seeds(access.context, allocator, io);
+            return try driver.add(allocator, .{ .value = value }, seeds);
+        }
+        return driver.recover(allocator);
+    }
+
     fn init(root: *const Root, allocator: Allocator, io: Io) wire.HostError!wire.Result {
+        if (root.linked != null) {
+            if (root.linkedInitialized(allocator, io)) |exists| {
+                if (exists) return .{ .ok = .unit };
+            } else |err| return .{ .err = try repoError(err) };
+        }
         var input = try root.initialize.input(root.initialize.context, allocator, io);
         input.workspace_name = .{ .value = root.workspace_name };
         var plan = init_plan.plan(allocator, input) catch |err| return .{ .err = try repoError(err) };
@@ -289,4 +395,32 @@ pub const Root = struct {
             return .{ .err = try repoError(err) };
         return .{ .ok = .unit };
     }
+
+    fn linkedInitialized(root: *const Root, allocator: Allocator, io: Io) !bool {
+        var opened = workspace_open.open(allocator, io, root.workspace, .{
+            .openers = root.readers.openers,
+            .linked = root.linked,
+        }) catch |err| switch (err) {
+            error.NoWorkspaceHere, error.WorkingCopyDoesNotExist, error.RepoDoesNotExist => return false,
+            else => |other| return other,
+        };
+        defer opened.deinit();
+        if (opened.kind != .linked) return false;
+        var reader = try directory.Reader.open(io, opened.repo, root.readers);
+        defer reader.deinit();
+        const bytes = try directory.readRegular(allocator, io, root.readers.openers, opened.working_copy, "checkout", root.readers.max_object_bytes);
+        defer allocator.free(bytes);
+        var checkout = try working_copy.decodeCheckout(allocator, bytes);
+        defer checkout.deinit();
+        if (!std.mem.eql(u8, checkout.value.workspace_name.value, root.workspace_name)) return error.MissingWorkingCopy;
+        const archive: simple.Archive = .{ .reader = &reader, .limits = root.limits };
+        const head = try archive.soleHead(allocator);
+        var status = try archive.statusAt(allocator, head, root.workspace_name);
+        defer status.deinit();
+        return true;
+    }
 };
+
+fn workspaceExists(allocator: Allocator, name: []const u8) wire.HostError!wire.Result {
+    return .{ .err = .{ .code = .unknown, .message = try std.fmt.allocPrint(allocator, "workspace '{s}' already exists", .{name}) } };
+}

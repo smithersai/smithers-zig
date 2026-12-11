@@ -131,7 +131,7 @@ pub const Snapshotter = struct {
             .working_commit = commit.value,
             .candidate_tree = staged.state.root.tree_ids[0],
             .metadata = metadata,
-            .commit_index = .{ .context = indexed.segment, .contains = hasCommit },
+            .commit_index = op.CommitIndex.fromSegment(indexed.segment),
             .parent = if (parent) |item| .{ .id = commit.value.parents[0], .commit = item.value } else null,
         });
         defer planned.deinit();
@@ -273,11 +273,6 @@ fn shouldCompact(current: *const commit_index.Segment) bool {
         pending += segment.num_local_commits;
     }
     return true;
-}
-
-fn hasCommit(context: ?*const anyopaque, id: Id) bool {
-    const segment: *const commit_index.Segment = @ptrCast(@alignCast(context orelse return false));
-    return segment.entryById(id) != null;
 }
 
 fn same(left: Id, right: Id) bool {

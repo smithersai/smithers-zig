@@ -23,7 +23,7 @@ Run `zig build test-ffi` for the native C ABI and atomic framing checks. The FFI
 
 Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots, quoted diffs, pinned workspace creation, and revert with Jujutsu 0.39 or later in a temporary checkout.
 
-The native `jj_wasm.simple.native_engine.Root` service accepts a preopened POSIX workspace, injected metadata and an allocator. It initializes embedded SimpleBackend repositories and runs snapshot, status, diff and resolved restore through the reactor request contract. Snapshot and checkout publication validate content addresses and can recover interrupted worktree and operation-head writes.
+The native `jj_wasm.simple.native_engine.Root` service accepts a preopened POSIX workspace, injected metadata and an allocator. It supports embedded SimpleBackend initialization, snapshot, status, diff, resolved restore, operation restore, workspace add and workspace forget through the reactor request contract. Workspace add requires an explicit grant to a preopened destination. Opening a linked checkout requires a resolver that supplies a pinned repository directory. Checkout, registry and operation-head updates recover from interrupted publication.
 
 ## Target inspection
 

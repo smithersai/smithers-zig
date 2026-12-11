@@ -95,7 +95,7 @@ pub const Plan = struct {
 /// commit. The second view drops the disposable placeholder head.
 pub fn plan(allocator: Allocator, input: Input) Error!Plan {
     try validatePath(input.repo_path, false);
-    try validatePath(input.destination, true);
+    try validateDestination(input.destination);
     try validateBase(allocator, input);
 
     const current = input.source_working.commit;
@@ -162,6 +162,10 @@ pub fn plan(allocator: Allocator, input: Input) Error!Plan {
         .registration = registration,
         .initial = initial,
     };
+}
+
+pub fn validateDestination(path: []const u8) Error!void {
+    return validatePath(path, true);
 }
 
 const Step = struct {
@@ -251,40 +255,7 @@ fn validateBase(allocator: Allocator, input: Input) Error!void {
     if (source.commit.parents.len != 1) return error.RequiresSingleParent;
     if (!same(try source.commit.contentHash(allocator), source.id)) return error.ObjectIdentityMismatch;
     _ = try verifyIndexed(input.commit_index, source);
-    try validateVisibility(allocator, input.commit_index, input.view);
-}
-
-fn validateVisibility(allocator: Allocator, graph: *const index.Segment, view: operations.View) Error!void {
-    if (view.head_ids.len == 0) return error.RequiresCommitHeadReconciliation;
-    var heads = try std.DynamicBitSetUnmanaged.initEmpty(allocator, graph.numCommits());
-    defer heads.deinit(allocator);
-    var visible = try std.DynamicBitSetUnmanaged.initEmpty(allocator, graph.numCommits());
-    defer visible.deinit(allocator);
-    for (view.head_ids) |raw| {
-        const id = object.exact(Id, raw) catch return error.CommitIndexMismatch;
-        if (same(id, object.root_commit)) return error.RequiresCommitHeadReconciliation;
-        const entry = graph.entryById(id) orelse return error.CommitIndexMismatch;
-        if (heads.isSet(entry.position)) return error.RequiresCommitHeadReconciliation;
-        heads.set(entry.position);
-        visible.set(entry.position);
-    }
-    var position = graph.numCommits();
-    while (position != 0) {
-        position -= 1;
-        if (!visible.isSet(position)) continue;
-        const entry = graph.entryByPosition(position) orelse return error.CommitIndexMismatch;
-        for (0..entry.parents.count()) |offset| {
-            const parent = entry.parents.at(@intCast(offset)) orelse return error.CommitIndexMismatch;
-            if (parent >= position) return error.CommitIndexMismatch;
-            if (heads.isSet(parent)) return error.RequiresCommitHeadReconciliation;
-            visible.set(parent);
-        }
-    }
-    for (view.wc_commit_ids) |workspace| {
-        const id = object.exact(Id, workspace.value) catch return error.CommitIndexMismatch;
-        const entry = graph.entryById(id) orelse return error.CommitIndexMismatch;
-        if (!visible.isSet(entry.position)) return error.RequiresCommitHeadReconciliation;
-    }
+    try input.commit_index.validateView(allocator, input.view);
 }
 
 fn selectParent(allocator: Allocator, input: Input, parent_id: Id) Error!commits.Commit {

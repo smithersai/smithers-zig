@@ -16,6 +16,7 @@ const index_append = @import("index_append.zig");
 const planner = @import("workspace_forget_plan.zig");
 const registry = @import("workspace_index_publish.zig");
 const journal = @import("workspace_forget_engine_intent.zig");
+const add_intent = @import("workspace_add_intent.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -207,6 +208,7 @@ const Session = struct {
         try verifyDirectoryName(io, heads, "heads");
         var heads_lock = try repo_lock.Lock.acquire(io, heads, .operation_heads, engine.options.lock_opener);
         errdefer heads_lock.release();
+        try refuseOtherIntent(io, repo, add_intent.filename);
         const workspace_registry = try registry.Session.acquire(allocator, io, repo, .{
             .openers = openers,
             .lock_opener = engine.options.lock_opener,

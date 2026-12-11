@@ -2,6 +2,7 @@
 //! Plan the immutable objects for a pinned SimpleBackend snapshot rewrite.
 const std = @import("std");
 const commits = @import("commit.zig");
+const commit_index = @import("commit_index.zig");
 const object = @import("object.zig");
 const op_store = @import("op_store.zig");
 const op_model = @import("op_store/model.zig");
@@ -46,6 +47,16 @@ pub const CommitIndex = struct {
     context: ?*const anyopaque,
     /// Membership in the current complete commit index, including hidden commits.
     contains: *const fn (?*const anyopaque, Id) bool,
+    graph: ?*const commit_index.Segment = null,
+
+    pub fn fromSegment(graph: *const commit_index.Segment) CommitIndex {
+        return .{ .context = graph, .contains = containsCommit, .graph = graph };
+    }
+
+    fn containsCommit(context: ?*const anyopaque, id: Id) bool {
+        const graph: *const commit_index.Segment = @ptrCast(@alignCast(context orelse return false));
+        return graph.entryById(id) != null;
+    }
 };
 
 pub const Input = struct {
@@ -117,10 +128,19 @@ pub fn planWithKind(allocator: Allocator, input: Input, kind: RewriteKind) Error
             .short_change_id = original.shortChangeId(),
         } };
     }
-    if (input.view.wc_commit_ids.len != 1) return error.RequiresMultiWorkspaceRewrite;
-    if (input.view.head_ids.len != 1) return error.RequiresCommitHeadReconciliation;
-    if (!std.mem.eql(u8, input.view.head_ids[0], &input.working_commit_id)) return error.WorkingCopyNotHead;
     const index = input.commit_index;
+    const old = &input.working_commit_id;
+    for (input.view.wc_commit_ids) |entry| {
+        if (!std.mem.eql(u8, entry.name, workspace) and std.mem.eql(u8, entry.value, old))
+            return error.RequiresMultiWorkspaceRewrite;
+    }
+    if (input.view.head_ids.len != 1 or input.view.wc_commit_ids.len != 1) {
+        const graph = index.graph orelse return error.RequiresCommitHeadReconciliation;
+        try graph.validateView(allocator, input.view);
+    }
+    for (input.view.head_ids) |head| {
+        if (std.mem.eql(u8, head, old)) break;
+    } else return error.WorkingCopyNotHead;
     if (!index.contains(index.context, input.working_commit_id)) return error.CommitIndexMismatch;
     for (original.parents) |parent_id| {
         if (!index.contains(index.context, parent_id)) return error.CommitIndexMismatch;
@@ -146,12 +166,19 @@ pub fn planWithKind(allocator: Allocator, input: Input, kind: RewriteKind) Error
     const owner = arena.allocator();
     const commit_bytes = try commits.encode(owner, rewritten, true);
 
-    const heads: [1][]const u8 = .{&new_commit_id};
-    const workspaces: [1]op_model.Entry([]const u8) = .{.{ .name = workspace, .value = &new_commit_id }};
+    const heads = try owner.dupe([]const u8, input.view.head_ids);
+    for (heads) |*head| {
+        if (std.mem.eql(u8, head.*, old)) head.* = &new_commit_id;
+    }
+    std.mem.sort([]const u8, heads, {}, lessThan);
+    const workspaces = try owner.dupe(op_model.Entry([]const u8), input.view.wc_commit_ids);
+    for (workspaces) |*entry| {
+        if (std.mem.eql(u8, entry.name, workspace)) entry.value = &new_commit_id;
+    }
     const targets: [1]?[]const u8 = .{&new_commit_id};
     var view = input.view;
-    view.head_ids = &heads;
-    view.wc_commit_ids = &workspaces;
+    view.head_ids = heads;
+    view.wc_commit_ids = workspaces;
     view.local_bookmarks = try rewriteBookmarks(owner, input.view.local_bookmarks, input.working_commit_id, &targets);
     const view_bytes = try op_store.encodeView(owner, view);
     const view_id = view.contentHash();
@@ -256,6 +283,10 @@ fn rewriteBookmarks(
 
 fn equal(left: Id, right: Id) bool {
     return std.mem.eql(u8, &left, &right);
+}
+
+fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.order(u8, left, right) == .lt;
 }
 
 test {

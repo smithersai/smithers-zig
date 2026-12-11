@@ -10,6 +10,7 @@ const snapshot = @import("snapshot_intent.zig");
 const checkout_journal = @import("checkout_journal.zig");
 const wc = @import("working_copy.zig");
 const forget = @import("workspace_forget_engine.zig");
+const add = @import("workspace_add_intent.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -300,12 +301,14 @@ pub const Session = struct {
 };
 
 fn guardRegistryIntent(reader: *const directory.Reader) Error!void {
-    if (reader.repo.statFile(reader.io, forget.intent_name, .{ .follow_symlinks = false })) |_| {
-        return error.WorkspaceMutationRecoveryRequired;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        error.Canceled => return error.Canceled,
-        else => return error.ReadFailed,
+    for ([_][]const u8{ forget.intent_name, add.filename }) |name| {
+        if (reader.repo.statFile(reader.io, name, .{ .follow_symlinks = false })) |_| {
+            return error.WorkspaceMutationRecoveryRequired;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.Canceled => return error.Canceled,
+            else => return error.ReadFailed,
+        }
     }
 }
 

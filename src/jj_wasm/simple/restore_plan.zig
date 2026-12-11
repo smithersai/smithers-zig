@@ -83,7 +83,7 @@ pub fn plan(allocator: Allocator, input: Input) Error!Plan {
         .working_commit = input.working.commit,
         .candidate_tree = target_tree,
         .metadata = input.metadata,
-        .commit_index = .{ .context = input.commit_index, .contains = contains },
+        .commit_index = rewrite.CommitIndex.fromSegment(input.commit_index),
         .parent = input.parent,
     }, .restore);
     errdefer transaction.deinit();
@@ -146,11 +146,6 @@ fn verifyIndexed(graph: *const index.Segment, commit: Commit) Error!index.Entry 
         if (!equal(want, parent.commit_id)) return error.CommitIndexMismatch;
     }
     return row;
-}
-
-fn contains(context: ?*const anyopaque, id: Id) bool {
-    const graph: *const index.Segment = @ptrCast(@alignCast(context orelse return false));
-    return graph.entryById(id) != null;
 }
 
 fn equal(left: Id, right: Id) bool {

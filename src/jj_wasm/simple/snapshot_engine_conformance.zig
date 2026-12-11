@@ -271,6 +271,163 @@ test "native root reactor initializes and snapshots one fresh preopened workspac
     try std.testing.expect(std.mem.containsAtLeast(u8, own, 1, "forgetting it would leave no working copy"));
 }
 
+test "native root reactor adds an authorized workspace, recovers a durable add, and opens the resulting linked workspace" {
+    if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const Harness = struct {
+        const Io = std.Io;
+        const Allocator = std.mem.Allocator;
+        const signature: commit.Signature = .{ .name = "Flows", .email = "flows@localhost", .timestamp = .{ .millis = 300 } };
+        const timing: simple.init_plan.OperationTiming = .{
+            .start_time = .{ .millis_since_epoch = 300 },
+            .end_time = .{ .millis_since_epoch = 301 },
+            .hostname = "flows",
+            .username = "flows",
+        };
+        source: Io.Dir,
+        dest: Io.Dir,
+        path: []const u8,
+        grants: usize = 0,
+        issued: usize = 0,
+        failed: bool = false,
+
+        fn initial(_: ?*anyopaque, _: Allocator, _: Io) wire.HostError!simple.init_plan.Input {
+            return .{ .change_id = @splat(55), .signature = signature, .operation = timing };
+        }
+
+        fn seeds(context: ?*anyopaque, _: Allocator, _: Io) wire.HostError!simple.workspace_add_engine.Seeds {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            harness.issued += 1;
+            return .{
+                .registration = .{ .change_id = @splat(56), .signature = signature, .timing = timing },
+                .initial = .{ .change_id = @splat(57), .signature = signature, .timing = timing },
+            };
+        }
+
+        fn grant(context: ?*anyopaque, _: Allocator, io: Io, path: []const u8) wire.HostError!?Io.Dir {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            harness.grants += 1;
+            if (!std.mem.eql(u8, path, harness.path)) return null;
+            return harness.dest.openDir(io, ".", .{}) catch |err| switch (err) {
+                error.Canceled => error.Canceled,
+                else => null,
+            };
+        }
+
+        fn linked(context: ?*anyopaque, _: Allocator, io: Io, candidate: simple.workspace_open.LinkedCandidate) simple.workspace_open.ResolverError!Io.Dir {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            if (!std.mem.eql(u8, candidate.pointer, "../../source/.jj/repo")) return error.LinkedRepositoryDenied;
+            return try harness.source.openDir(io, ".jj/repo", .{});
+        }
+
+        fn sync(context: ?*anyopaque, io: Io, dir: Io.Dir) Io.File.SyncError!void {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            if (!harness.failed) {
+                if (dir.statFile(io, simple.workspace_add_intent.filename, .{ .follow_symlinks = false })) |_| {
+                    harness.failed = true;
+                    return error.InputOutput;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    error.Canceled => return error.Canceled,
+                    else => return error.InputOutput,
+                }
+            }
+            return (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "source");
+    try fixture.dir.createDirPath(io, "lane");
+    const source = try fixture.dir.openDir(io, "source", .{});
+    defer source.close(io);
+    const lane = try fixture.dir.openDir(io, "lane", .{});
+    defer lane.close(io);
+    var physical: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try lane.realPath(io, &physical);
+    var harness: Harness = .{ .source = source, .dest = lane, .path = physical[0..len] };
+    var clock: WireFixture = .{ .selected = .{
+        .committer = Harness.signature,
+        .start_time = Harness.timing.start_time,
+        .end_time = Harness.timing.end_time,
+        .hostname = Harness.timing.hostname,
+        .username = Harness.timing.username,
+    } };
+    const access: simple.native_engine.WorkspaceAdd = .{
+        .context = &harness,
+        .destination = Harness.grant,
+        .seeds = Harness.seeds,
+        .options = .{ .sync = .{ .context = &harness, .directory = Harness.sync } },
+    };
+    var root: simple.native_engine.Root = .{
+        .io = io,
+        .path = "/fixture",
+        .workspace = source,
+        .digest = .standard,
+        .clock = .{ .context = &clock, .metadata = WireFixture.clock },
+        .initialize = .{ .context = null, .input = Harness.initial },
+        .add_workspace = access,
+        .repository = .{ .context = null, .apply = WireFixture.delegate },
+    };
+    const authority: wire.Authority = .{ .context = null, .admit = WireFixture.admit };
+    const service: wire.Call = .{ .authority = authority, .engine = root.service() };
+    const init = "{\"op\":\"init\",\"root\":\"/fixture\"}";
+    const status = "{\"op\":\"status\",\"root\":\"/fixture\"}";
+    const first = try service.callJson(allocator, io, init);
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", first);
+    try source.writeFile(io, .{ .sub_path = "source-only", .data = "fixture\n" });
+    const denied = try service.callJson(allocator, io, "{\"op\":\"workspaceAdd\",\"root\":\"/fixture\",\"name\":\"lane\",\"path\":\"/denied\"}");
+    defer allocator.free(denied);
+    try std.testing.expect(std.mem.startsWith(u8, denied, "{\"err\":"));
+    try std.testing.expectEqual(@as(usize, 0), clock.snapshots);
+    const invalid = try service.callJson(allocator, io, "{\"op\":\"workspaceAdd\",\"root\":\"/fixture\",\"name\":\"lane\",\"path\":\"/fixture/.JJ/unsafe\"}");
+    defer allocator.free(invalid);
+    try std.testing.expect(std.mem.indexOf(u8, invalid, "invalid workspace destination") != null);
+    try std.testing.expectEqual(@as(usize, 1), harness.grants);
+
+    const request = try std.json.Stringify.valueAlloc(allocator, .{ .op = "workspaceAdd", .root = "/fixture", .name = "lane", .path = harness.path }, .{});
+    defer allocator.free(request);
+    const interrupted = try service.callJson(allocator, io, request);
+    defer allocator.free(interrupted);
+    try std.testing.expect(harness.failed);
+    try std.testing.expect(std.mem.indexOf(u8, interrupted, "WorkspaceAddCommitUncertain") != null);
+    root.add_workspace = null;
+    const blocked = try service.callJson(allocator, io, status);
+    defer allocator.free(blocked);
+    try std.testing.expect(std.mem.indexOf(u8, blocked, "WorkspaceAddRecoveryRequired") != null);
+    try std.testing.expectError(error.FileNotFound, lane.statFile(io, ".jj", .{ .follow_symlinks = false }));
+    root.add_workspace = access;
+    const resumed = try service.callJson(allocator, io, request);
+    defer allocator.free(resumed);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", resumed);
+    try std.testing.expectEqual(@as(usize, 1), harness.issued);
+    try std.testing.expectError(error.FileNotFound, lane.statFile(io, "source-only", .{ .follow_symlinks = false }));
+    const pointer = try lane.readFileAlloc(io, ".jj/repo", allocator, .limited(128));
+    defer allocator.free(pointer);
+    try std.testing.expectEqualStrings("../../source/.jj/repo", pointer);
+
+    var linked_root = root;
+    linked_root.workspace = lane;
+    linked_root.workspace_name = "lane";
+    linked_root.add_workspace = null;
+    linked_root.linked = .{ .context = &harness, .resolve = Harness.linked };
+    const linked: wire.Call = .{ .authority = authority, .engine = linked_root.service() };
+    const existing = try linked.callJson(allocator, io, init);
+    defer allocator.free(existing);
+    try std.testing.expectEqualStrings("{\"ok\":{}}", existing);
+    try lane.writeFile(io, .{ .sub_path = "lane-only", .data = "lane\n" });
+    const lane_status = try linked.callJson(allocator, io, status);
+    defer allocator.free(lane_status);
+    if (std.mem.indexOf(u8, lane_status, "A lane-only") == null)
+        try std.testing.expectEqualStrings("status with A lane-only", lane_status);
+    try std.testing.expect(std.mem.indexOf(u8, lane_status, "source-only") == null);
+    const repeated = try service.callJson(allocator, io, request);
+    defer allocator.free(repeated);
+    try std.testing.expect(std.mem.indexOf(u8, repeated, "workspace 'lane' already exists") != null);
+}
+
 const CheckoutFault = struct {
     const ops = @import("checkout_apply.zig");
     exchanged: bool = false,

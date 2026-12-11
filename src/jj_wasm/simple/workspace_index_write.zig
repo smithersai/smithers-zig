@@ -95,7 +95,7 @@ fn lessThan(_: void, left: working.Workspace, right: working.Workspace) bool {
     return std.mem.order(u8, left.name.value, right.name.value) == .lt;
 }
 
-fn validateName(name: working.WorkspaceName) Error!void {
+pub fn validateName(name: working.WorkspaceName) Error!void {
     if (name.value.len == 0 or name.value[0] == '.') return error.InvalidWorkspaceName;
     for (name.value) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != '-') return error.InvalidWorkspaceName;

@@ -3,6 +3,7 @@
 //! SimpleBackend ID widths. Callers supply immutable bytes and parent views.
 const std = @import("std");
 const object = @import("object.zig");
+const operations = @import("op_store/model.zig");
 const proto = @import("proto.zig");
 const Allocator = std.mem.Allocator;
 
@@ -20,6 +21,7 @@ pub const ReadonlyIndexLoadError = error{
 };
 pub const AssociationError = proto.Error || error{ LoadAssociation, IndexLimit };
 pub const PrefixError = error{InvalidPrefix};
+pub const ViewError = Allocator.Error || error{ CommitIndexMismatch, RequiresCommitHeadReconciliation };
 
 pub const version: u32 = 6;
 pub const max_segment_bytes = 64 * 1024 * 1024;
@@ -189,6 +191,41 @@ pub const Segment = struct {
             return level.localEntry(level.commitPosition(lookup));
         }
         return null;
+    }
+
+    /// Confirm the stored heads form an antichain and every working-copy
+    /// commit is visible through that frontier.
+    pub fn validateView(segment: *const Segment, allocator: Allocator, view: operations.View) ViewError!void {
+        if (view.head_ids.len == 0) return error.RequiresCommitHeadReconciliation;
+        var heads = try std.DynamicBitSetUnmanaged.initEmpty(allocator, segment.numCommits());
+        defer heads.deinit(allocator);
+        var visible = try std.DynamicBitSetUnmanaged.initEmpty(allocator, segment.numCommits());
+        defer visible.deinit(allocator);
+        for (view.head_ids) |raw| {
+            const id = object.exact(CommitId, raw) catch return error.CommitIndexMismatch;
+            if (std.mem.eql(u8, &id, &object.root_commit)) return error.RequiresCommitHeadReconciliation;
+            const entry = segment.entryById(id) orelse return error.CommitIndexMismatch;
+            if (heads.isSet(entry.position)) return error.RequiresCommitHeadReconciliation;
+            heads.set(entry.position);
+            visible.set(entry.position);
+        }
+        var position = segment.numCommits();
+        while (position != 0) {
+            position -= 1;
+            if (!visible.isSet(position)) continue;
+            const entry = segment.entryByPosition(position) orelse return error.CommitIndexMismatch;
+            for (0..entry.parents.count()) |offset| {
+                const parent = entry.parents.at(@intCast(offset)) orelse return error.CommitIndexMismatch;
+                if (parent >= position) return error.CommitIndexMismatch;
+                if (heads.isSet(parent)) return error.RequiresCommitHeadReconciliation;
+                visible.set(parent);
+            }
+        }
+        for (view.wc_commit_ids) |workspace| {
+            const id = object.exact(CommitId, workspace.value) catch return error.CommitIndexMismatch;
+            const entry = segment.entryById(id) orelse return error.CommitIndexMismatch;
+            if (!visible.isSet(entry.position)) return error.RequiresCommitHeadReconciliation;
+        }
     }
 
     pub fn resolveCommitPrefix(segment: *const Segment, text: []const u8) PrefixError!CommitResolution {
