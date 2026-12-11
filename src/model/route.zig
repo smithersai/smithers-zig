@@ -120,9 +120,19 @@ pub const Step = union(enum) { more, terminal, failure: failure.ModelError };
 pub const ProtocolSession = struct {
     context: ?*anyopaque,
     /// Accepts one bounded frame, delivers borrowed typed events and reports a terminal frame.
-    step: *const fn (?*anyopaque, Allocator, []const u8, EventSink) anyerror!Step,
+    on_frame: union(enum) {
+        pure: *const fn (?*anyopaque, Allocator, []const u8, EventSink) anyerror!Step,
+        timed: *const fn (?*anyopaque, Allocator, []const u8, EventSink, i64) anyerror!Step,
+    },
     finish: ?*const fn (?*anyopaque, EventSink) anyerror!void = null,
     close: *const fn (?*anyopaque, Allocator) void,
+
+    pub fn step(session: ProtocolSession, allocator: Allocator, io: std.Io, clock: retry.Clock, text: []const u8, sink: EventSink) anyerror!Step {
+        return switch (session.on_frame) {
+            .pure => |receive| receive(session.context, allocator, text, sink),
+            .timed => |receive| receive(session.context, allocator, text, sink, clock.now(clock.context, io)),
+        };
+    }
 };
 
 pub const Protocol = struct {
@@ -133,6 +143,7 @@ pub const Protocol = struct {
     headers: ?*const fn (?*anyopaque, Allocator, Json) ProtocolError![]const Header = null,
     classify: ?*const fn (?*anyopaque, Allocator, u16, []const u8) Allocator.Error!failure.ModelErrorCode = null,
     classify_detail: ?*const fn (?*anyopaque, Allocator, u16, []const u8, i64) Allocator.Error!RefusalDetail = null,
+    invalid_request_detail: ?*const fn (?*anyopaque, Json) ?failure.ModelError = null,
 };
 
 pub const RefusalDetail = struct {
@@ -235,7 +246,12 @@ pub const Route = struct {
     fn execute(context: ?*anyopaque, allocator: Allocator, io: std.Io, request: Json, sink: EventSink, liveness: ?Liveness) anyerror!?failure.ModelError {
         const route: *Route = @ptrCast(@alignCast(context.?));
         var prepared = route.prepare(allocator, request) catch |err| switch (err) {
-            error.InvalidRequest => return .{ .code = .invalid_request, .message = "Model request failed validation" },
+            error.InvalidRequest => {
+                if (route.protocol.invalid_request_detail) |detail| {
+                    if (detail(route.protocol.context, request)) |refusal| return refusal;
+                }
+                return .{ .code = .invalid_request, .message = "Model request failed validation" };
+            },
             else => return err,
         };
         defer prepared.deinit();
@@ -431,6 +447,8 @@ fn stringField(value: Json, first: []const u8, second: []const u8) ?[]const u8 {
 
 const FrameContext = struct {
     allocator: Allocator,
+    io: std.Io,
+    clock: retry.Clock,
     session: ProtocolSession,
     sink: EventSink,
     terminal: bool = false,
@@ -439,7 +457,7 @@ const FrameContext = struct {
     fn frame(context: ?*anyopaque, text: []const u8) anyerror!void {
         const state: *FrameContext = @ptrCast(@alignCast(context.?));
         if (state.terminal) return error.StopFrameStream;
-        switch (try state.session.step(state.session.context, state.allocator, text, state.sink)) {
+        switch (try state.session.step(state.allocator, state.io, state.clock, text, state.sink)) {
             .more => return,
             .terminal => state.terminal = true,
             .failure => |value| {
@@ -464,7 +482,7 @@ fn readEvents(
     defer decoder.deinit();
     const session = route.protocol.start(route.protocol.context, allocator, request) catch |err| return frameFailure(err);
     defer session.close(session.context, allocator);
-    var context: FrameContext = .{ .allocator = allocator, .session = session, .sink = sink };
+    var context: FrameContext = .{ .allocator = allocator, .io = io, .clock = route.retries.clock, .session = session, .sink = sink };
     const frame_sink: framing.Sink = .{ .context = &context, .receive = FrameContext.frame };
     var bytes: [8192]u8 = undefined;
     while (!decoder.ended and !context.terminal) {
@@ -575,7 +593,7 @@ test "route preparation is deterministic and signing refresh retries authorizati
         }
 
         fn start(context: ?*anyopaque, _: Allocator, _: Json) ProtocolError!ProtocolSession {
-            return .{ .context = context, .step = step, .close = end };
+            return .{ .context = context, .on_frame = .{ .pure = step }, .close = end };
         }
 
         fn end(_: ?*anyopaque, _: Allocator) void {}

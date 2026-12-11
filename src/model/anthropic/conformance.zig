@@ -61,7 +61,7 @@ test "Anthropic waits for thinking signatures and settles billed usage and trunc
         "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"signature\":\"\",\"thinking\":\"initial\"}}",
         "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" reasoning\"}}",
     };
-    for (initial) |frame| try std.testing.expect((try session.step(session.context, allocator, frame, sink)) == .more);
+    for (initial) |frame| try std.testing.expect((try session.step(allocator, std.testing.io, .standard, frame, sink)) == .more);
     try std.testing.expect(std.mem.indexOf(u8, fixture.events.written(), "thinking-start") == null);
     const rest = [_][]const u8{
         "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"signed\"}}",
@@ -71,8 +71,8 @@ test "Anthropic waits for thinking signatures and settles billed usage and trunc
         "{\"type\":\"content_block_stop\",\"index\":1}",
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4,\"service_tier\":\"standard\"}}",
     };
-    for (rest) |frame| try std.testing.expect((try session.step(session.context, allocator, frame, sink)) == .more);
-    try std.testing.expect((try session.step(session.context, allocator, "{\"type\":\"message_stop\"}", sink)) == .terminal);
+    for (rest) |frame| try std.testing.expect((try session.step(allocator, std.testing.io, .standard, frame, sink)) == .more);
+    try std.testing.expect((try session.step(allocator, std.testing.io, .standard, "{\"type\":\"message_stop\"}", sink)) == .terminal);
     const length = fixture.events.written().len;
     try session.finish.?(session.context, sink);
     try std.testing.expectEqual(length, fixture.events.written().len);
@@ -98,8 +98,8 @@ test "Anthropic rejects incomplete live calls and classifies model overload and 
         "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1]\"}}",
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}",
     };
-    for (frames) |frame| try std.testing.expect((try session.step(session.context, allocator, frame, sink)) == .more);
-    try std.testing.expectError(error.InvalidProviderOutput, session.step(session.context, allocator, "{\"type\":\"message_stop\"}", sink));
+    for (frames) |frame| try std.testing.expect((try session.step(allocator, std.testing.io, .standard, frame, sink)) == .more);
+    try std.testing.expectError(error.InvalidProviderOutput, session.step(allocator, std.testing.io, .standard, "{\"type\":\"message_stop\"}", sink));
     try std.testing.expectEqual(.rate_limited, try protocol.classify.?(protocol.context, allocator, 529, "{\"error\":{\"type\":\"overloaded_error\"}}"));
     try std.testing.expectEqual(.quota_exceeded, try protocol.classify.?(protocol.context, allocator, 429, "{\"error\":{\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}"));
     const quota = try protocol.classify_detail.?(protocol.context, allocator, 429, "{\"error\":{\"message\":\"Regain access on 1970-01-02 at 00:01 UTC\",\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}", 0);

@@ -249,7 +249,7 @@ const State = struct {
 pub fn start(_: ?*anyopaque, allocator: Allocator, _: json.Json) route.ProtocolError!route.ProtocolSession {
     const state = try allocator.create(State);
     state.* = .{ .arena = .init(allocator) };
-    return .{ .context = state, .step = State.step, .finish = State.finish, .close = State.close };
+    return .{ .context = state, .on_frame = .{ .pure = State.step }, .finish = State.finish, .close = State.close };
 }
 
 fn end(sink: Sink, block: *Block, aborted: bool) !void {

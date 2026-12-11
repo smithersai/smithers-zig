@@ -401,7 +401,7 @@ const State = struct {
 fn start(_: ?*anyopaque, allocator: Allocator, _: Json) Error!route.ProtocolSession {
     const state = try allocator.create(State);
     state.* = .{ .allocator = allocator };
-    return .{ .context = state, .step = State.step, .finish = State.finish, .close = State.close };
+    return .{ .context = state, .on_frame = .{ .pure = State.step }, .finish = State.finish, .close = State.close };
 }
 
 fn stopReason(reason: []const u8) route.StopReason {
@@ -548,12 +548,12 @@ test "Chat Completions streams parallel tool calls with duplicate provider indic
         \\ {"id":"first","index":0,"function":{"name":"lookup","arguments":"{\"x\":"}},
         \\ {"id":"second","index":0,"function":{"name":"lookup","arguments":"{}"}}]}}]}
     ;
-    try std.testing.expect((try session.step(session.context, allocator, first, sink)) == .more);
+    try std.testing.expect((try session.step(allocator, std.testing.io, .standard, first, sink)) == .more);
     const second =
         \\{"choices":[{"delta":{"tool_calls":[{"id":"first","index":0,"function":{"arguments":"1}"}}]},"finish_reason":"stop"}]}
     ;
-    try std.testing.expect((try session.step(session.context, allocator, second, sink)) == .more);
-    try std.testing.expect((try session.step(session.context, allocator, "{\"choices\":[],\"usage\":{\"total_tokens\":5}}", sink)) == .terminal);
+    try std.testing.expect((try session.step(allocator, std.testing.io, .standard, second, sink)) == .more);
+    try std.testing.expect((try session.step(allocator, std.testing.io, .standard, "{\"choices\":[],\"usage\":{\"total_tokens\":5}}", sink)) == .terminal);
     try std.testing.expectEqual(@as(usize, 12), capture.index);
 }
 
@@ -583,16 +583,16 @@ test "Chat Completions refuses malformed live arguments but preserves truncated 
     const invalid = try start(null, allocator, .null);
     defer invalid.close(invalid.context, allocator);
     const open = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call\",\"index\":0,\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}";
-    _ = try invalid.step(invalid.context, allocator, open, sink);
-    try std.testing.expectError(error.InvalidProviderOutput, invalid.step(invalid.context, allocator, "{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}", sink));
+    _ = try invalid.step(allocator, std.testing.io, .standard, open, sink);
+    try std.testing.expectError(error.InvalidProviderOutput, invalid.step(allocator, std.testing.io, .standard, "{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}", sink));
     try std.testing.expectEqual(@as(usize, 0), capture.closed);
 
     const partial = try start(null, allocator, .null);
     defer partial.close(partial.context, allocator);
-    _ = try partial.step(partial.context, allocator, open, sink);
-    _ = try partial.step(partial.context, allocator, "{\"choices\":[{\"finish_reason\":\"length\"}]}", sink);
+    _ = try partial.step(allocator, std.testing.io, .standard, open, sink);
+    _ = try partial.step(allocator, std.testing.io, .standard, "{\"choices\":[{\"finish_reason\":\"length\"}]}", sink);
     try std.testing.expectEqual(@as(usize, 1), capture.closed);
     try std.testing.expectEqual(@as(usize, 1), capture.settled);
-    const rejected = try partial.step(partial.context, allocator, "{\"error\":{\"code\":429,\"message\":\"slow down\"}}", sink);
+    const rejected = try partial.step(allocator, std.testing.io, .standard, "{\"error\":{\"code\":429,\"message\":\"slow down\"}}", sink);
     try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, rejected.failure.code);
 }
