@@ -40,6 +40,10 @@ test "notification queue admission, cutoff and promotions stay atomic across SQL
     try smithers.notifications.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "SQLite journal atomically fences writes, compacts and follows across connections" {
+    try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite notes enforce namespace boundaries and atomic supersession" {
     try smithers.memory.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

@@ -6,6 +6,9 @@ const redaction = @import("journal/redaction.zig");
 const encoding = @import("journal/encoding.zig");
 
 pub const MemoryStore = @import("journal/memory.zig");
+pub const SqliteStore = @import("journal/sqlite_store.zig").SqliteStore;
+pub const NativeConsensus = @import("journal/sqlite_consensus.zig").NativeConsensus;
+pub const sqlite_testing = if (@import("builtin").is_test) @import("journal/sqlite_conformance.zig") else void;
 pub const engine_event = @import("journal/engine_event.zig");
 pub const Redactor = redaction.Redactor;
 pub const RunId = model.RunId;
