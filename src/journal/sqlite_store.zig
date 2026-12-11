@@ -57,7 +57,7 @@ pub const SqliteStore = struct {
 
     fn append(context: *anyopaque, _: Io, event: model.PreparedAppend, fence: model.Fence, fingerprint: model.Fingerprint) Error!model.DurableReceipt {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
-        return store.transact(appendTx, .{ store, event, fence, fingerprint }, error.SinkFailed, null);
+        return store.transact(.write, appendTx, .{ store, event, fence, fingerprint }, error.SinkFailed, null);
     }
 
     fn appendTx(rows: *Rows, store: *SqliteStore, event: model.PreparedAppend, fence: model.Fence, fingerprint: model.Fingerprint) Error!model.DurableReceipt {
@@ -70,12 +70,12 @@ pub const SqliteStore = struct {
 
     fn entries(context: *anyopaque, _: Io, allocator: Allocator, options: model.EntriesOptions, detail: ?*model.ErrorDetail) Error!model.EntriesPage {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
-        return store.transact(Rows.page, .{ allocator, options, detail }, error.ReadFailed, model.EntriesPage.deinit);
+        return store.transact(.read, Rows.page, .{ allocator, options, detail }, error.ReadFailed, model.EntriesPage.deinit);
     }
 
     fn head(context: *anyopaque, _: Io, id: model.RunId) Error!model.Head {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
-        return store.transact(headTx, .{id}, error.ReadFailed, null);
+        return store.transact(.read, headTx, .{id}, error.ReadFailed, null);
     }
 
     fn headTx(rows: *Rows, id: model.RunId) Error!model.Head {
@@ -93,7 +93,7 @@ pub const SqliteStore = struct {
         detail: ?*model.ErrorDetail,
     ) Error!model.Checkpoint {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
-        return store.transact(checkpointTx, .{ store, allocator, options, owner, now, detail }, error.SinkFailed, model.Checkpoint.deinit);
+        return store.transact(.write, checkpointTx, .{ store, allocator, options, owner, now, detail }, error.SinkFailed, model.Checkpoint.deinit);
     }
 
     fn checkpointTx(rows: *Rows, store: *SqliteStore, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, now: model.TimestampMs, detail: ?*model.ErrorDetail) Error!model.Checkpoint {
@@ -103,7 +103,7 @@ pub const SqliteStore = struct {
 
     fn latestCheckpoint(context: *anyopaque, _: Io, allocator: Allocator, id: model.RunId) Error!?model.Checkpoint {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
-        return store.transact(Rows.checkpointAt, .{ allocator, id, null }, error.ReadFailed, discardCheckpoint);
+        return store.transact(.read, Rows.checkpointAt, .{ allocator, id, null }, error.ReadFailed, discardCheckpoint);
     }
 
     fn discardCheckpoint(result: *?model.Checkpoint) void {
@@ -122,7 +122,7 @@ pub const SqliteStore = struct {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
         try store.reader_mutex.lock(io);
         defer store.reader_mutex.unlock(io);
-        return store.transact(compactTx, .{ store, options, owner, now, fingerprint, detail }, error.SinkFailed, null);
+        return store.transact(.write, compactTx, .{ store, options, owner, now, fingerprint, detail }, error.SinkFailed, null);
     }
 
     fn compactTx(rows: *Rows, store: *SqliteStore, options: model.CompactOptions, owner: model.OwnerId, now: model.TimestampMs, fingerprint: model.Fingerprint, detail: ?*model.ErrorDetail) Error!model.Compacted {
@@ -145,7 +145,7 @@ pub const SqliteStore = struct {
         try store.reader_mutex.lock(io);
         defer store.reader_mutex.unlock(io);
         if (store.readers.items.len >= std.math.maxInt(u16)) return error.QueueOverflow;
-        const boundary = try store.transact(Rows.floor, .{options.run_id}, error.ReadFailed, null);
+        const boundary = try store.transact(.read, Rows.floor, .{options.run_id}, error.ReadFailed, null);
         try sql.checkFloor(boundary, options.after_sequence, detail);
         const reader = try allocator.create(Reader);
         errdefer allocator.destroy(reader);
@@ -209,7 +209,9 @@ pub const SqliteStore = struct {
         if (!current) return error.FenceLost;
     }
 
-    fn transact(store: *SqliteStore, comptime operation: anytype, args: anytype, fallback: Error, comptime release: anytype) @typeInfo(@TypeOf(operation)).@"fn".return_type.? {
+    const Access = enum { read, write };
+
+    fn transact(store: *SqliteStore, comptime access: Access, comptime operation: anytype, args: anytype, fallback: Error, comptime release: anytype) @typeInfo(@TypeOf(operation)).@"fn".return_type.? {
         const Result = @typeInfo(@typeInfo(@TypeOf(operation)).@"fn".return_type.?).error_union.payload;
         const Job = struct {
             arguments: @TypeOf(args),
@@ -237,7 +239,9 @@ pub const SqliteStore = struct {
         if (store.writer.client.dialect != .sqlite or store.poll_interval_ms == 0) return error.InvalidEvent;
         var job: Job = .{ .arguments = args };
         errdefer job.reset();
-        store.writer.write(.{ .context = &job, .run = Job.run }) catch |err| {
+        const body: db.Body = .{ .context = &job, .run = Job.run };
+        const result = if (access == .read and store.writer.client.read_only) store.writer.readSnapshot(body) else store.writer.write(body);
+        result catch |err| {
             if (err != error.RollbackFailed) if (job.failure) |failure| return failure;
             return sql.mapError(err, fallback);
         };

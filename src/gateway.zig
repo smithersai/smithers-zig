@@ -6,6 +6,7 @@ const model = @import("gateway/model.zig");
 const authority = @import("gateway/authority.zig");
 pub const route = @import("gateway/route.zig");
 pub const tickets = @import("gateway/tickets.zig");
+pub const http = @import("gateway/http.zig");
 
 pub const GatewayError = model.GatewayError;
 pub const GatewayErrorCode = model.Code;
@@ -15,6 +16,7 @@ pub const Scheme = authority.Scheme;
 pub const Route = route.Route;
 pub const default_port = 7331;
 pub const default_max_request_body_bytes = 1024 * 1024;
+pub const default_heartbeat_millis = 30_000;
 
 pub const BodyError = error{ Unreadable, BodyTooLarge, Canceled };
 pub const Body = struct {
@@ -51,12 +53,26 @@ pub const Listener = struct {
     context: ?*anyopaque,
     /// Borrowed reply. The transport suppresses its body on HEAD requests.
     send: *const fn (?*anyopaque, std.Io, Reply) anyerror!void,
+    /// The transport writes the response head, then calls the producer within
+    /// the request scope. `ChunkSink` owns backpressure and flushing.
+    stream: ?*const fn (?*anyopaque, std.Io, Reply, Producer) anyerror!void = null,
+};
+
+pub const Producer = struct {
+    context: ?*anyopaque,
+    produce: *const fn (?*anyopaque, std.Io, ChunkSink) anyerror!void,
+};
+
+pub const ChunkSink = struct {
+    context: ?*anyopaque,
+    write: *const fn (?*anyopaque, std.Io, []const u8) anyerror!void,
 };
 
 pub const Routed = struct {
     route: Route,
     request: Request,
     body: []const u8,
+    heartbeat_millis: u64 = default_heartbeat_millis,
 };
 
 pub const Mounts = struct {
@@ -208,6 +224,7 @@ pub const Gateway = struct {
             .route = resolved,
             .request = effective,
             .body = body,
+            .heartbeat_millis = options.heartbeat_millis orelse default_heartbeat_millis,
         }, listener);
     }
 };
@@ -340,6 +357,7 @@ test {
     _ = route;
     _ = model;
     _ = tickets;
+    _ = http;
 }
 
 test "gateway validates Host and Origin before auth, then bounds and validates before dispatch" {

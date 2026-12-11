@@ -106,6 +106,17 @@ pub const DurableWriter = struct {
 
     pub fn write(writer: *DurableWriter, body: Body) DatabaseError!void {
         if (writer.client.read_only) return error.UnsupportedBackend;
+        return writer.transact(body);
+    }
+
+    /// Run a consistent set of reads on a connection the driver opened
+    /// read-only. The driver's begin must take a read snapshot on this handle.
+    pub fn readSnapshot(writer: *DurableWriter, body: Body) DatabaseError!void {
+        if (!writer.client.read_only) return error.UnsupportedBackend;
+        return writer.transact(body);
+    }
+
+    fn transact(writer: *DurableWriter, body: Body) DatabaseError!void {
         try writer.gate.lock(writer.io);
         var held = true;
         defer if (held) writer.gate.unlock(writer.io);

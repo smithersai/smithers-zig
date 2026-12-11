@@ -246,6 +246,21 @@ fn journalFault(operator: bool, err: journal.JournalError) HostError!Fault {
 /// Writes one Effect RPC `Chunk`. The transport owns acknowledgement,
 /// connection cancellation and flush policy between calls to `next`.
 pub fn writeEvent(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire.Id, event: Event) !void {
+    return writeChunk(allocator, writer, id, event);
+}
+
+pub fn writeHeartbeat(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire.Id, run_id: []const u8, cursor: ?Cursor, time: u64) !void {
+    return writeChunk(allocator, writer, id, .{
+        .kind = "control.gateway.heartbeat",
+        .runId = run_id,
+        .sequence = if (cursor) |checkpoint| checkpoint.sequence else 0,
+        .cursor = cursor,
+        .occurredAt = @min(time, protocol.max_safe_integer),
+        .payload = @as(wire.Json, .null),
+    });
+}
+
+fn writeChunk(allocator: std.mem.Allocator, writer: *std.Io.Writer, id: wire.Id, event: anytype) !void {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();

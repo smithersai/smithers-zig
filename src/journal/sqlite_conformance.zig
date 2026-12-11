@@ -105,6 +105,20 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     defer followed.deinit();
     try std.testing.expectEqual(@as(u64, 3), followed.entries[0].seq);
 
+    var read_connection = try sqlite.Connection.open(&library, io, filename, .{ .read_only = true });
+    defer read_connection.close() catch |err| std.log.err("closing read-only journal connection: {t}", .{err});
+    var read_writer: db.DurableWriter = .{ .client = read_connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    var read_adapter: journal.SqliteStore = .{ .writer = &read_writer, .consensus = consensus.service(), .poll_interval_ms = 5 };
+    defer read_adapter.deinit() catch |err| std.log.err("closing read-only journal service: {t}", .{err});
+    const view: journal.Journal = .{ .io = io, .store = read_adapter.service(), .redactor = .structural, .digest = .standard };
+    try std.testing.expectEqual(@as(?u64, 3), (try view.head(id)).max_seq);
+    var viewed = try view.stream(.{ .run_id = id, .after_sequence = 2 }, null);
+    defer viewed.deinit();
+    var item = (try viewed.next(allocator, .none, null)).?;
+    defer item.deinit();
+    try std.testing.expectEqual(receipt.accepted.seq, item.entries[0].seq);
+    try std.testing.expectError(error.SinkFailed, view.emitDurable(allocator, next, owner));
+
     const notify_sql: notifications.SqliteJournalStore = .{ .writer = &left, .redactor = .structural, .clock = .{ .context = null, .now_ms = Observer.now } };
     const queue: notifications.DurableQueue = .{ .backend = notify_sql.backend(), .digest = .standard };
     var queued = try queue.service().admit(allocator, "steering-fixture", .humanSteer("steering-fixture", "note", "person:test", .{ .string = "continue" }, null), null);

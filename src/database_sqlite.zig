@@ -95,7 +95,7 @@ pub const Connection = struct {
         if (command == .rollback and connection.api.sqlite3_get_autocommit(connection.handle) != 0) return;
         var buffer: [64]u8 = undefined;
         const sql = switch (command) {
-            .begin => "BEGIN IMMEDIATE",
+            .begin => if (connection.read_only) "BEGIN" else "BEGIN IMMEDIATE",
             .commit => "COMMIT",
             .rollback => "ROLLBACK",
             .savepoint => |id| std.fmt.bufPrint(&buffer, "SAVEPOINT s{d}", .{id}) catch return error.InvalidTransaction,
