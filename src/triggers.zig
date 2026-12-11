@@ -2,11 +2,11 @@
 const std = @import("std");
 const canonical = @import("canonical.zig");
 const common = @import("triggers/common.zig");
-const calendar = @import("triggers/calendar.zig");
 const policies = @import("triggers/schedule.zig");
 const cron = @import("triggers/cron.zig");
 const binding = @import("triggers/binding.zig");
 const store = @import("triggers/store.zig");
+const scheduler = @import("triggers/scheduler.zig");
 const Json = std.json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -21,10 +21,27 @@ pub const On = binding.On;
 pub const Binding = binding.Binding;
 pub const SqlStore = store.SqlStore(@import("database.zig"), @import("crypto.zig"), Trigger);
 pub const Registration = store.Registration;
+pub const Scheduler = scheduler.Service(SqlStore);
+pub const SchedulerFor = scheduler.Service;
+pub const SchedulerOptions = scheduler.Options;
+pub const SchedulerObserver = scheduler.Observer;
+pub const Runner = scheduler.Runner;
+pub const RunState = scheduler.RunState;
+pub const StartInput = scheduler.StartInput;
+pub const Ticked = scheduler.Ticked;
+pub const idempotencyKey = scheduler.idempotencyKey;
 
 pub const testing = struct {
     pub fn sqliteConformance(allocator: Allocator, io: std.Io, library: []const u8) !void {
         try @import("triggers/store_conformance.zig").sqliteConformance(
+            SqlStore,
+            @import("database.zig"),
+            @import("database_sqlite.zig"),
+            allocator,
+            io,
+            library,
+        );
+        try @import("triggers/scheduler_conformance.zig").sqliteConformance(
             SqlStore,
             @import("database.zig"),
             @import("database_sqlite.zig"),
@@ -87,13 +104,6 @@ pub const Trigger = struct {
         return .{ .refused = .{ .code = .invalid_trigger, .path = path, .message = message } };
     }
 };
-
-/// The stable Control request id for a scheduled or manual occurrence.
-pub fn idempotencyKey(allocator: Allocator, trigger_id: []const u8, occurrence: i64) Error![]u8 {
-    const iso = try calendar.iso(allocator, occurrence);
-    defer allocator.free(iso);
-    return std.fmt.allocPrint(allocator, "{s}:{s}", .{ trigger_id, iso });
-}
 
 test {
     std.testing.refAllDecls(@This());

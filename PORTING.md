@@ -23,7 +23,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | Package | Source | Scope | Status | Contract |
 | --- | --- | --- | --- | --- |
 | `smithers-ci` | `packages/ci` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/effect-code-storage` | `packages/effect-code-storage` | Full | Partial | Hosted REST methods, bounded reads, owned file streams, typed upstream failures and retry hints, and namespace-scoped ES256 credentials compatible with existing PEM keys. The concrete HTTP/TLS host and Git smart-HTTP head, ref and proxy services remain. |
 | `@smthrs/effect-electric` | `packages/effect-electric` | Full | Pending | Database sync, retry and server shape-proxy contracts. |
 | `@smthrs/effect-tanstack-db` | `packages/effect-tanstack-db` | Full | Pending | Collection, query, mutation and typed-decoding contracts used by application state. |
 | `@smthrs/errors` | `packages/errors` | Full | Partial | Native error codes, documentation references, shallow details snapshots, stable JSON and structural decoding. VibeLang matcher and JavaScript subclass behavior are language-specific. |
@@ -87,7 +87,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/eval-agent` | `packages/smithers/agent/regression` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/scorers` | `packages/smithers/agent/scorers` | Full | Partial | Stable scorer identities, text, latency and diff scoring, replay-stable sampling, and fixed-suite score gates. Schema and sandbox callbacks are injected. Checks, model rubric and durable score stores and runners remain. |
 | `@smthrs/std` | `packages/smithers/agent/std` | Full | Partial | Checkpoint capture and scoped materialization over an injected repository, safe checkpoint path relocation, plan update admission and tree fingerprint parsing. Concrete Git and container adapters, fingerprint measurement and remaining standard tools remain. |
-| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Cron and injected time zones, event registration, due and overlap policy, plus SQLite registration, claim, lease and result fencing. Scheduler dispatch, history and pruning, heartbeats, PostgreSQL, system time zones and webhook transport remain. |
+| `@smthrs/triggers` | `packages/smithers/agent/triggers` | Full | Partial | Cron and injected time zones, SQLite registration, fenced claims, lease recovery and history, plus a one-shot scheduler with bounded dispatch, heartbeats, compensation and idempotent retries. Continuous scheduling, production Control execution, parked approvals, PostgreSQL, system time zones and webhook transport remain. |
 
 ## Build, control and distribution
 

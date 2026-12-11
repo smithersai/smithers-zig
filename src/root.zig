@@ -15,6 +15,7 @@ pub const crypto = @import("crypto.zig");
 pub const database = @import("database.zig");
 pub const sqlite = @import("database_sqlite.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
+pub const effect_code_storage = @import("effect_code_storage.zig");
 pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
@@ -89,6 +90,7 @@ test {
     _ = crypto;
     _ = database;
     _ = durable_deferred;
+    _ = effect_code_storage;
     _ = engine;
     _ = engine_store;
     _ = errors;

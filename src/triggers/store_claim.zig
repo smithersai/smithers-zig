@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Pending = struct { trigger_id: []const u8, expected_revision: u64 };
 pub const Result = struct { trigger_id: []const u8, result: planner.Result, detail: ?[]const u8 = null };
+pub const Restore = struct { trigger_id: []const u8, occurrence: i64, reservation_id: []const u8 };
 
 pub const ClaimReceipt = struct {
     arena: *std.heap.ArenaAllocator,
@@ -70,6 +71,13 @@ pub fn Operations(comptime db: type, comptime crypto: type) type {
             }
             var op: Settlement = .{ .input = result };
             try op.state.write(operations.writer, .{ .context = &op, .run = Settlement.write });
+        }
+
+        /// Disarms this attempt and retains the newest pending occurrence under the same owner fence.
+        pub fn restorePending(operations: Self, restore: Restore) common.Error!void {
+            if (!support.validId(restore.trigger_id) or !common.validDate(restore.occurrence)) return error.InvalidOptions;
+            var op: Compensation = .{ .input = restore };
+            try op.state.write(operations.writer, .{ .context = &op, .run = Compensation.write });
         }
 
         /// Reads the active hold or transactionally rearms one abandoned by an expired reservation.
@@ -356,6 +364,51 @@ pub fn Operations(comptime db: type, comptime crypto: type) type {
                         op.run_id = lease.recovered;
                     },
                 }
+            }
+        };
+
+        const Compensation = struct {
+            input: Restore,
+            state: State = .{},
+
+            fn write(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+                const op: *Compensation = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+                op.state.refusal = null;
+                var scratch: std.heap.ArenaAllocator = .init(tx.writer.allocator);
+                defer scratch.deinit();
+                const arena = scratch.allocator();
+                const input = op.input;
+                const snapshot = (try readSnapshot(tx, arena, input.trigger_id)) orelse
+                    return op.state.reject(error.UnknownTrigger);
+                const held = snapshot.active_run_id orelse return op.state.reject(error.StaleOwner);
+                if (!std.mem.eql(u8, held, input.reservation_id) or
+                    planner.reservationOccurrence(held) != input.occurrence)
+                    return op.state.reject(error.StaleOwner);
+                const fire = (try readFire(tx, arena, input.trigger_id, input.occurrence)) orelse
+                    return op.state.reject(error.StaleOwner);
+                if (fire.outcome != null and fire.outcome != .buffered) return op.state.reject(error.StaleOwner);
+                var predecessor: ?[]const u8 = null;
+                if (fire.run_id) |run| {
+                    if (!planner.isReservation(run)) {
+                        const row = try Rows.read(1, tx, arena,
+                            \\SELECT run_id FROM flows_trigger_fires
+                            \\ WHERE trigger_id = ?1 AND run_id = ?2 AND outcome = 'launched' LIMIT 1
+                        , &.{ .{ .text = input.trigger_id }, .{ .text = run } });
+                        if (row != null) predecessor = run;
+                    }
+                }
+                if (planner.displaced(snapshot.pending, input.occurrence)) |dropped| {
+                    try apply(tx, input.trigger_id, .{ .set_outcome = .{
+                        .occurrence = dropped,
+                        .outcome = .skipped,
+                        .while_open = true,
+                    } });
+                }
+                try apply(tx, input.trigger_id, .{ .release_reservation = .{
+                    .expected = input.reservation_id,
+                    .active_run_id = predecessor,
+                    .pending = @max(input.occurrence, snapshot.pending orelse input.occurrence),
+                } });
             }
         };
     };

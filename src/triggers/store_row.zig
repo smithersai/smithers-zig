@@ -70,6 +70,17 @@ pub fn Rows(comptime db: type) type {
             return if (value) |number| .{ .integer = number } else .null;
         }
 
+        pub fn detach(comptime n: usize, arena: std.mem.Allocator, fields: []const db.Field) db.DatabaseError![n]db.Value {
+            if (fields.len != n) return error.Schema;
+            var detached: [n]db.Value = undefined;
+            for (fields, &detached) |field, *item| item.* = switch (field.value) {
+                .text => |bytes| .{ .text = try arena.dupe(u8, bytes) },
+                .blob => |bytes| .{ .blob = try arena.dupe(u8, bytes) },
+                else => field.value,
+            };
+            return detached;
+        }
+
         fn One(comptime n: usize) type {
             return struct {
                 arena: std.mem.Allocator,
@@ -82,14 +93,8 @@ pub fn Rows(comptime db: type) type {
 
                 fn visit(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
                     const self: *Self = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-                    if (fields.len != n or self.values != null) return error.Schema;
-                    var detached: [n]db.Value = undefined;
-                    for (fields, &detached) |field, *item| item.* = switch (field.value) {
-                        .text => |bytes| .{ .text = try self.arena.dupe(u8, bytes) },
-                        .blob => return error.Schema,
-                        else => field.value,
-                    };
-                    self.values = detached;
+                    if (self.values != null) return error.Schema;
+                    self.values = try detach(n, self.arena, fields);
                 }
             };
         }

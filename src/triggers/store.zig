@@ -8,6 +8,7 @@ const schema = @import("store_schema.zig");
 const storage = @import("store_support.zig");
 const row_reader = @import("store_row.zig");
 const store_claim = @import("store_claim.zig");
+const store_reads = @import("store_reads.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
@@ -27,15 +28,21 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
         const Self = @This();
         const Rows = row_reader.Rows(db);
         const Claims = store_claim.Operations(db, crypto);
+        const Reads = store_reads.Operations(db);
 
         pub const AttemptIds = Claims.AttemptIds;
         pub const ClaimReceipt = store_claim.ClaimReceipt;
         pub const ActiveRun = store_claim.ActiveRun;
         pub const Pending = store_claim.Pending;
         pub const Result = store_claim.Result;
+        pub const Restore = store_claim.Restore;
+        pub const HistoryQuery = store_reads.Query;
+        pub const HistoryPage = store_reads.Page;
+        pub const FireRecord = store_reads.Record;
+        pub const Heartbeat = store_reads.Heartbeat;
 
         pub const Entry = struct {
-            arena: *std.heap.ArenaAllocator,
+            arena: ?*std.heap.ArenaAllocator,
             trigger: Trigger,
             revision: u64,
             registered_at: ?i64,
@@ -45,7 +52,7 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
             active_claimed_at: ?i64,
 
             pub fn deinit(entry: *Entry) void {
-                storage.freeArena(entry.arena);
+                if (entry.arena) |arena| storage.freeArena(arena);
                 entry.* = undefined;
             }
 
@@ -57,6 +64,24 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
                 };
             }
         };
+
+        pub const Listed = struct { id: []const u8, entry: common.Error!Entry };
+        pub const Listing = struct {
+            arena: *std.heap.ArenaAllocator,
+            items: []const Listed,
+
+            pub fn deinit(listing: *Listing) void {
+                storage.freeArena(listing.arena);
+                listing.* = undefined;
+            }
+        };
+
+        const entry_columns =
+            \\SELECT trigger_id, flow_id, input_json, cron, timezone, overlap, catch_up, max_catch_up, enabled,
+            \\       revision, registered_at_ms, last_fired_at_ms, pending_at_ms,
+            \\       active_run_id, active_claimed_at_ms
+            \\  FROM flows_triggers
+        ;
 
         pub fn initialize(store: Self) common.Error!void {
             schema.migrate(db, store.writer) catch |err| return storage.mapError(err);
@@ -84,17 +109,38 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
             if (!storage.validId(id)) return error.InvalidOptions;
             const arena = try storage.makeArena(allocator);
             errdefer storage.freeArena(arena);
-            const values = Rows.query(15, store.writer, arena.allocator(),
-                \\SELECT trigger_id, flow_id, input_json, cron, timezone, overlap, catch_up, max_catch_up, enabled,
-                \\       revision, registered_at_ms, last_fired_at_ms, pending_at_ms,
-                \\       active_run_id, active_claimed_at_ms
-                \\  FROM flows_triggers WHERE trigger_id = ?1
-            , &.{.{ .text = id }}) catch |err| return storage.mapError(err);
+            const values = Rows.query(15, store.writer, arena.allocator(), entry_columns ++ " WHERE trigger_id = ?1", &.{.{ .text = id }}) catch |err| return storage.mapError(err);
             const row = values orelse {
                 storage.freeArena(arena);
                 return null;
             };
-            return try store.decodeEntry(arena, row);
+            var entry = try store.decodeEntry(arena.allocator(), row);
+            entry.arena = arena;
+            return entry;
+        }
+
+        /// Decoded entries borrow from the listing. Malformed declarations carry a per-row error.
+        pub fn list(store: Self, allocator: Allocator) common.Error!Listing {
+            try store.requireSqlite();
+            const arena = try storage.makeArena(allocator);
+            errdefer storage.freeArena(arena);
+            var state: List = .{ .allocator = allocator, .arena = arena.allocator() };
+            defer state.rows.deinit(allocator);
+            store.writer.query(entry_columns ++ " ORDER BY trigger_id", &.{}, .{ .context = &state, .row = List.read }) catch |err| return storage.mapError(err);
+            const items = try state.arena.alloc(Listed, state.rows.items.len);
+            for (items, state.rows.items) |*item, row| {
+                const id = Rows.string(row[0]) catch |err| {
+                    item.* = .{ .id = "<invalid trigger id>", .entry = storage.mapError(err) };
+                    continue;
+                };
+                const entry = store.decodeEntry(state.arena, row);
+                if (entry) |_| {} else |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => {},
+                }
+                item.* = .{ .id = id, .entry = entry };
+            }
+            return .{ .arena = arena, .items = items };
         }
 
         pub fn claimFire(store: Self, allocator: Allocator, fire: claim.ClaimFire) common.Error!ClaimReceipt {
@@ -112,9 +158,49 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
             return store.operations().recordResult(result);
         }
 
+        pub fn restorePending(store: Self, restore: Restore) common.Error!void {
+            try store.requireSqlite();
+            return store.operations().restorePending(restore);
+        }
+
         pub fn activeRun(store: Self, allocator: Allocator, id: []const u8) common.Error!?ActiveRun {
             try store.requireSqlite();
             return store.operations().activeRun(allocator, id);
+        }
+
+        pub fn inspectActive(store: Self, allocator: Allocator, id: []const u8) common.Error!?[]u8 {
+            try store.requireSqlite();
+            return store.reads().inspectActive(allocator, id);
+        }
+
+        pub fn activeOccurrence(store: Self, allocator: Allocator, id: []const u8, run: []const u8) common.Error!?i64 {
+            try store.requireSqlite();
+            return store.reads().activeOccurrence(allocator, id, run);
+        }
+
+        pub fn clearActive(store: Self, id: []const u8, run: []const u8) common.Error!void {
+            try store.requireSqlite();
+            return store.reads().clearActive(id, run);
+        }
+
+        pub fn history(store: Self, allocator: Allocator, query: HistoryQuery) common.Error!HistoryPage {
+            try store.requireSqlite();
+            return store.reads().history(allocator, query);
+        }
+
+        pub fn pruneFires(store: Self, cutoff: i64) common.Error!u64 {
+            try store.requireSqlite();
+            return store.reads().prune(cutoff);
+        }
+
+        pub fn heartbeat(store: Self, host: []const u8, ticked_at: i64) common.Error!void {
+            try store.requireSqlite();
+            return store.reads().heartbeat(host, ticked_at);
+        }
+
+        pub fn lastHeartbeat(store: Self, allocator: Allocator) common.Error!?Heartbeat {
+            try store.requireSqlite();
+            return store.reads().lastHeartbeat(allocator);
         }
 
         fn services(store: Self) policies.Services {
@@ -125,16 +211,20 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
             return .{ .writer = store.writer, .clock = store.clock, .attempt_ids = store.attempt_ids };
         }
 
+        fn reads(store: Self) Reads {
+            return .{ .writer = store.writer };
+        }
+
         fn requireSqlite(store: Self) common.Error!void {
             if (store.writer.client.dialect != .sqlite) return error.Store;
         }
 
-        fn decodeEntry(store: Self, arena: *std.heap.ArenaAllocator, row: [15]db.Value) common.Error!Entry {
-            const declaration = decodeJson(arena.allocator(), row) catch |err| return storage.mapError(err);
-            const decoded = try Trigger.make(arena.allocator(), store.services(), declaration);
+        fn decodeEntry(store: Self, allocator: Allocator, row: [15]db.Value) common.Error!Entry {
+            const declaration = decodeJson(allocator, row) catch |err| return storage.mapError(err);
+            const decoded = try Trigger.make(allocator, store.services(), declaration);
             const trigger = if (decoded == .admitted) decoded.admitted else return error.Store;
             return .{
-                .arena = arena,
+                .arena = null,
                 .trigger = trigger,
                 .revision = Rows.revision(row[9]) catch |err| return storage.mapError(err),
                 .registered_at = Rows.time(row[10]) catch |err| return storage.mapError(err),
@@ -168,6 +258,18 @@ pub fn SqlStore(comptime db: type, comptime crypto: type, comptime Trigger: type
         fn putText(object: *std.json.ObjectMap, name: []const u8, value: db.Value) db.DatabaseError!void {
             object.putAssumeCapacity(name, .{ .string = try Rows.string(value) });
         }
+
+        const List = struct {
+            allocator: Allocator,
+            arena: Allocator,
+            rows: std.ArrayList([15]db.Value) = .empty,
+
+            fn read(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
+                const list_: *List = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+                const row = try Rows.detach(15, list_.arena, fields);
+                try list_.rows.append(list_.allocator, row);
+            }
+        };
 
         const Insert = struct {
             trigger: Trigger,
