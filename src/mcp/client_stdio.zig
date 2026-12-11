@@ -1,7 +1,6 @@
 //! Bounded outbound MCP stdio over an authorized byte channel.
 const std = @import("std");
 const json = @import("../rpc/json.zig");
-const wire = @import("wire.zig");
 const rpc = @import("client_rpc.zig");
 
 const Allocator = std.mem.Allocator;
@@ -133,11 +132,12 @@ pub const Session = struct {
         if (session.closed or session.ended) return;
         const send = session.channel.try_send orelse return;
         var buffer: [150]u8 = undefined;
-        const frame = std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"request no longer awaited\"}}}}\n", .{id}) catch return;
-        if (frame.len > session.limits.outbound) return;
+        const frame = rpc.cancellation(buffer[0 .. buffer.len - 1], id) catch return;
+        if (frame.len + 1 > session.limits.outbound) return;
+        buffer[frame.len] = '\n';
         const protection = session.io.swapCancelProtection(.blocked);
         defer _ = session.io.swapCancelProtection(protection);
-        _ = send(session.channel.context, session.io, frame);
+        _ = send(session.channel.context, session.io, buffer[0 .. frame.len + 1]);
     }
 
     fn waitReply(session: *Session, allocator: Allocator, id: u64, deadline: u64) Error![]u8 {
@@ -192,37 +192,26 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(session.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        json.preflight(scratch, bytes, .{ .max_frame = session.limits.inbound }) catch |err| switch (err) {
-            error.InvalidJson => return null,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ResourceLimit, error.InvalidPayload => return error.ProtocolError,
-        };
-        const value = std.json.parseFromSliceLeaky(json.Json, scratch, bytes, .{
-            .duplicate_field_behavior = .use_last,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
+        const value = (try rpc.inbound(scratch, bytes, session.limits.inbound)) orelse return null;
         const items = if (value == .array) value.array.items else &.{value};
         var selected: ?json.Json = null;
         for (items) |item| {
             if (item != .object or !item.object.contains("jsonrpc")) continue;
-            if (try rpc.replyMatches(item.object, id)) {
-                if (selected == null) selected = item;
-                continue;
+            switch (try rpc.classify(item.object)) {
+                .notification => {},
+                .reply => |reply| {
+                    const actual = reply.id orelse continue;
+                    if (actual == id and selected == null) selected = item;
+                },
+                .request => |request_message| {
+                    const response = try request_message.response(scratch);
+                    // A timed-out peer response would strand its request.
+                    session.writeFrame(response, deadline) catch |err| {
+                        session.closeChannel();
+                        return err;
+                    };
+                },
             }
-            const method = item.object.get("method") orelse continue;
-            const raw_id = item.object.get("id") orelse continue;
-            const peer_id = wire.Id.decode(raw_id) catch return error.ProtocolError;
-            const response = if (std.mem.eql(u8, method.string, "ping"))
-                try wire.result(scratch, peer_id, struct {}{})
-            else
-                try wire.failure(scratch, peer_id, .method_not_found);
-            // A deadline while responding to an inbound request would strand its peer.
-            session.writeFrame(response, deadline) catch |err| {
-                session.closeChannel();
-                return err;
-            };
         }
         const reply = selected orelse return null;
         const frame = try std.json.Stringify.valueAlloc(allocator, reply, .{});

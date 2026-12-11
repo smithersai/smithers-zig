@@ -1,6 +1,7 @@
 //! Outbound MCP frames and correlated JSON-RPC replies.
 const std = @import("std");
 const json = @import("../rpc/json.zig");
+const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -33,8 +34,33 @@ pub fn notification(allocator: Allocator, method: []const u8) Allocator.Error![]
     return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .method = method }, .{});
 }
 
+pub fn cancellation(buffer: []u8, id: u64) error{NoSpaceLeft}![]u8 {
+    return std.fmt.bufPrint(
+        buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"request no longer awaited\"}}}}",
+        .{id},
+    );
+}
+
 const Reply = union(enum) { result: json.Json, remote_error: RemoteError };
 const RemoteError = struct { code: f64, message: []const u8 };
+
+pub const Incoming = union(enum) {
+    notification,
+    request: ServerRequest,
+    reply: struct { id: ?i64, body: Reply },
+};
+
+pub const ServerRequest = struct {
+    id: wire.Id,
+    method: []const u8,
+
+    pub fn response(request_message: ServerRequest, allocator: Allocator) Error![]u8 {
+        if (eql(u8, request_message.method, "ping"))
+            return wire.result(allocator, request_message.id, struct {}{});
+        return wire.failure(allocator, request_message.id, .method_not_found);
+    }
+};
 
 pub fn frame(allocator: Allocator, bytes: []const u8, limit: usize, id: u64, method: []const u8) Error!json.Json {
     json.preflight(allocator, bytes, .{ .max_frame = limit }) catch |err| switch (err) {
@@ -68,28 +94,31 @@ pub fn frame(allocator: Allocator, bytes: []const u8, limit: usize, id: u64, met
 }
 
 fn candidate(record: json.Object, id: u64) Error!?Reply {
+    const message = try classify(record);
+    if (message != .reply) return null;
+    const actual = message.reply.id orelse return null;
+    return if (actual == id) message.reply.body else null;
+}
+
+pub fn classify(record: json.Object) Error!Incoming {
     const version = json.field(record, "jsonrpc") catch return error.ProtocolError;
     if (!eql(u8, version, "2.0")) return error.ProtocolError;
     if (record.get("method")) |method| {
         if (method != .string or record.contains("result") or record.contains("error")) return error.ProtocolError;
         if (record.get("params")) |params| if (params != .object) return error.ProtocolError;
-        if (record.get("id")) |request_id| {
-            if (request_id != .string) _ = json.integer(request_id) catch return error.ProtocolError;
-        }
-        return null;
+        const id = record.get("id") orelse return .notification;
+        return .{ .request = .{ .method = method.string, .id = wire.Id.decode(id) catch return error.ProtocolError } };
     }
     const raw_id = record.get("id") orelse return error.ProtocolError;
     const result = record.get("result");
     const failure = record.get("error");
     if ((result == null) == (failure == null)) return error.ProtocolError;
     if (raw_id == .null) {
-        _ = try remoteError(failure orelse return error.ProtocolError);
-        return null;
+        return .{ .reply = .{ .id = null, .body = .{ .remote_error = try remoteError(failure orelse return error.ProtocolError) } } };
     }
     const actual = try numericId(raw_id);
-    if (result) |value| return if (actual == id) .{ .result = value } else null;
-    const error_reply = try remoteError(failure.?);
-    return if (actual == id) .{ .remote_error = error_reply } else null;
+    const body: Reply = if (result) |value| .{ .result = value } else .{ .remote_error = try remoteError(failure.?) };
+    return .{ .reply = .{ .id = actual, .body = body } };
 }
 
 fn remoteError(value: json.Json) Error!RemoteError {
@@ -141,6 +170,16 @@ fn word(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-pub fn replyMatches(record: json.Object, id: u64) Error!bool {
-    return (try candidate(record, id)) != null;
+pub fn inbound(allocator: Allocator, bytes: []const u8, limit: usize) Error!?json.Json {
+    json.preflight(allocator, bytes, .{ .max_frame = limit }) catch |err| switch (err) {
+        error.InvalidJson => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResourceLimit, error.InvalidPayload => return error.ProtocolError,
+    };
+    return std.json.parseFromSliceLeaky(json.Json, allocator, bytes, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
 }
