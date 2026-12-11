@@ -36,6 +36,10 @@ test "control authorizes native SQLite run pages and binds pagination to the pri
     try smithers.control.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "notification queue admission, cutoff and promotions stay atomic across SQLite connections" {
+    try smithers.notifications.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite notes enforce namespace boundaries and atomic supersession" {
     try smithers.memory.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

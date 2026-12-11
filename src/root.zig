@@ -34,6 +34,7 @@ pub const memory = @import("memory.zig");
 pub const migrations = @import("migrations.zig");
 pub const model = @import("model.zig");
 pub const model_host = @import("model_host.zig");
+pub const notifications = @import("notifications.zig");
 pub const observability = @import("observability.zig");
 pub const patterns = @import("patterns.zig");
 pub const plan = @import("plan.zig");
@@ -90,6 +91,7 @@ test {
     _ = migrations;
     _ = model;
     _ = model_host;
+    _ = notifications;
     _ = observability;
     _ = patterns;
     _ = plan;

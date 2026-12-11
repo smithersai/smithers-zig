@@ -103,7 +103,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/gateway` | `packages/smithers/gateway` | Full | Partial | Guarded bind and route admission, health and refusals, body and NDJSON bounds, and expiring single-use WebSocket tickets. HTTP and WebSocket mounts, credential verification, runtime handlers and projection persistence remain. |
 | `@smthrs/mcp` | `packages/smithers/mcp` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/migrate` | `packages/smithers/migrate` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/notifications` | `packages/smithers/notifications` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/notifications` | `packages/smithers/notifications` | Full | Partial | Durable queue admission, coalescing, edit cutoff, boundary promotion, steering codecs and transactional SQLite journal rows. Cached fold, PostgreSQL, inbox, alerts and channel adapters remain. |
 | `@smthrs/cli` | `packages/smithers` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 
 ## Applications, repository workflows and evaluation suites
