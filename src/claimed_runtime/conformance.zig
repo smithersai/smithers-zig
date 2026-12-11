@@ -99,7 +99,12 @@ test "claimed engine admission, park, resume, and terminal replay share the run 
         },
     });
     defer compiled.deinit();
-    try std.testing.expectEqual(engine.Status.pending, try host.admit("run", compiled, .null));
+    const launch: runs.Launch = .{ .sequence = 7, .actor = .{ .id = "fixture-user", .kind = "user" } };
+    try std.testing.expectEqual(engine.Status.pending, try host.admitLaunched("run", compiled, .null, launch, null));
+    try std.testing.expectEqual(engine.Status.pending, try host.admitLaunched("run", compiled, .null, launch, null));
+    var foreign = launch;
+    foreign.actor.?.kind = "service";
+    try std.testing.expectError(error.ExecutionIdentityConflict, host.admitLaunched("run", compiled, .null, foreign, null));
     try std.testing.expectError(error.ExecutionIdentityConflict, host.admit("run", compiled, .{ .bool = true }));
     var tampered = compiled;
     const nodes = try allocator.dupe(plan.PlanNode, compiled.nodes);
@@ -114,6 +119,7 @@ test "claimed engine admission, park, resume, and terminal replay share the run 
     try std.testing.expectEqual(runs.RunStatus.suspended, parked.row().snapshot.status);
     try std.testing.expect(parked.row().snapshot.owner == null);
     try std.testing.expectEqualStrings("approval-token", parked.row().waiting.?.token.?);
+    try std.testing.expect(parked.row().launch.?.eql(launch));
     var read = try host.poll("run");
     defer read.deinit();
     try std.testing.expectEqual(parked.revision, read.revision);

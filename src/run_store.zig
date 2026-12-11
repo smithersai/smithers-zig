@@ -50,6 +50,13 @@ pub const Launch = struct {
         if (launch.sequence > (1 << 53) - 1) return false;
         return if (launch.actor) |actor| actor.valid() else true;
     }
+
+    pub fn eql(left: Launch, right: Launch) bool {
+        if (left.sequence != right.sequence) return false;
+        const actor = left.actor orelse return right.actor == null;
+        const other = right.actor orelse return false;
+        return std.mem.eql(u8, actor.id, other.id) and std.mem.eql(u8, actor.kind, other.kind);
+    }
 };
 
 pub const RunRow = struct {

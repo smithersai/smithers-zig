@@ -33,9 +33,20 @@ pub const ClaimedRuntime = struct {
     }
 
     pub fn admitDiagnosed(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
+        return host.admitUsing(id, compiled, payload, null, diagnostic);
+    }
+
+    /// The trusted Control host binds the launch attribution to the same
+    /// initial record as the executable graph and payload.
+    pub fn admitLaunched(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: runs.Launch, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
+        if (!launch.valid() or std.mem.startsWith(u8, id, "plan:")) return error.InvalidRun;
+        return host.admitUsing(id, compiled, payload, launch, diagnostic);
+    }
+
+    fn admitUsing(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: ?runs.Launch, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
         var progress: Progress = .{};
-        var operation: Operation = .{ .host = host, .id = id, .progress = &progress, .admit = true };
-        return operation.runtime().admitDiagnosed(id, compiled, payload, diagnostic);
+        var operation: Operation = .{ .host = host, .id = id, .progress = &progress, .admit = true, .launch = launch };
+        return operation.runtime().admitDiagnosed(id, compiled, payload, diagnostic) catch |err| return progress.refusal orelse err;
     }
 
     pub fn poll(host: ClaimedRuntime, id: []const u8) Error!engine.Execution {
@@ -117,6 +128,7 @@ const Operation = struct {
     owner: ?runs.OwnerId = null,
     prior: ?runs.RunSnapshot = null,
     admit: bool = false,
+    launch: ?runs.Launch = null,
 
     fn runtime(operation: *Operation) engine.Runtime {
         const store = operation.host.run_store;
@@ -179,9 +191,14 @@ const Operation = struct {
             else => |reason| return storeError(reason),
         };
         defer record.deinit();
-        operation.progress.cancellation_requested = record.row().cancelRequestedAtMs != null;
-        if (record.row().stateJson.len > max_state_bytes) return error.StateTooLarge;
-        const bytes = try allocator.dupe(u8, record.row().stateJson);
+        const row = record.row();
+        if (operation.launch) |launch| {
+            const existing = row.launch orelse return operation.refuse(error.ExecutionIdentityConflict);
+            if (!launch.eql(existing)) return operation.refuse(error.ExecutionIdentityConflict);
+        }
+        operation.progress.cancellation_requested = row.cancelRequestedAtMs != null;
+        if (row.stateJson.len > max_state_bytes) return error.StateTooLarge;
+        const bytes = try allocator.dupe(u8, row.stateJson);
         return .{ .revision = record.revision, .bytes = bytes, .storage = bytes };
     }
 
@@ -195,7 +212,7 @@ const Operation = struct {
         defer state.deinit();
         const revision = expected orelse {
             if (!operation.admit or state.value.status != .pending) return error.InvalidExecutionId;
-            return save(store, id, null, .{ .runId = id, .createdAtMs = try time(store), .stateJson = bytes });
+            return save(store, id, null, .{ .runId = id, .createdAtMs = try time(store), .stateJson = bytes, .launch = operation.launch });
         };
         const owner = operation.owner orelse return operation.refuse(error.FenceLost);
         var current = store.get(id) catch |err| switch (err) {
