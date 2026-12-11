@@ -10,4 +10,5 @@ pub const FuzzError = Fuzz.FuzzError;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("fuzz/conformance.zig");
+    _ = @import("fuzz/reduction_conformance.zig");
 }
