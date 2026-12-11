@@ -1,6 +1,7 @@
 //! Read-only replay of the pinned FixtureStore JSON snapshot and journal.
 const std = @import("std");
 const builtin = @import("builtin");
+pub const Store = @import("recorded_store.zig").Store;
 const recorded = @import("recorded_model.zig");
 const wire = @import("recorded_wire.zig");
 const Allocator = std.mem.Allocator;
@@ -28,8 +29,8 @@ pub const Options = struct {
     open_regular: OpenRegular = .{},
 };
 
-const journal_suffix = ".journal";
-const max_name_bytes = 255;
+pub const journal_suffix = ".journal";
+pub const max_name_bytes = 255;
 const max_json_depth = 128;
 const max_safe_integer = 9_007_199_254_740_991.0;
 
@@ -39,18 +40,48 @@ const max_safe_integer = 9_007_199_254_740_991.0;
 /// records are visible. The caller owns the fixture and no files are changed.
 /// A concurrent change detected while reading is reported without fixture data.
 pub fn load(allocator: Allocator, io: Io, directory: Dir, name: []const u8, options: Options) Error!?recorded.Fixture {
+    const image = try capture(allocator, io, directory, name, options);
+    defer image.deinit(allocator);
+    return decodeImage(allocator, io, content(image.base), content(image.journal), options);
+}
+
+pub const Captured = struct { bytes: []const u8, stat: File.Stat };
+
+pub const Image = struct {
+    base: ?Captured,
+    journal: ?Captured,
+
+    pub fn deinit(image: Image, allocator: Allocator) void {
+        if (image.base) |part| allocator.free(part.bytes);
+        if (image.journal) |part| allocator.free(part.bytes);
+    }
+};
+
+pub fn content(captured: ?Captured) ?[]const u8 {
+    return if (captured) |part| part.bytes else null;
+}
+
+pub fn capture(allocator: Allocator, io: Io, directory: Dir, name: []const u8, options: Options) Error!Image {
     try io.checkCancel();
     try validateName(name);
-    var scratch: std.heap.ArenaAllocator = .init(allocator);
-    defer scratch.deinit();
-    const temporary = scratch.allocator();
     var buffer: [max_name_bytes]u8 = undefined;
     @memcpy(buffer[0..name.len], name);
     @memcpy(buffer[name.len..][0..journal_suffix.len], journal_suffix);
     const journal_name = buffer[0 .. name.len + journal_suffix.len];
     var bytes = options.max_input_bytes;
-    const journal = try readOptional(temporary, io, directory, journal_name, &bytes, options.open_regular);
-    const base = try readOptional(temporary, io, directory, name, &bytes, options.open_regular);
+    const journal = try readOptional(allocator, io, directory, journal_name, &bytes, options.open_regular);
+    errdefer if (journal) |part| allocator.free(part.bytes);
+    const base = try readOptional(allocator, io, directory, name, &bytes, options.open_regular);
+    return .{ .base = base, .journal = journal };
+}
+
+pub fn decodeImage(allocator: Allocator, io: Io, base: ?[]const u8, journal: ?[]const u8, options: Options) Error!?recorded.Fixture {
+    const base_len = if (base) |part| part.len else 0;
+    const journal_len = if (journal) |part| part.len else 0;
+    if (base_len > options.max_input_bytes or journal_len > options.max_input_bytes - base_len) return error.FixtureFileLimit;
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
     var tokens = options.max_json_tokens;
     var calls: std.ArrayList(recorded.RecordedCall) = .empty;
     var remaining_events = options.fixture.max_events;
@@ -112,13 +143,18 @@ fn journalIndex(value: Json, len: usize, previous: ?usize) Error!usize {
     return index;
 }
 
-fn validateName(name: []const u8) Error!void {
-    if (name.len == 0 or name.len > max_name_bytes - journal_suffix.len or
+pub fn validateName(name: []const u8) Error!void {
+    try validateComponent(name, max_name_bytes - journal_suffix.len);
+}
+
+fn validateComponent(name: []const u8, maximum: usize) Error!void {
+    if (name.len == 0 or name.len > maximum or
         std.mem.findAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
         return error.InvalidFixturePath;
 }
 
-fn readOptional(allocator: Allocator, io: Io, directory: Dir, name: []const u8, remaining: *usize, opener: OpenRegular) Error!?[]const u8 {
+pub fn readOptional(allocator: Allocator, io: Io, directory: Dir, name: []const u8, remaining: *usize, opener: OpenRegular) Error!?Captured {
+    try validateComponent(name, max_name_bytes);
     const named = directory.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return normalizeRead(err),
@@ -146,7 +182,7 @@ fn readOptional(allocator: Allocator, io: Io, directory: Dir, name: []const u8, 
     };
     if (!sameFile(named, observed) or !sameFile(named, entry)) return error.FixtureChanged;
     remaining.* -= buffer.len;
-    return buffer;
+    return .{ .bytes = buffer, .stat = observed };
 }
 
 fn normalizeRead(err: anyerror) OpenError {
@@ -157,7 +193,7 @@ fn requireRegular(entry: File.Stat) OpenError!void {
     if (entry.kind != .file or entry.nlink != 1) return error.UnsafeFixturePath;
 }
 
-fn sameFile(before: File.Stat, after: File.Stat) bool {
+pub fn sameFile(before: File.Stat, after: File.Stat) bool {
     return before.inode == after.inode and after.kind == .file and after.nlink == 1 and before.size == after.size and
         before.mtime.nanoseconds == after.mtime.nanoseconds and before.ctime.nanoseconds == after.ctime.nanoseconds;
 }
@@ -220,4 +256,5 @@ const BoundedScanner = struct {
 
 test {
     _ = @import("recorded_file_conformance.zig");
+    _ = @import("recorded_store.zig");
 }
