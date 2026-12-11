@@ -6,8 +6,10 @@ const journal = @import("journal.zig");
 const journal_redaction = @import("journal/redaction.zig");
 const common = @import("observability/common.zig");
 const record = @import("observability/record.zig");
+const format = @import("observability/format.zig");
 const Queue = @import("observability/queue.zig").Queue;
 
+pub const console = @import("observability/console.zig");
 pub const endpoint = @import("observability/endpoint.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
@@ -19,6 +21,7 @@ pub const Level = record.Level;
 pub const Minimum = record.Minimum;
 pub const CauseReason = record.CauseReason;
 pub const SpanIdentity = record.SpanIdentity;
+pub const LogSpan = record.LogSpan;
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
@@ -51,44 +54,111 @@ pub const Logger = struct {
     }
 };
 
+pub const ConsoleLogger = struct {
+    runtime: Runtime,
+    sink: console.Sink,
+    minimum: Minimum = .{ .level = .info },
+    style: union(enum) { structured, pretty: console.Options } = .structured,
+
+    pub fn log(logger: ConsoleLogger, event: Log) anyerror!bool {
+        if (!logger.minimum.admits(event.level)) return false;
+        const runtime = logger.runtime;
+        const limit = record.maximum_snapshot_bytes;
+        switch (logger.style) {
+            .structured => {
+                const bytes = try snapshot(runtime, event, .structured, limit);
+                defer runtime.allocator.free(bytes);
+                try logger.sink.write(logger.sink.context, runtime.io, .{ .method = .log, .arguments = &.{record.str(bytes)} });
+            },
+            .pretty => |options| {
+                const now = runtime.clock.nowMillis(runtime.io);
+                if (@abs(now) > 8_640_000_000_000_000) return error.InvalidTimestamp;
+                var scratch: std.heap.ArenaAllocator = .init(runtime.allocator);
+                defer scratch.deinit();
+                const arena = scratch.allocator();
+                const draft = try record.prettyValue(arena, event, now);
+                const clean = switch (try protectedLog(runtime, arena, draft, limit)) {
+                    .ready => |safe| try admitLog(arena, safe, limit),
+                    .marker => |marker| ProtectedLog{ .marker = marker },
+                };
+                const calls = switch (clean) {
+                    .ready => |safe| console.prepare(arena, safe, event, now, options, limit) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidRecord => try prettyFallback(arena, event, now, options, limit, record.unrenderable),
+                        error.WriteFailed => try prettyFallback(arena, event, now, options, limit, record.truncated),
+                    },
+                    .marker => |marker| try prettyFallback(arena, event, now, options, limit, marker),
+                };
+                for (calls) |call| try logger.sink.write(logger.sink.context, runtime.io, call);
+            },
+        }
+        return true;
+    }
+};
+
+fn prettyFallback(arena: Allocator, event: Log, now: i64, options: console.Options, limit: usize, marker: []const u8) ![]const console.Event {
+    const draft = try record.prettyValue(arena, .{ .level = event.level, .message = record.str(marker) }, now);
+    return console.prepare(arena, draft, event, now, options, limit);
+}
+
 /// Returns independent bytes suitable for a deferred sink. The caller owns them.
-pub fn snapshot(runtime: Runtime, event: Log, format: record.Format, requested_limit: usize) SnapshotError![]u8 {
+pub fn snapshot(runtime: Runtime, event: Log, shape: record.Format, requested_limit: usize) SnapshotError![]u8 {
     const limit = @min(requested_limit, record.maximum_snapshot_bytes);
     const now = runtime.clock.nowMillis(runtime.io);
     var scratch = std.heap.ArenaAllocator.init(runtime.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const draft = try record.value(arena, event, now, format);
-    var admitted = try bounded_json.admit(runtime.allocator, draft, .{
+    const draft = try record.value(arena, event, now, shape);
+    switch (try protectedLog(runtime, arena, draft, limit)) {
+        .ready => |redacted| return encodeLog(runtime.allocator, redacted, shape, limit) catch |err| switch (err) {
+            error.InvalidRecord => trimmed(runtime.allocator, arena, event, now, shape, limit, record.unrenderable),
+            error.SnapshotTooLarge => trimmed(runtime.allocator, arena, event, now, shape, limit, record.truncated),
+            else => |other| other,
+        },
+        .marker => |marker| return trimmed(runtime.allocator, arena, event, now, shape, limit, marker),
+    }
+}
+
+const ProtectedLog = union(enum) { ready: Json, marker: []const u8 };
+
+fn protectedLog(runtime: Runtime, arena: Allocator, draft: Json, limit: usize) SnapshotError!ProtectedLog {
+    return switch (try admitLog(arena, draft, limit)) {
+        .ready => |safe| .{ .ready = protect(arena, safe, runtime.redactor, limit) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |specific| return specific,
+            else => return .{ .marker = record.unrenderable },
+        } },
+        .marker => |marker| .{ .marker = marker },
+    };
+}
+
+fn admitLog(arena: Allocator, draft: Json, limit: usize) Allocator.Error!ProtectedLog {
+    // Redaction can borrow admitted strings. Retain both in this log's arena.
+    const admitted = try bounded_json.admit(arena, draft, .{
         .max_bytes = limit,
         .max_depth = record.maximum_snapshot_depth,
         .max_members = record.maximum_snapshot_members,
         .max_total_members = record.maximum_snapshot_members,
         .max_nodes = record.maximum_snapshot_members + 1,
     }, .{});
-    defer admitted.deinit();
-    switch (admitted) {
-        .ok => |safe| {
-            const redacted = protect(arena, safe.value, runtime.redactor, limit) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |specific| return specific,
-                else => return trimmed(runtime.allocator, arena, event, now, format, limit, record.unrenderable),
-            };
-            return encodeBounded(runtime.allocator, redacted, limit) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.SnapshotTooLarge => {
-                    return trimmed(runtime.allocator, arena, event, now, format, limit, record.truncated);
-                },
-                else => return err,
-            };
-        },
-        .refused => |refusal| {
-            const marker = switch (refusal.code) {
-                .depth, .nodes, .bytes, .array_length, .members => record.truncated,
-                else => record.unrenderable,
-            };
-            return trimmed(runtime.allocator, arena, event, now, format, limit, marker);
-        },
-    }
+    return switch (admitted) {
+        .ok => |safe| .{ .ready = safe.value },
+        .refused => |refusal| .{ .marker = switch (refusal.code) {
+            .depth, .nodes, .bytes, .array_length, .members => record.truncated,
+            else => record.unrenderable,
+        } },
+    };
+}
+
+fn encodeLog(allocator: Allocator, draft: Json, shape: record.Format, limit: usize) (SnapshotError || error{InvalidRecord})![]u8 {
+    if (shape == .durable) return encodeBounded(allocator, draft, limit);
+    const buffer = try allocator.alloc(u8, limit);
+    defer allocator.free(buffer);
+    var writer: std.Io.Writer = .fixed(buffer);
+    format.structured(allocator, &writer, draft, limit) catch |err| switch (err) {
+        error.WriteFailed => return error.SnapshotTooLarge,
+        else => |specific| return specific,
+    };
+    return allocator.dupe(u8, writer.buffered());
 }
 
 fn encodeBounded(allocator: Allocator, draft: Json, limit: usize) SnapshotError![]u8 {
@@ -107,7 +177,7 @@ fn trimmed(
     arena: Allocator,
     event: Log,
     now: i64,
-    format: record.Format,
+    shape: record.Format,
     limit: usize,
     marker: []const u8,
 ) SnapshotError![]u8 {
@@ -117,8 +187,11 @@ fn trimmed(
         .fiber_id = event.fiber_id,
         .span = event.span,
     };
-    const draft = try record.value(arena, stripped, now, format);
-    return encodeBounded(allocator, draft, limit);
+    const draft = try record.value(arena, stripped, now, shape);
+    return encodeLog(allocator, draft, shape, limit) catch |err| switch (err) {
+        error.InvalidRecord => error.SnapshotTooLarge,
+        else => |specific| specific,
+    };
 }
 
 pub const JournalDelivery = struct {
@@ -416,4 +489,12 @@ test "journal logger reserves capacity before redaction and preserves ordered ca
 
 test "OTLP request splitting retries only the refused part and redacts encoded attributes" {
     try @import("observability/conformance.zig").otlpRetry(@This(), journal);
+}
+
+test "Effect JSON and pretty console channels match the pinned formatter" {
+    try @import("observability/conformance.zig").effectPrinting(@This());
+}
+
+test "Effect console formats remain protected and honor the injected minimum" {
+    try @import("observability/conformance.zig").effectPrivacy(@This());
 }

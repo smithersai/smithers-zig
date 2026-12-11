@@ -1,5 +1,139 @@
 const std = @import("std");
 
+pub fn effectPrinting(comptime observation: type) !void {
+    const Output = struct {
+        bytes: std.Io.Writer.Allocating,
+        count: usize = 0,
+
+        fn write(context: *anyopaque, _: std.Io, event: observation.console.Event) anyerror!void {
+            const capture: *@This() = @ptrCast(@alignCast(context));
+            const writer = &capture.bytes.writer;
+            if (capture.count != 0) try writer.writeByte(',');
+            capture.count += 1;
+            const method = switch (event.method) {
+                .group_collapsed => "groupCollapsed",
+                .group_end => "groupEnd",
+                else => @tagName(event.method),
+            };
+            try writer.writeByte('[');
+            try std.json.Stringify.encodeJsonString(method, .{}, writer);
+            for (event.arguments) |argument| {
+                try writer.writeByte(',');
+                try std.json.Stringify.value(argument, .{}, writer);
+            }
+            try writer.writeByte(']');
+        }
+
+        fn now(_: ?*anyopaque, _: std.Io) i64 {
+            return 1234;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var output: Output = .{ .bytes = .init(allocator) };
+    defer output.bytes.deinit();
+    var input = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"message":["safe",{"z":1,"10":"ten","2":"two","a":2}],
+        \\ "annotations":{"z":7,"trace_id":"callers-trace","zone":"fixture"},
+        \\ "failure":{"name":"FixtureError","message":"bad state","stack":"FixtureError: bad state\n    at fixture (fixture.js:2:3)\n    at Generator.next\n    at internal","cause":{"message":"nested\nagain"}}}
+    , .{});
+    defer input.deinit();
+    const runtime: observation.Runtime = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .clock = .{ .context = null, .now_fn = Output.now, .sleep_fn = observation.Clock.standard.sleep_fn },
+        .redactor = .structural,
+    };
+    const event: observation.Log = .{
+        .level = .warn,
+        .message = .null,
+        .message_parts = input.value.object.get("message").?.array.items,
+        .annotations = input.value.object.get("annotations").?.object,
+        .cause = &.{ .{ .interrupt = 9 }, .{ .fail = input.value.object.get("failure").? }, .{ .die = .{ .bool = false } } },
+        .fiber_id = 42,
+        .span = .{ .trace_id = @splat(2), .span_id = @splat(3) },
+        .spans = &.{ .{ .label = "phase \u{a0}=\"", .started_ms = 1100 }, .{ .label = "phase \u{a0}=\"", .started_ms = 1250 } },
+        .log_to_stderr = true,
+    };
+    const cause = "FixtureError: bad state\\n    at fixture (fixture.js:2:3) {\\n  [cause]: Error: nested\\n  again\\n}\\nError: Unknown error: false";
+    const structured = try observation.snapshot(runtime, event, .structured, 4096);
+    defer allocator.free(structured);
+    try std.testing.expectEqualStrings(
+        "{\"message\":[\"safe\",{\"2\":\"two\",\"10\":\"ten\",\"z\":1,\"a\":2}],\"level\":\"WARN\",\"timestamp\":\"1970-01-01T00:00:01.234Z\",\"cause\":\"" ++
+            cause ++ "\",\"annotations\":{\"trace_id\":\"callers-trace\",\"span_id\":\"0303030303030303\",\"z\":7,\"zone\":\"fixture\"},\"spans\":{\"phase \u{a0}=\\\"\":-16},\"fiberId\":\"#42\"}",
+        structured,
+    );
+
+    var logger: observation.ConsoleLogger = .{ .runtime = runtime, .sink = .{ .context = &output, .write = Output.write } };
+    try std.testing.expect(try logger.log(event));
+    try std.testing.expectStringStartsWith(output.bytes.written(), "[\"log\",\"{");
+    output.bytes.clearRetainingCapacity();
+    output.count = 0;
+
+    logger.style = .{ .pretty = .{ .timezone_offset_minutes = 60 } };
+    try std.testing.expect(try logger.log(event));
+    try std.testing.expectEqualStrings(
+        "[\"error\",\"[01:00:01.234] WARN (#42) phase____=134ms phase____=-16ms: safe\"],[\"group\"],[\"error\",\"" ++ cause ++
+            "\"],[\"error\",{\"2\":\"two\",\"10\":\"ten\",\"z\":1,\"a\":2}],[\"error\",\"z:\",7],[\"error\",\"trace_id:\",\"callers-trace\"],[\"error\",\"zone:\",\"fixture\"],[\"groupEnd\"]",
+        output.bytes.written(),
+    );
+    output.bytes.clearRetainingCapacity();
+    output.count = 0;
+
+    logger.style = .{ .pretty = .{ .mode = .browser, .colors = true, .timezone_offset_minutes = 60 } };
+    try std.testing.expect(try logger.log(event));
+    try std.testing.expectEqualStrings(
+        "[\"groupCollapsed\",\"%c[01:00:01.234] %cWARN%c (#42) phase____=134ms phase____=-16ms: %csafe\",\"color:gray\",\"color:orange\",\"\",\"color:deepskyblue\"],[\"error\",\"" ++ cause ++
+            "\"],[\"log\",{\"2\":\"two\",\"10\":\"ten\",\"z\":1,\"a\":2}],[\"log\",\"%cz:\",\"color:gray\",7],[\"log\",\"%ctrace_id:\",\"color:gray\",\"callers-trace\"],[\"log\",\"%czone:\",\"color:gray\",\"fixture\"],[\"groupEnd\"]",
+        output.bytes.written(),
+    );
+
+    var interrupted = event;
+    interrupted.cause = &.{ .{ .interrupt = 9 }, .{ .interrupt = null } };
+    const line = try observation.snapshot(runtime, interrupted, .structured, 4096);
+    defer allocator.free(line);
+    try std.testing.expect(std.mem.find(u8, line, "InterruptError: All fibers interrupted without error {\\n  [cause]: InterruptCause: The fiber was interrupted by:\\n      at fiber (#9)\\n      at fiber (unknown)\\n}") != null);
+
+    const durable = try observation.snapshot(runtime, event, .durable, 4096);
+    defer allocator.free(durable);
+    try std.testing.expect(std.mem.find(u8, durable, "\"cause\":{\"reasons\":[{\"_tag\":\"Interrupt\",\"fiberId\":9}") != null);
+}
+
+pub fn effectPrivacy(comptime observation: type) !void {
+    const Harness = struct {
+        calls: usize = 0,
+
+        fn notify(context: *anyopaque, _: std.Io, call: observation.console.Event) anyerror!void {
+            const capture: *@This() = @ptrCast(@alignCast(context));
+            capture.calls += 1;
+            var serialized: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer serialized.deinit();
+            try std.json.Stringify.value(call.arguments, .{}, &serialized.writer);
+            try std.testing.expect(std.mem.find(u8, serialized.written(), "fixture-sensitive") == null);
+        }
+    };
+    var harness: Harness = .{};
+    var logger: observation.ConsoleLogger = .{
+        .runtime = .{ .allocator = std.testing.allocator, .io = std.testing.io, .clock = .standard, .redactor = .structural },
+        .sink = .{ .context = &harness, .write = Harness.notify },
+    };
+    var input = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"authorization\":\"fixture-sensitive\"}", .{});
+    defer input.deinit();
+    var event: observation.Log = .{
+        .level = .debug,
+        .message = .{ .string = "Bearer fixture-sensitive" },
+        .cause = &.{.{ .die = .{ .string = "Bearer fixture-sensitive" } }},
+        .annotations = input.value.object,
+    };
+    try std.testing.expect(!try logger.log(event));
+    try std.testing.expectEqual(@as(usize, 0), harness.calls);
+    event.level = .err;
+    try std.testing.expect(try logger.log(event));
+    try std.testing.expectEqual(@as(usize, 1), harness.calls);
+    logger.style = .{ .pretty = .{ .tty_groups = false } };
+    try std.testing.expect(try logger.log(event));
+    try std.testing.expectEqual(@as(usize, 4), harness.calls);
+}
+
 pub fn durableSink(comptime observation: type, comptime journal: type) !void {
     const allocator = std.testing.allocator;
     var memory: journal.MemoryStore = .init(allocator);

@@ -61,11 +61,14 @@ pub const CauseReason = union(enum) { fail: Json, die: Json, interrupt: ?u64 };
 pub const Log = struct {
     level: Level,
     message: Json,
+    /// Effect log arguments when available. `message` is a single value.
+    message_parts: ?[]const Json = null,
     annotations: std.json.ObjectMap = .empty,
     cause: []const CauseReason = &.{},
     fiber_id: u64 = 0,
     span: ?SpanIdentity = null,
     spans: []const LogSpan = &.{},
+    log_to_stderr: bool = false,
 };
 
 pub const Format = enum { structured, durable };
@@ -74,15 +77,16 @@ pub fn value(arena: Allocator, event: Log, now: i64, format: Format) (Allocator.
     var record: std.json.ObjectMap = .empty;
     const timestamp = try timestampText(arena, now);
     const fiber = @min(event.fiber_id, (1 << 53) - 1);
+    try record.put(arena, "message", try messageValue(arena, event, format == .structured));
     try record.put(arena, "level", str(if (format == .structured) event.level.structured() else event.level.durable()));
     try record.put(arena, "timestamp", str(timestamp));
-    try record.put(arena, "message", event.message);
     var annotations = event.annotations;
     if (format == .structured) {
-        try record.put(arena, "fiberId", str(try std.fmt.allocPrint(arena, "#{d}", .{fiber})));
-        if (event.span) |ids| annotations = try annotatedSpans(arena, event.annotations, ids);
-        try record.put(arena, "spans", .{ .object = try elapsedSpans(arena, event.spans, now) });
         if (event.cause.len != 0) try record.put(arena, "cause", try reasons(arena, event.cause));
+        if (event.span) |ids| annotations = try annotatedSpans(arena, event.annotations, ids);
+        try record.put(arena, "annotations", .{ .object = annotations });
+        try record.put(arena, "spans", .{ .object = try elapsedSpans(arena, event.spans, now) });
+        try record.put(arena, "fiberId", str(try std.fmt.allocPrint(arena, "#{d}", .{fiber})));
     } else {
         try record.put(arena, "version", .{ .integer = 1 });
         try record.put(arena, "fiberId", .{ .integer = @intCast(fiber) });
@@ -91,9 +95,40 @@ pub fn value(arena: Allocator, event: Log, now: i64, format: Format) (Allocator.
             try record.put(arena, "spanId", try hex(arena, &ids.span_id));
         }
         try record.put(arena, "cause", try reasons(arena, event.cause));
+        try record.put(arena, "annotations", .{ .object = annotations });
     }
-    try record.put(arena, "annotations", .{ .object = annotations });
     return .{ .object = record };
+}
+
+pub fn prettyValue(arena: Allocator, event: Log, now: i64) Allocator.Error!Json {
+    var out: std.json.ObjectMap = .empty;
+    const message = if (event.message_parts != null) try messageValue(arena, event, false) else blk: {
+        var argument: std.json.Array = .init(arena);
+        try argument.append(event.message);
+        break :blk Json{ .array = argument };
+    };
+    try out.put(arena, "message", message);
+    const count = @min(event.spans.len, maximum_snapshot_members);
+    var spans = try std.json.Array.initCapacity(arena, count);
+    for (event.spans[0..count]) |span| {
+        var row: std.json.ObjectMap = .empty;
+        try row.put(arena, "label", str(span.label));
+        try row.put(arena, "elapsed", .{ .integer = now -| span.started_ms });
+        spans.appendAssumeCapacity(.{ .object = row });
+    }
+    try out.put(arena, "spans", .{ .array = spans });
+    try out.put(arena, "annotations", .{ .object = event.annotations });
+    if (event.cause.len != 0) try out.put(arena, "cause", try reasons(arena, event.cause));
+    return .{ .object = out };
+}
+
+fn messageValue(arena: Allocator, event: Log, flatten: bool) Allocator.Error!Json {
+    const parts = event.message_parts orelse return event.message;
+    if (flatten and parts.len == 1) return parts[0];
+    const count = @min(parts.len, maximum_snapshot_members + 1);
+    var copy = try std.json.Array.initCapacity(arena, count);
+    copy.appendSliceAssumeCapacity(parts[0..count]);
+    return .{ .array = copy };
 }
 
 fn annotatedSpans(
@@ -102,9 +137,10 @@ fn annotatedSpans(
     ids: SpanIdentity,
 ) Allocator.Error!std.json.ObjectMap {
     if (annotations.count() >= maximum_snapshot_members) return annotations;
-    var out = try annotations.clone(arena);
-    if (!out.contains("trace_id")) try out.put(arena, "trace_id", try hex(arena, &ids.trace_id));
-    if (!out.contains("span_id")) try out.put(arena, "span_id", try hex(arena, &ids.span_id));
+    var out: std.json.ObjectMap = .empty;
+    try out.put(arena, "trace_id", annotations.get("trace_id") orelse try hex(arena, &ids.trace_id));
+    try out.put(arena, "span_id", annotations.get("span_id") orelse try hex(arena, &ids.span_id));
+    for (annotations.keys(), annotations.values()) |key, val| try out.put(arena, key, val);
     return out;
 }
 
