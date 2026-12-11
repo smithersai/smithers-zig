@@ -115,3 +115,110 @@ test "native code mode refuses compiler failures, unauthorized calls and exhaust
     try std.testing.expectEqual(@as(u32, 1), harness.calls);
     try std.testing.expectEqual(@as(u32, 0), harness.complete);
 }
+
+test "a durable model-authored frame compiles and runs Zig through the guarded tool chain" {
+    const Fixture = struct {
+        calls: usize = 0,
+        authorings: usize = 0,
+
+        fn cast(context: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(context.?));
+        }
+
+        fn authorize(_: ?*anyopaque, _: std.Io, request: smithers.chain.Authorization) smithers.chain.AuthorizeError!void {
+            if (!std.mem.eql(u8, request.name, "echo")) return error.Denied;
+        }
+
+        fn call(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, payload: std.json.Value, _: smithers.chain.catalog.CallSlot) runner.ScriptFailure!smithers.chain.catalog.Result {
+            cast(context).calls += 1;
+            return .{ .value = payload };
+        }
+
+        fn model(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: std.Io,
+            request: std.json.Value,
+            sink: smithers.model.route.EventSink,
+            _: ?smithers.model.route.Liveness,
+        ) anyerror!?smithers.model.ModelError {
+            const fixture = cast(context);
+            fixture.authorings += 1;
+            const model_id = request.object.get("modelId") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("test-model", model_id.string);
+            try sink.receive(sink.context, .{ .@"text-delta" = .{ .id = "result", .text = "\x60\x60\x60zig\n" ++ echo ++ "\n\x60\x60\x60" } });
+            try sink.receive(sink.context, .{ .settle = .{ .stopReason = .stop } });
+            return null;
+        }
+
+        fn releaseFailed(_: ?*anyopaque, _: smithers.engine_store.StoreError) void {}
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path);
+    var sandbox_fixture: Harness = .{ .allow = true };
+    const sandbox = sandbox_fixture.sandbox(path[0..len]);
+    const files: smithers.engine_store.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var fixture: Fixture = .{};
+    var catalog = try smithers.chain.catalog.Catalog.make(allocator, .standard, &.{.{
+        .name = "echo",
+        .description = "Return the fixture payload",
+        .context = &fixture,
+        .capabilities = &.{},
+        .invoke = Fixture.call,
+    }});
+    defer catalog.deinit();
+    const chain: smithers.chain.Chain = .{
+        .interpreter = sandbox.runnerService(),
+        .store = files.service(),
+        .catalog = &catalog,
+        .authorize = .{ .context = null, .check = Fixture.authorize },
+        .digest = .standard,
+    };
+    const route: smithers.model.route.Route = .{
+        .id = "native-test",
+        .provider_name = "synthetic",
+        .protocol = smithers.model.openai_chat.standard.protocol(),
+        .endpoint_options = .{ .url = "https://example.invalid/v1/chat/completions" },
+        .auth = undefined,
+        .transport = undefined,
+        .permission = undefined,
+    };
+    var provider: smithers.model_host.Source = .{
+        .model = .{ .context = &fixture, .provider_name = "synthetic", .stream = Fixture.model },
+    };
+    var author: smithers.harness.ModelAuthor = .{
+        .route = &route,
+        .source = &provider,
+        .outcomes = .{
+            .allocator = allocator,
+            .io = io,
+            .digest = .standard,
+            .store = files.service(),
+            .observer = .{ .context = null, .releaseFailed = Fixture.releaseFailed },
+        },
+        .model_id = "test-model",
+    };
+    const session: smithers.harness.Session = .{
+        .allocator = allocator,
+        .io = io,
+        .digest = .standard,
+        .store = files.service(),
+        .author = author.author(),
+        .evaluator = .durableChain(&chain),
+        .catalog = &catalog,
+        .clock = .standard,
+    };
+    _ = try session.start("native-model-cell", "Use the echo fixture.", .{});
+    const progress = try session.advance("native-model-cell");
+    try std.testing.expectEqual(smithers.harness.session.Status.completed, progress.status);
+    var snapshot = (try session.inspect("native-model-cell")).?;
+    defer snapshot.deinit();
+    try std.testing.expectEqual(@as(i64, 17), snapshot.state().output.integer);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.authorings);
+    try std.testing.expectEqual(@as(u32, 1), sandbox_fixture.complete);
+}

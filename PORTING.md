@@ -75,7 +75,7 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | `@smthrs/evals` | `packages/smithers/agent/evals` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/fs` | `packages/smithers/agent/fs` | Full | Partial | Unicode-normalized route metadata and trie, bounded shell-free command parsing, lazy loader and schema-directed invocation seams. Filesystem discovery and the full schema projection, directive and Incur adapters remain. |
 | `@smthrs/eval-swebench` | `packages/smithers/agent/harness/benchmarks/swebench` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/harness` | `packages/smithers/agent/harness` | Full | Pending | Cell execution, host calls, budgets, checkpointing and recovery. |
+| `@smthrs/harness` | `packages/smithers/agent/harness` | Full | Partial | Zig cell admission, durable model authoring, exact-source recovery, tool-prefix replay, frame budgets, and revision-fenced park and wake. Context compaction, persistent realm semantics, full journaling, supervision and agent tool adapters remain. |
 | `@smthrs/harness-detect` | `packages/smithers/agent/harness-detect` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/integrations` | `packages/smithers/agent/integrations` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/memory` | `packages/smithers/agent/memory` | Full | Pending | Package behavior, public contracts and accompanying conformance. |

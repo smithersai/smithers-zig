@@ -18,6 +18,7 @@ pub const flow_runtime = @import("flow_runtime.zig");
 pub const fs = @import("fs.zig");
 pub const gateway = @import("gateway.zig");
 pub const grant_store = @import("grant_store.zig");
+pub const harness = @import("harness.zig");
 pub const keys = @import("keys.zig");
 pub const kernel = @import("kernel.zig");
 pub const codemode = @import("codemode/runner.zig");
@@ -65,6 +66,7 @@ test {
     _ = fs;
     _ = gateway;
     _ = grant_store;
+    _ = harness;
     _ = keys;
     _ = kernel;
     _ = codemode;
