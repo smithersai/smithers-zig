@@ -73,7 +73,7 @@ pub const Outcome = union(enum) {
         };
     }
 
-    fn copy(outcome: Outcome, allocator: Allocator) Allocator.Error!Outcome {
+    pub fn copy(outcome: Outcome, allocator: Allocator) Allocator.Error!Outcome {
         return switch (outcome) {
             .property_error => |tag| .{ .property_error = try allocator.dupe(u8, tag) },
             .died => |tag| .{ .died = try allocator.dupe(u8, tag) },
@@ -142,6 +142,7 @@ pub fn Report(comptime Value: type) type {
             signature: ?[]const u8 = null,
             shrinks: usize = 0,
             confirmation: Confirmation = .unchecked,
+            captured: ?replay.Case = null,
         };
 
         pub fn deinit(report: *Self) void {
@@ -164,7 +165,19 @@ pub fn runCase(
     input: replay.Case,
     limits: replay.Limits,
 ) FuzzError!Report(Value) {
-    return evaluate(Value, allocator, io, target, input, &.{}, null, false, limits);
+    return evaluate(Value, allocator, io, target, input, &.{}, null, false, false, limits);
+}
+
+/// Retains the actual generator and schedule prefixes for campaign feedback.
+pub fn measureCase(
+    comptime Value: type,
+    allocator: Allocator,
+    io: std.Io,
+    target: Target(Value),
+    input: replay.Case,
+    limits: replay.Limits,
+) FuzzError!Report(Value) {
+    return evaluate(Value, allocator, io, target, input, &.{}, null, false, true, limits);
 }
 
 /// Replays the stored shrink path and schedule against the current target.
@@ -203,7 +216,7 @@ fn replayWithConfirmation(
 ) FuzzError!Report(Value) {
     var decoded = replay.decode(allocator, token, limits) catch |err| return mapError(err, error.Configuration);
     defer decoded.deinit();
-    return evaluate(Value, allocator, io, target, decoded.data.case, decoded.data.path, token, confirm_failure, limits);
+    return evaluate(Value, allocator, io, target, decoded.data.case, decoded.data.path, token, confirm_failure, false, limits);
 }
 
 fn evaluate(
@@ -215,6 +228,7 @@ fn evaluate(
     path: []const u64,
     token: ?[]const u8,
     confirm_failure: bool,
+    capture: bool,
     limits: replay.Limits,
 ) FuzzError!Report(Value) {
     const budget = try caseBudget(Value, io, target, input, limits);
@@ -238,11 +252,15 @@ fn evaluate(
     const outcome = if (confirm_failure) try measured.outcome.copy(scratch) else measured.outcome;
     if (token != null and outcome == .limited) return error.Execution;
     const signature = try outcome.failureSignature(scratch);
-    const reproducible = if (signature) |expected| blk: {
-        if (token) |existing| break :blk try scratch.dupe(u8, existing);
+    const captured = if (capture or (signature != null and token == null)) blk: {
         var recorded = input;
         recorded.generation.words = try input.generation.materialize(scratch, generation_used.max);
         recorded.schedule.words = try input.schedule.materialize(scratch, measured.words_read);
+        break :blk recorded;
+    } else null;
+    const reproducible = if (signature) |expected| blk: {
+        if (token) |existing| break :blk try scratch.dupe(u8, existing);
+        const recorded = captured orelse return error.Execution;
         break :blk replay.encode(scratch, .{ .case = recorded, .path = path, .signature = expected }, limits) catch |err|
             return mapError(err, error.Execution);
     } else null;
@@ -253,8 +271,42 @@ fn evaluate(
         .replay = reproducible,
         .signature = signature,
         .shrinks = path.len,
+        .captured = if (capture) captured else null,
         .confirmation = if (confirm_failure and signature != null)
             try confirm(Value, allocator, scratch, io, target, value, input.schedule, limits, signature.?)
+        else
+            .unchecked,
+    } };
+    return report;
+}
+
+/// Recheck a stored codec value without invoking the current generator.
+/// The caller keeps the value alive while consuming the report.
+pub fn confirmValue(
+    comptime Value: type,
+    allocator: Allocator,
+    io: std.Io,
+    target: Target(Value),
+    value: Value,
+    input: replay.Case,
+    limits: replay.Limits,
+) FuzzError!Report(Value) {
+    _ = try caseBudget(Value, io, target, input, limits);
+    var report: Report(Value) = .{ .arena = .init(allocator), .result = .discarded };
+    errdefer report.deinit();
+    const owner = report.arena.allocator();
+    const measured = try measure(Value, owner, io, target, value, input.schedule, limits.max_words);
+    if (measured.outcome == .limited) return error.Execution;
+    const outcome = try measured.outcome.copy(owner);
+    const signature = try outcome.failureSignature(owner);
+    report.result = .{ .evaluated = .{
+        .initial = value,
+        .value = value,
+        .outcome = outcome,
+        .replay = null,
+        .signature = signature,
+        .confirmation = if (signature) |expected|
+            try confirm(Value, allocator, owner, io, target, value, input.schedule, limits, expected)
         else
             .unchecked,
     } };
@@ -272,26 +324,61 @@ pub fn shrinkCase(
     limits: replay.Limits,
     options: ShrinkOptions,
 ) FuzzError!Report(Value) {
+    return shrinkObserved(Value, allocator, io, target, input, limits, options, null);
+}
+
+/// Reduce an already observed failure without replaying the initial property
+/// call. A pass on the next execution is recorded as a flaky recheck.
+pub fn shrinkObservedCase(
+    comptime Value: type,
+    allocator: Allocator,
+    io: std.Io,
+    target: Target(Value),
+    recorded: replay.Case,
+    outcome: Outcome,
+    limits: replay.Limits,
+    options: ShrinkOptions,
+) FuzzError!Report(Value) {
+    return shrinkObserved(Value, allocator, io, target, recorded, limits, options, outcome);
+}
+
+fn shrinkObserved(
+    comptime Value: type,
+    allocator: Allocator,
+    io: std.Io,
+    target: Target(Value),
+    input: replay.Case,
+    limits: replay.Limits,
+    options: ShrinkOptions,
+    observed: ?Outcome,
+) FuzzError!Report(Value) {
     const budget = try caseBudget(Value, io, target, input, limits);
     var report: Report(Value) = .{ .arena = .init(allocator), .result = .discarded };
     errdefer report.deinit();
     const owner = report.arena.allocator();
     var generation_used: tape.Used = .{};
-    const generated = (try generate(Value, owner, io, target, input, budget, limits, &generation_used, false)) orelse return report;
-    const first: Measurement = blk: {
+    const generated: ?Value = if (observed == null)
+        (try generate(Value, owner, io, target, input, budget, limits, &generation_used, false)) orelse return report
+    else
+        null;
+    const first: Measurement = if (observed) |outcome| .{
+        .outcome = try outcome.copy(owner),
+        .words_read = input.schedule.words.len,
+    } else blk: {
         var attempt = std.heap.ArenaAllocator.init(allocator);
         defer attempt.deinit();
-        const measured = try measure(Value, attempt.allocator(), io, target, generated, input.schedule, limits.max_words);
+        const measured = try measure(Value, attempt.allocator(), io, target, generated.?, input.schedule, limits.max_words);
         break :blk .{ .outcome = try measured.outcome.copy(owner), .words_read = measured.words_read };
     };
     var outcome = first.outcome;
     const signature = (try outcome.failureSignature(owner)) orelse {
-        report.result = .{ .evaluated = .{ .initial = generated, .value = generated, .outcome = outcome, .replay = null } };
+        const sample = generated orelse return error.Execution;
+        report.result = .{ .evaluated = .{ .initial = sample, .value = sample, .outcome = outcome, .replay = null } };
         return report;
     };
 
     var recorded = input;
-    recorded.generation.words = try input.generation.materialize(owner, generation_used.max);
+    if (observed == null) recorded.generation.words = try input.generation.materialize(owner, generation_used.max);
     var schedule = try input.schedule.materialize(allocator, first.words_read);
     defer allocator.free(schedule);
     recorded.schedule.words = schedule;

@@ -115,7 +115,7 @@ pub fn decode(allocator: Allocator, token: []const u8, limits: Limits) Error!Dec
     return .{ .arena = arena, .data = data };
 }
 
-fn validSignature(signature: []const u8) bool {
+pub fn validSignature(signature: []const u8) bool {
     if (std.mem.eql(u8, signature, "ReturnedFalse") or std.mem.eql(u8, signature, "Deadlock")) return true;
     if (std.mem.startsWith(u8, signature, "PropertyError:")) return signature.len > "PropertyError:".len;
     if (std.mem.startsWith(u8, signature, "Died:")) return signature.len > "Died:".len;
