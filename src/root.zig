@@ -48,6 +48,7 @@ pub const secrets = @import("secrets.zig");
 pub const step_cache = @import("step_cache.zig");
 pub const step_identity = @import("step_identity.zig");
 pub const sync = @import("sync.zig");
+pub const targets = @import("targets.zig");
 pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 pub const triggers = @import("triggers.zig");
@@ -101,6 +102,7 @@ test {
     _ = step_cache;
     _ = step_identity;
     _ = sync;
+    _ = targets;
     _ = time_travel;
     _ = trampoline;
     _ = triggers;

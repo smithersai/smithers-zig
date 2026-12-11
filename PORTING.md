@@ -95,10 +95,10 @@ Membership comes from the root workspace globs and tracked package manifests. Pa
 | --- | --- | --- | --- | --- |
 | `@smthrs/app-core` | `packages/smithers/app-core` | Full | Pending | Principal-bound core and CLI, MCP, SDK and GUI-facing protocol projections. |
 | `@smthrs/app-state` | `packages/smithers/app-state` | Full | Pending | Shared plan tree, chat and shard-sync state machine and Lean specifications. |
-| `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/build-cli` | `packages/smithers/build/build-cli` | Full | Partial | Cross-platform target labels, selection and graph planning over injected package declarations. Package discovery, rule execution, caching and CLI commands remain. |
 | `@smthrs/build-infra` | `packages/smithers/build/infra` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
 | `@smthrs/build` | `packages/smithers/build` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
-| `@smthrs/targets` | `packages/smithers/build/targets` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
+| `@smthrs/targets` | `packages/smithers/build/targets` | Full | Partial | Native package and target declarations with dependency planning and validation. Private target ownership, package loading and rule lifecycle remain. |
 | `@smthrs/control` | `packages/smithers/control` | Full | Partial | Authenticated run list and exact lookup, filter and principal-bound SQLite cursor pages, redacted approval summaries, and the NDJSON gateway mount. Persisted launch attribution, Watch, control mutations, and other list domains remain. |
 | `@smthrs/gateway` | `packages/smithers/gateway` | Full | Partial | Guarded bind and route admission, health and refusals, body and NDJSON bounds, and expiring single-use WebSocket tickets. HTTP and WebSocket mounts, credential verification, runtime handlers and projection persistence remain. |
 | `@smthrs/mcp` | `packages/smithers/mcp` | Full | Pending | Package behavior, public contracts and accompanying conformance. |
