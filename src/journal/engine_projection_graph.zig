@@ -38,7 +38,19 @@ pub const Options = struct {
 pub const Result = struct {
     status: enum { pending, changed, drained },
     root_ready: ?bridge.Cutoff = null,
+    root_authority: ?[64]u8 = null,
     all_terminal: bool = false,
+    final_proof: ?Proof = null,
+};
+
+pub const Proof = struct {
+    root: bridge.Cutoff,
+    digest: [64]u8,
+
+    pub fn eql(left: Proof, right: Proof) bool {
+        return left.root.generation.eql(right.root.generation) and left.root.through == right.root.through and
+            std.crypto.timing_safe.eql([64]u8, left.digest, right.digest);
+    }
 };
 
 pub const Projector = struct {
@@ -96,13 +108,64 @@ pub const Projector = struct {
             return .{ .status = .changed };
 
         const complete = terminal.sameState(final);
-        var all_terminal = complete;
-        for (final.members) |member| all_terminal = all_terminal and runs.terminal(member.status);
+        const final_proof = if (complete) try projector.proof(final) else null;
         return .{
             .status = if (complete) .drained else .changed,
             .root_ready = .{ .generation = root.generation, .through = root.tail },
-            .all_terminal = all_terminal,
+            .root_authority = if (final_proof == null) try projector.rootAuthority(final) else null,
+            .all_terminal = final_proof != null,
+            .final_proof = final_proof,
         };
+    }
+
+    /// A candidate identifies the current terminal topology. Recovery needs
+    /// the matching durable sentinel before treating it as already copied.
+    pub fn terminalCandidate(projector: *Projector, io: Io) Error!?Proof {
+        var captured = try projector.snapshot(io);
+        defer captured.deinit();
+        return projector.proof(captured);
+    }
+
+    pub fn confirmProof(projector: *Projector, io: Io, expected: Proof) Error!bool {
+        const current = (try projector.terminalCandidate(io)) orelse return false;
+        return current.eql(expected);
+    }
+
+    /// Rechecks the copied root and the membership that authorized the pass.
+    /// Live descendants can move their tails without revoking root readiness.
+    pub fn confirmRoot(projector: *Projector, io: Io, cutoff: bridge.Cutoff, expected: [64]u8) Error!bool {
+        var captured = try projector.snapshot(io);
+        defer captured.deinit();
+        const root = captured.members[0];
+        if (!runs.terminal(root.status) or !root.generation.eql(cutoff.generation) or root.tail != cutoff.through) return false;
+        return std.crypto.timing_safe.eql([64]u8, expected, try projector.rootAuthority(captured));
+    }
+
+    fn rootAuthority(projector: *Projector, captured: Snapshot) Error![64]u8 {
+        const members = try projector.allocator.dupe(Member, captured.members);
+        defer projector.allocator.free(members);
+        for (members[1..]) |*member| {
+            member.status = .pending;
+            member.tail = null;
+        }
+        return projector.digestSnapshot(captured, members);
+    }
+
+    fn proof(projector: *Projector, snapshot_value: Snapshot) Error!?Proof {
+        for (snapshot_value.members) |member| if (!runs.terminal(member.status)) return null;
+        const root = snapshot_value.members[0];
+        const digest = try projector.digestSnapshot(snapshot_value, snapshot_value.members);
+        return .{ .root = .{ .generation = root.generation, .through = root.tail }, .digest = digest };
+    }
+
+    fn digestSnapshot(projector: *Projector, snapshot_value: Snapshot, members: []const Member) Error![64]u8 {
+        const bytes = try std.json.Stringify.valueAlloc(projector.allocator, .{
+            .version = 1,
+            .members = members,
+            .edges = snapshot_value.edges,
+        }, .{});
+        defer projector.allocator.free(bytes);
+        return projector.options.digest.digest(bytes) catch error.SinkFailed;
     }
 
     fn snapshot(projector: *Projector, io: Io) Error!Snapshot {

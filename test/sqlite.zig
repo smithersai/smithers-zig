@@ -104,6 +104,10 @@ test "authorized engine graph projection verifies descendant generation and cont
     try smithers.journal.engine_projection_graph.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native graph supervision releases a root separately from its detached children" {
+    try smithers.journal.engine_supervisor_graph.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
