@@ -7,6 +7,7 @@ const journal = @import("../journal_upstream_sql.zig");
 const runs = @import("../run_store_upstream_sql.zig");
 const loader = @import("../migrations.zig");
 const native = @import("migrations.zig");
+const facts = @import("deferred_clock_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -26,20 +27,24 @@ const names = [_][]const u8{
     "engine-store_plan_merges",
     "engine-store_execution_listing",
     "engine-store_run_parent_sequence",
+    "engine-store_deferred_consumption",
+    "engine-store_deferred_clock_facts",
+    "engine-store_pending_cancellation",
+    "engine-store_parked_run_page",
 };
 
 /// Called after the normal fresh EngineStore run in the live SQL suites.
 pub fn checkFresh(writer: *db.DurableWriter, applied: []const loader.Entry) !void {
-    try testing.expectEqual(@as(usize, 18), applied.len);
+    try testing.expectEqual(@as(usize, 22), applied.len);
     try expectApplied(applied[11..], 0);
-    try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id BETWEEN 3001 AND 3007", 7);
-    try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id>=3008", 0);
+    try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id BETWEEN 3001 AND 3011", 11);
+    try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id>=3012", 0);
     var repeat = try native.run(writer.allocator, writer, .{});
     defer repeat.deinit();
     try testing.expectEqual(@as(usize, 0), repeat.entries.len);
     try statements(writer, &.{
         "INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES ('fresh-schema','pending',0,'{\"flowName\":\"Fresh\"}')",
-        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','wait','true',NULL,9007199254740991)",
+        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','wait','true',NULL,9007199254740991,NULL)",
         "INSERT INTO flows_clock_deadlines VALUES ('Fresh','fresh-schema','clock','wait',9007199254740991,NULL)",
         "INSERT INTO flows_selection_suspected_edges VALUES ('fresh','leaf',0.5,1,'{}')",
         "INSERT INTO flows_plan_input_heads VALUES ('fresh-schema','p','base',0,'environment',1)",
@@ -48,8 +53,10 @@ pub fn checkFresh(writer: *db.DurableWriter, applied: []const loader.Entry) !voi
         "INSERT INTO flows_plan_merge_completions VALUES ('fresh-schema','stop',1,'merged','{}'," ++ digest ++ ")",
     });
     for ([_][]const u8{
-        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','bad','true',NULL,1.5)",
-        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','bad','{',NULL,0)",
+        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','bad','true',NULL,1.5,NULL)",
+        "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','bad','{',NULL,0,NULL)",
+        "UPDATE flows_deferred_completions SET consumed_at_ms=1.5 WHERE execution_id='fresh-schema'",
+        "UPDATE flows_deferred_completions SET consumed_at_ms=9007199254740992 WHERE execution_id='fresh-schema'",
         "INSERT INTO flows_clock_deadlines VALUES ('Fresh','fresh-schema','bad','wait',9007199254740992,NULL)",
         "INSERT INTO flows_clock_deadlines VALUES ('Fresh','fresh-schema','bad','wait',1,-1)",
         "INSERT INTO flows_selection_suspected_edges VALUES ('fresh','bad',1.1,1,'{}')",
@@ -94,6 +101,11 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: *const sqlite.Library) !
         try seedLegacy(&writer, stage);
         try upgradeLegacy(&writer, stage);
     }
+    var backfill = try sqlite.Connection.open(library, io, ":memory:", .{});
+    defer backfill.close() catch |err| std.log.err("SQLite backfill fixture close: {s}", .{@errorName(err)});
+    var writer = makeWriter(allocator, io, backfill.service());
+    try enableForeignKeys(&writer);
+    try facts.run(&writer);
 }
 
 /// Verifies an on-disk legacy snapshot across explicit closes and reopens.
@@ -128,6 +140,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: *const postgres.Librar
             "CREATE SCHEMA engine_migration_pre_observation",
             "CREATE SCHEMA engine_migration_pre_environment",
             "CREATE SCHEMA engine_migration_pre_listing",
+            "CREATE SCHEMA engine_migration_deferred_facts",
         }) |sql| _ = try setup.service().execute(allocator, io, sql, &.{}, null);
     }
     for ([_][:0]const u8{
@@ -149,6 +162,11 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: *const postgres.Librar
             try upgradeLegacy(&writer, stage);
         }
     }
+    options.schema = "engine_migration_deferred_facts";
+    var backfill = try postgres.Connection.open(library, allocator, io, .system, options);
+    defer backfill.close();
+    var writer = makeWriter(allocator, io, backfill.service());
+    try facts.run(&writer);
 }
 
 fn seedLegacy(writer: *db.DurableWriter, historical: Historical) !void {
@@ -192,10 +210,12 @@ fn upgradeLegacy(writer: *db.DurableWriter, historical: Historical) !void {
         var interrupted = later;
         interrupted.migrations = &.{ later.migrations[0], entry("0002_interrupted", interrupt) };
         try testing.expectError(error.Canceled, native.run(writer.allocator, writer, .{ .run_store = latest_run, .additional_sets = &.{interrupted} }));
-        try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id IN (1003,1004,1005,1006,3006,3007,4002)", 0);
+        try expectCounter(writer, "SELECT count(*) FROM flows_migrations WHERE migration_id IN (1003,1004,1005,1006,3006,3007,3008,3009,3010,3011,4002)", 0);
         try expectCounter(writer, "SELECT count(*) FROM flows_run_parents WHERE child_id='legacy-child' AND seq=7", 1);
         try expectCounter(writer, "SELECT count(*) FROM flows_runs", 2);
         try expectCounter(writer, column(writer, "flows_runs", "execution_parent_id"), 0);
+        try expectCounter(writer, column(writer, "flows_deferred_completions", "consumed_at_ms"), 0);
+        try expectCounter(writer, "SELECT count(*) FROM flows_journal_events WHERE source_id LIKE 'flows.engine.backfill:%'", 0);
     }
     const options: native.Options = .{ .run_store = latest_run, .additional_sets = &.{later} };
     var upgraded = try native.run(writer.allocator, writer, options);
@@ -211,6 +231,8 @@ fn upgradeLegacy(writer: *db.DurableWriter, historical: Historical) !void {
 
     try expectCounter(writer, "SELECT count(*) FROM flows_deferred_completions WHERE exit_json='{ \"keep\": true }' AND completed_at_ms=4", 1);
     try expectCounter(writer, "SELECT count(*) FROM flows_clock_deadlines WHERE due_at_ms=42 AND completed_at_ms IS NULL", 1);
+    try expectCounter(writer, "SELECT count(*) FROM flows_deferred_completions WHERE consumed_at_ms IS NULL", 1);
+    try expectCounter(writer, "SELECT count(*) FROM flows_journal_events WHERE source_id LIKE 'flows.engine.backfill:%'", 2);
     try expectCounter(writer, "SELECT count(*) FROM flows_selection_suspected_edges WHERE evidence_json='{ \"observe\": true }'", 1);
     try expectCounter(writer, "SELECT count(*) FROM flows_runs WHERE run_id='legacy-child' AND execution_flow='Child' AND execution_lineage='legacy-child' AND waiting_wake_at_ms=42", 1);
     try expectCounter(writer, "SELECT count(*) FROM flows_run_changes WHERE run_id='legacy-child' AND revision>0 AND deleted=0", 1);
@@ -251,6 +273,10 @@ fn expectListing(writer: *db.DurableWriter) !void {
         "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname='flows_run_parents_seq_idx'"
     else
         "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='flows_run_parents_seq_idx'", 1);
+    try expectCounter(writer, if (writer.client.dialect == .postgres)
+        "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('flows_deferred_completions_unconsumed_idx','flows_runs_pending_cancel_idx','flows_runs_parked_page_idx') AND indexdef LIKE '% WHERE %'"
+    else
+        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('flows_deferred_completions_unconsumed_idx','flows_runs_pending_cancel_idx','flows_runs_parked_page_idx') AND sql LIKE '% WHERE %'", 3);
 }
 
 fn column(writer: *db.DurableWriter, comptime table: []const u8, comptime field: []const u8) []const u8 {

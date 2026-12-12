@@ -1,0 +1,57 @@
+[
+  {
+    "run_id": "r🧪",
+    "seq": 8,
+    "event_id": "flows:event:3:r🧪86:flows.engine.backfill:261b059e98ceef87b080655486aa78906d4230d38eb5da3444c57a81fb88cd0e0",
+    "source_id": "flows.engine.backfill:261b059e98ceef87b080655486aa78906d4230d38eb5da3444c57a81fb88cd0e",
+    "source_seq": 0,
+    "emitted_at_ms": 17,
+    "event_type": "flows.engine.clock-completed",
+    "payload_json": "{\"flowName\":\"Flow α\",\"executionId\":\"r🧪\",\"clockName\":\"clock:0-é\",\"completedAtMs\":17}",
+    "meta_json": "{\"lineageId\":\"smithers-journal-lineage/v1:[\\\"r🧪\\\"]\"}"
+  },
+  {
+    "run_id": "r🧪",
+    "seq": 9,
+    "event_id": "flows:event:3:r🧪86:flows.engine.backfill:77068b0c3ed24eb1b50380340fd82279722b21701baa4629c53397fc9059075e0",
+    "source_id": "flows.engine.backfill:77068b0c3ed24eb1b50380340fd82279722b21701baa4629c53397fc9059075e",
+    "source_seq": 0,
+    "emitted_at_ms": 22,
+    "event_type": "flows.engine.clock-scheduled",
+    "payload_json": "{\"flowName\":\"Flow α\",\"executionId\":\"r🧪\",\"clockName\":\"pending 🕑\",\"deferredName\":\"defer:one\",\"dueAtMs\":22}",
+    "meta_json": "{\"lineageId\":\"smithers-journal-lineage/v1:[\\\"r🧪\\\"]\"}"
+  },
+  {
+    "run_id": "r🧪",
+    "seq": 10,
+    "event_id": "flows:event:3:r🧪86:flows.engine.backfill:d243ed82bd45356d68163a45bfe8c60b955744ceb20b5571da0d0a80a5b2f3540",
+    "source_id": "flows.engine.backfill:d243ed82bd45356d68163a45bfe8c60b955744ceb20b5571da0d0a80a5b2f354",
+    "source_seq": 0,
+    "emitted_at_ms": 17,
+    "event_type": "flows.engine.deferred-completed",
+    "payload_json": "{\"flowName\":\"Flow α\",\"executionId\":\"r🧪\",\"deferredName\":\"defer:one\",\"completedAtMs\":17,\"exitDigest\":\"62b6a3bf99ab035e0e95649af7e3cd9ad04b57cacb15d2e97a4ac0099769ab5d\",\"metadataDigest\":\"1421f494046032c5ffc415e3c676b195d7548891b13e1e07f34074eb94abae1f\"}",
+    "meta_json": "{\"lineageId\":\"smithers-journal-lineage/v1:[\\\"r🧪\\\"]\"}"
+  },
+  {
+    "run_id": "r🧪",
+    "seq": 11,
+    "event_id": "flows:event:3:r🧪86:flows.engine.backfill:75de6905e1723971a709359a155b3d52d852dced2a73abf264fea831bf10c3390",
+    "source_id": "flows.engine.backfill:75de6905e1723971a709359a155b3d52d852dced2a73abf264fea831bf10c339",
+    "source_seq": 0,
+    "emitted_at_ms": 21,
+    "event_type": "flows.engine.deferred-consumed",
+    "payload_json": "{\"flowName\":\"Flow α\",\"executionId\":\"r🧪\",\"deferredName\":\"defer:one\",\"consumedAtMs\":21}",
+    "meta_json": "{\"lineageId\":\"smithers-journal-lineage/v1:[\\\"r🧪\\\"]\"}"
+  },
+  {
+    "run_id": "z",
+    "seq": 0,
+    "event_id": "flows:event:1:z86:flows.engine.backfill:5b21aef40b44509e09f7f385871073a67df15865e05b612ef6fa7b06cebb53320",
+    "source_id": "flows.engine.backfill:5b21aef40b44509e09f7f385871073a67df15865e05b612ef6fa7b06cebb5332",
+    "source_seq": 0,
+    "emitted_at_ms": 16,
+    "event_type": "flows.engine.deferred-completed",
+    "payload_json": "{\"flowName\":\"Flow β\",\"executionId\":\"z\",\"deferredName\":\"defer\\u0001two\",\"completedAtMs\":16,\"exitDigest\":\"ed190e9eb248e9b4c804794af50638a3d0821acb996135b17f39a372a9bf5ed4\",\"metadataDigest\":null}",
+    "meta_json": "{\"lineageId\":\"smithers-journal-lineage/v1:[\\\"z\\\"]\"}"
+  }
+]

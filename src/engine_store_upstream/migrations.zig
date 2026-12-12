@@ -1,4 +1,4 @@
-//! First seven pinned EngineStore migrations and their native composition.
+//! Pinned EngineStore migrations and their native composition.
 const std = @import("std");
 const db = @import("../database.zig");
 const loader = @import("../migrations.zig");
@@ -6,6 +6,7 @@ const dialect = @import("../database_dialect.zig");
 const run_sql = @import("../run_store_upstream_sql.zig");
 const journal_sql = @import("../journal_upstream_sql.zig");
 const schema = @import("schema.zig");
+const backfill = @import("deferred_clock_backfill.zig");
 
 const Tx = db.Transaction;
 const Error = db.DatabaseError;
@@ -24,6 +25,10 @@ pub const set: loader.MigrationSet = .{
         entry("0005_plan_merges", planMerges),
         entry("0006_execution_listing", schema.executionListing),
         entry("0007_run_parent_sequence", schema.runParentSequence),
+        entry("0008_deferred_consumption", deferredConsumption),
+        entry("0009_deferred_clock_facts", backfill.run),
+        entry("0010_pending_cancellation", pendingCancellation),
+        entry("0011_parked_run_page", parkedRunPage),
     },
 };
 
@@ -143,6 +148,20 @@ fn planMerges(tx: *Tx) Error!void {
         try reject(tx, name ++ "_no_update", name, .update, null, "plan merge decisions are immutable");
         try reject(tx, name ++ "_no_delete", name, .delete, owning_run, "plan merge decisions belong to their run");
     }
+}
+
+fn deferredConsumption(tx: *Tx) Error!void {
+    const prefix = "ALTER TABLE flows_deferred_completions ADD COLUMN ";
+    try execute(tx, choose(tx.writer.client.dialect, prefix ++ timestamp(.sqlite, "consumed_at_ms", true), prefix ++ timestamp(.postgres, "consumed_at_ms", true)));
+    try execute(tx, "CREATE INDEX flows_deferred_completions_unconsumed_idx ON flows_deferred_completions (flow_name,execution_id,deferred_name) WHERE consumed_at_ms IS NULL");
+}
+
+fn pendingCancellation(tx: *Tx) Error!void {
+    try execute(tx, "CREATE INDEX flows_runs_pending_cancel_idx ON flows_runs (created_at_ms,run_id) WHERE status='pending' AND cancel_requested_at_ms IS NOT NULL");
+}
+
+fn parkedRunPage(tx: *Tx) Error!void {
+    try execute(tx, "CREATE INDEX flows_runs_parked_page_idx ON flows_runs (run_id) WHERE waiting_reason IS NOT NULL");
 }
 
 const owning_run = "EXISTS (SELECT 1 FROM flows_runs WHERE run_id=OLD.run_id)";
