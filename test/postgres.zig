@@ -65,6 +65,7 @@ test "Control migrations share the PostgreSQL ledger and preserve the old launch
         .{ .context = &check, .row = Observation.read },
     );
     try std.testing.expect(check.found);
+    try smithers.control.credential_store.testing.verify(allocator, io, &writer);
 }
 
 test "trigger dialect preserves revision order and scopes deferred constraints" {

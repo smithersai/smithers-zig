@@ -26,6 +26,7 @@ pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
 pub const credential_cipher = @import("control/credential_cipher.zig");
+pub const credential_store = @import("control/credential_store.zig");
 pub const migration_set = @import("control/schema_sql.zig").set;
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
 const follow = @import("control/follow.zig");
