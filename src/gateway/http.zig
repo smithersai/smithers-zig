@@ -6,6 +6,8 @@ const trace = @import("../observability/trace.zig");
 const Io = std.Io;
 const Http = std.http;
 
+pub const terminal_upgrade = @import("terminal_upgrade.zig");
+
 pub const Stage = enum { bind, accept, head, body, dispatch, write, deadline, tracing };
 pub const Observer = struct {
     context: ?*anyopaque,
@@ -17,6 +19,7 @@ pub const Options = struct {
     kernel_backlog: u31 = 64,
     observer: ?Observer = null,
     tracing: ?Tracing = null,
+    terminal: ?terminal_upgrade.Endpoint = null,
 };
 
 pub const Tracing = struct {
@@ -139,13 +142,14 @@ pub const Server = struct {
             }
             return;
         };
-        return serveHead(server.gateway, server.options, allocator, io, &request, .{ .input = &input.err, .output = &output.err });
+        return serveHead(server.gateway, server.options, allocator, io, &request, .{ .input = &input.err, .output = &output.err, .stream = socket });
     }
 };
 
 const WireErrors = struct {
     input: ?*const ?Io.net.Stream.Reader.Error = null,
     output: ?*const ?Io.net.Stream.Writer.Error = null,
+    stream: ?Io.net.Stream = null,
 
     fn checkCancel(wire: WireErrors) Io.Cancelable!void {
         if (wire.input) |input| if (input.*) |err| if (err == error.Canceled) return error.Canceled;
@@ -189,9 +193,22 @@ fn serveHead(host: gateway.Gateway, options: Options, allocator: std.mem.Allocat
     defer if (exchange) |*active| active.deinit();
     if (exchange) |*active| ingress.trace_context = active.current();
 
-    const result = dispatchHead(host, scratch, io, ingress, &conn, wire);
+    const result = if (options.terminal != null and terminal_upgrade.matches(ingress.target))
+        dispatchTerminal(host, options.terminal.?, scratch, io, ingress, &conn, wire)
+    else
+        dispatchHead(host, scratch, io, ingress, &conn, wire);
     if (exchange) |*active| completeTrace(active, options.tracing.?.tracer.io, options.observer, conn.status, result);
     return result;
+}
+
+fn dispatchTerminal(host: gateway.Gateway, endpoint: terminal_upgrade.Endpoint, allocator: std.mem.Allocator, io: Io, ingress: gateway.Request, conn: *Connection, wire: WireErrors) !void {
+    terminal_upgrade.serve(endpoint, host.options, allocator, io, ingress, conn.request, wire.stream, &conn.status) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        try wire.checkCancel();
+        report(conn.observer, if (conn.status == null) .dispatch else .write, err);
+        if (conn.status == null) try Connection.send(conn, io, .{ .status = .internal_server_error });
+        return err;
+    };
 }
 
 fn dispatchHead(host: gateway.Gateway, allocator: std.mem.Allocator, io: Io, ingress: gateway.Request, conn: *Connection, wire: WireErrors) !void {
@@ -365,6 +382,7 @@ fn bindingFailed(message: []const u8) Server.Start {
 
 test {
     _ = @import("http_conformance.zig");
+    _ = @import("terminal_upgrade_conformance.zig");
 }
 
 test "native gateway tracing keeps request authority and telemetry failures independent" {
