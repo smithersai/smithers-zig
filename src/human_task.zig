@@ -3,6 +3,7 @@ const std = @import("std");
 const bounded = @import("bounded_json.zig");
 const canonical = @import("canonical.zig");
 const deferred = @import("durable_deferred.zig");
+const effect_clock = @import("effect_clock.zig");
 pub const schema = @import("human_schema.zig");
 
 const Allocator = std.mem.Allocator;
@@ -42,12 +43,7 @@ pub const HumanAnswerInvalid = struct {
     message: []const u8,
 };
 
-pub const Clock = struct {
-    context: ?*anyopaque,
-    now_ms: *const fn (?*anyopaque, Io) Error!i64,
-
-    pub const Error = Io.Cancelable || error{InvalidClock};
-};
+pub const Clock = effect_clock.Clock;
 
 const Time = union(enum) { observed: i64, read: struct { io: Io, clock: Clock } };
 
@@ -153,8 +149,7 @@ pub const Task = struct {
             if (timeout < 0 or @as(f64, @floatFromInt(now_ms)) + timeout > max_safe_integer) {
                 return task.invalid(try badNumber(allocator, "timeoutMs", timeout, "A deadline must be non-negative, with an absolute due time at most 9007199254740991."));
             }
-            // Effect stores fractional milliseconds as rounded nanoseconds.
-            duration = if (@trunc(timeout) == timeout) timeout else @round(timeout * std.time.ns_per_ms) / std.time.ns_per_ms;
+            duration = effect_clock.durationMillis(timeout);
         }
         const kind = task.request.kind;
         if (task.request.schema != null and kind != .json)
@@ -244,14 +239,22 @@ pub fn deferredName(allocator: Allocator, name: []const u8, attempt: u53) Alloca
 
 /// Accepts names the upstream answer boundary can address, without treating a token as authentication.
 pub fn answerAttempt(name: []const u8) ?u53 {
+    const address = parseAttempt(name) orelse return null;
+    return address.number;
+}
+
+pub const AttemptAddress = struct { task: []const u8, number: u53 };
+
+pub fn parseAttempt(name: []const u8) ?AttemptAddress {
     if (!std.mem.startsWith(u8, name, wait_prefix)) return null;
     const separator = std.mem.lastIndexOfScalar(u8, name, '#') orelse return null;
     const suffix = name[separator + 1 ..];
     if (suffix.len == 0 or suffix[0] == '0') return null;
     for (suffix) |digit| if (!std.ascii.isDigit(digit)) return null;
-    return std.fmt.parseInt(u53, suffix, 10) catch |err| switch (err) {
-        error.InvalidCharacter, error.Overflow => null,
+    const number = std.fmt.parseInt(u53, suffix, 10) catch |err| switch (err) {
+        error.InvalidCharacter, error.Overflow => return null,
     };
+    return .{ .task = name[wait_prefix.len..separator], .number = number };
 }
 
 pub const Completion = struct {

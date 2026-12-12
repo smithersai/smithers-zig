@@ -1,8 +1,7 @@
 //! Scoped external signals and first-writer-wins human answers.
 const std = @import("std");
-const bounded = @import("../bounded_json.zig");
-const canonical = @import("../canonical.zig");
 const deferred = @import("../durable_deferred.zig");
+const human = @import("../human_task.zig");
 const json = @import("../rpc/json.zig");
 const routing = @import("routing.zig");
 
@@ -18,7 +17,7 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
     InvalidSignal,
 };
 pub const max_waiting_token = 32 * 1024;
-pub const max_answer_bytes = 256 * 1024;
+pub const max_answer_bytes = human.schema.max_encoded_bytes;
 
 pub const Action = enum { signal, answer };
 pub const AccessDecision = union(enum) {
@@ -74,16 +73,8 @@ pub const Delivery = struct {
 
 /// Returns the task portion of a canonical WaitFor attempt name.
 pub fn taskFromDeferred(name: []const u8) ?[]const u8 {
-    const prefix = "WaitFor/";
-    if (!std.mem.startsWith(u8, name, prefix)) return null;
-    const sep = std.mem.lastIndexOfScalar(u8, name, '#') orelse return null;
-    if (sep <= prefix.len or sep + 1 == name.len) return null;
-    const suffix = name[sep + 1 ..];
-    if (suffix[0] == '0') return null;
-    for (suffix) |digit| if (!std.ascii.isDigit(digit)) return null;
-    const attempt = std.fmt.parseInt(u64, suffix, 10) catch return null;
-    if (attempt == 0 or attempt > json.max_safe_integer) return null;
-    return name[prefix.len..sep];
+    const attempt = human.parseAttempt(name) orelse return null;
+    return if (attempt.task.len == 0) null else attempt.task;
 }
 
 pub fn parseToken(allocator: Allocator, token: []const u8) Error!?deferred.TokenParsed {
@@ -110,20 +101,13 @@ pub fn validAddress(address: Address) bool {
 /// The task interprets JSON against its own question after durable delivery.
 /// Returns null when the input exceeds the HumanTask JSON boundary.
 pub fn encodeAnswer(allocator: Allocator, value: json.Json) Allocator.Error!?[]u8 {
-    var admitted = try bounded.admit(allocator, value, .{
-        .max_bytes = max_answer_bytes,
-        .max_depth = 64,
-        .max_members = 10_000,
-        .max_nodes = 10_000,
-        .max_string_bytes = 128 * 1024,
-        .max_key_bytes = 4 * 1024,
-    }, .{});
+    var admitted = try human.schema.admitAnswer(allocator, value);
     defer admitted.deinit();
     if (admitted != .ok) return null;
     var output: Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     output.writer.writeAll(success_prefix) catch return error.OutOfMemory;
-    writeValue(allocator, &output.writer, admitted.ok.value) catch |err| switch (err) {
+    human.schema.writeAdmitted(&output.writer, admitted.ok.value) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         else => return null,
     };
@@ -133,31 +117,6 @@ pub fn encodeAnswer(allocator: Allocator, value: json.Json) Allocator.Error!?[]u
 
 const success_prefix = "{\"_id\":\"Exit\",\"_tag\":\"Success\",\"value\":";
 pub const signal_exit = success_prefix ++ "null}";
-
-/// Admitted values already have bounded depth and ECMAScript own-key order.
-fn writeValue(allocator: Allocator, writer: *Io.Writer, value: json.Json) canonical.CanonicalError!void {
-    switch (value) {
-        .array => |array| {
-            try writer.writeByte('[');
-            for (array.items, 0..) |member, index| {
-                if (index != 0) try writer.writeByte(',');
-                try writeValue(allocator, writer, member);
-            }
-            try writer.writeByte(']');
-        },
-        .object => |object| {
-            try writer.writeByte('{');
-            for (object.keys(), object.values(), 0..) |key, member, index| {
-                if (index != 0) try writer.writeByte(',');
-                try std.json.Stringify.encodeJsonString(key, .{}, writer);
-                try writer.writeByte(':');
-                try writeValue(allocator, writer, member);
-            }
-            try writer.writeByte('}');
-        },
-        else => try canonical.write(allocator, writer, value),
-    }
-}
 
 test "human attempt names use the last separator and a canonical positive safe integer" {
     try std.testing.expectEqualStrings("release#us", taskFromDeferred("WaitFor/release#us#3").?);

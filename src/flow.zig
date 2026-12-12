@@ -7,10 +7,13 @@ const plan = @import("plan.zig");
 
 pub const HumanTask = @import("human_task.zig");
 pub const HumanTaskRuntime = @import("human_task_runtime.zig");
+pub const Sleep = @import("flow_sleep.zig");
+pub const SleepSql = @import("flow_sleep_sql.zig");
 
 test {
     _ = HumanTask;
     _ = HumanTaskRuntime;
+    _ = Sleep;
 }
 
 const Allocator = std.mem.Allocator;

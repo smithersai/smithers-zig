@@ -6,6 +6,8 @@ const runs = @import("../run_store_upstream.zig");
 const journal = @import("../journal.zig");
 const native_journal = @import("../journal_upstream_store.zig");
 const crypto = @import("../crypto.zig");
+const sleep = @import("../flow_sleep.zig");
+const sleep_sql = @import("../flow_sleep_sql.zig");
 
 const Allocator = std.mem.Allocator;
 const Tx = db.Transaction;
@@ -37,6 +39,7 @@ pub fn run(writer: *db.DurableWriter) !void {
     const store: native.Store = .{ .writer = writer, .digest = .standard, .clock = clock, .events = sink.sink() };
     try checkDeferred(allocator, store, sink.store);
     try checkClocks(allocator, store, run_store, &time, sink.store);
+    try checkSleep(allocator, store, run_store, &time, sink.store);
     var state: Scoped = .{ .store = store, .allocator = allocator };
     try testing.expectError(error.Canceled, writer.write(.{ .context = &state, .run = Scoped.attempt }));
     try testing.expect(state.saw_row);
@@ -44,6 +47,49 @@ pub fn run(writer: *db.DurableWriter) !void {
     defer after.deinit();
     try testing.expect(after.value == null);
     try testing.expectEqual(@as(usize, 0), try countFact(allocator, sink.store, "wait-rollback", "flows.engine.deferred-completed"));
+}
+
+fn checkSleep(allocator: Allocator, store: native.Store, run_store: runs.Store, time: *i64, sink: native_journal.Store) !void {
+    const id = "authored-sleep";
+    try testing.expectEqual(.created, try run_store.apply(id, .{ .create = "{\"flowName\":\"Fixture\"}" }));
+    const owned_run = try run_store.apply(id, .{ .claim_and_own = .{ .claim = .{
+        .expected = .{},
+        .claimant = owner,
+        .now_ms = 1100,
+    } } });
+    try testing.expect(owned_run.claim_and_own == .activated);
+    const io = store.writer.io;
+    const clock: sleep.Clock = .{ .context = time, .now_ms = nowSleep };
+    var invocation: sleep.Invocation = .{ .flow = "Fixture", .execution = id, .key = "first" };
+    var timers: sleep_sql.Store = .{ .waits = store, .owner = remote };
+    time.* = 1100;
+    try testing.expectError(error.FenceLost, sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 0.25 }));
+    timers.owner = owner;
+    invocation.flow = "Other";
+    try testing.expectError(error.FenceLost, sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 0.25 }));
+    invocation.flow = "Fixture";
+    const first = try sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 10.25 });
+    try testing.expectEqual(@as(i64, 1111), first.waiting.wake_at_ms);
+    time.* = 1110;
+    const replay = try sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 10.25 });
+    try testing.expectEqualDeep(first, replay);
+    time.* = 1111;
+    try testing.expectEqual(.finished, try sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 10.25 }));
+    time.* = 1112;
+    try testing.expectEqual(.finished, try sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 10.25 }));
+    var receipt = try store.deferred(allocator, .{
+        .execution_id = id,
+        .flow_name = "Fixture",
+        .deferred_name = "DurableClock/Sleep/first",
+    });
+    defer receipt.deinit();
+    try testing.expectEqualStrings("{\"_id\":\"Exit\",\"_tag\":\"Success\"}", receipt.value.?.exit_json);
+    try testing.expectEqual(@as(?i64, 1111), receipt.value.?.consumed_at_ms);
+    try testing.expectEqual(@as(usize, 1), try countFact(allocator, sink, id, "flows.engine.deferred-completed"));
+    try testing.expectEqual(@as(usize, 1), try countFact(allocator, sink, id, "flows.engine.deferred-consumed"));
+    invocation.key = "second";
+    const second = try sleep.drive(allocator, io, clock, timers.timer(), invocation, .{ .millis = 10.25 });
+    try testing.expectEqual(@as(i64, 1123), second.waiting.wake_at_ms);
 }
 
 fn checkDeferred(allocator: Allocator, store: native.Store, sink: native_journal.Store) !void {
@@ -260,6 +306,13 @@ fn nowJournal(context: ?*anyopaque, io: std.Io) journal.JournalError!u64 {
         error.Canceled => return error.Canceled,
         else => return error.InvalidEvent,
     });
+}
+
+fn nowSleep(context: ?*anyopaque, io: std.Io) sleep.Clock.Error!i64 {
+    return now(context, io) catch |err| switch (err) {
+        error.Canceled => error.Canceled,
+        else => error.InvalidClock,
+    };
 }
 
 fn ignoreLease(_: ?*anyopaque, _: *Tx, _: []const u8, _: @import("../run_store_upstream/model.zig").Fact, _: runs.OwnerId, _: ?i64) Error!void {}
