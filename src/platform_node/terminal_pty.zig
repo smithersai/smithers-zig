@@ -9,6 +9,8 @@ const Io = std.Io;
 const Error = terminal.Error;
 const protocol = terminal.protocol;
 
+pub const creation = @import("terminal_pty_create.zig");
+
 pub const OwnerState = enum { active, ended };
 
 pub const OwnerProof = struct {
@@ -246,4 +248,8 @@ pub const DirectLinuxChild = struct {
 
 fn sameChild(left: terminal.Identity, right: terminal.Identity) bool {
     return left.pid == right.pid and std.mem.eql(u8, &left.birth, &right.birth);
+}
+
+test {
+    _ = creation;
 }
