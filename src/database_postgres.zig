@@ -1,0 +1,461 @@
+//! A native PostgreSQL SqlClient over one explicitly owned libpq connection.
+const std = @import("std");
+const builtin = @import("builtin");
+const database = @import("database.zig");
+const native = @import("database_postgres/api.zig");
+const codec = @import("database_postgres/codec.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Error = database.DatabaseError;
+pub const WaitError = Io.Cancelable || error{ DeadlineExceeded, SocketUnavailable };
+const WireError = Error || WaitError || error{ BrokenConnection, ServerCanceled, UnsupportedResult };
+pub const Library = native.Library;
+pub const testing = @import("database_postgres/conformance.zig");
+
+pub const Interest = enum { read, write };
+pub const Wait = struct {
+    context: ?*anyopaque,
+    ready: *const fn (?*anyopaque, Io, c_int, Interest, Io.Clock.Timestamp) WaitError!void,
+
+    pub const system: Wait = .{ .context = null, .ready = nativeWait };
+
+    fn nativeWait(_: ?*anyopaque, io: Io, descriptor: c_int, interest: Interest, deadline: Io.Clock.Timestamp) WaitError!void {
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SocketUnavailable;
+        if (descriptor < 0) return error.SocketUnavailable;
+        var descriptors = [_]std.posix.pollfd{.{
+            .fd = descriptor,
+            .events = if (interest == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        while (true) {
+            try check(io, deadline);
+            const count = std.posix.poll(&descriptors, 0) catch return error.SocketUnavailable;
+            if (count != 0) {
+                if ((descriptors[0].revents & std.posix.POLL.NVAL) != 0) return error.SocketUnavailable;
+                return;
+            }
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+pub const Options = struct {
+    socket_dir: []const u8,
+    port: u16 = 5432,
+    database_name: []const u8,
+    user: []const u8,
+    schema: []const u8 = "smithers_flows",
+    read_only: bool = false,
+    connect_timeout_ms: u32 = 5_000,
+    statement_timeout_ms: u32 = 30_000,
+    cancellation_timeout_ms: u32 = 1_000,
+    writer_lock_timeout_ms: u32 = 2_000,
+};
+
+const scope_sql = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)";
+const lock_sql = scope_sql ++ ", pg_catalog.set_config('lock_timeout', $2, true), " ++
+    "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 2099))";
+const read_begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+const write_begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+
+/// One exclusive physical connection; a DurableWriter owns its transaction
+/// lease. Keep the connection stable while its service is borrowed.
+pub const Connection = struct {
+    library: *const Library,
+    allocator: Allocator,
+    handle: ?*native.Handle,
+    schema: []u8,
+    read_only: bool,
+    wait: Wait,
+    statement_timeout_ms: u32,
+    cancellation_timeout_ms: u32,
+    writer_lock_timeout_ms: u32,
+    gate: Io.Mutex = .init,
+
+    const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
+
+    pub fn open(library: *const Library, allocator: Allocator, io: Io, wait: Wait, options: Options) Error!Connection {
+        try io.checkCancel();
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedBackend;
+        if (comptime !builtin.link_libc) return error.UnsupportedBackend;
+        // libpq interprets an explicit empty service as a service name. Refuse
+        // an ambient service before libpq can load its connection parameters.
+        if (std.c.getenv("PGSERVICE") != null) return error.UnsupportedBackend;
+        if (!std.fs.path.isAbsolute(options.socket_dir) or options.socket_dir.len > 90 or
+            std.mem.indexOfScalar(u8, options.socket_dir, ',') != null or !codec.validText(options.socket_dir) or
+            !identifier(options.database_name) or !identifier(options.user) or !identifier(options.schema) or
+            options.port == 0 or options.connect_timeout_ms == 0 or options.statement_timeout_ms == 0 or
+            options.cancellation_timeout_ms == 0) return error.InvalidStatement;
+        const conninfo = try information(allocator, options);
+        defer allocator.free(conninfo);
+        const schema = try allocator.dupe(u8, options.schema);
+        errdefer allocator.free(schema);
+        var connection: Connection = .{
+            .library = library,
+            .allocator = allocator,
+            .handle = library.api.PQconnectStart(conninfo.ptr) orelse return error.DatabaseIo,
+            .schema = schema,
+            .read_only = options.read_only,
+            .wait = wait,
+            .statement_timeout_ms = options.statement_timeout_ms,
+            .cancellation_timeout_ms = options.cancellation_timeout_ms,
+            .writer_lock_timeout_ms = @max(options.writer_lock_timeout_ms, 1),
+        };
+        errdefer connection.quarantine();
+        const handle = connection.handle orelse return error.DatabaseIo;
+        _ = library.api.PQsetNoticeReceiver(handle, discardNotice, null);
+        try connection.connect(io, handle, expiration(io, options.connect_timeout_ms));
+        if (library.api.PQsetnonblocking(handle, 1) != 0) return error.DatabaseIo;
+
+        var found = false;
+        _ = try connection.exchange(allocator, io, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", &.{.{ .text = schema }}, .{
+            .context = &found,
+            .row = foundSchema,
+        }, .ordinary);
+        if (!found) return error.Schema;
+        return connection;
+    }
+
+    pub fn close(connection: *Connection) void {
+        connection.quarantine();
+        connection.allocator.free(connection.schema);
+        connection.* = undefined;
+    }
+
+    pub fn service(connection: *Connection) database.SqlClient {
+        return .{ .context = connection, .vtable = &vtable, .dialect = .postgres, .read_only = connection.read_only };
+    }
+
+    fn connect(connection: *Connection, io: Io, handle: *native.Handle, deadline: Io.Clock.Timestamp) Error!void {
+        var interest: Interest = .write;
+        while (true) {
+            connection.wait.ready(connection.wait.context, io, connection.library.api.PQsocket(handle), interest, deadline) catch |err| return mapWire(err);
+            switch (connection.library.api.PQconnectPoll(handle)) {
+                .reading => interest = .read,
+                .writing => interest = .write,
+                .ok => return,
+                else => return error.DatabaseIo,
+            }
+        }
+    }
+
+    fn quarantine(connection: *Connection) void {
+        if (connection.handle) |handle| connection.library.api.PQfinish(handle);
+        connection.handle = null;
+    }
+
+    fn state(connection: *Connection) Error!native.Transaction {
+        const handle = connection.handle orelse return error.DatabaseIo;
+        const api = &connection.library.api;
+        if (api.PQstatus(handle) != 0) {
+            connection.quarantine();
+            return error.DatabaseIo;
+        }
+        const status = api.PQtransactionStatus(handle);
+        if (status != .idle and status != .open and status != .aborted) {
+            connection.quarantine();
+            return error.DatabaseIo;
+        }
+        return status;
+    }
+
+    fn control(context: *anyopaque, io: Io, command: database.Command) Error!void {
+        const connection: *Connection = @ptrCast(@alignCast(context));
+        try connection.gate.lock(io);
+        defer connection.gate.unlock(io);
+        switch (command) {
+            .begin => return connection.begin(io, !connection.read_only),
+            .commit => return connection.commit(io),
+            .rollback => return connection.rollback(io),
+            else => {},
+        }
+        const status = try connection.state();
+        if (status != .open and !(status == .aborted and command == .rollback_to)) return error.InvalidTransaction;
+        var buffer: [64]u8 = undefined;
+        const sql = switch (command) {
+            .savepoint => |id| try named(&buffer, "SAVEPOINT s{d}", id),
+            .release => |id| try named(&buffer, "RELEASE SAVEPOINT s{d}", id),
+            .rollback_to => |id| try named(&buffer, "ROLLBACK TO SAVEPOINT s{d}", id),
+            else => return error.InvalidTransaction,
+        };
+        _ = try connection.exchange(connection.allocator, io, sql, &.{}, null, .ordinary);
+        if (try connection.state() != .open) return error.InvalidTransaction;
+    }
+
+    fn begin(connection: *Connection, io: Io, writer_lock: bool) Error!void {
+        if (try connection.state() != .idle) return error.InvalidTransaction;
+        const allocator = connection.allocator;
+        _ = try connection.exchange(allocator, io, if (connection.read_only) read_begin else write_begin, &.{}, null, .ordinary);
+        var buffer: [16]u8 = undefined;
+        const timeout = std.fmt.bufPrint(&buffer, "{d}", .{connection.writer_lock_timeout_ms}) catch return error.InvalidTransaction;
+        const scope: database.Value = .{ .text = connection.schema };
+        _ = (if (writer_lock)
+            connection.exchange(allocator, io, lock_sql, &.{ scope, .{ .text = timeout } }, null, .ordinary)
+        else
+            connection.exchange(allocator, io, scope_sql, &.{scope}, null, .ordinary)) catch |err| return connection.abort(io, err);
+    }
+
+    fn commit(connection: *Connection, io: Io) Error!void {
+        if (try connection.state() == .idle) return error.InvalidTransaction;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        const outcome = try connection.exchange(connection.allocator, io, "COMMIT", &.{}, null, .commit);
+        if (outcome.command != .commit or try connection.state() != .idle) return error.InvalidTransaction;
+    }
+
+    fn rollback(connection: *Connection, io: Io) Error!void {
+        if (try connection.state() == .idle) return;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        const outcome = connection.exchange(connection.allocator, io, "ROLLBACK", &.{}, null, .rollback) catch |err| {
+            connection.quarantine();
+            return err;
+        };
+        if (outcome.command != .rollback or try connection.state() != .idle) {
+            connection.quarantine();
+            return error.RollbackFailed;
+        }
+    }
+
+    fn abort(connection: *Connection, io: Io, err: Error) Error {
+        if (connection.handle == null) return err;
+        connection.rollback(io) catch {
+            connection.quarantine();
+            return error.RollbackFailed;
+        };
+        return err;
+    }
+
+    fn execute(context: *anyopaque, allocator: Allocator, io: Io, sql: []const u8, args: []const database.Value, sink: ?database.RowSink) Error!u64 {
+        const connection: *Connection = @ptrCast(@alignCast(context));
+        try connection.gate.lock(io);
+        defer connection.gate.unlock(io);
+        const standalone = try connection.state() == .idle;
+        if (standalone) try connection.begin(io, false);
+        const result = connection.exchange(allocator, io, sql, args, sink, .ordinary) catch |err| {
+            return if (standalone) connection.abort(io, err) else err;
+        };
+        if (standalone) connection.commit(io) catch |err| return connection.abort(io, err);
+        return result.affected;
+    }
+
+    fn exchange(connection: *Connection, allocator: Allocator, io: Io, sql: []const u8, args: []const database.Value, sink: ?database.RowSink, phase: Phase) Error!Outcome {
+        const handle = connection.handle orelse return error.DatabaseIo;
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const bound = try codec.Bindings.make(arena.allocator(), sql, args);
+        const milliseconds = if (phase == .rollback) connection.cancellation_timeout_ms else connection.statement_timeout_ms;
+        const deadline = expiration(io, milliseconds);
+        check(io, deadline) catch |err| return mapWire(err);
+        const api = &connection.library.api;
+        if (api.PQsendQueryParams(handle, bound.sql.ptr, @intCast(args.len), bound.types.ptr, bound.values.ptr, bound.lengths.ptr, bound.formats.ptr, 0) != 1 or
+            api.PQsetSingleRowMode(handle) != 1)
+        {
+            connection.quarantine();
+            return error.DatabaseIo;
+        }
+        var complete = false;
+        return connection.finishQuery(io, allocator, handle, deadline, sink, &complete) catch |err| {
+            if (!complete) {
+                const recovered = phase == .ordinary and (err == error.Canceled or err == error.DeadlineExceeded) and
+                    connection.cancelAndDrain(io, allocator, handle);
+                if (!recovered) connection.quarantine();
+            } else if (api.PQstatus(handle) != 0) connection.quarantine();
+            return mapWire(err);
+        };
+    }
+
+    fn finishQuery(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle, deadline: Io.Clock.Timestamp, sink: ?database.RowSink, complete: *bool) WireError!Outcome {
+        const api = &connection.library.api;
+        while (true) {
+            try check(io, deadline);
+            switch (api.PQflush(handle)) {
+                0 => break,
+                1 => try connection.waitFor(io, handle, .write, deadline),
+                else => return error.BrokenConnection,
+            }
+        }
+        var final: ?Outcome = null;
+        var failure: ?WireError = null;
+        while (true) {
+            try check(io, deadline);
+            if (api.PQconsumeInput(handle) != 1) return error.BrokenConnection;
+            if (api.PQisBusy(handle) != 0) {
+                try connection.waitFor(io, handle, .read, deadline);
+                continue;
+            }
+            const result = api.PQgetResult(handle) orelse break;
+            defer api.PQclear(result);
+            if (final != null) return error.UnsupportedResult;
+            switch (api.PQresultStatus(result)) {
+                .single => if (failure == null) {
+                    if (sink) |callback| codec.oneRow(api, result, allocator, callback) catch |err| {
+                        failure = err;
+                    };
+                },
+                .command, .tuples => {
+                    if (api.PQntuples(result) != 0) return error.UnsupportedResult;
+                    final = try commandOutcome(api, result);
+                },
+                .fatal, .nonfatal => {
+                    if (failure == null) failure = classify(api.PQresultErrorField(result, 'C'));
+                    final = .{};
+                },
+                .empty => {
+                    failure = error.InvalidStatement;
+                    final = .{};
+                },
+                else => return error.UnsupportedResult,
+            }
+        }
+        if (api.PQstatus(handle) != 0 or final == null) return error.BrokenConnection;
+        complete.* = true;
+        if (failure) |err| return err;
+        return final orelse error.UnsupportedResult;
+    }
+
+    fn waitFor(connection: *Connection, io: Io, handle: *native.Handle, interest: Interest, deadline: Io.Clock.Timestamp) WaitError!void {
+        try connection.wait.ready(connection.wait.context, io, connection.library.api.PQsocket(handle), interest, deadline);
+    }
+
+    fn cancelAndDrain(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle) bool {
+        const api = connection.library.cancel orelse return false;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        const deadline = expiration(io, connection.cancellation_timeout_ms);
+        const cancel = api.PQcancelCreate(handle) orelse return false;
+        defer api.PQcancelFinish(cancel);
+        if (api.PQcancelStart(cancel) != 1) return false;
+        while (true) {
+            check(io, deadline) catch return false;
+            const interest: Interest = switch (api.PQcancelPoll(cancel)) {
+                .reading => .read,
+                .writing => .write,
+                .ok => break,
+                else => return false,
+            };
+            connection.wait.ready(connection.wait.context, io, api.PQcancelSocket(cancel), interest, deadline) catch return false;
+        }
+        var drained = false;
+        _ = connection.finishQuery(io, allocator, handle, deadline, null, &drained) catch |err| {
+            return drained and err == error.ServerCanceled;
+        };
+        return false;
+    }
+};
+
+const Phase = enum { ordinary, commit, rollback };
+const Outcome = struct { affected: u64 = 0, command: enum { commit, rollback, other } = .other };
+
+fn commandOutcome(api: *const native.Api, result: *native.Result) error{UnsupportedResult}!Outcome {
+    const tag = std.mem.span(api.PQcmdStatus(result));
+    if (std.mem.eql(u8, tag, "COMMIT")) return .{ .command = .commit };
+    if (std.mem.eql(u8, tag, "ROLLBACK")) return .{ .command = .rollback };
+    for ([_][]const u8{ "INSERT ", "UPDATE ", "DELETE ", "MERGE " }) |prefix| {
+        if (std.mem.startsWith(u8, tag, prefix)) {
+            const text = std.mem.span(api.PQcmdTuples(result));
+            const count = std.fmt.parseInt(u64, text, 10) catch return error.UnsupportedResult;
+            return .{ .affected = count };
+        }
+    }
+    return .{};
+}
+
+fn classify(sqlstate: ?[*:0]const u8) WireError {
+    const code = if (sqlstate) |value| std.mem.span(value) else return error.UnknownDatabaseFailure;
+    if (code.len != 5) return error.UnknownDatabaseFailure;
+    if (std.mem.eql(u8, code, "55P03") or std.mem.eql(u8, code, "40001") or std.mem.eql(u8, code, "40P01")) return error.Busy;
+    if (std.mem.eql(u8, code, "25006")) return error.UnsupportedBackend;
+    if (std.mem.eql(u8, code, "25P02") or std.mem.eql(u8, code, "25P01")) return error.InvalidTransaction;
+    if (std.mem.eql(u8, code, "57014")) return error.ServerCanceled;
+    if (std.mem.eql(u8, code, "42601") or std.mem.eql(u8, code, "42P02") or std.mem.eql(u8, code, "08P01")) return error.InvalidStatement;
+    const class = code[0..2];
+    if (std.mem.eql(u8, class, "23")) return error.Constraint;
+    for ([_][]const u8{ "3F", "42" }) |schema_error| {
+        if (std.mem.eql(u8, class, schema_error)) return error.Schema;
+    }
+    for ([_][]const u8{ "08", "53", "57", "58" }) |transport_error| {
+        if (std.mem.eql(u8, class, transport_error)) return error.DatabaseIo;
+    }
+    return error.UnknownDatabaseFailure;
+}
+
+fn information(allocator: Allocator, options: Options) Error![:0]u8 {
+    var output: Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const writer = &output.writer;
+    try connValue(writer, "host", options.socket_dir);
+    try connValue(writer, "user", options.user);
+    try connValue(writer, "dbname", options.database_name);
+    // Explicit empty options suppress libpq's corresponding environment defaults.
+    writer.print("port={d} hostaddr='' password='' passfile='/dev/null/smithers-no-password' " ++
+        "sslmode=disable gssencmode=disable target_session_attrs=any replication=false client_encoding=UTF8 " ++
+        "options='-c bytea_output=hex' application_name=smithers-zig", .{options.port}) catch return error.OutOfMemory;
+    return output.toOwnedSliceSentinel(0);
+}
+
+fn connValue(writer: *Io.Writer, key: []const u8, value: []const u8) Error!void {
+    writer.print("{s}='", .{key}) catch return error.OutOfMemory;
+    for (value) |byte| {
+        if (byte == '\'' or byte == '\\') writer.writeByte('\\') catch return error.OutOfMemory;
+        writer.writeByte(byte) catch return error.OutOfMemory;
+    }
+    writer.writeAll("' ") catch return error.OutOfMemory;
+}
+
+fn identifier(value: []const u8) bool {
+    return value.len > 0 and value.len <= 63 and codec.validText(value);
+}
+
+fn discardNotice(_: ?*anyopaque, _: *const native.Result) callconv(.c) void {}
+
+fn foundSchema(context: ?*anyopaque, _: []const database.Field) Error!void {
+    const found: *bool = @ptrCast(@alignCast(context orelse return error.UnknownDatabaseFailure));
+    found.* = true;
+}
+
+fn named(buffer: []u8, comptime template: []const u8, id: u32) Error![]u8 {
+    if (id == 0 or id > 128) return error.InvalidTransaction;
+    return std.fmt.bufPrint(buffer, template, .{id}) catch error.InvalidTransaction;
+}
+
+fn check(io: Io, deadline: Io.Clock.Timestamp) WaitError!void {
+    try io.checkCancel();
+    if (deadline.untilNow(io).raw.nanoseconds >= 0) return error.DeadlineExceeded;
+}
+
+fn expiration(io: Io, milliseconds: u32) Io.Clock.Timestamp {
+    return .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(milliseconds) });
+}
+
+fn mapWire(err: WireError) Error {
+    return switch (err) {
+        error.DeadlineExceeded, error.SocketUnavailable, error.BrokenConnection, error.ServerCanceled => error.DatabaseIo,
+        error.UnsupportedResult => error.UnsupportedBackend,
+        else => |specific| specific,
+    };
+}
+
+test "PostgreSQL SQLSTATE distinguishes retryable aborts from uncertain transport failure" {
+    try std.testing.expectEqual(error.Busy, classify("40001"));
+    try std.testing.expectEqual(error.Busy, classify("40P01"));
+    try std.testing.expectEqual(error.Busy, classify("55P03"));
+    try std.testing.expectEqual(error.DatabaseIo, classify("08006"));
+    try std.testing.expectEqual(error.Constraint, classify("23505"));
+    try std.testing.expectEqual(error.Schema, classify("42P01"));
+    try std.testing.expectEqual(error.ServerCanceled, classify("57014"));
+}
+
+test "libpq options quote socket and user values without consulting defaults" {
+    const allocator = std.testing.allocator;
+    const encoded = try information(allocator, .{
+        .socket_dir = "/tmp/fixture ' path",
+        .database_name = "fixture",
+        .user = "fixture\\owner",
+    });
+    defer allocator.free(encoded);
+    try std.testing.expect(std.mem.startsWith(u8, encoded, "host='/tmp/fixture \\' path' user='fixture\\\\owner' dbname='fixture' "));
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "hostaddr='' password='' ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "passfile='/dev/null/smithers-no-password'") != null);
+}

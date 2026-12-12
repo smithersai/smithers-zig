@@ -1,0 +1,68 @@
+const std = @import("std");
+const smithers = @import("smithers");
+const options = @import("postgres_options");
+
+test "local PostgreSQL driver scopes connections and fences uncertain commits" {
+    try smithers.postgres.testing.run(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
+test "Control migrations share the PostgreSQL ledger and preserve the old launch index" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        fn seed(_: ?*anyopaque, tx: *smithers.database.Transaction) smithers.database.DatabaseError!void {
+            _ = try tx.execute("INSERT INTO control_runs(run_id, created_seq) VALUES('legacy-fixture',1)", &.{}, null);
+        }
+
+        fn event(_: ?*anyopaque, _: smithers.database.WriteObserver.Event, _: smithers.database.DatabaseError) void {}
+    };
+
+    var library = try smithers.postgres.Library.open(options.library);
+    defer library.close();
+    var config: smithers.postgres.Options = .{
+        .socket_dir = options.directory,
+        .port = options.port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+    };
+    var setup = try smithers.postgres.Connection.open(&library, allocator, io, .system, config);
+    defer setup.close();
+    _ = try setup.service().execute(allocator, io, "CREATE SCHEMA control_fixture", &.{}, null);
+    config.schema = "control_fixture";
+    var runner = try smithers.postgres.Connection.open(&library, allocator, io, .system, config);
+    defer runner.close();
+    var writer: smithers.database.DurableWriter = .{
+        .allocator = allocator,
+        .io = io,
+        .client = runner.service(),
+        .observer = .{ .context = null, .event = Fixture.event },
+    };
+    var first = smithers.control.migration_set;
+    first.migrations = first.migrations[0..3];
+    var installed = try smithers.migrations.run(allocator, &writer, &.{first});
+    defer installed.deinit();
+    try std.testing.expectEqual(@as(usize, 3), installed.entries.len);
+    try writer.write(.{ .context = null, .run = Fixture.seed });
+    var upgraded = try smithers.migrations.run(allocator, &writer, &.{smithers.control.migration_set});
+    defer upgraded.deinit();
+    try std.testing.expectEqual(@as(usize, 8), upgraded.entries.len);
+    try std.testing.expectEqualStrings("control_launch_fence", upgraded.entries[7].name);
+
+    const Observation = struct {
+        found: bool = false,
+        fn read(context: ?*anyopaque, fields: []const smithers.database.Field) smithers.database.DatabaseError!void {
+            const value: *@This() = @ptrCast(@alignCast(context orelse return error.Schema));
+            if (value.found or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1) return error.Schema;
+            value.found = true;
+        }
+    };
+    var check: Observation = .{};
+    try writer.query(
+        "SELECT 1 FROM control_runs WHERE run_id='legacy-fixture' AND launch_pending=0 " ++
+            "AND principal_id IS NULL AND principal_kind IS NULL AND handing_nonce IS NULL",
+        &.{},
+        .{ .context = &check, .row = Observation.read },
+    );
+    try std.testing.expect(check.found);
+}

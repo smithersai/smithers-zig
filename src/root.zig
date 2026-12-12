@@ -19,6 +19,7 @@ pub const database = @import("database.zig");
 pub const debugger = @import("debugger.zig");
 pub const deprecation = @import("deprecation.zig");
 pub const sqlite = @import("database_sqlite.zig");
+pub const postgres = @import("database_postgres.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
 pub const effect_code_storage = @import("effect_code_storage.zig");
 pub const effect_electric = @import("effect_electric.zig");
@@ -117,6 +118,7 @@ test {
     _ = core;
     _ = crypto;
     _ = database;
+    _ = postgres;
     _ = debugger;
     _ = deprecation;
     _ = durable_deferred;

@@ -31,6 +31,28 @@ pub fn build(b: *std.Build) void {
         });
         b.step("test-sqlite", "Run the native SQLite integration tests").dependOn(&b.addRunArtifact(sqlite_tests).step);
     }
+    const postgres_library = b.option([]const u8, "postgres-library", "Trusted libpq for integration tests");
+    const postgres_socket = b.option([]const u8, "postgres-fixture-socket", "Private Unix socket directory of an isolated PostgreSQL test cluster");
+    const postgres_port = b.option(u16, "postgres-fixture-port", "Socket port of an isolated PostgreSQL test cluster") orelse 5432;
+    if (postgres_library != null and postgres_socket != null) {
+        const options = b.addOptions();
+        options.addOption([]const u8, "library", postgres_library.?);
+        options.addOption([]const u8, "directory", postgres_socket.?);
+        options.addOption(u16, "port", postgres_port);
+        const postgres_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/postgres.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "smithers", .module = library },
+                    .{ .name = "postgres_options", .module = options.createModule() },
+                },
+            }),
+        });
+        b.step("test-postgres", "Verify the native driver in an isolated PostgreSQL fixture").dependOn(&b.addRunArtifact(postgres_tests).step);
+    }
     const sandbox_zig = b.option([]const u8, "codemode-zig-root", "Zig distribution for sandbox integration tests");
     const bubblewrap = b.option([]const u8, "codemode-bubblewrap", "Bubblewrap executable for sandbox integration tests");
     if (sandbox_zig != null and bubblewrap != null) {
