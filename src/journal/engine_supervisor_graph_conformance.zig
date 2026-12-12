@@ -273,6 +273,9 @@ const Fixture = struct {
         const observer: db.WriteObserver = .{ .context = null, .event = report };
         fixture.engine_writer = .{ .client = fixture.engine.service(), .io = io, .allocator = allocator, .observer = observer };
         fixture.control_writer = .{ .client = fixture.control.service(), .io = io, .allocator = allocator, .observer = observer };
+        var wal_enabled = false;
+        try fixture.engine_writer.query("PRAGMA journal_mode=WAL", &.{}, .{ .context = &wal_enabled, .row = journalMode });
+        if (!wal_enabled) return error.UnsupportedBackend;
         var engine_migrations = try engine_sql.run(allocator, &fixture.engine_writer, .{});
         defer engine_migrations.deinit();
         try fixture.engine_writer.write(.{ .context = null, .run = archive.initialize });
@@ -324,7 +327,12 @@ const Fixture = struct {
 
     fn finish(fixture: *Fixture, run_id: []const u8, result: []const u8) !void {
         var completion: Completion = .{ .fixture = fixture, .id = run_id, .result = result };
-        try fixture.engine_writer.write(.{ .context = &completion, .run = Completion.run });
+        fixture.engine_writer.write(.{ .context = &completion, .run = Completion.run }) catch |err| {
+            std.log.err("graph SQLite fixture completion failed run={s} phase={t} database={t} cause={?}", .{
+                run_id, completion.phase, err, completion.journal_error,
+            });
+            return err;
+        };
     }
 
     fn authorize(context: ?*const anyopaque, _: Allocator, io: Io, pair: bridge.Binding) bridge.Error!bool {
@@ -389,8 +397,12 @@ const Completion = struct {
     fixture: *Fixture,
     id: []const u8,
     result: []const u8,
+    phase: enum { begin, append, update, commit } = .begin,
+    journal_error: ?upstream.TransactionError = null,
     fn run(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
         const task: *Completion = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        task.phase = .append;
+        task.journal_error = null;
         const engine: upstream.Store = .{ .writer = &task.fixture.engine_writer, .consensus = .sql };
         var arena: std.heap.ArenaAllocator = .init(task.fixture.allocator);
         defer arena.deinit();
@@ -401,10 +413,25 @@ const Completion = struct {
             .source_id = "native-completion",
             .event_type = "flows.engine.run-decision",
             .payload = payload,
-        }, .unfenced, task.fixture.destination.services) catch return error.InvalidStatement;
+        }, .unfenced, task.fixture.destination.services) catch |err| {
+            task.journal_error = err;
+            return switch (err) {
+                error.Busy, error.Canceled, error.OutOfMemory => |native| native,
+                else => error.InvalidStatement,
+            };
+        };
+        task.phase = .update;
         _ = try tx.execute("UPDATE flows_runs SET status='completed',finished_at_ms=42 WHERE run_id=?1", &.{.{ .text = task.id }}, null);
+        task.phase = .commit;
     }
 };
+
+fn journalMode(context: ?*anyopaque, columns: []const db.Field) db.DatabaseError!void {
+    const enabled: *bool = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+    if (enabled.* or columns.len != 1 or columns[0].value != .text or !same(columns[0].value.text, "wal"))
+        return error.UnsupportedBackend;
+    enabled.* = true;
+}
 
 fn seedRoot(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
     _ = try tx.execute("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES ('root','pending',1,?1)", &.{.{ .text = "{\"version\":1,\"flowName\":\"agent/run\",\"payload\":{\"planId\":\"fixture-approved-plan\"}}" }}, null);
