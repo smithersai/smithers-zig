@@ -11,6 +11,7 @@ const journal = @import("../journal.zig");
 const approval = @import("approval_conformance.zig");
 const human_attempt = @import("human_attempt_conformance.zig");
 const sealed_rejection = @import("sealed_rejection_conformance.zig");
+const human_turn = @import("human_turn_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -42,6 +43,9 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/approval-race.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
         defer allocator.free(path);
         try approval.runSqliteContention(allocator, io, &dynamic, path);
+        const reopened_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/turn-reopen.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+        defer allocator.free(reopened_path);
+        try human_turn.verifySqliteFile(allocator, io, &dynamic, reopened_path);
     }
 }
 
@@ -70,6 +74,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try compete(allocator, &writer, &other, inspector.service(), .opposite);
     try competeDeferred(allocator, &writer, &other, inspector.service());
     try approval.runPostgresContention(&writer, &other, inspector.service());
+    try human_turn.verifyReopen(&writer, &other);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }
@@ -82,6 +87,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try approval.run(writer);
     try human_attempt.run(writer);
     try sealed_rejection.verify(writer);
+    try human_turn.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
