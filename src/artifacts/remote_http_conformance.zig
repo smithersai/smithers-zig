@@ -331,7 +331,21 @@ fn serveWire(listener: *Io.net.Server, reply: WireReply) !void {
     try output.interface.writeAll(reply.head);
     try output.interface.flush();
     if (reply.initiated) |event| event.set(io);
-    if (reply.wait_for_close) try std.testing.expectError(error.EndOfStream, input.interface.peekGreedy(1));
+    if (reply.wait_for_close) try expectDisconnect(&input, reply.initiated != null);
+}
+
+fn expectDisconnect(input: *Io.net.Stream.Reader, cancellation_case: bool) !void {
+    const bytes = input.interface.peekGreedy(1) catch |err| {
+        if (err == error.EndOfStream) return;
+        // The client may cancel before consuming the response headers.
+        // Closing a TCP socket with unread bytes can reset its peer.
+        if (err == error.ReadFailed) {
+            if (input.err) |cause| if (cause == error.ConnectionResetByPeer) return;
+        }
+        std.log.warn("artifact HTTP fixture disconnect: cancellation={}, read={t}, socket={?}", .{ cancellation_case, err, input.err });
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 0), bytes.len);
 }
 
 fn exchangeFixture(transport: remote.Transport, request: remote.Request) artifacts.ArtifactStoreError!remote.Response {
