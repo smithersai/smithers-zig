@@ -286,6 +286,7 @@ pub const Settings = struct {
     shape: Shape,
     authorization: ?http.Sensitive = null,
     known_schema: ?Text = null,
+    initial_offset: Text = "-1",
     policy: retry.Policy = .{},
     limits: Limits = .{},
 };
@@ -317,6 +318,7 @@ pub const Scheduler = struct {
 
     pub fn init(allocator: Allocator, io: Io, services: Services, settings: Settings) Error!Scheduler {
         try validateShape(settings.shape);
+        if (!validToken(settings.initial_offset)) return error.InvalidConfiguration;
         const limits = settings.limits;
         if (limits.body_bytes == 0 or limits.body_bytes > max_body or limits.rows == 0 or limits.rows > 100_000 or
             limits.attempts == 0 or limits.attempts > 16 or limits.expired_attempts > limits.attempts or
@@ -463,6 +465,7 @@ pub const Scheduler = struct {
 
     fn fetch(self: *Scheduler, allocator: Allocator, start: progressive.Start, demand: Demand, request_id: Text) Result {
         var state = RequestState.from(start.frontier);
+        if (start.frontier == null) state.offset = self.settings.initial_offset;
         const runtime = self.io;
         const clock = self.services.clock;
         var failures: usize = 0;

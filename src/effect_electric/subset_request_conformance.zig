@@ -7,6 +7,9 @@ const progressive = @import("progressive.zig");
 const subset = @import("subset_request.zig");
 const compiler = @import("demand_compiler.zig");
 const native = @import("native_http.zig");
+const on_demand = @import("on_demand.zig");
+const sqlite = @import("sqlite.zig");
+const tracker = @import("snapshot_tracker.zig");
 const retry = @import("retry.zig");
 const secret = @import("../secrets/binding.zig").Redacted;
 
@@ -235,7 +238,12 @@ const Clock = struct {
     }
 };
 
-const WireReply = struct { target: Text, wire: Text };
+const WireReply = struct {
+    target: Text,
+    wire: Text,
+    received: ?*Io.Event = null,
+    hold: ?*Io.Event = null,
+};
 
 fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
     for (replies) |reply| {
@@ -257,6 +265,8 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
             if (std.ascii.eqlIgnoreCase(field.name, "x-request-id")) correlation = http.equal(field.value, "subset-fixture");
         }
         try std.testing.expect(auth and correlation);
+        if (reply.received) |event| event.set(runtime);
+        if (reply.hold) |event| try event.wait(runtime);
         try output.interface.writeAll(reply.wire);
         try output.interface.flush();
     }
@@ -359,4 +369,88 @@ pub fn ingestFixture(allocator: Allocator, runtime: Io, store: subset.Store, bod
     try peer.await(runtime);
     try std.testing.expectEqual(@as(usize, 1), authority.calls);
     return receipt.receipt;
+}
+
+pub fn onDemandFixture(allocator: Allocator, runtime: Io, store: *const sqlite.Store) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var native_client = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4_000,
+        .body_idle_ms = 4_000,
+    });
+    defer native_client.deinit();
+    const services: on_demand.Services = .{ .store = store, .transport = native_client.transport() };
+    const settings: subset.Settings = .{
+        .shape = .{ .origin = origin, .parameters = shape_params },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+    };
+    var scope = on_demand.Coordinator.init(allocator, runtime, services, settings);
+    defer scope.close();
+
+    const n: compiler.Expr = .{ .ref = &.{"n"} };
+    const one: compiler.Expr = .{ .val = .{ .number = 1 } };
+    const current: compiler.Expr = .{ .func = .{ .name = "eq", .args = &.{ &n, &one } } };
+    const after: compiler.Expr = .{ .func = .{ .name = "gt", .args = &.{ &n, &one } } };
+    var plan = try compiler.compile(allocator, .{ .limit = 2, .cursor = .{ .where_current = &current, .where_from = &after } }, .{ .mode = .on_demand });
+    defer plan.deinit();
+    const id: tracker.Digest = @splat(8);
+
+    const route = shape_path ++ "?log=changes_only&offset=now&params%5B1%5D=root+principal";
+    const arguments = "subset__params=%7B%221%22%3A%221%22%7D";
+    const end = "&table=public.items&where=%22owner%22+%3D+%241";
+    const headers = "HTTP/1.0 200 OK\r\nElectric-Handle: unrelated\r\nElectric-Offset: 99_9\r\nElectric-Schema: {}\r\n\r\n";
+    const first: WireReply = .{
+        .target = route ++ "&" ++ arguments ++ "&subset__where=%22n%22+%3D+%241" ++ end,
+        .wire = headers ++ "{\"metadata\":{\"snapshot_mark\":3,\"database_lsn\":\"42\",\"xmin\":\"2\",\"xmax\":\"4\",\"xip_list\":[]}," ++
+            "\"data\":[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":1}}]}",
+    };
+    const second: WireReply = .{
+        .target = route ++ "&subset__limit=2&" ++ arguments ++ "&subset__where=%22n%22+%3E+%241" ++ end,
+        .wire = headers ++ "{\"metadata\":{\"snapshot_mark\":4,\"database_lsn\":\"43\",\"xmin\":\"3\",\"xmax\":\"5\",\"xip_list\":[]}," ++
+            "\"data\":[{\"key\":\"wire/b\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"b\",\"n\":2}}]}",
+    };
+
+    var received: Io.Event = .unset;
+    var held: Io.Event = .unset;
+    var delayed = second;
+    delayed.received = &received;
+    delayed.hold = &held;
+    const initial = [_]WireReply{ first, delayed };
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &initial) });
+    defer stop(runtime, &peer);
+    var worker = try runtime.concurrent(on_demand.Coordinator.load, .{ &scope, &plan, id, @as(Text, "subset-fixture") });
+    defer stop(runtime, &worker);
+    try received.waitTimeout(runtime, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(4000) } });
+    try std.testing.expectError(error.Canceled, worker.cancel(runtime));
+    try std.testing.expectError(error.Canceled, peer.cancel(runtime));
+    scope.close();
+
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const after_cancel = try store.snapshot(arena.allocator(), runtime);
+    try std.testing.expectEqual(@as(u64, 1), after_cancel.revision);
+    try std.testing.expect(after_cancel.position == null);
+
+    var reconnected = on_demand.Coordinator.init(allocator, runtime, services, settings);
+    defer reconnected.close();
+    var fresh = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &.{second}) });
+    defer stop(runtime, &fresh);
+    const result = try reconnected.load(&plan, id, "subset-fixture");
+    try fresh.await(runtime);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .replay = .{ .revision = 1, .rows = 1 } }, result.first);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .installed = .{ .revision = 2, .rows = 1 } }, result.following.?);
+    const again = try reconnected.load(&plan, id, "subset-fixture");
+    try std.testing.expectEqualDeep(tracker.Outcome{ .replay = .{ .revision = 2, .rows = 1 } }, again.following.?);
+    try std.testing.expectEqual(@as(usize, 3), authority.calls);
+    var rows = try store.loadRows(allocator, runtime);
+    defer rows.deinit();
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expect(rows.snapshot.position == null);
 }

@@ -6,6 +6,7 @@ const local = @import("sqlite.zig");
 const batch = @import("batch.zig");
 const driver = @import("client.zig");
 const progressive = @import("progressive.zig");
+const tracker = @import("snapshot_tracker.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -21,6 +22,7 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try limitsAndOrdering(allocator, io, library_path);
     try taggedMembership(allocator, io, library_path);
     try progressiveSubset(allocator, io, library_path);
+    try onDemandSnapshots(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -477,4 +479,70 @@ fn advance(store: *const local.Store, allocator: Allocator, io: Io, revision: u6
     var parsed = try batch.parse(allocator, payload, 8192);
     defer parsed.deinit();
     return store.advanceRoot(io, revision, .{ .first = first, .position = position, .messages = parsed.messages(), .info = parsed.info });
+}
+
+pub fn onDemandSnapshots(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    const row = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":1}}";
+    const changed = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":9}}";
+    const header = "{\"metadata\":{\"snapshot_mark\":3,\"database_lsn\":\"100\",\"xmin\":\"4294967300\",\"xmax\":\"4294967310\",\"xip_list\":[]},\"data\":[";
+    const id: tracker.Digest = @splat(4);
+    const other: tracker.Digest = @splat(5);
+
+    var fixture: std.heap.ArenaAllocator = .init(allocator);
+    defer fixture.deinit();
+    const memory = fixture.allocator();
+    const snapshot = try progressive.Subset.parse(memory, header ++ row ++ "]}", 8192, 16);
+    const conflicting = try progressive.Subset.parse(memory, header ++ changed ++ "]}", 8192, 16);
+    var original: tracker.Anchor = undefined;
+    {
+        var connection = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&connection);
+        var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+        const shape = try local.Store.init(&writer, "snapshot:durable", 1, schema, .{ .on_demand = .{} });
+        const neighbor = try local.Store.init(&writer, "snapshot:neighbor", 1, schema, .{ .on_demand = .{} });
+        try shape.initialize(io);
+        try neighbor.initialize(io);
+        original = try shape.captureOnDemand(memory, io);
+        try std.testing.expect(original.frontier == null);
+        try std.testing.expect((try neighbor.injectOnDemand(io, original, id, snapshot)) == .stale);
+        try execute(&writer, "CREATE TRIGGER fixture_snapshot_fail BEFORE UPDATE ON smithers_electric_shape " ++
+            "WHEN NEW.id='snapshot:durable' BEGIN SELECT RAISE(ABORT,'synthetic snapshot failure'); END");
+        try std.testing.expectError(error.Constraint, shape.injectOnDemand(io, original, id, snapshot));
+        try expectState(&shape, allocator, io, 0, null, &.{});
+        try execute(&writer, "DROP TRIGGER fixture_snapshot_fail");
+        try std.testing.expectEqualDeep(tracker.Outcome{ .installed = .{ .revision = 1, .rows = 1 } }, try shape.injectOnDemand(io, original, id, snapshot));
+        try std.testing.expectError(error.SnapshotConflict, shape.injectOnDemand(io, original, id, conflicting));
+        try std.testing.expect((try shape.injectOnDemand(io, original, other, snapshot)) == .stale);
+        try expectState(&shape, allocator, io, 1, null, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" }});
+    }
+
+    var reopened = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer close(&reopened);
+    var writer: database.DurableWriter = .{ .client = reopened.service(), .io = io, .allocator = allocator, .observer = observer };
+    const shape = try local.Store.init(&writer, "snapshot:durable", 1, schema, .{ .on_demand = .{} });
+    try shape.initialize(io);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .replay = .{ .revision = 1, .rows = 1 } }, try shape.injectOnDemand(io, original, id, snapshot));
+    const first = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"txids\":[2],\"lsn\":\"99\"},\"value\":{\"id\":\"a\",\"n\":99}}";
+    const sparse = "{\"key\":\"wire/absent\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"absent\",\"n\":9}}";
+    try apply(&shape, allocator, io, 1, initial, true, "[" ++ first ++ "," ++ sparse ++ "]");
+    try expectState(&shape, allocator, io, 2, initial, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" }});
+    const before_lsn = try shape.captureOnDemand(memory, io);
+    const ack = "{\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"100\"}}";
+    const visible = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"txids\":[2]},\"value\":{\"id\":\"a\",\"n\":2}}";
+    try apply(&shape, allocator, io, 2, later, false, "[" ++ first ++ "," ++ ack ++ "," ++ visible ++ "]");
+    try std.testing.expect((try shape.injectOnDemand(io, before_lsn, other, snapshot)) == .stale);
+    try expectState(&shape, allocator, io, 3, later, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":2}" }});
+    try std.testing.expect(try shape.commit(io, 3, .reset));
+    try std.testing.expect((try shape.injectOnDemand(io, original, id, snapshot)) == .stale);
+    try expectState(&shape, allocator, io, 4, null, &.{});
+
+    const wire = try local.Store.init(&writer, "snapshot:wire", 1, schema, .{ .on_demand = .{} });
+    try wire.initialize(io);
+    try @import("subset_request_conformance.zig").onDemandFixture(allocator, io, &wire);
 }

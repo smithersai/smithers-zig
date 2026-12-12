@@ -9,6 +9,7 @@ const batch = @import("batch.zig");
 const http = @import("http.zig");
 const tags = @import("membership.zig");
 const progressive = @import("progressive.zig");
+const tracker = @import("snapshot_tracker.zig");
 const canonical = @import("../canonical.zig");
 
 const Io = std.Io;
@@ -17,7 +18,7 @@ const Json = batch.Json;
 pub const Key = @import("../effect_tanstack_db/schema.zig").Key;
 pub const TagLimits = tags.Limits;
 pub const SchemaError = Allocator.Error || Io.Cancelable || error{InvalidRow};
-pub const Error = db.DatabaseError || tags.Error || progressive.Error || error{
+pub const Error = db.DatabaseError || tags.Error || progressive.Error || tracker.Error || error{
     InvalidConfiguration,
     SchemaVersionMismatch,
     RevisionExhausted,
@@ -50,6 +51,7 @@ pub const Limits = struct {
     /// Explicitly admit the eager log’s tagged membership protocol.
     tagged: ?TagLimits = null,
     progressive: ?progressive.Limits = null,
+    on_demand: ?tracker.Limits = null,
 };
 
 pub const Row = struct {
@@ -82,6 +84,9 @@ pub const Store = struct {
     pub fn init(writer: *db.DurableWriter, id: []const u8, schema_version: u32, schema: Schema, limits: Limits) Error!Store {
         if (writer.client.dialect != .sqlite or writer.client.read_only) return error.UnsupportedBackend;
         if (limits.tagged) |tagged| if (!tagged.valid()) return error.InvalidConfiguration;
+        if (limits.on_demand) |snapshot_limits| {
+            if (limits.progressive != null or !snapshot_limits.valid()) return error.InvalidConfiguration;
+        }
         if (limits.progressive) |progress| {
             if (!progress.valid() or progress.state_bytes > limits.batch_bytes or progress.provisional_rows > limits.collection_rows)
                 return error.InvalidConfiguration;
@@ -191,6 +196,35 @@ pub const Store = struct {
         return work.operation.advance.result;
     }
 
+    /// Borrow the generation and capture the independent root frontier and
+    /// revision in the same read transaction.
+    pub fn captureOnDemand(self: *const Store, allocator: Allocator, io: Io) Error!tracker.Anchor {
+        if (self.limits.on_demand == null) return error.UnsupportedShape;
+        var arena: std.heap.ArenaAllocator = .init(self.writer.allocator);
+        defer arena.deinit();
+        var work = Work{ .store = self, .operation = .{ .anchor = .{ .arena = &arena } } };
+        try work.run(io);
+        var anchor = work.operation.anchor.result;
+        anchor.frontier = try copyPosition(allocator, anchor.frontier);
+        return anchor;
+    }
+
+    pub fn replayOnDemand(self: *const Store, io: Io, ticket: progressive.Ticket, id: tracker.Digest) Error!?tracker.Receipt {
+        if (self.limits.on_demand == null) return error.UnsupportedShape;
+        var work = Work{ .store = self, .operation = .{ .replay = .{ .ticket = ticket, .id = id } } };
+        try work.run(io);
+        return work.operation.replay.result;
+    }
+
+    /// Publish rows, tags, snapshot leases and the idempotent receipt atomically.
+    /// No response handle, offset or cursor enters this operation.
+    pub fn injectOnDemand(self: *const Store, io: Io, anchor: tracker.Anchor, id: tracker.Digest, subset: progressive.Subset) Error!tracker.Outcome {
+        if (self.limits.on_demand == null) return error.UnsupportedShape;
+        var work = Work{ .store = self, .operation = .{ .inject = .{ .anchor = anchor, .id = id, .subset = subset } } };
+        try work.run(io);
+        return work.operation.inject.result;
+    }
+
     fn driverLoad(context: ?*anyopaque, allocator: Allocator, io: Io) driver.Error!driver.Snapshot {
         const self: *const Store = @ptrCast(@alignCast(context orelse return error.SyncFailed));
         const snapshot_ = self.snapshot(allocator, io) catch |err| return driverError(err);
@@ -229,6 +263,15 @@ const SubsetWork = struct {
 };
 const RootWork = struct { expected: u64, receipt: @FieldType(driver.Update, "apply"), result: progressive.RootReceipt = .stale };
 
+const AnchorWork = struct { arena: *std.heap.ArenaAllocator, result: tracker.Anchor = undefined };
+const InjectWork = struct {
+    anchor: tracker.Anchor,
+    id: tracker.Digest,
+    subset: progressive.Subset,
+    result: tracker.Outcome = .stale,
+};
+const ReplayWork = struct { ticket: progressive.Ticket, id: tracker.Digest, result: ?tracker.Receipt = null };
+
 const Work = struct {
     store: *const Store,
     operation: union(enum) {
@@ -238,6 +281,9 @@ const Work = struct {
         ticket: TicketWork,
         subset: SubsetWork,
         advance: RootWork,
+        anchor: AnchorWork,
+        inject: InjectWork,
+        replay: ReplayWork,
     },
     failure: ?Error = null,
 
@@ -273,6 +319,9 @@ const Work = struct {
             error.InvalidProgressiveState,
             error.ProgressiveLimit,
             error.SubsetConflict,
+            error.InvalidSnapshotEvidence,
+            error.SnapshotLimit,
+            error.SnapshotConflict,
             => {
                 work.failure = err;
                 return error.InvalidStatement;
@@ -291,6 +340,7 @@ const Work = struct {
                 if (read.state.version != session.shape.schema_version) return error.SchemaVersionMismatch;
                 if (read.state.tagged and session.shape.limits.tagged == null) return error.UnsupportedShape;
                 if (read.state.progress and session.shape.limits.progressive == null) return error.UnsupportedShape;
+                if (read.state.demand and session.shape.limits.on_demand == null) return error.UnsupportedShape;
                 read.frontier = read.state.position;
                 if (read.state.position == null and read.state.progress and (read.include_rows or read.include_frontier)) {
                     const pending = try session.loadStaging(read.state, read.arena.allocator());
@@ -351,6 +401,31 @@ const Work = struct {
                 advance.result = try session.advanceRoot(&current, advance.receipt);
                 try session.publish(current, current.version);
             },
+            .anchor => |*read| {
+                _ = read.arena.reset(.free_all);
+                const current = (try session.current(session.allocator)) orelse return error.Schema;
+                if (current.version != session.shape.schema_version) return error.SchemaVersionMismatch;
+                const pending = try session.loadOnDemand(current);
+                read.result = .{
+                    .ticket = .{ .shape_id = session.shape.id, .schema_version = current.version, .generation = pending.generation },
+                    .revision = @intCast(current.revision),
+                    .frontier = try copyPosition(read.arena.allocator(), current.position),
+                };
+            },
+            .replay => |*replay| {
+                replay.result = null;
+                const current = (try session.current(session.allocator)) orelse return error.Schema;
+                if (!session.matchesTicket(current, replay.ticket)) return;
+                const pending = try session.loadOnDemand(current);
+                if (pending.generation != replay.ticket.generation) return;
+                if (pending.find(replay.id)) |accepted| replay.result = accepted.receipt;
+            },
+            .inject => |*inject| {
+                inject.result = .stale;
+                var current = (try session.current(session.allocator)) orelse return error.Schema;
+                if (!session.matchesTicket(current, inject.anchor.ticket)) return;
+                inject.result = try session.injectOnDemand(&current, inject.*);
+            },
         }
     }
 };
@@ -386,7 +461,11 @@ const tag_table =
 const progressive_table =
     "CREATE TABLE IF NOT EXISTS smithers_electric_progressive (shape_id TEXT PRIMARY KEY NOT NULL,state BLOB NOT NULL) WITHOUT ROWID";
 
+const snapshot_table =
+    "CREATE TABLE IF NOT EXISTS smithers_electric_on_demand (shape_id TEXT PRIMARY KEY NOT NULL,state BLOB NOT NULL) WITHOUT ROWID";
+
 const State = struct {
+    demand: bool,
     progress: bool,
     tagged: bool,
     version: u32,
@@ -401,12 +480,14 @@ const State = struct {
 
         fn accept(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
             const result: *ReadRow = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-            if (result.found != null or fields.len != 9 or fields[0].value != .integer or fields[1].value != .integer or
+            if (result.found != null or fields.len != 10 or fields[0].value != .integer or fields[1].value != .integer or
                 fields[2].value != .integer or fields[3].value != .integer or fields[1].value.integer < 0 or
                 fields[7].value != .integer or (fields[7].value.integer != 0 and fields[7].value.integer != 1) or
-                fields[8].value != .integer or (fields[8].value.integer != 0 and fields[8].value.integer != 1))
+                fields[8].value != .integer or (fields[8].value.integer != 0 and fields[8].value.integer != 1) or
+                fields[9].value != .integer or (fields[9].value.integer != 0 and fields[9].value.integer != 1))
                 return error.Schema;
             var state: State = .{
+                .demand = fields[9].value.integer == 1,
                 .progress = fields[8].value.integer == 1,
                 .tagged = fields[7].value.integer == 1,
                 .version = std.math.cast(u32, fields[0].value.integer) orelse return error.Schema,
@@ -415,7 +496,7 @@ const State = struct {
                 .bytes = std.math.cast(usize, fields[3].value.integer) orelse return error.Schema,
                 .position = null,
             };
-            if (state.version == 0) return error.Schema;
+            if (state.version == 0 or (state.progress and state.demand)) return error.Schema;
             if (fields[4].value != .null) {
                 if (state.progress) return error.Schema;
                 if (fields[4].value != .text or fields[5].value != .text) return error.Schema;
@@ -430,7 +511,7 @@ const State = struct {
                 };
                 if (!validPosition(state.position.?)) return error.Schema;
                 state.position = try copyPosition(result.allocator, state.position);
-            } else if (fields[5].value != .null or fields[6].value != .null or state.rows != 0 or state.bytes != 0 or state.tagged) {
+            } else if (fields[5].value != .null or fields[6].value != .null or (!state.demand and (state.rows != 0 or state.bytes != 0 or state.tagged))) {
                 return error.Schema;
             }
             result.found = state;
@@ -448,6 +529,7 @@ const Session = struct {
         _ = try session.tx.execute(row_table, &.{}, null);
         _ = try session.tx.execute(tag_table, &.{}, null);
         _ = try session.tx.execute(progressive_table, &.{}, null);
+        _ = try session.tx.execute(snapshot_table, &.{}, null);
         var state = (try session.current(session.allocator)) orelse {
             _ = try session.tx.execute(
                 "INSERT INTO smithers_electric_shape(id,schema_version,revision,row_count,row_bytes) VALUES(?,?,0,0,0)",
@@ -468,7 +550,8 @@ const Session = struct {
         _ = try session.tx.execute(
             "SELECT schema_version,revision,row_count,row_bytes,handle,offset,cursor, " ++
                 "EXISTS(SELECT 1 FROM smithers_electric_membership WHERE shape_id=s.id), " ++
-                "EXISTS(SELECT 1 FROM smithers_electric_progressive WHERE shape_id=s.id) FROM smithers_electric_shape s WHERE id=?",
+                "EXISTS(SELECT 1 FROM smithers_electric_progressive WHERE shape_id=s.id), " ++
+                "EXISTS(SELECT 1 FROM smithers_electric_on_demand WHERE shape_id=s.id) FROM smithers_electric_shape s WHERE id=?",
             &.{session.id()},
             .{ .context = &result, .row = State.ReadRow.accept },
         );
@@ -483,6 +566,11 @@ const Session = struct {
             if (removed != 1) return error.Schema;
         }
         try session.removeStaging(state);
+        if (state.demand) {
+            const removed = try session.tx.execute("DELETE FROM smithers_electric_on_demand WHERE shape_id=?", &.{session.id()}, null);
+            if (removed != 1) return error.Schema;
+        }
+        state.demand = false;
         state.tagged = false;
         state.rows = 0;
         state.bytes = 0;
@@ -518,6 +606,8 @@ const Session = struct {
         if (!validPosition(receipt.position) or receipt.info.must_refetch or receipt.first != (state.position == null))
             return error.InvalidBatch;
 
+        if (state.demand and session.shape.limits.on_demand == null) return error.UnsupportedShape;
+        var snapshot = if (session.shape.limits.on_demand != null) try session.loadOnDemand(state.*) else null;
         var membership = try session.loadMembership(state.*);
         var observed: batch.Info = .{};
         var bytes = limits.batch_bytes;
@@ -539,6 +629,10 @@ const Session = struct {
             batch.inspect(&observed, value) catch return error.InvalidBatch;
             const headers = batch.field(value, "headers").?;
             if (observed.must_refetch or observed.subset_end) return error.UnsupportedShape;
+            if (snapshot) |*pending| {
+                const wire_key = if (observed.changes != before) try session.readWireKey(value) else null;
+                if (try pending.observe(headers, wire_key)) continue;
+            }
             if (batch.field(headers, "event") != null) {
                 if (observed.changes != before or batch.field(headers, "control") != null) return error.InvalidBatch;
                 const model = if (membership) |*state_| state_ else return error.UnsupportedShape;
@@ -566,7 +660,7 @@ const Session = struct {
             const key = try session.encodeKey(memory, payload);
             if (key.len > key_bytes) return error.ReceiptTooLarge;
             key_bytes -= key.len;
-            try session.mutate(memory, state, key, wire_key, operation, payload);
+            if (!try session.mutate(memory, state, key, wire_key, operation, payload, snapshot != null)) continue;
             if (membership) |*model| {
                 if (operation == .delete) {
                     model.remove(key);
@@ -579,6 +673,9 @@ const Session = struct {
         if (!std.meta.eql(observed, receipt.info)) return error.InvalidBatch;
         if (membership) |*model| {
             if (model.dirty) try session.publishMembership(model);
+        }
+        if (snapshot) |*pending| {
+            if (pending.dirty or !state.demand) try session.saveOnDemand(pending);
         }
         state.position = receipt.position;
     }
@@ -785,6 +882,138 @@ const Session = struct {
         budget.* -= key.len + wire_key.len;
     }
 
+    fn matchesTicket(session: Session, current_: State, ticket: progressive.Ticket) bool {
+        return current_.version == ticket.schema_version and current_.version == session.shape.schema_version and
+            http.equal(ticket.shape_id, session.shape.id);
+    }
+
+    fn loadOnDemand(session: Session, current_: State) Error!tracker.State {
+        const limits = session.shape.limits.on_demand orelse return error.UnsupportedShape;
+        if (current_.progress) return error.UnsupportedShape;
+        if (!current_.demand) {
+            if (current_.position != null) return error.UnsupportedShape;
+            return tracker.State.empty(@intCast(current_.revision), limits);
+        }
+        var row: BlobRow = .{ .allocator = session.allocator, .limit = limits.state_bytes };
+        _ = try session.tx.execute(
+            "SELECT state FROM smithers_electric_on_demand WHERE shape_id=?",
+            &.{session.id()},
+            .{ .context = &row, .row = BlobRow.accept },
+        );
+        if (row.exceeded) return error.SnapshotLimit;
+        const stored = try tracker.State.decode(session.allocator, row.bytes orelse return error.Schema, limits, session.shape.limits.key_bytes);
+        const revision: u64 = @intCast(current_.revision);
+        if (stored.generation >= revision) return error.InvalidSnapshotEvidence;
+        var sequence = stored.generation;
+        for (stored.receipts.items) |entry| {
+            if (entry.receipt.revision > revision or entry.receipt.revision <= sequence) return error.InvalidSnapshotEvidence;
+            sequence = entry.receipt.revision;
+        }
+        return stored;
+    }
+
+    fn saveOnDemand(session: Session, state: *const tracker.State) Error!void {
+        const limits = session.shape.limits.on_demand orelse return error.UnsupportedShape;
+        const bytes = try state.encode(session.allocator, limits.state_bytes);
+        defer session.allocator.free(bytes);
+        const changed = try session.tx.execute(
+            "INSERT INTO smithers_electric_on_demand(shape_id,state) VALUES(?,?) ON CONFLICT(shape_id) DO UPDATE SET state=excluded.state",
+            &.{ session.id(), .{ .blob = bytes } },
+            null,
+        );
+        if (changed != 1) return error.Schema;
+    }
+
+    fn injectOnDemand(session: Session, current_: *State, work: InjectWork) Error!tracker.Outcome {
+        const limits = session.shape.limits.on_demand orelse return error.UnsupportedShape;
+        var pending = try session.loadOnDemand(current_.*);
+        if (pending.generation != work.anchor.ticket.generation) return .stale;
+        const replay = pending.find(work.id);
+        if (replay == null and @as(u64, @intCast(current_.revision)) != work.anchor.revision) return .stale;
+
+        const input = try session.sealSubset(work.subset);
+        if (replay) |accepted| {
+            if (!std.mem.eql(u8, &input.digest, &accepted.payload)) return error.SnapshotConflict;
+            return .{ .replay = accepted.receipt };
+        }
+        try ensureRevision(current_.*);
+        if (current_.rows > session.shape.limits.collection_rows or current_.bytes > session.shape.limits.collection_bytes)
+            return error.ReceiptTooLarge;
+
+        try pending.add(session.allocator, limits, session.shape.limits.key_bytes, work.subset.metadata, input.keys);
+        var membership = try session.loadMembership(current_.*);
+        var installed: usize = 0;
+        var key_bytes = session.shape.limits.batch_key_bytes;
+        for (work.subset.data, input.keys) |message, wire_key| {
+            try session.tx.writer.io.checkCancel();
+            var scratch: std.heap.ArenaAllocator = .init(session.tx.writer.allocator);
+            defer scratch.deinit();
+            const memory = scratch.allocator();
+            const headers = batch.field(message, "headers").?;
+            if (try pending.observe(headers, wire_key)) continue;
+            try session.checkTagAdmission(headers);
+            const value = batch.field(message, "value").?;
+            const schema = session.shape.schema;
+            try schema.readonly(schema.context, memory, session.tx.writer.io, value, .row);
+            const key = try session.encodeKey(memory, value);
+            try chargeKeys(&key_bytes, key, wire_key);
+            _ = try session.mutate(memory, current_, key, wire_key, .insert, value, false);
+            if (membership) |*model| try model.change(key, headers);
+            installed += 1;
+        }
+        if (membership) |*model| {
+            if (model.dirty) try session.publishMembership(model);
+        }
+        const receipt: tracker.Receipt = .{ .revision = @intCast(current_.revision + 1), .rows = installed };
+        try pending.record(session.allocator, limits, .{ .id = work.id, .payload = input.digest, .receipt = receipt });
+        try session.saveOnDemand(&pending);
+        try session.publish(current_.*, current_.version);
+        return .{ .installed = receipt };
+    }
+
+    fn sealSubset(session: Session, subset: progressive.Subset) Error!struct { digest: tracker.Digest, keys: []const []const u8 } {
+        const limits = session.shape.limits;
+        try subset.validate(limits.messages);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var number: [8]u8 = undefined;
+        const metadata = subset.metadata;
+        for ([_]u64{
+            @intCast(metadata.snapshot_mark),           try tracker.decimal(metadata.xmin), try tracker.decimal(metadata.xmax),
+            try tracker.decimal(metadata.database_lsn), metadata.xip_list.len,
+        }) |value| {
+            std.mem.writeInt(u64, &number, value, .little);
+            hash.update(&number);
+        }
+        for (metadata.xip_list) |text| {
+            std.mem.writeInt(u64, &number, try tracker.decimal(text), .little);
+            hash.update(&number);
+        }
+        std.mem.writeInt(u64, &number, subset.data.len, .little);
+        hash.update(&number);
+        var bytes = limits.batch_bytes;
+        const keys = try session.allocator.alloc([]const u8, subset.data.len);
+        for (subset.data, keys) |message, *key| {
+            try session.tx.writer.io.checkCancel();
+            var scratch: std.heap.ArenaAllocator = .init(session.tx.writer.allocator);
+            defer scratch.deinit();
+            const memory = scratch.allocator();
+            var checked = try bounded.admit(memory, message, bound(bytes), .{});
+            defer checked.deinit();
+            if (checked != .ok) return error.ReceiptTooLarge;
+            bytes -= checked.ok.bytes;
+            if (try progressive.operation(checked.ok.value) != .insert) return error.UnreadableSubset;
+            key.* = try session.readWireKey(message);
+            const encoded = canonical.serialize(memory, checked.ok.value) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnreadableSubset,
+            };
+            std.mem.writeInt(u64, &number, encoded.len, .little);
+            hash.update(&number);
+            hash.update(encoded);
+        }
+        return .{ .digest = hash.finalResult(), .keys = keys };
+    }
+
     fn loadMembership(session: Session, current_: State) Error!?tags.State {
         const options = session.shape.limits.tagged orelse {
             if (current_.tagged) return error.UnsupportedShape;
@@ -823,7 +1052,7 @@ const Session = struct {
         };
     }
 
-    fn mutate(session: Session, memory: Allocator, state: *State, key_: []const u8, wire_key: []const u8, operation: Operation, payload: Json) Error!void {
+    fn mutate(session: Session, memory: Allocator, state: *State, key_: []const u8, wire_key: []const u8, operation: Operation, payload: Json, sparse: bool) Error!bool {
         const limits = session.shape.limits;
         const prior = try session.readPrior(memory, key_);
         const old_bytes = if (prior) |old| old.size(key_) else 0;
@@ -831,9 +1060,9 @@ const Session = struct {
         if (prior) |old| if (!http.equal(old.wire_key, wire_key)) return error.InvalidKey;
         if (operation == .delete) {
             if (prior != null) try session.deleteRow(state, key_, old_bytes);
-            return;
+            return true;
         }
-        if (operation == .update and prior == null) return error.MissingRow;
+        if (operation == .update and prior == null) return if (sparse) false else error.MissingRow;
 
         var result = payload;
         var prior_document: ?std.json.Parsed(Json) = null;
@@ -868,6 +1097,7 @@ const Session = struct {
         if (changed != 1) return error.Schema;
         state.bytes = state.bytes - old_bytes + added;
         if (prior == null) state.rows += 1;
+        return true;
     }
 
     fn readPrior(session: Session, memory: Allocator, key_: []const u8) Error!?StoredRow {

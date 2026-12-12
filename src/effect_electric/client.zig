@@ -82,9 +82,10 @@ pub const Driver = struct {
     policy: retry.Policy = .{},
     observer: ?Observer = null,
     body_limit: usize = batch.default_body_bytes,
+    initial_offset: Text = "-1",
 
     pub fn turn(driver: Driver, allocator: Allocator, live: bool) Error!Outcome {
-        if (driver.body_limit == 0) return error.InvalidConfiguration;
+        if (driver.body_limit == 0 or !validCursor(driver.initial_offset)) return error.InvalidConfiguration;
         var state_arena = std.heap.ArenaAllocator.init(allocator);
         defer state_arena.deinit();
         const current = try driver.store.load(driver.store.context, state_arena.allocator(), driver.io);
@@ -98,7 +99,7 @@ pub const Driver = struct {
             .handle = position.handle,
             .cursor = if (live) position.cursor else null,
             .priority = if (live) .low else .normal,
-        } else .{ .phase = .first, .offset = "-1", .priority = .normal };
+        } else .{ .phase = .first, .offset = driver.initial_offset, .priority = .normal };
         var failures: usize = 0;
 
         while (true) {
