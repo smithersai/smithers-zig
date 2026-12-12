@@ -87,3 +87,8 @@ test "upstream journal validates fenced appends and checkpoint-aware cursor page
     const sqlite = options.sqlite_library orelse return error.SkipZigTest;
     try smithers.journal_upstream_store.testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
+
+test "upstream journal follower observes peer commits and handles durable cursor gaps" {
+    const sqlite = options.sqlite_library orelse return error.SkipZigTest;
+    try smithers.journal_upstream_store.follower_testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
+}
