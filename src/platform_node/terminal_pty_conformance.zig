@@ -368,3 +368,106 @@ test "terminal WebSocket forwards unmasked server frames over an existing POSIX 
     try std.testing.expect(existing.in_use.load(.acquire));
     try std.testing.expect(policy.owner.finish != null);
 }
+
+test "terminal host pumps an existing POSIX owner and joins registry scopes before owner release" {
+    if (comptime !native.supported) return error.SkipZigTest;
+    const gateway = @import("../gateway.zig");
+    const registry = gateway.http.terminal_upgrade.registry;
+    const host = gateway.http.terminal_upgrade.host;
+    const fixtures = @import("../gateway/terminal_host_conformance.zig");
+    const Owned = struct {
+        binding: registry.Binding,
+        child: *Child,
+        master: Io.File,
+        stops: usize = 0,
+        releases: usize = 0,
+
+        fn observe(context: ?*anyopaque, _: Io, selected: registry.Binding) host.Error!registry.OwnerStatus {
+            const owned: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTerminalOwner));
+            if (!std.meta.eql(selected, owned.binding)) return error.InvalidTerminalOwner;
+            if (owned.child.finish == null) return .lost;
+            if (try native.foreground(owned.master.handle) != owned.child.pid) return error.ChildIdentityMismatch;
+            return .live;
+        }
+
+        fn stop(context: ?*anyopaque, run_io: Io, selected: registry.Binding, _: terminal.EndReason) host.Error!void {
+            const owned: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTerminalOwner));
+            if (try observe(context, run_io, selected) != .live) return error.InvalidTerminalOwner;
+            owned.child.stop() catch return error.CleanupFailed;
+            owned.stops += 1;
+        }
+
+        fn release(context: ?*anyopaque, _: std.mem.Allocator, _: Io, selected: registry.Binding) host.Error!void {
+            const owned: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTerminalOwner));
+            if (!std.meta.eql(selected, owned.binding) or owned.child.finish != null)
+                return error.InvalidTerminalOwner;
+            owned.releases += 1;
+        }
+    };
+
+    const pair = try Pair.init();
+    defer pair.close();
+    var child = try Child.start(pair);
+    defer child.stop() catch |err| std.log.err("stopping fixture PTY child: {t}", .{err});
+    const identity: terminal.Identity = .{ .pid = @intCast(child.pid), .birth = @splat(7) };
+    const request: terminal.Request = .{ .id = id, .child = identity, .size = .{ .cols = 80, .rows = 24 } };
+    var policy: Policy = .{ .owner = &child };
+    const auth: terminal.Authorizer = .{ .context = &policy, .check = Policy.grant };
+    var existing: pty.Existing = .{
+        .master = pair.master,
+        .id = id,
+        .child = identity,
+        .owner = .{ .context = &policy, .check = Policy.prove },
+        .authorizer = auth,
+    };
+    var authority: fixtures.Authority = .{};
+    const owner: terminal.multiplexer.Owner = .{ .principal = authority.principal, .incarnation = @splat(0x28) };
+    var session = try terminal.multiplexer.Session.init(allocator, io, existing.driver(), auth, request, owner, .{});
+    defer _ = session.deinit(io) catch unreachable;
+    var runtime = try host.Runtime.init(allocator, authority.auth(), authority.clock(), .{ .registry = .{ .role_fresh_ms = 60_000 } });
+    defer runtime.deinit(io) catch unreachable;
+    var owned: Owned = .{
+        .child = &child,
+        .master = pair.master,
+        .binding = .{
+            .terminal_id = id,
+            .namespace = .{ .branch = "262ee3a0-2d21-4c25-9ca5-aa356a738d0f".* },
+            .owner = owner.principal,
+            .machine_generation = 7,
+            .incarnation = owner.incarnation,
+            .child = identity,
+        },
+    };
+    _ = try runtime.register(io, .{
+        .registration = .{
+            .binding = owned.binding,
+            .session = &session,
+            .custody = .{ .context = &owned, .observe = Owned.observe, .stop = Owned.stop },
+        },
+        .release = .{ .context = &owned, .run = Owned.release },
+    });
+
+    const viewer = (try fixtures.attach(&runtime, id)).admitted;
+    var released = false;
+    defer if (!released) fixtures.release(viewer);
+    const view = try session.attach(io, id, viewer.viewer, .beginning);
+    defer session.detach(io, view);
+    var scratch: [32]u8 = undefined;
+    try std.testing.expectEqual(.write, (try session.next(io, view, &scratch)).ready.access);
+    try std.testing.expectEqual(3, (try native.write(pair.slave.handle, "pty")).bytes);
+    try std.testing.expectEqual(3, (try runtime.step(io, &scratch)).owner.?.progress.output);
+    const output = (try session.next(io, view, &scratch)).output;
+    try std.testing.expectEqualStrings("pty", output.bytes);
+    _ = try session.acknowledge(io, view, output.next);
+
+    try std.testing.expectEqual(.pending, try runtime.shutdown(io, .slept));
+    try std.testing.expectEqual(1, owned.stops);
+    try std.testing.expectEqual(0, owned.releases);
+    try std.testing.expectEqual(.no_access, (try session.next(io, view, &scratch)).close);
+    try std.testing.expectError(error.TerminalBusy, runtime.deinit(io));
+    fixtures.release(viewer);
+    released = true;
+    try std.testing.expectEqual(.released, try runtime.shutdown(io, .slept));
+    try std.testing.expect(!existing.in_use.load(.acquire));
+    try std.testing.expectEqual(1, owned.releases);
+}

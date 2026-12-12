@@ -26,6 +26,7 @@ const credentials = "Cookie: terminal-fixture=owner\r\n";
 
 test {
     _ = @import("terminal_registry_conformance.zig");
+    _ = @import("terminal_host_conformance.zig");
 }
 
 const Fixture = struct {

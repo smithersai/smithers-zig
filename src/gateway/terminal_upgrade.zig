@@ -8,6 +8,7 @@ const ws = terminal.websocket;
 const native = @import("terminal_upgrade_socket.zig");
 
 pub const registry = @import("terminal_registry.zig");
+pub const host = @import("terminal_host.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -155,10 +156,10 @@ pub fn serve(
     stream: ?Io.net.Stream,
     status: *?Http.Status,
 ) !void {
-    const host = authority.Authority.parse(ingress.host orelse "") orelse return refuse(request, status, .misdirected_request);
-    if (!host.isAllowed(options.host, options.allowed_hosts, options.authorizer == null))
+    const requested_host = authority.Authority.parse(ingress.host orelse "") orelse return refuse(request, status, .misdirected_request);
+    if (!requested_host.isAllowed(options.host, options.allowed_hosts, options.authorizer == null))
         return refuse(request, status, .misdirected_request);
-    if (ingress.origin == null or !authority.sameOrigin(host, ingress.origin, options.external_scheme orelse ingress.scheme))
+    if (ingress.origin == null or !authority.sameOrigin(requested_host, ingress.origin, options.external_scheme orelse ingress.scheme))
         return refuse(request, status, .forbidden);
     if (ingress.method != .GET) return refuse(request, status, .method_not_allowed);
     const target = Target.parse(ingress.target) orelse return refuse(request, status, .not_found);

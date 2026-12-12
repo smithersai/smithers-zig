@@ -149,6 +149,7 @@ pub const Registry = struct {
     serial: u64 = 0,
     pending_admissions: usize = 0,
     renew_in_progress: bool = false,
+    accepting: bool = true,
 
     pub fn init(allocator: Allocator, auth: Auth, clock: Clock, options: Options) Error!Registry {
         if (options.role_fresh_ms == 0 or options.max_terminals == 0 or options.max_terminals > 256 or
@@ -170,6 +171,39 @@ pub const Registry = struct {
         return .{ .context = registry, .admit = admitEndpoint };
     }
 
+    /// Fence new requests and every existing viewer before host shutdown.
+    pub fn closeAdmissions(registry: *Registry, io: Io) void {
+        registry.lock.lockUncancelable(io);
+        defer registry.lock.unlock(io);
+        registry.accepting = false;
+    }
+
+    /// Owner pins held by viewer scopes or admission checks.
+    pub fn references(registry: *Registry, io: Io, binding: Binding) Error!usize {
+        try registry.lock.lock(io);
+        defer registry.lock.unlock(io);
+        const entry = registry.find(binding.terminal_id) orelse return error.InvalidTerminalOwner;
+        if (!std.meta.eql(entry.registration.binding, binding)) return error.InvalidTerminalOwner;
+        return entry.references;
+    }
+
+    /// A naturally ended terminal may drain existing viewers. It no longer
+    /// admits fresh sockets, including an in-flight request with older proof.
+    pub fn closeViewerAdmissions(registry: *Registry, io: Io, binding: Binding) Error!void {
+        registry.lock.lockUncancelable(io);
+        defer registry.lock.unlock(io);
+        const entry = registry.find(binding.terminal_id) orelse return error.InvalidTerminalOwner;
+        if (!std.meta.eql(entry.registration.binding, binding)) return error.InvalidTerminalOwner;
+        entry.admitting = false;
+    }
+
+    pub fn quiescent(registry: *Registry, io: Io) bool {
+        registry.lock.lockUncancelable(io);
+        defer registry.lock.unlock(io);
+        return registry.entries.items.len == 0 and registry.leases.items.len == 0 and
+            registry.pending_admissions == 0 and !registry.renew_in_progress;
+    }
+
     /// Publishes an already-authorized owner under its exact working scope.
     /// The host retains the session, driver and custody until remove succeeds.
     pub fn register(registry: *Registry, io: Io, registration: Registration) Error!Register {
@@ -182,15 +216,17 @@ pub const Registry = struct {
         if (try custody.observe(custody.context, io, binding) != .live) return error.TerminalOwnerUnavailable;
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
+        if (!registry.accepting) return error.TerminalBusy;
         if (registry.find(binding.terminal_id)) |entry| {
-            if (entry.phase == .open and std.meta.eql(binding, entry.registration.binding) and session == entry.registration.session)
+            if (entry.phase == .open and entry.admitting and std.meta.eql(binding, entry.registration.binding) and session == entry.registration.session)
                 return .{ .existing = binding.terminal_id };
             return error.TerminalAlreadyRegistered;
         }
         for (registry.entries.items) |entry| {
             const bound = entry.registration.binding;
             if (entry.phase != .ended and std.meta.eql(bound.namespace, binding.namespace) and std.mem.eql(u8, &bound.owner, &binding.owner)) {
-                if (entry.phase == .open and bound.machine_generation == binding.machine_generation) return .{ .existing = bound.terminal_id };
+                if (entry.phase == .open and entry.admitting and bound.machine_generation == binding.machine_generation)
+                    return .{ .existing = bound.terminal_id };
                 return error.TerminalBusy;
             }
         }
@@ -235,7 +271,7 @@ pub const Registry = struct {
         if (budget == 0) return 0;
         const until = std.math.add(u64, registry.clock.millis(io), renewal_timeout_ms) catch return error.ResourceLimit;
         try registry.lock.lock(io);
-        if (registry.renew_in_progress) {
+        if (registry.renew_in_progress or !registry.accepting) {
             registry.lock.unlock(io);
             return 0;
         }
@@ -263,6 +299,7 @@ pub const Registry = struct {
     pub fn nextRenewalAt(registry: *Registry, io: Io) Io.Cancelable!?u64 {
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
+        if (!registry.accepting) return null;
         var earliest: ?u64 = null;
         for (registry.leases.items) |lease| {
             const due = lease.renewalAt() orelse continue;
@@ -367,7 +404,7 @@ pub const Registry = struct {
 
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
-        if (pending.entry.phase != .open) return .inactive;
+        if (!registry.accepting or pending.entry.phase != .open or !pending.entry.admitting) return .inactive;
         if (pending.entry.epoch != pending.epoch) return .forbidden;
         const now = registry.clock.millis(io);
         if (now < checked.start or now >= checked.session_expires) return .unauthenticated;
@@ -406,7 +443,7 @@ pub const Registry = struct {
     fn beginAdmission(registry: *Registry, io: Io) Io.Cancelable!bool {
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
-        if (registry.pending_admissions + registry.leases.items.len >= registry.options.max_leases) return false;
+        if (!registry.accepting or registry.pending_admissions + registry.leases.items.len >= registry.options.max_leases) return false;
         registry.pending_admissions += 1;
         return true;
     }
@@ -420,8 +457,9 @@ pub const Registry = struct {
     fn pin(registry: *Registry, io: Io, id: terminal.SessionId) Io.Cancelable!union(enum) { pinned: Pin, not_found, inactive } {
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
+        if (!registry.accepting) return .inactive;
         const entry = registry.find(id) orelse return .not_found;
-        if (entry.phase != .open) return .inactive;
+        if (entry.phase != .open or !entry.admitting) return .inactive;
         entry.references += 1;
         return .{ .pinned = .{ .entry = entry, .epoch = entry.epoch } };
     }
@@ -470,6 +508,7 @@ pub const Registry = struct {
     fn beginRenewal(registry: *Registry, io: Io) Io.Cancelable!?Renew {
         try registry.lock.lock(io);
         defer registry.lock.unlock(io);
+        if (!registry.accepting) return null;
         const now = registry.clock.millis(io);
         for (registry.leases.items) |lease| {
             const due = lease.renewalAt() orelse continue;
@@ -489,7 +528,7 @@ pub const Registry = struct {
             registry.destroyLease(lease);
             return;
         }
-        if (lease.revoked != null or lease.entry.phase != .open) return;
+        if (!registry.accepting or lease.revoked != null or lease.entry.phase != .open) return;
         if (lease.entry.epoch != pending.epoch) return;
         switch (checked) {
             .closed => |verdict| lease.revoked = verdict,
@@ -510,7 +549,7 @@ pub const Registry = struct {
         defer registry.lock.unlock(io);
         const binding = lease.entry.registration.binding;
         if (!std.mem.eql(u8, &id, &binding.terminal_id) or !std.meta.eql(child, binding.child)) return error.ChildIdentityMismatch;
-        if (!lease.attached or lease.entry.phase != .open) return .deny;
+        if (!registry.accepting or !lease.attached or lease.entry.phase != .open) return .deny;
         if (lease.revoked) |verdict| return refusal(verdict);
         const now = registry.clock.millis(io);
         if (now >= lease.checked.session_expires) return error.TerminalViewerSessionEnded;
@@ -541,6 +580,7 @@ const Entry = struct {
     end_reason: ?terminal.EndReason = null,
     epoch: u64 = 0,
     references: usize = 0,
+    admitting: bool = true,
 };
 const Pin = struct { entry: *Entry, epoch: u64 };
 const Renew = struct { lease: *Lease, epoch: u64 };
