@@ -7,6 +7,7 @@ const loader = @import("../migrations.zig");
 const migrations = @import("migrations.zig");
 const schema = @import("schema.zig");
 const facts = @import("facts.zig");
+const threads = @import("threads_conformance.zig");
 const fts = @import("fts.zig");
 const caps = @import("../capability.zig");
 const scope = @import("namespace.zig");
@@ -34,6 +35,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library_path: []const u8) !void {
     try execute(&writer, "INSERT INTO memory_facts VALUES('flow','first','old-fact','null',NULL,'{}',0,0)");
     try upgrade(&writer);
     try verifyFacts(&writer);
+    try threads.verify(&writer);
     try expectCount(&writer, "SELECT count(*) FROM memory_messages WHERE id='old-message' AND namespace_id='first'", 1);
     try expectCount(&writer, "SELECT count(*) FROM memory_facts WHERE fact_key='old-fact' AND tags_json IS NULL", 1);
 
@@ -58,6 +60,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library_path: []const u8, socke
     var writer: db.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
     try upgrade(&writer);
     try verifyFacts(&writer);
+    try threads.verify(&writer);
 }
 
 fn adoptNative(writer: *db.DurableWriter) !void {

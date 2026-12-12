@@ -4,6 +4,7 @@ pub const schema = @import("memory/schema.zig");
 pub const migrations = @import("memory/migrations.zig");
 pub const facts = @import("memory/facts.zig");
 pub const fts = @import("memory/fts.zig");
+pub const threads = @import("memory/threads.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 

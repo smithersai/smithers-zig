@@ -89,6 +89,42 @@ pub const MemoryError = struct {
 pub const max_safe_integer = (1 << 53) - 1;
 pub const NoteStatus = enum { pending, accepted, rejected };
 
+pub const Clock = struct {
+    context: ?*const anyopaque,
+    now_ms: *const fn (?*const anyopaque, std.Io) std.Io.Cancelable!i64,
+
+    pub fn sample(clock: Clock, io: std.Io) Error!i64 {
+        const ms = try clock.now_ms(clock.context, io);
+        if (!validTime(ms)) return error.Store;
+        return ms;
+    }
+};
+
+pub const Administration = struct {
+    context: ?*anyopaque,
+    check: *const fn (?*anyopaque, std.Io, Operation) (std.mem.Allocator.Error || std.Io.Cancelable || error{AuthorityUnavailable})!bool,
+
+    pub const Operation = enum { list_all, expire, list_threads, list_thread_refs };
+
+    pub fn require(admin: ?Administration, io: std.Io, operation: Operation) Error!void {
+        const service = admin orelse return error.InvalidNamespace;
+        const allowed = service.check(service.context, io, operation) catch |err| switch (err) {
+            error.AuthorityUnavailable => return error.Store,
+            else => |refusal| return refusal,
+        };
+        if (!allowed) return error.InvalidNamespace;
+    }
+};
+
+pub fn admitNamespace(authority: scope.Authority, allocator: std.mem.Allocator, io: std.Io, input: scope.Input, access: scope.Access) Error!scope.Namespace {
+    const namespace = try scope.resolveIdentity(input);
+    authority.require(allocator, io, namespace, access) catch |err| switch (err) {
+        error.AuthorityUnavailable => return error.Store,
+        else => |refusal| return refusal,
+    };
+    return namespace;
+}
+
 pub const Note = struct {
     namespace: scope.Namespace,
     id: []const u8,

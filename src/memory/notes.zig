@@ -17,10 +17,7 @@ const insert_edge = "INSERT INTO memory_note_supersedes " ++
     "(namespace_kind, namespace_id, superseder_id, target_id, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) " ++
     "ON CONFLICT (namespace_kind, namespace_id, superseder_id, target_id) DO NOTHING";
 
-pub const Clock = struct {
-    context: ?*const anyopaque,
-    now_ms: *const fn (?*const anyopaque, std.Io) std.Io.Cancelable!i64,
-};
+pub const Clock = model.Clock;
 
 pub const Index = struct {
     context: ?*anyopaque,
@@ -172,18 +169,11 @@ pub const Store = struct {
     }
 
     fn admit(store: Store, allocator: Allocator, input: scope.Input, access: scope.Access) model.Error!scope.Namespace {
-        const namespace = try scope.resolveIdentity(input);
-        store.authority.require(allocator, store.writer.io, namespace, access) catch |err| switch (err) {
-            error.AuthorityUnavailable => return error.Store,
-            else => |refusal| return refusal,
-        };
-        return namespace;
+        return model.admitNamespace(store.authority, allocator, store.writer.io, input, access);
     }
 
     fn now(store: Store) model.Error!i64 {
-        const ms = try store.clock.now_ms(store.clock.context, store.writer.io);
-        if (!model.validTime(ms)) return error.Store;
-        return ms;
+        return store.clock.sample(store.writer.io);
     }
 };
 

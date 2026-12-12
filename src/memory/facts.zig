@@ -1,12 +1,11 @@
 //! Last-write-wins memory facts, scoped reads, and transactional expiry.
 const std = @import("std");
 const db = @import("../database.zig");
-const bounded_json = @import("../bounded_json.zig");
 const fts = @import("fts.zig");
 const rows = @import("row.zig");
 const scope = @import("namespace.zig");
 const model = @import("model.zig");
-const notes = @import("notes.zig");
+const json = @import("json.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -55,17 +54,12 @@ pub const ReadOptions = struct {
 pub const OwnedFact = model.Owned(Fact);
 pub const OwnedFacts = model.Owned([]const Fact);
 
-pub const Administration = struct {
-    context: ?*anyopaque,
-    check: *const fn (?*anyopaque, Io, Operation) (Allocator.Error || Io.Cancelable || error{AuthorityUnavailable})!bool,
-
-    pub const Operation = enum { list_all, expire };
-};
+pub const Administration = model.Administration;
 
 pub const Store = struct {
     writer: *db.DurableWriter,
     authority: scope.Authority,
-    clock: notes.Clock,
+    clock: model.Clock,
     administration: ?Administration = null,
 
     pub fn putFact(store: Store, allocator: Allocator, input: PutFactInput) Error!void {
@@ -78,13 +72,13 @@ pub const Store = struct {
         var memory: std.heap.ArenaAllocator = .init(allocator);
         defer memory.deinit();
         const scratch = memory.allocator();
-        var detached = try admitJson(scratch, input.value);
+        var detached = try json.admit(scratch, input.value);
         defer detached.deinit();
         const value = detached.ok.value;
-        const value_json = try render(scratch, value);
-        var provenance = try admitJson(scratch, input.provenance);
+        const value_json = try json.render(scratch, value);
+        var provenance = try json.admit(scratch, input.provenance);
         defer provenance.deinit();
-        const provenance_json = try render(scratch, provenance.ok.value);
+        const provenance_json = try json.render(scratch, provenance.ok.value);
         const tags_json = if (input.tags) |tags| try std.json.Stringify.valueAlloc(scratch, tags, .{}) else null;
         const current_ms = try store.now();
 
@@ -191,27 +185,15 @@ pub const Store = struct {
     }
 
     fn admit(store: Store, allocator: Allocator, input: scope.Input, access: scope.Access) Error!scope.Namespace {
-        const namespace = try scope.resolveIdentity(input);
-        store.authority.require(allocator, store.writer.io, namespace, access) catch |err| switch (err) {
-            error.AuthorityUnavailable => return error.Store,
-            else => |refusal| return refusal,
-        };
-        return namespace;
+        return model.admitNamespace(store.authority, allocator, store.writer.io, input, access);
     }
 
     fn administer(store: Store, operation: Administration.Operation) Error!void {
-        const access = store.administration orelse return error.InvalidNamespace;
-        const allowed = access.check(access.context, store.writer.io, operation) catch |err| switch (err) {
-            error.AuthorityUnavailable => return error.Store,
-            else => |refusal| return refusal,
-        };
-        if (!allowed) return error.InvalidNamespace;
+        try Administration.require(store.administration, store.writer.io, operation);
     }
 
     fn now(store: Store) Error!i64 {
-        const time = try store.clock.now_ms(store.clock.context, store.writer.io);
-        if (!model.validTime(time)) return error.Store;
-        return time;
+        return store.clock.sample(store.writer.io);
     }
 };
 
@@ -382,23 +364,6 @@ fn searchable(value: Json, serialized: []const u8) []const u8 {
         if (entry == .string) return entry.string;
     };
     return serialized;
-}
-
-fn admitJson(allocator: Allocator, value: Json) Error!bounded_json.Result {
-    var admitted = try bounded_json.admit(allocator, value, .{ .max_bytes = 16 * 1024 * 1024, .max_depth = 128, .max_members = 1_000_000, .max_nodes = 1_000_000 }, .{ .stringify_non_finite = true });
-    if (admitted == .ok) return admitted;
-    admitted.deinit();
-    return error.InvalidArgument;
-}
-
-fn render(allocator: Allocator, value: Json) Error![]const u8 {
-    var output: Io.Writer.Allocating = .init(allocator);
-    defer output.deinit();
-    bounded_json.writeAdmitted(&output.writer, value) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => return error.InvalidArgument,
-    };
-    return output.toOwnedSlice();
 }
 
 fn textValue(value: ?[]const u8) db.Value {
