@@ -34,6 +34,7 @@ pub const Verified = struct {
     descriptor: descriptor.Descriptor,
     execution: [64]u8,
     entry: []const u8,
+    entry_index: usize,
     modules: []const Module,
     digests: []const artifact.Digest,
 };
@@ -138,7 +139,7 @@ pub fn readRetained(
     const raw = try readArtifact(allocator, store, runtime, manifest, limits.manifest_bytes);
     const json = try parse(allocator, raw);
     const wire = try descriptor.Descriptor.decodeWire(allocator, try member(json, "descriptor", .object));
-    const entry = (try member(json, "entry", .string)).string;
+    _ = try member(json, "entry", .string);
     const execution_text = (try member(json, "executionDigest", .string)).string;
     const actual = (try wire.executionDigest(allocator, digest)) orelse return error.DescriptorIdentityChanged;
     if (!std.mem.eql(u8, &execution, execution_text) or !std.mem.eql(u8, &execution, &actual)) return error.DescriptorIdentityChanged;
@@ -147,6 +148,26 @@ pub fn readRetained(
         if (!std.mem.eql(u8, &locked.digest, dependencies)) return error.InvalidSnapshotManifest;
     }
     if (!std.mem.eql(u8, &lockfiles, dependencies)) return error.LockfilesChanged;
+    return loadVerified(allocator, store, runtime, digest, execution, wire, json, limits) catch |err| switch (err) {
+        error.IncompleteClosure => error.InvalidSnapshotManifest,
+        else => err,
+    };
+}
+
+/// Load and bind the closure of an already authenticated manifest. The
+/// caller must check the manifest's lockfile binding before entering here.
+/// Returned data borrows the caller's arena and verified JSON.
+pub fn loadVerified(
+    allocator: Allocator,
+    store: artifact.Store,
+    runtime: artifact.Runtime,
+    digest: crypto.Digest,
+    execution: [64]u8,
+    wire: descriptor.Descriptor,
+    json: Json,
+    limits: Limits,
+) anyerror!Verified {
+    const entry = (try member(json, "entry", .string)).string;
     const names = (try member(json, "modules", .object)).object;
     const compiled = (try member(json, "compiled", .object)).object;
     if (names.count() > limits.modules or compiled.count() > limits.modules) return error.SnapshotLimit;
@@ -155,7 +176,7 @@ pub fn readRetained(
         _ = try pathLabel(name, limits);
         if (stored != .string) return error.InvalidSnapshotManifest;
         _ = try artifact.Digest.parse(stored.string);
-        if (!compiled.contains(name)) return error.InvalidSnapshotManifest;
+        if (!compiled.contains(name)) return error.IncompleteClosure;
     }
     const retained = try allocator.alloc(Module, names.count());
     var budget: Budget = .{};
@@ -223,7 +244,7 @@ fn verify(allocator: Allocator, io: Io, digest: crypto.Digest, wire: descriptor.
         };
         if (checked.count() != modules.len) return error.InvalidClosureSize;
     }
-    return .{ .descriptor = wire, .entry = entry, .execution = execution, .modules = modules, .digests = digests };
+    return .{ .descriptor = wire, .entry = entry, .entry_index = start, .execution = execution, .modules = modules, .digests = digests };
 }
 
 pub fn parse(allocator: Allocator, bytes: []const u8) anyerror!Json {

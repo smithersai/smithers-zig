@@ -108,7 +108,9 @@ pub const Reader = struct {
         return .{ .ok = .{ .arena = arena, .value = manifest.descriptor } };
     }
 
-    fn readManifest(reader: Reader, allocator: Allocator, requested: []const u8) Error!ManifestResult {
+    /// Reads the index and verifies the manifest identity. Returned data
+    /// borrows the caller's arena.
+    pub fn readManifest(reader: Reader, allocator: Allocator, requested: []const u8) Error!ManifestResult {
         const digest = artifact.Digest.parse(requested) catch return .{ .failure = .{
             .code = .corrupt,
             .message = "Invalid execution digest",
@@ -219,14 +221,15 @@ pub const Reader = struct {
     }
 };
 
-const Manifest = struct {
+pub const Manifest = struct {
     address: artifact.Digest,
+    wire: Json,
     execution: []const u8,
     descriptor: descriptor.Descriptor,
     lockfiles: []const u8,
     modules: []const artifact.Digest,
 };
-const ManifestResult = union(enum) { ok: Manifest, failure: ExecutionSnapshotError };
+pub const ManifestResult = union(enum) { ok: Manifest, failure: ExecutionSnapshotError };
 
 fn decodeManifest(allocator: Allocator, address: artifact.Digest, value: Json) (Allocator.Error || error{InvalidSnapshotSchema})!Manifest {
     if (value != .object) return error.InvalidSnapshotSchema;
@@ -249,7 +252,7 @@ fn decodeManifest(allocator: Allocator, address: artifact.Digest, value: Json) (
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSnapshotSchema,
     };
-    return .{ .address = address, .execution = execution.string, .descriptor = decoded, .lockfiles = lockfiles.string, .modules = addresses };
+    return .{ .address = address, .wire = value, .execution = execution.string, .descriptor = decoded, .lockfiles = lockfiles.string, .modules = addresses };
 }
 
 fn moduleAddress(value: Json) error{InvalidSnapshotSchema}!artifact.Digest {

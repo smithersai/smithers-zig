@@ -9,6 +9,7 @@ pub const Descriptor = descriptor.Descriptor;
 pub const discovery = @import("registry/discovery.zig");
 pub const execution_snapshot = @import("registry/execution_snapshot.zig");
 pub const execution_snapshot_publish = @import("registry/execution_snapshot_publish.zig");
+pub const execution_snapshot_restore = @import("registry/execution_snapshot_restore.zig");
 pub const snapshot_lease = @import("registry/snapshot_lease.zig");
 pub const lockfiles = @import("registry/lockfiles.zig");
 pub const markdown = @import("registry/markdown.zig");
@@ -325,6 +326,7 @@ test {
     _ = discovery;
     _ = execution_snapshot;
     _ = execution_snapshot_publish;
+    _ = execution_snapshot_restore;
     _ = snapshot_lease;
     _ = lockfiles;
     _ = @import("registry/lockfile_scope_conformance.zig");
