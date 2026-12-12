@@ -1,5 +1,6 @@
 //! Evaluation errors, arena ownership, and report-safe text.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 
 pub const Allocator = std.mem.Allocator;
 pub const Json = std.json.Value;
@@ -105,9 +106,13 @@ pub fn utf16Len(source: []const u8) ?usize {
 }
 
 pub fn validIdentity(value: []const u8) bool {
-    var iterator = (std.unicode.Utf8View.init(value) catch return false).iterator();
-    while (iterator.nextCodepoint()) |point| if (isControl(point)) return false;
-    return true;
+    return std.unicode.utf8ValidateSlice(value) and firstControl(value) == null;
+}
+
+pub fn firstControl(value: []const u8) ?u21 {
+    var iterator = (std.unicode.Utf8View.init(value) catch return null).iterator();
+    while (iterator.nextCodepoint()) |point| if (isControl(point)) return point;
+    return null;
 }
 
 fn isControl(point: u21) bool {
@@ -172,6 +177,37 @@ pub fn label(arena: Allocator, scorer: []const u8, name: ?[]const u8) Allocator.
 
 pub fn tupleKey(arena: Allocator, items: []const []const u8) Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(arena, items, .{});
+}
+
+pub fn durationText(arena: Allocator, millis: u64) Allocator.Error![]const u8 {
+    if (millis == 0) return "0";
+    var output: std.Io.Writer.Allocating = .init(arena);
+    defer output.deinit();
+    var remaining = millis;
+    const units = [_]struct { millis: u64, suffix: []const u8 }{
+        .{ .millis = 86_400_000, .suffix = "d" },
+        .{ .millis = 3_600_000, .suffix = "h" },
+        .{ .millis = 60_000, .suffix = "m" },
+        .{ .millis = 1_000, .suffix = "s" },
+        .{ .millis = 1, .suffix = "ms" },
+    };
+    for (units) |unit| {
+        const count = remaining / unit.millis;
+        if (count == 0) continue;
+        remaining %= unit.millis;
+        if (output.written().len != 0) output.writer.writeByte(' ') catch return error.OutOfMemory;
+        output.writer.print("{d}{s}", .{ count, unit.suffix }) catch return error.OutOfMemory;
+    }
+    return output.toOwnedSlice();
+}
+
+pub fn numberText(arena: Allocator, value: f64) Allocator.Error![]const u8 {
+    if (std.math.isNan(value)) return "NaN";
+    if (!std.math.isFinite(value)) return if (value < 0) "-Infinity" else "Infinity";
+    var output: std.Io.Writer.Allocating = .init(arena);
+    defer output.deinit();
+    canonical.writeNumber(&output.writer, value) catch return error.OutOfMemory;
+    return output.toOwnedSlice();
 }
 
 pub fn string(value: Json) ?[]const u8 {

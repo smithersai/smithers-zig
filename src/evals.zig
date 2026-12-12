@@ -34,6 +34,8 @@ pub const Regression = @import("evals/regression.zig");
 pub const Gate = @import("evals/gate.zig").Module(scorers.ScoreGate);
 pub const Trials = @import("evals/trials.zig");
 pub const Results = @import("evals/results.zig");
+pub const ScoreProtocol = @import("evals/score_protocol.zig");
+pub const Runner = @import("evals/runner.zig");
 
 test {
     std.testing.refAllDecls(@This());
