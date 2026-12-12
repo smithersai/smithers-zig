@@ -8,6 +8,7 @@ const Dir = Io.Dir;
 const File = Io.File;
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
+    PermissionDenied,
     InvalidModulePath,
     UnsafeModulePath,
     ModuleFileChanged,
