@@ -25,6 +25,7 @@ pub const ConflictAnnotation = model.ConflictAnnotation;
 pub const ConflictStrategy = model.ConflictStrategy;
 pub const RuntimeStrategy = model.RuntimeStrategy;
 pub const Tier = model.Tier;
+pub const project = identity.project;
 pub const Error = PlanError || keys.KeyDerivationError;
 
 const Allocator = std.mem.Allocator;

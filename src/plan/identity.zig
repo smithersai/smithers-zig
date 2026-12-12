@@ -69,6 +69,40 @@ pub fn literalIdentity(arena: Allocator, value: ?Json) Allocator.Error!Json {
     return literal;
 }
 
+/// Projects only own data. An absent segment remains distinct from JSON null.
+pub fn project(root: Json, path: []const []const u8) ?Json {
+    var value = root;
+    for (path) |segment| {
+        value = switch (value) {
+            .object => |record| record.get(segment) orelse return null,
+            .array => |array| item: {
+                if (std.mem.eql(u8, segment, "length"))
+                    break :item .{ .integer = std.math.cast(i64, array.items.len) orelse return null };
+                if (segment.len == 0 or (segment.len > 1 and segment[0] == '0')) return null;
+                for (segment) |digit| if (!std.ascii.isDigit(digit)) return null;
+                const index = std.fmt.parseUnsigned(usize, segment, 10) catch return null;
+                if (index >= array.items.len) return null;
+                break :item array.items[index];
+            },
+            else => return null,
+        };
+    }
+    return value;
+}
+
+test "step projection distinguishes exact array properties, absent fields and null" {
+    const allocator = std.testing.allocator;
+    const value = try std.json.parseFromSlice(Json, allocator, "{\"rows\":[null,7],\"__proto__\":9}", .{});
+    defer value.deinit();
+    try std.testing.expect(project(value.value, &.{ "rows", "0" }).? == .null);
+    try std.testing.expectEqual(@as(i64, 7), project(value.value, &.{ "rows", "1" }).?.integer);
+    try std.testing.expectEqual(@as(i64, 2), project(value.value, &.{ "rows", "length" }).?.integer);
+    try std.testing.expectEqual(@as(i64, 9), project(value.value, &.{"__proto__"}).?.integer);
+    try std.testing.expect(project(value.value, &.{ "rows", "01" }) == null);
+    try std.testing.expect(project(value.value, &.{ "rows", "constructor" }) == null);
+    try std.testing.expect(project(value.value, &.{ "rows", "0", "field" }) == null);
+}
+
 fn sortedStrings(arena: Allocator, items: []const []const u8) Allocator.Error!Json {
     const sorted = try arena.dupe([]const u8, items);
     std.mem.sortUnstable([]const u8, sorted, {}, lessThan);

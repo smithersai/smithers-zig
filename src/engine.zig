@@ -520,7 +520,7 @@ fn resolve(arena: Allocator, compiled: plan.Plan, settled: []const Json, inputs:
     for (values, inputs) |*out, input| out.* = switch (input) {
         .literal => |value| value,
         .pending => |name| try priorValue(compiled, settled, name),
-        .ref => |ref| try project(try priorValue(compiled, settled, ref.from), ref.path),
+        .ref => |ref| plan.project(try priorValue(compiled, settled, ref.from), ref.path),
     };
     return values;
 }
@@ -528,20 +528,6 @@ fn resolve(arena: Allocator, compiled: plan.Plan, settled: []const Json, inputs:
 fn priorValue(compiled: plan.Plan, settled: []const Json, id: []const u8) RuntimeError!Json {
     for (compiled.nodes[0..settled.len], settled) |node, value| if (same(node.id, id)) return value;
     return error.InvalidRunState;
-}
-
-fn project(root: Json, path: []const []const u8) RuntimeError!Json {
-    var current = root;
-    for (path) |key| current = switch (current) {
-        .object => |fields| fields.get(key) orelse return error.InvalidRunState,
-        .array => |items| item: {
-            const i = std.fmt.parseUnsigned(usize, key, 10) catch return error.InvalidRunState;
-            if (i >= items.items.len) return error.InvalidRunState;
-            break :item items.items[i];
-        },
-        else => return error.InvalidRunState,
-    };
-    return current;
 }
 
 fn terminal(status: Status) bool {
