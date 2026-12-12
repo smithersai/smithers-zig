@@ -112,6 +112,10 @@ test "native supervisor discovers accepted roots across pinned Control and engin
     try smithers.journal.engine_supervisor_recovery.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native Chain journal publication confirms immutable scoped evidence on SQLite" {
+    try smithers.chain.journal_projection.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

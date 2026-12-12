@@ -8,6 +8,8 @@ const runner = @import("runner.zig");
 pub const catalog = @import("catalog.zig");
 pub const author = @import("author.zig");
 pub const lineage = @import("chain_lineage.zig");
+pub const events = @import("chain_events.zig");
+pub const journal_projection = @import("chain_journal_projection.zig");
 pub const ChainError = error{ ReplayDivergence, InvalidJournal, CallUncertain };
 
 pub const AuthorizeError = error{ Denied, ApprovalRequired, AuthorizeUnavailable };
@@ -231,6 +233,7 @@ fn same(a: []const u8, b: []const u8) bool {
 test {
     _ = author.testing;
     _ = lineage.testing;
+    _ = journal_projection.testing;
 }
 
 test "chain replays a settled host call once and reevaluates an unjournaled approval" {

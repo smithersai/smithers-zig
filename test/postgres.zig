@@ -10,6 +10,10 @@ test "local PostgreSQL driver scopes connections and fences uncertain commits" {
     try smithers.postgres.testing.run(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "native Chain journal publication confirms immutable scoped evidence on PostgreSQL" {
+    try smithers.chain.journal_projection.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "Control migrations share the PostgreSQL ledger and preserve the old launch index" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
