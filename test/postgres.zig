@@ -160,6 +160,16 @@ test "PostgreSQL notes share the namespace contract and reject concurrent supers
     );
 }
 
+test "PostgreSQL memory migrations preserve scoped history and rebuild diacritic-aware FTS" {
+    try smithers.memory.migrations.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}
+
 test "cross-store PostgreSQL execution roots preserve live ancestors and validate their identities" {
     try smithers.engine_store_upstream.execution_snapshot_roots.testing.runPostgres(
         std.testing.allocator,

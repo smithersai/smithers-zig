@@ -108,6 +108,10 @@ test "SQLite memory schema refuses unsafe legacy namespace keys atomically" {
     try smithers.memory.testing.sqliteSchemaConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "SQLite memory migrations retain historical scoped data and publish one ladder" {
+    try smithers.memory.migrations.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite binds text, empty blobs, and NULL distinctly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

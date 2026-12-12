@@ -1,6 +1,7 @@
 //! Namespace identity and durable SQL memory notes.
 pub const namespace = @import("memory/namespace.zig");
 pub const schema = @import("memory/schema.zig");
+pub const migrations = @import("memory/migrations.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 

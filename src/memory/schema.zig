@@ -3,7 +3,7 @@ const std = @import("std");
 const db = @import("../database.zig");
 
 const notes_ddl =
-    \\CREATE TABLE IF NOT EXISTS memory_notes (
+    \\CREATE TABLE {s}{s} (
     \\  namespace_kind TEXT NOT NULL CHECK (namespace_kind IN ('flow', 'agent', 'user', 'global')),
     \\  namespace_id TEXT NOT NULL CHECK (length(namespace_id) > 0),
     \\  id TEXT NOT NULL CHECK (length(id) > 0),
@@ -19,7 +19,7 @@ const notes_ddl =
 ;
 
 const edges_ddl =
-    \\CREATE TABLE IF NOT EXISTS memory_note_supersedes (
+    \\CREATE TABLE {s}{s} (
     \\  namespace_kind TEXT NOT NULL,
     \\  namespace_id TEXT NOT NULL,
     \\  superseder_id TEXT NOT NULL,
@@ -27,9 +27,9 @@ const edges_ddl =
     \\  created_at_ms {s} NOT NULL,
     \\  PRIMARY KEY (namespace_kind, namespace_id, superseder_id, target_id),
     \\  FOREIGN KEY (namespace_kind, namespace_id, superseder_id)
-    \\    REFERENCES memory_notes (namespace_kind, namespace_id, id),
+    \\    REFERENCES {s} (namespace_kind, namespace_id, id),
     \\  FOREIGN KEY (namespace_kind, namespace_id, target_id)
-    \\    REFERENCES memory_notes (namespace_kind, namespace_id, id),
+    \\    REFERENCES {s} (namespace_kind, namespace_id, id),
     \\  CHECK (superseder_id <> target_id)
     \\)
 ;
@@ -46,21 +46,32 @@ pub fn install(writer: *db.DurableWriter) db.DatabaseError!void {
 }
 
 fn installTransaction(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+    try createScoped(tx, .installed);
+    try verify(tx);
+    try ensureIndexes(tx);
+}
+
+pub fn createScoped(tx: *db.Transaction, comptime location: enum { installed, staging }) db.DatabaseError!void {
+    const if_missing = if (location == .installed) "IF NOT EXISTS " else "";
+    const notes = if (location == .installed) "memory_notes" else "memory_notes_scoped";
+    const edges = if (location == .installed) "memory_note_supersedes" else "memory_note_supersedes_scoped";
     switch (tx.writer.client.dialect) {
         inline else => |backend| {
             const integer = if (backend == .sqlite) "INTEGER" else "NUMERIC";
             const tags = if (backend == .sqlite) "json_valid(tags_json)" else "tags_json IS JSON";
             const provenance = if (backend == .sqlite) "json_valid(provenance_json)" else "provenance_json IS JSON";
-            _ = try tx.execute(comptime std.fmt.comptimePrint(notes_ddl, .{ tags, provenance, integer, integer }), &.{}, null);
-            _ = try tx.execute(comptime std.fmt.comptimePrint(edges_ddl, .{integer}), &.{}, null);
+            _ = try tx.execute(comptime std.fmt.comptimePrint(notes_ddl, .{ if_missing, notes, tags, provenance, integer, integer }), &.{}, null);
+            _ = try tx.execute(comptime std.fmt.comptimePrint(edges_ddl, .{ if_missing, edges, integer, notes, notes }), &.{}, null);
         },
     }
-    try verifyTransaction(tx);
+}
+
+pub fn ensureIndexes(tx: *db.Transaction) db.DatabaseError!void {
     _ = try tx.execute(order_index, &.{}, null);
     _ = try tx.execute(edges_index, &.{}, null);
 }
 
-fn verifyTransaction(tx: *db.Transaction) db.DatabaseError!void {
+pub fn verify(tx: *db.Transaction) db.DatabaseError!void {
     var notes: ColumnSet = .{ .columns = &.{
         .{ "namespace_kind", 1 },
         .{ "namespace_id", 2 },
@@ -83,7 +94,7 @@ fn verifyTransaction(tx: *db.Transaction) db.DatabaseError!void {
     if (!edges.complete()) return error.Schema;
 }
 
-fn readColumns(tx: *db.Transaction, table: []const u8, sink: db.RowSink) db.DatabaseError!void {
+pub fn readColumns(tx: *db.Transaction, table: []const u8, sink: db.RowSink) db.DatabaseError!void {
     const statement = switch (tx.writer.client.dialect) {
         .sqlite => "SELECT name,pk FROM pragma_table_info(?1)",
         .postgres =>
