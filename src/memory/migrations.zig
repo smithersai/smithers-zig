@@ -5,6 +5,7 @@ const loader = @import("../migrations.zig");
 const schema = @import("schema.zig");
 const scope = @import("namespace.zig");
 const ddl = @import("migration_tables.zig");
+const fts = @import("fts.zig");
 
 const Tx = db.Transaction;
 const Error = db.DatabaseError;
@@ -132,14 +133,6 @@ fn recallOrder(tx: *Tx) Error!void {
         "ON memory_facts (namespace_kind, namespace_id, updated_at_ms DESC, fact_key)", &.{}, null);
 }
 
-const postgres_search =
-    \\search TSVECTOR GENERATED ALWAYS AS (
-    \\  to_tsvector('simple', regexp_replace(normalize(regexp_replace(
-    \\    normalize((record_key || ' ' || text) COLLATE "pg_c_utf8", NFD),
-    \\    '[\u0300-\u036f]+', '', 'g'), NFC), '[^[:alnum:]]+', ' ', 'g'))
-    \\) STORED
-;
-
 fn ftsFold(tx: *Tx) Error!void {
     if (tx.writer.client.dialect == .sqlite) return;
     const Kinds = struct {
@@ -158,7 +151,7 @@ fn ftsFold(tx: *Tx) Error!void {
             const table = "memory_fts_" ++ @tagName(kind);
             try executeAll(tx, &.{
                 "ALTER TABLE " ++ table ++ " DROP COLUMN search",
-                "ALTER TABLE " ++ table ++ " ADD COLUMN " ++ postgres_search,
+                "ALTER TABLE " ++ table ++ " ADD COLUMN " ++ fts.postgres_search,
                 "CREATE INDEX IF NOT EXISTS " ++ table ++ "_search ON " ++ table ++ " USING GIN (search)",
             });
         }

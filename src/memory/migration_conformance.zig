@@ -6,6 +6,10 @@ const postgres = @import("../database_postgres.zig");
 const loader = @import("../migrations.zig");
 const migrations = @import("migrations.zig");
 const schema = @import("schema.zig");
+const facts = @import("facts.zig");
+const fts = @import("fts.zig");
+const caps = @import("../capability.zig");
+const scope = @import("namespace.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -29,6 +33,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library_path: []const u8) !void {
         "PRIMARY KEY(namespace_kind,namespace_id,fact_key))");
     try execute(&writer, "INSERT INTO memory_facts VALUES('flow','first','old-fact','null',NULL,'{}',0,0)");
     try upgrade(&writer);
+    try verifyFacts(&writer);
     try expectCount(&writer, "SELECT count(*) FROM memory_messages WHERE id='old-message' AND namespace_id='first'", 1);
     try expectCount(&writer, "SELECT count(*) FROM memory_facts WHERE fact_key='old-fact' AND tags_json IS NULL", 1);
 
@@ -52,6 +57,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library_path: []const u8, socke
     defer connection.close();
     var writer: db.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
     try upgrade(&writer);
+    try verifyFacts(&writer);
 }
 
 fn adoptNative(writer: *db.DurableWriter) !void {
@@ -139,6 +145,117 @@ fn expectCount(writer: *db.DurableWriter, statement: []const u8, expected: i64) 
     var count: ?i64 = null;
     try writer.query(statement, &.{}, .{ .context = &count, .row = Counter.read });
     try std.testing.expectEqual(@as(?i64, expected), count);
+}
+
+fn verifyFacts(writer: *db.DurableWriter) !void {
+    const Clock = struct {
+        time: i64 = 100,
+
+        fn now(context: ?*const anyopaque, _: Io) Io.Cancelable!i64 {
+            const clock: *const @This() = @ptrCast(@alignCast(context.?));
+            return clock.time;
+        }
+
+        fn authorize(_: ?*anyopaque, _: Io, _: facts.Administration.Operation) Io.Cancelable!bool {
+            return true;
+        }
+    };
+    const allocator = writer.allocator;
+    var grants = try caps.CapabilitySet.fromPatterns(allocator, &.{try caps.parsePattern("memory:*:user-native-fixture")});
+    defer grants.deinit();
+    const authority: scope.ScopedAuthority = .{
+        .namespaces = &.{.{ .kind = .user, .id = "native-fixture" }},
+        .capabilities = &grants,
+    };
+    var clock: Clock = .{};
+    var store: facts.Store = .{ .writer = writer, .authority = authority.authority(), .clock = .{ .context = &clock, .now_ms = Clock.now } };
+    const namespace: scope.Input = .{ .bank = "user-native-fixture" };
+    const provenance: std.json.Value = .{ .object = .empty };
+    try std.testing.expectError(error.InvalidNamespace, store.listAllFacts(allocator));
+    store.administration = .{ .context = null, .check = Clock.authorize };
+
+    var attributes: std.json.Value = .{ .object = .empty };
+    defer attributes.object.deinit(allocator);
+    try attributes.object.put(allocator, "content", .{ .string = "préférences" });
+    try attributes.object.put(allocator, "nonfinite", .{ .float = std.math.inf(f64) });
+    const first: facts.PutFactInput = .{
+        .namespace = namespace,
+        .key = "primary",
+        .value = attributes,
+        .provenance = provenance,
+        .tags = &.{"source:fixture"},
+        .ttl_ms = 50,
+    };
+    try store.putFact(allocator, first);
+    const identity: facts.GetFactInput = .{ .namespace = namespace, .key = "primary" };
+    var saved = (try store.getFact(allocator, identity)) orelse return error.FactMissing;
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(i64, 100), saved.value.created_at_ms);
+    try std.testing.expectEqual(@as(?i64, 50), saved.value.ttl_ms);
+    try std.testing.expect(saved.value.value.object.get("nonfinite").? == .null);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"source:fixture"}), saved.value.tags.?);
+    try fts.enable(writer, .user, clock.time);
+    try fts.enable(writer, .user, clock.time);
+    try expectCount(writer, "SELECT count(*) FROM memory_fts_user WHERE record_id='primary' AND text='préférences'", 1);
+
+    clock.time = 150;
+    try std.testing.expect((try store.getFact(allocator, identity)) == null);
+    var expired = try store.listFacts(allocator, .{ .namespace = namespace });
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(usize, 0), expired.value.len);
+    var renewed = first;
+    renewed.value = .{ .string = "replacement text" };
+    renewed.ttl_ms = null;
+    renewed.tags = null;
+    try store.putFact(allocator, renewed);
+    var updated = (try store.getFact(allocator, identity)) orelse return error.FactMissing;
+    defer updated.deinit();
+    try std.testing.expectEqual(@as(i64, 100), updated.value.created_at_ms);
+    try std.testing.expectEqual(@as(i64, 150), updated.value.updated_at_ms);
+    try std.testing.expect(updated.value.ttl_ms == null and updated.value.tags == null);
+    try expectCount(writer, "SELECT count(*) FROM memory_fts_user WHERE record_id='primary' AND text='replacement text'", 1);
+    try expectCount(writer, "SELECT count(*) FROM memory_fts_user WHERE record_id='primary'", 1);
+    try execute(writer, "ALTER TABLE memory_fts_user RENAME TO broken_fixture_projection");
+    renewed.value = .{ .string = "failed replacement" };
+    try std.testing.expectError(error.Store, store.putFact(allocator, renewed));
+    try execute(writer, "ALTER TABLE broken_fixture_projection RENAME TO memory_fts_user");
+    var rolled_back = (try store.getFact(allocator, identity)) orelse return error.FactMissing;
+    defer rolled_back.deinit();
+    try std.testing.expectEqualStrings("replacement text", rolled_back.value.value.string);
+
+    try store.putFact(allocator, .{ .namespace = namespace, .key = "secondary", .value = .null, .provenance = provenance });
+    var exact = try store.readFacts(allocator, .{ .namespace = namespace, .prefix = "sec", .limit = 1 }, .{
+        .newest_first = true,
+        .keys = &.{ "primary", "secondary" },
+        .after = .{ .updated_at_ms = 150, .key = "primary" },
+    });
+    defer exact.deinit();
+    try std.testing.expectEqual(@as(usize, 1), exact.value.len);
+    try std.testing.expectEqualStrings("secondary", exact.value[0].key);
+    var all = try store.listAllFacts(allocator);
+    defer all.deinit();
+    try std.testing.expect(all.value.len >= 2);
+
+    const insert = "INSERT INTO memory_vectors(record_kind,record_id,namespace_kind,namespace_id,embedding_model,content_digest,dimensions,vector_bytes,updated_at_ms)" ++
+        " VALUES ('fact','primary','user','native-fixture','fixture-model','fixture-digest',1,";
+    try execute(writer, if (writer.client.dialect == .sqlite)
+        insert ++ "X'00',1)"
+    else
+        insert ++ "decode('00','hex'),1)");
+    try std.testing.expect(try store.deleteFact(allocator, identity));
+    try std.testing.expect(!try store.deleteFact(allocator, identity));
+    try expectCount(writer, "SELECT count(*) FROM memory_vectors WHERE record_id='primary'", 0);
+    try expectCount(writer, "SELECT count(*) FROM memory_fts_user WHERE record_id='primary'", 0);
+
+    try execute(writer, "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<257) " ++
+        "INSERT INTO memory_facts(namespace_kind,namespace_id,fact_key,value_json,ttl_ms,provenance_json,created_at_ms,updated_at_ms) " ++
+        "SELECT 'user','native-fixture','expire-' || CAST(n AS TEXT),'null',1,'{}',1,1 FROM ids");
+    try execute(writer, "INSERT INTO memory_fts_user(record_id,record_kind,namespace_id,record_key,text) " ++
+        "SELECT fact_key,'fact',namespace_id,fact_key,'expired' FROM memory_facts WHERE fact_key LIKE 'expire-%'");
+    try std.testing.expectEqual(@as(u64, 257), try store.deleteExpiredFacts());
+    try std.testing.expectEqual(@as(u64, 0), try store.deleteExpiredFacts());
+    try expectCount(writer, "SELECT count(*) FROM memory_fts_user WHERE record_id LIKE 'expire-%'", 0);
+    try expectCount(writer, "SELECT count(*) FROM memory_facts WHERE fact_key='secondary'", 1);
 }
 
 fn execute(writer: *db.DurableWriter, statement: []const u8) db.DatabaseError!void {

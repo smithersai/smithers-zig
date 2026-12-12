@@ -79,6 +79,7 @@ pub const StrictLimits = struct {
 pub const Options = struct {
     preflight_objects: bool = true,
     lossless_numbers: bool = false,
+    stringify_non_finite: bool = false,
     path_format: enum { json, bounded_dot } = .json,
 };
 
@@ -363,6 +364,12 @@ const Walker = struct {
             .integer, .float, .number_string => {
                 if (walker.policy == .ordinary and walker.policy.ordinary.lossless_numbers and !losslessNumber(node.value))
                     return walker.refuse(.number, node.edge, null, "contains a number changed by JSON serialization");
+                if (walker.policy == .ordinary and walker.policy.ordinary.stringify_non_finite and
+                    node.value == .float and !std.math.isFinite(node.value.float))
+                {
+                    try walker.addBytes(4, node.edge);
+                    return .null;
+                }
                 var buffer: [64]u8 = undefined;
                 var writer: std.Io.Writer = .fixed(&buffer);
                 canonical.write(walker.allocator, &writer, node.value) catch |err| switch (err) {

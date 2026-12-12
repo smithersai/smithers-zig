@@ -139,7 +139,7 @@ pub const ListNotesInput = struct {
 pub const OwnedNote = Owned(Note);
 pub const OwnedNotes = Owned([]const Note);
 
-fn Owned(comptime T: type) type {
+pub fn Owned(comptime T: type) type {
     return struct {
         arena: *std.heap.ArenaAllocator,
         value: T,

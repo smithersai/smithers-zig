@@ -43,15 +43,7 @@ pub const Row = struct {
     }
 
     pub fn tags(row: Row, arena: std.mem.Allocator) DecodeError![]const []const u8 {
-        const value = try readJson(arena, row.tags_json);
-        if (value != .array or value.array.items.len > scope.max_tags) return error.InvalidTag;
-        const strings = try arena.alloc([]const u8, value.array.items.len);
-        for (value.array.items, strings) |element, *slot| {
-            if (element != .string) return error.InvalidTag;
-            slot.* = element.string;
-        }
-        try scope.validateTags(strings);
-        return strings;
+        return readTags(arena, row.tags_json);
     }
 
     pub fn snapshot(row: Row, arena: std.mem.Allocator, tag_values: []const []const u8) db.DatabaseError!model.Note {
@@ -73,17 +65,29 @@ pub const Row = struct {
     }
 };
 
-fn text(value: db.Value) db.DatabaseError![]const u8 {
+pub fn text(value: db.Value) db.DatabaseError![]const u8 {
     if (value != .text or !std.unicode.utf8ValidateSlice(value.text)) return error.Schema;
     return value.text;
 }
 
-fn millis(value: db.Value) db.DatabaseError!i64 {
+pub fn millis(value: db.Value) db.DatabaseError!i64 {
     if (value != .integer or !model.validTime(value.integer)) return error.Schema;
     return value.integer;
 }
 
-fn readJson(arena: std.mem.Allocator, bytes: []const u8) db.DatabaseError!std.json.Value {
+pub fn readTags(arena: std.mem.Allocator, bytes: []const u8) DecodeError![]const []const u8 {
+    const value = try readJson(arena, bytes);
+    if (value != .array or value.array.items.len > scope.max_tags) return error.InvalidTag;
+    const strings = try arena.alloc([]const u8, value.array.items.len);
+    for (value.array.items, strings) |element, *slot| {
+        if (element != .string) return error.InvalidTag;
+        slot.* = element.string;
+    }
+    try scope.validateTags(strings);
+    return strings;
+}
+
+pub fn readJson(arena: std.mem.Allocator, bytes: []const u8) db.DatabaseError!std.json.Value {
     json.preflight(arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Schema,
