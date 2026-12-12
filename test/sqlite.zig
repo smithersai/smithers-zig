@@ -48,6 +48,10 @@ test "upstream run-store ownership and journal transitions share SQLite transact
     try smithers.run_store_upstream.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "upstream engine linked-child admission shares its SQLite provenance transaction" {
+    try smithers.engine_store_upstream.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "control authorizes native SQLite run pages and binds pagination to the principal" {
     try smithers.control.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

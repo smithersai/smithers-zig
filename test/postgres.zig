@@ -101,3 +101,7 @@ test "upstream journal deferred writes preserve committed loss and sticky produc
 test "upstream run-store ownership and journal transitions share PostgreSQL transactions" {
     try smithers.run_store_upstream.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
+
+test "upstream engine links and journals children under competing PostgreSQL writers" {
+    try smithers.engine_store_upstream.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}

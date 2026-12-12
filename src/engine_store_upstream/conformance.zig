@@ -1,0 +1,398 @@
+//! Pinned linked-child admission on isolated SQLite and PostgreSQL.
+const std = @import("std");
+const db = @import("../database.zig");
+const sqlite = @import("../database_sqlite.zig");
+const postgres = @import("../database_postgres.zig");
+const migrations = @import("../migrations.zig");
+const run_sql = @import("../run_store_upstream_sql.zig");
+const journal_sql = @import("../journal_upstream_sql.zig");
+const runs = @import("../run_store_upstream.zig");
+const native = @import("../engine_store_upstream.zig");
+const native_journal = @import("../journal_upstream_store.zig");
+const events = @import("provenance.zig");
+const journal = @import("../journal.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Error = db.DatabaseError;
+const Tx = db.Transaction;
+const testing = std.testing;
+const actor: runs.OwnerId = .{ .host_id = "fixture-host", .pid = 3, .nonce = "fixture-owner" };
+const clock_ms: i64 = 500;
+const run_state = "{\"version\":1,\"flowName\":\"Root\",\"payload\":{}}";
+const observer: db.WriteObserver = .{ .context = null, .event = observe };
+
+pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path: []const u8, socket_dir: []const u8, port: u16) !void {
+    try runSqlite(allocator, io, sqlite_path);
+    try runPostgres(allocator, io, postgres_path, socket_dir, port);
+}
+
+pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
+    var dynamic = try sqlite.Library.open(library);
+    defer dynamic.close();
+    var memory = try sqlite.Connection.open(&dynamic, io, ":memory:", .{});
+    defer memory.close() catch |err| std.log.err("engine fixture SQLite close: {s}", .{@errorName(err)});
+    var writer: db.DurableWriter = .{ .client = memory.service(), .allocator = allocator, .io = io, .observer = observer };
+    try contract(allocator, &writer);
+}
+
+pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir: []const u8, port: u16) !void {
+    var dynamic = try postgres.Library.open(library);
+    defer dynamic.close();
+    var options: postgres.Options = .{ .socket_dir = socket_dir, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
+    {
+        var setup = try postgres.Connection.open(&dynamic, allocator, io, .system, options);
+        defer setup.close();
+        _ = try setup.service().execute(allocator, io, "CREATE SCHEMA engine_parent_fixture", &.{}, null);
+    }
+    options.schema = "engine_parent_fixture";
+    var connection = try postgres.Connection.open(&dynamic, allocator, io, .system, options);
+    defer connection.close();
+    var writer: db.DurableWriter = .{ .client = connection.service(), .allocator = allocator, .io = io, .observer = observer };
+    try contract(allocator, &writer);
+    options.writer_lock_timeout_ms = 10_000;
+    var peer = try postgres.Connection.open(&dynamic, allocator, io, .system, options);
+    defer peer.close();
+    options.read_only = true;
+    var inspector = try postgres.Connection.open(&dynamic, allocator, io, .system, options);
+    defer inspector.close();
+    var other: db.DurableWriter = .{ .client = peer.service(), .allocator = allocator, .io = io, .observer = observer };
+    try compete(allocator, &writer, &other, inspector.service(), .duplicate);
+    try compete(allocator, &writer, &other, inspector.service(), .opposite);
+}
+
+fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
+    var migrated = try run_sql.run(allocator, writer, journal_sql.set);
+    defer migrated.deinit();
+    var failure = false;
+    const engine: native.Engine = .{
+        .edges = .{ .writer = writer },
+        .runs = .{ .writer = writer, .clock = .{ .context = null, .now_ms = now }, .consensus = .sql, .transitions = .{ .context = null, .record = observeLease } },
+        .provenance = .{
+            .journal_store = .{ .writer = writer, .consensus = .sql },
+            .source_id = "fixture-driver",
+            .services = .{ .clock = .{ .context = null, .now = journalTime }, .redactor = .structural, .digest = .standard },
+            .facts = .{ .context = &failure, .project = fact },
+        },
+    };
+    try testing.expectEqual(.created, try engine.runs.apply("root", .{ .create = run_state }));
+    try testing.expectEqual(.created, try engine.runs.apply("diamond", .{ .create = run_state }));
+    try writer.write(.{ .context = null, .run = install });
+    try testing.expectEqual(.created, try engine.runs.apply("fork", .{ .create_with_options = .{ .state_json = run_state, .options = .{ .parent_run_id = "root" } } }));
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "fork", .parents));
+    try expectEffective(writer, "fork", "root");
+
+    const admission = linked("child", "root", "{\"version\":1,\"flowName\":\"Child\",\"parentExecutionId\":\"root\",\"payload\":{\"password\":\"mask-fixture\"}}");
+    const first = try engine.registerLinkedChild(allocator, admission, null);
+    try testing.expect(first.created and first.edge == .recorded);
+    try testing.expectEqual(@as(i64, 1), first.edge.recorded.seq);
+    try expectEffective(writer, "child", "root");
+    var child = try engine.runs.get(allocator, "child");
+    defer child.deinit();
+    try testing.expect(child.row.parent_run_id == null);
+    try testing.expectEqualStrings("child", child.row.lineage_id.?);
+    try testing.expectEqual(@as(?i64, 0), child.row.round_ordinal);
+    const repeated = try engine.registerLinkedChild(allocator, admission, null);
+    try testing.expect(!repeated.created and repeated.edge == .existing);
+    try testing.expectEqualDeep(first.edge.recorded, repeated.edge.existing);
+
+    var entries = try engine.provenance.journal_store.entries(allocator, .{ .run_id = "child", .limit = 16 }, null);
+    defer entries.deinit();
+    try testing.expectEqual(@as(usize, 2), entries.entries.len);
+    try expectDecision(allocator, entries.entries[0], "created", "root", "created");
+    try expectDecision(allocator, entries.entries[1], "parent-recorded", "root", "legacy");
+    try testing.expect(std.mem.indexOf(u8, entries.entries[0].payload_json, "mask-fixture") == null);
+    var parent_entries = try engine.provenance.journal_store.entries(allocator, .{ .run_id = "root", .limit = 16 }, null);
+    defer parent_entries.deinit();
+    try testing.expectEqual(@as(usize, 1), parent_entries.entries.len);
+    const spawn = parent_entries.entries[0];
+    try testing.expectEqualStrings(events.effect_boundary, spawn.event_type);
+    try testing.expectEqualStrings("fixture-driver:effect:root:spawn:child:succeeded", spawn.source_id);
+    try testing.expectEqual(@as(journal.SourceSeq, 0), spawn.source_seq);
+    const payload = try std.json.parseFromSlice(std.json.Value, allocator, spawn.payload_json, .{});
+    defer payload.deinit();
+    const effect = payload.value.object.get("effect").?.object;
+    try testing.expectEqualStrings("root:spawn:child", effect.get("id").?.string);
+    try testing.expectEqualStrings("smithers-journal-lineage/v1:[\"root\"]", effect.get("lineageId").?.string);
+    try testing.expectEqualStrings(events.spawn_kind, effect.get("kind").?.string);
+    try testing.expect(!effect.get("output").?.object.get("attached").?.bool);
+
+    var conflicting = admission;
+    conflicting.parent_id = "diamond";
+    conflicting.child.create_or_join.create.state_json = run_state;
+    try testing.expectError(error.ExecutionIdentityConflict, engine.registerLinkedChild(allocator, conflicting, null));
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "diamond", .children));
+    const second = try engine.registerLinkedChild(allocator, .{ .child_id = "child", .parent_id = "diamond", .child = .existing }, null);
+    try testing.expect(second.edge == .recorded and !second.created);
+    var current = try engine.runs.get(allocator, "child");
+    defer current.deinit();
+    try testing.expect(current.row.position.revision > child.row.position.revision);
+    try expectEffective(writer, "child", "root");
+    var parents = try engine.edges.runParents(allocator, "child");
+    defer parents.deinit();
+    try testing.expectEqualStrings("root", parents.edges[0].parent_id);
+    try testing.expectEqualStrings("diamond", parents.edges[1].parent_id);
+
+    const grandchild = linked("grand", "child", "{\"version\":1,\"flowName\":\"Leaf\",\"parentExecutionId\":\"child\",\"payload\":null}");
+    _ = try engine.registerLinkedChild(allocator, grandchild, null);
+    var cycle: ?native.OwnedPath = null;
+    defer if (cycle) |*cycle_path| cycle_path.deinit();
+    try testing.expectError(error.RunParentCycleError, engine.registerLinkedChild(allocator, .{ .child_id = "root", .parent_id = "grand", .child = .existing }, &cycle));
+    try testing.expectEqual(@as(usize, 3), cycle.?.ids.len);
+    for ([_][]const u8{ "root", "child", "grand" }, cycle.?.ids) |id, actual| try testing.expectEqualStrings(id, actual);
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "root", .parents));
+    try testing.expectError(error.RunParentCycleError, engine.edges.recordRunParent(allocator, "self", "self", null));
+    try testing.expectError(error.NotFoundRow, engine.registerLinkedChild(allocator, .{ .child_id = "missing", .parent_id = "root", .child = .existing }, null));
+    try testing.expectEqual(@as(usize, 1), try edgeCount(allocator, engine.edges, "root", .children));
+    var small = engine.edges;
+    small.limits.max_vertices = 1;
+    try testing.expectError(error.AncestryLimitExceeded, small.recordRunParent(allocator, "root", "grand", null));
+
+    try testing.expectEqual(.created, try engine.runs.apply("root-later", .{ .create_with_options = .{
+        .state_json = run_state,
+        .options = .{ .parent_run_id = "root", .lineage_id = "root", .round_ordinal = 1 },
+    } }));
+    _ = try engine.registerLinkedChild(allocator, .{ .child_id = "grand", .parent_id = "root-later", .child = .existing }, null);
+    var scope: FixtureScope = .{ .engine = engine, .allocator = allocator };
+    try writer.write(.{ .context = &scope, .run = FixtureScope.descendants });
+    try testing.expect(scope.saw_descendants);
+
+    try cancellation(allocator, engine);
+    failure = true;
+    try testing.expectError(error.DatabaseIo, engine.registerLinkedChild(allocator, linked("refused", "root", "{\"version\":1,\"flowName\":\"Refused\",\"parentExecutionId\":\"root\",\"payload\":null}"), null));
+    failure = false;
+    try testing.expectError(error.NotFoundRow, engine.runs.get(allocator, "refused"));
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "refused", .parents));
+    try testing.expectEqual(@as(usize, 0), try journalCount(allocator, engine.provenance.journal_store, "refused"));
+    try testing.expectEqual(@as(usize, 1), try journalCount(allocator, engine.provenance.journal_store, "root"));
+    try testing.expectError(error.Canceled, writer.write(.{ .context = &scope, .run = FixtureScope.rollback }));
+    try testing.expect(scope.saw_tentative);
+    try testing.expectError(error.NotFoundRow, engine.runs.get(allocator, "tentative"));
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "tentative", .parents));
+    try testing.expectEqual(@as(usize, 0), try journalCount(allocator, engine.provenance.journal_store, "tentative"));
+    try testing.expectEqual(@as(usize, 1), try journalCount(allocator, engine.provenance.journal_store, "root"));
+
+    try engine.edges.removeRunParentsForRun("root");
+    try expectEffective(writer, "child", "diamond");
+    try expectEffective(writer, "fork", "root");
+    try writer.write(.{ .context = null, .run = deleteDiamond });
+    try expectEffective(writer, "child", null);
+}
+
+const FixtureScope = struct {
+    engine: native.Engine,
+    allocator: Allocator,
+    saw_descendants: bool = false,
+    saw_tentative: bool = false,
+
+    fn descendants(context: ?*anyopaque, tx: *Tx) Error!void {
+        const fixture: *FixtureScope = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        var result = fixture.engine.descendantsInTransaction(tx, fixture.allocator, "root") catch return error.InvalidTransaction;
+        defer result.deinit();
+        if (result.ids.len != 3) return error.Schema;
+        for ([_][]const u8{ "root-later", "child", "grand" }, result.ids) |want, actual| {
+            if (!std.mem.eql(u8, want, actual)) return error.Schema;
+        }
+        fixture.saw_descendants = true;
+    }
+
+    fn rollback(context: ?*anyopaque, tx: *Tx) Error!void {
+        const fixture: *FixtureScope = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        const input = linked("tentative", "root", "{\"version\":1,\"flowName\":\"Tentative\",\"parentExecutionId\":\"root\",\"payload\":null}");
+        const result = fixture.engine.registerLinkedChildInTransaction(tx, fixture.allocator, input, null) catch return error.InvalidTransaction;
+        var edges = fixture.engine.edges.runParentsInTransaction(tx, fixture.allocator, input.child_id) catch return error.InvalidTransaction;
+        defer edges.deinit();
+        if (!result.created or result.edge != .recorded or edges.edges.len != 1) return error.InvalidTransaction;
+        fixture.saw_tentative = true;
+        return error.Canceled;
+    }
+};
+
+fn cancellation(allocator: Allocator, engine: native.Engine) !void {
+    try testing.expectEqual(.created, try engine.runs.apply("cancel-parent", .{ .create = run_state }));
+    const intent = try engine.runs.apply("cancel-parent", .{ .request_cancel = 80 });
+    try testing.expect(intent.request_cancel == .requested);
+    const detached = linked("detached", "cancel-parent", "{\"version\":1,\"flowName\":\"Leaf\",\"parentExecutionId\":\"cancel-parent\",\"onParentExit\":\"detach\",\"payload\":null}");
+    const saved = try engine.registerLinkedChild(allocator, detached, null);
+    try testing.expectEqual(@as(?i64, 80), saved.inherited_cancellation_at_ms);
+    var read = try engine.runs.get(allocator, "detached");
+    defer read.deinit();
+    try testing.expectEqual(@as(?i64, 80), read.row.cancel_requested_at_ms);
+    try testing.expectEqual(@as(usize, 3), try journalCount(allocator, engine.provenance.journal_store, "detached"));
+    try testing.expectEqual(.created, try engine.runs.apply("completed-parent", .{ .create = run_state }));
+    const claimed = try engine.runs.apply("completed-parent", .{ .claim_and_own = .{ .claim = .{ .expected = .{}, .claimant = actor, .now_ms = clock_ms } } });
+    try testing.expect(claimed.claim_and_own == .activated);
+    const released = try engine.runs.apply("completed-parent", .{ .release = .{ .owner = actor, .to = .completed } });
+    try testing.expect(released.release == .transitioned);
+    const attached = linked("late-attached", "completed-parent", "{\"version\":1,\"flowName\":\"Leaf\",\"parentExecutionId\":\"completed-parent\",\"payload\":null}");
+    try testing.expectEqual(@as(?i64, clock_ms), (try engine.registerLinkedChild(allocator, attached, null)).inherited_cancellation_at_ms);
+    const detached_late = linked("late-detached", "completed-parent", "{\"version\":1,\"flowName\":\"Leaf\",\"parentExecutionId\":\"completed-parent\",\"payload\":null,\"onParentExit\":\"detach\"}");
+    try testing.expect((try engine.registerLinkedChild(allocator, detached_late, null)).inherited_cancellation_at_ms == null);
+}
+
+fn install(_: ?*anyopaque, tx: *Tx) Error!void {
+    try native.schema.executionListing(tx);
+    try native.schema.runParentSequence(tx);
+}
+
+fn deleteDiamond(_: ?*anyopaque, tx: *Tx) Error!void {
+    _ = try tx.execute("DELETE FROM flows_runs WHERE run_id='diamond'", &.{}, null);
+}
+
+fn expectEffective(writer: *db.DurableWriter, id: []const u8, expected: ?[]const u8) !void {
+    const sql = if (writer.client.dialect == .postgres) "SELECT execution_parent_id FROM flows_runs WHERE run_id=$1" else "SELECT execution_parent_id FROM flows_runs WHERE run_id=?1";
+    const Reading = struct {
+        expected: ?[]const u8,
+        found: bool = false,
+
+        fn capture(context: ?*anyopaque, row: []const db.Field) Error!void {
+            const reading: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            if (reading.found or row.len != 1) return error.Schema;
+            if (reading.expected) |parent| {
+                if (row[0].value != .text or !std.mem.eql(u8, parent, row[0].value.text)) return error.Schema;
+            } else if (row[0].value != .null) return error.Schema;
+            reading.found = true;
+        }
+    };
+    var reading: Reading = .{ .expected = expected };
+    try writer.query(sql, &.{.{ .text = id }}, .{ .context = &reading, .row = Reading.capture });
+    try testing.expect(reading.found);
+}
+
+fn expectDecision(allocator: Allocator, entry: journal.Entry, decision: []const u8, parent: []const u8, baseline: []const u8) !void {
+    try testing.expectEqualStrings(events.run_decision, entry.event_type);
+    const payload = try std.json.parseFromSlice(std.json.Value, allocator, entry.payload_json, .{});
+    defer payload.deinit();
+    const fields = payload.value.object;
+    try testing.expectEqualStrings(decision, fields.get("decision").?.string);
+    try testing.expectEqualStrings(parent, fields.get("parentExecutionId").?.string);
+    try testing.expectEqualStrings(baseline, fields.get("executionFact").?.object.get("baseline").?.string);
+}
+
+fn linked(child: []const u8, parent: []const u8, json: []const u8) native.Admission {
+    return .{ .child_id = child, .parent_id = parent, .child = .{ .create_or_join = .{
+        .create = .{ .state_json = json, .options = .{ .lineage_id = child, .round_ordinal = 0 } },
+        .join = .{ .context = null, .verify = verifyExactFixture },
+    } } };
+}
+
+fn verifyExactFixture(_: ?*anyopaque, _: *Tx, _: Allocator, current: runs.Row, request: runs.CreateRequest) error{ExecutionIdentityConflict}!void {
+    if (!std.mem.eql(u8, current.state_json, request.state_json)) return error.ExecutionIdentityConflict;
+}
+
+fn fact(context: ?*anyopaque, _: *Tx, scratch: Allocator, row: runs.Row, baseline: native.Baseline) Error!std.json.Value {
+    const failure: *const bool = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+    if (failure.* and baseline == .legacy) return error.DatabaseIo;
+    return events.object(scratch, &.{
+        .{ "version", .{ .integer = 1 } },
+        .{ "baseline", .{ .string = @tagName(baseline) } },
+        .{ "observation", try events.object(scratch, &.{
+            .{ "executionId", .{ .string = row.run_id } },
+            .{ "status", .{ .string = @tagName(row.snapshot.status) } },
+            .{ "cancelRequestedAtMs", if (row.cancel_requested_at_ms) |ms| .{ .integer = ms } else .null },
+        }) },
+    });
+}
+
+fn edgeCount(allocator: Allocator, store: native.Store, id: []const u8, direction: enum { parents, children }) !usize {
+    var result = if (direction == .parents) try store.runParents(allocator, id) else try store.runChildren(allocator, id);
+    defer result.deinit();
+    return result.edges.len;
+}
+
+fn journalCount(allocator: Allocator, store: native_journal.Store, id: []const u8) !usize {
+    var result = try store.entries(allocator, .{ .run_id = id, .limit = 16 }, null);
+    defer result.deinit();
+    return result.entries.len;
+}
+
+fn observe(_: ?*anyopaque, _: db.WriteObserver.Event, _: Error) void {}
+fn observeLease(_: ?*anyopaque, _: *Tx, _: []const u8, _: @import("../run_store_upstream/model.zig").Fact, _: runs.OwnerId, _: ?i64) Error!void {}
+
+fn now(_: ?*anyopaque, io: Io) runs.RunStoreError!i64 {
+    try io.checkCancel();
+    return clock_ms;
+}
+
+fn journalTime(_: ?*anyopaque, io: Io) journal.JournalError!u64 {
+    try io.checkCancel();
+    return clock_ms;
+}
+
+fn compete(allocator: Allocator, primary: *db.DurableWriter, peer: *db.DurableWriter, inspector: db.SqlClient, scenario: enum { duplicate, opposite }) !void {
+    const io = primary.io;
+    const first: native.Store = .{ .writer = primary };
+    const second: native.Store = .{ .writer = peer };
+    var hold: Held = .{
+        .store = first,
+        .allocator = allocator,
+        .child = if (scenario == .duplicate) "race-child" else "race-forward",
+        .parent = if (scenario == .duplicate) "race-parent" else "race-reverse",
+    };
+    var staged = try io.concurrent(Held.record, .{&hold});
+    defer _ = staged.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("first competing edge: {s}", .{@errorName(err)}),
+    };
+    try hold.inserted.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    const second_child = if (scenario == .duplicate) hold.child else hold.parent;
+    const second_parent = if (scenario == .duplicate) hold.parent else hold.child;
+    var pending = try io.concurrent(native.Store.recordRunParent, .{ second, allocator, second_child, second_parent, @as(?*?native.OwnedPath, null) });
+    defer _ = pending.cancel(io) catch |err| switch (err) {
+        error.Canceled, error.RunParentCycleError => {},
+        else => std.log.err("second competing edge: {s}", .{@errorName(err)}),
+    };
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) });
+    const query = "SELECT count(*) FROM pg_catalog.pg_locks waiting JOIN pg_catalog.pg_locks blocker" ++
+        " ON waiting.locktype=blocker.locktype AND waiting.classid=blocker.classid AND waiting.objid=blocker.objid" ++
+        " AND waiting.objsubid=blocker.objsubid AND waiting.database=blocker.database" ++
+        " WHERE waiting.locktype='advisory' AND NOT waiting.granted AND blocker.granted AND blocker.pid=$1";
+    while (true) {
+        var waiting: ?i64 = null;
+        _ = try inspector.execute(allocator, io, query, &.{.{ .integer = hold.pid.? }}, .{ .context = &waiting, .row = oneInteger });
+        if (waiting == 1) break;
+        if (deadline.untilNow(io).raw.nanoseconds >= 0) return error.CompetingWriterDidNotWait;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    hold.release.set(io);
+    try staged.await(io);
+    if (scenario == .duplicate) {
+        const duplicate = try pending.await(io);
+        try testing.expectEqualDeep(hold.outcome.?.recorded, duplicate.existing);
+        try testing.expectEqual(@as(usize, 1), try edgeCount(allocator, first, hold.child, .parents));
+        return;
+    }
+    try testing.expectError(error.RunParentCycleError, pending.await(io));
+    try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, second, second_child, .parents));
+}
+
+const Held = struct {
+    store: native.Store,
+    allocator: Allocator,
+    child: []const u8,
+    parent: []const u8,
+    inserted: Io.Event = .unset,
+    release: Io.Event = .unset,
+    pid: ?i64 = null,
+    outcome: ?native.RecordRunParentOutcome = null,
+
+    fn record(writing: *Held) Error!void {
+        return writing.store.writer.write(.{ .context = writing, .run = hold });
+    }
+
+    fn hold(context: ?*anyopaque, tx: *Tx) Error!void {
+        const writing: *Held = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        writing.outcome = writing.store.recordRunParentInTransaction(tx, writing.allocator, writing.child, writing.parent, null) catch return error.InvalidTransaction;
+        if (writing.outcome.? != .recorded) return error.InvalidTransaction;
+        _ = try tx.execute("SELECT pg_catalog.pg_backend_pid()", &.{}, .{ .context = &writing.pid, .row = oneInteger });
+        if (writing.pid == null) return error.Schema;
+        writing.inserted.set(tx.writer.io);
+        try writing.release.wait(tx.writer.io);
+    }
+};
+
+fn oneInteger(context: ?*anyopaque, fields: []const db.Field) Error!void {
+    const value: *?i64 = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+    if (fields.len != 1 or fields[0].value != .integer or value.* != null) return error.Schema;
+    value.* = fields[0].value.integer;
+}

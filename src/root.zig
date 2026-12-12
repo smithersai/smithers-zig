@@ -28,6 +28,7 @@ pub const effect_tanstack_db = @import("effect_tanstack_db.zig");
 pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
 pub const engine_store_sql = @import("engine_store_sql.zig");
+pub const engine_store_upstream = @import("engine_store_upstream.zig");
 pub const errors = @import("errors.zig");
 pub const eval_agent = @import("eval_agent.zig");
 pub const eval_authoring = @import("eval_authoring.zig");
