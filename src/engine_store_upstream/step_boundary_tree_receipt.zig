@@ -48,7 +48,7 @@ pub const Input = struct {
 };
 
 pub const References = struct { mediation: []const u8, preflight: []const u8, copy_back: []const u8 };
-pub const Request = struct { input: Input, references: References };
+pub const Request = struct { input: Input, references: References, escrow: ?attempt.boundary.CopyBackReference = null };
 
 /// These services authenticate and load read-only receipt records. The
 /// mediation record is minted only after closing the guest's sole filesystem
@@ -92,6 +92,10 @@ pub const Store = struct {
     /// path, which does not need any of these external verifiers.
     pub fn settle(store: Store, allocator: Allocator, command: Request) Error!Owned(attempt.Outcome) {
         try validateReferences(command.references);
+        if (command.escrow) |expected| {
+            if (!same(&expected.ticket, command.references.preflight) or !same(&expected.ticket, command.references.copy_back))
+                return error.CopyBackReceiptMismatch;
+        }
         const store_attempts = store.boundary_store.attempts;
         const writer = store_attempts.history.store.writer;
         const io = writer.io;
@@ -99,7 +103,7 @@ pub const Store = struct {
         defer temporary.deinit();
         const scratch = temporary.allocator();
         try store.validateInput(scratch, command.input);
-        try store.current(scratch, command.input);
+        try store.current(scratch, command.input, command.escrow);
         const checked = try store.inspect(scratch, io, command.input);
         const claims = checked.claims;
         const input = command.input;
@@ -144,6 +148,7 @@ pub const Store = struct {
             .invocation = call,
             .authority = .{ .owner = owner, .generation = input.request.fence.generation },
             .prepared = prepared,
+            .escrow = command.escrow,
             .store = store_attempts,
             .evidence = promoted,
             .result_json = checked.result_json,
@@ -178,7 +183,7 @@ pub const Store = struct {
         if (!same(&descriptor, &input.prepared.descriptor_digest)) return error.PreparationNotAdmitted;
     }
 
-    fn current(store: Store, allocator: Allocator, input: Input) Error!void {
+    fn current(store: Store, allocator: Allocator, input: Input, escrow: ?attempt.boundary.CopyBackReference) Error!void {
         const request = input.request;
         const now = try store.boundary_store.publisher.capture(request.fence.scope);
         if (now.generation != request.fence.generation) return error.GenerationChanged;
@@ -186,6 +191,7 @@ pub const Store = struct {
         defer observed.deinit();
         if (observed.value != .observed) return error.PreparationNotAdmitted;
         try checkAdmitted(observed.value.observed, input.prepared);
+        if (!attempt.boundary.CopyBackReference.sameOptional(observed.value.observed.copy_back, escrow)) return error.CopyBackReceiptMismatch;
     }
 
     fn inspect(store: Store, allocator: Allocator, io: Io, input: Input) Error!Inspection {
@@ -362,6 +368,7 @@ const Finalize = struct {
     invocation: attempt.Invocation,
     authority: attempt.boundary.Authority,
     prepared: boundary.Prepared,
+    escrow: ?attempt.boundary.CopyBackReference,
     store: attempt.Store,
     evidence: boundary.Evidence,
     result_json: ?[]const u8,
@@ -410,12 +417,14 @@ const Finalize = struct {
         defer checked.deinit();
         if (checked.value != .observed) return error.PreparationNotAdmitted;
         try checkAdmitted(checked.value.observed, final.prepared);
+        if (!attempt.boundary.CopyBackReference.sameOptional(checked.value.observed.copy_back, final.escrow)) return error.CopyBackReceiptMismatch;
         const step = checked.value.observed.step_key_digest;
         try final.audit(tx, arena, final.authority.owner, step);
         final.result = try final.store.applyInTransaction(tx, final.allocator, final.invocation, .{
             .boundary_finish = .{
                 .authority = final.authority,
                 .prepared = final.prepared,
+                .escrow = final.escrow,
                 .result = .{ .success = .{ .result_json = final.result_json, .evidence = final.evidence } },
             },
         });

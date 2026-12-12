@@ -10,8 +10,9 @@ const provenance = @import("provenance.zig");
 
 const Allocator = std.mem.Allocator;
 const JSON = std.json.Value;
-pub const Error = Allocator.Error || error{ InvalidBoundaryEvidence, BoundaryPreparationChanged, GenerationChanged };
+pub const Error = Allocator.Error || error{ InvalidBoundaryEvidence, BoundaryPreparationChanged, CopyBackEscrowChanged, GenerationChanged };
 pub const preparation_member = "nativeBoundaryPreparation";
+pub const escrow_member = "nativeCopyBackEscrow";
 
 pub const Authority = struct { owner: runs.OwnerId, generation: u53 };
 
@@ -82,6 +83,40 @@ pub const Prepared = struct {
 };
 
 pub const Plan = struct { authority: Authority, prepared: Prepared };
+
+pub const CopyBackReference = struct {
+    ticket: [64]u8,
+    capsule_digest: [64]u8,
+
+    pub fn sameOptional(left: ?CopyBackReference, right: ?CopyBackReference) bool {
+        if (left) |bound| return if (right) |expected| same(&bound.ticket, &expected.ticket) and same(&bound.capsule_digest, &expected.capsule_digest) else false;
+        return right == null;
+    }
+
+    pub fn fromMeta(meta: JSON) Error!?CopyBackReference {
+        if (meta != .object) return error.InvalidBoundaryEvidence;
+        const raw = meta.object.get(escrow_member) orelse return null;
+        if (raw != .object or raw.object.count() != 3) return error.InvalidBoundaryEvidence;
+        const version = raw.object.get("version") orelse return error.InvalidBoundaryEvidence;
+        if (version != .integer or version.integer != 1) return error.InvalidBoundaryEvidence;
+        return .{
+            .ticket = crypto.parseDigest(text(raw.object.get("ticket")) orelse return error.InvalidBoundaryEvidence) catch return error.InvalidBoundaryEvidence,
+            .capsule_digest = crypto.parseDigest(text(raw.object.get("capsuleDigest")) orelse return error.InvalidBoundaryEvidence) catch return error.InvalidBoundaryEvidence,
+        };
+    }
+
+    pub fn encode(value: *const CopyBackReference, allocator: Allocator) Error!JSON {
+        _ = crypto.parseDigest(&value.ticket) catch return error.InvalidBoundaryEvidence;
+        _ = crypto.parseDigest(&value.capsule_digest) catch return error.InvalidBoundaryEvidence;
+        return provenance.object(allocator, &.{
+            .{ "version", .{ .integer = 1 } },
+            .{ "ticket", str(&value.ticket) },
+            .{ "capsuleDigest", str(&value.capsule_digest) },
+        });
+    }
+};
+
+pub const BindCopyBack = struct { authority: Authority, prepared: Prepared, reference: CopyBackReference };
 
 pub const deviation_event = "flows.engine.expected-set-deviation";
 
@@ -188,6 +223,7 @@ pub const Refusal = struct {
 pub const Completion = struct {
     authority: Authority,
     prepared: ?Prepared,
+    escrow: ?CopyBackReference = null,
     result: union(enum) {
         success: struct { result_json: ?[]const u8, evidence: Evidence },
         refusal: Refusal,

@@ -73,7 +73,7 @@ const failure_source =
     \\}
 ;
 
-const Case = enum { legacy, missing_grant, denied_grant, unavailable_placement, wrong_profile, extra_seed, forged_result, successful, guest_failure, interrupted_install };
+const Case = enum { legacy, missing_grant, denied_grant, unavailable_placement, wrong_profile, extra_seed, forged_result, successful, successful_unbound, guest_failure, interrupted_install, bind_ack_lost };
 
 pub fn verify(writer: *db.DurableWriter, private: Dir, sandbox: ?*const linux.Sandbox) !void {
     try writer.write(.{ .context = null, .run = archive.initialize });
@@ -86,7 +86,12 @@ pub fn verify(writer: *db.DurableWriter, private: Dir, sandbox: ?*const linux.Sa
     for (portable) |scenario| try testCase(writer, root, &inert, scenario);
     if (sandbox) |actual| {
         try actual.preflight(writer.allocator, io);
-        for ([_]Case{ .successful, .guest_failure, .interrupted_install }) |scenario| try testCase(writer, root, actual, scenario);
+        for ([_]Case{ .successful, .successful_unbound, .guest_failure, .interrupted_install, .bind_ack_lost }) |scenario| {
+            testCase(writer, root, actual, scenario) catch |err| {
+                std.log.err("native placed Code Mode fixture {t} failed with {t}", .{ scenario, err });
+                return err;
+            };
+        }
     }
 }
 
@@ -106,6 +111,8 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
     defer seed.close(io);
     const stage = try fresh(io, root, "staging");
     defer stage.close(io);
+    const escrow = try fresh(io, root, "escrow");
+    defer escrow.close(io);
     try dest.createDir(io, "sub", .fromMode(0o700));
     try seed.createDir(io, "sub", .fromMode(0o700));
     try write(dest, io, "seed.txt", seed_bytes, 0o644);
@@ -124,7 +131,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
     defer vault.deinit(rt);
     var ledger: mediation.Ledger = .{ .store = &vault, .digest = hash };
     const script = try runner.Script.make(hash, if (scenario == .guest_failure) failure_source else source);
-    const environment: dispatch.Policy.Environment = .{ .declared = true, .layers = &.{"native fixture"} };
+    const environment: dispatch.Policy.Environment = .{ .declared = true, .layers = &.{ "native fixture", name } };
     const environment_key = try dispatch.environmentKey(arena, hash, .{ .scope = .declared, .layers = environment.layers });
     var fixture: Fixture = .{
         .writer = writer,
@@ -132,6 +139,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
         .seed = seed,
         .dest = dest,
         .staging = stage,
+        .escrow = escrow,
         .checkpoint = &checkpoint,
         .ledger = &ledger,
         .script = script,
@@ -216,6 +224,19 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
             try testing.expectError(error.AttemptAdmissionRejected, result);
             try testing.expectEqual(@as(usize, 1), fixture.seeds);
             try expectFile(arena, io, dest, "sub/out.txt", written);
+            try fixture.countBound(run, 1);
+            try testing.expectError(error.AttemptAdmissionRejected, fixture.run(compiled, run, environment, ceiling, false));
+            try testing.expectEqual(@as(usize, 1), fixture.seeds);
+            try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
+            try fixture.count(run, "flows_step_cache", 0);
+            return;
+        },
+        .bind_ack_lost => {
+            try testing.expectError(error.AttemptAdmissionRejected, result);
+            try testing.expect(fixture.lost_acknowledgement);
+            try fixture.countBound(run, 1);
+            try expectFile(arena, io, dest, "sub/out.txt", previous);
+            try testing.expectError(error.FileNotFound, stage.statFile(io, "intent", .{}));
             try testing.expectError(error.AttemptAdmissionRejected, fixture.run(compiled, run, environment, ceiling, false));
             try testing.expectEqual(@as(usize, 1), fixture.seeds);
             try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
@@ -248,6 +269,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
     try testing.expectEqual(@as(usize, 1), fixture.seeds);
     try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
     try fixture.count(run, "flows_step_cache", 1);
+    try fixture.countBound(run, 0);
     try expectFile(arena, io, dest, "sub/out.txt", written);
     var replay = try fixture.run(compiled, run, environment, ceiling, true);
     defer replay.deinit();
@@ -262,6 +284,7 @@ const Fixture = struct {
     seed: Dir,
     dest: Dir,
     staging: Dir,
+    escrow: Dir,
     checkpoint: *artifacts.filesystem.FileStore,
     ledger: *mediation.Ledger,
     script: runner.Script,
@@ -277,6 +300,7 @@ const Fixture = struct {
     measurements: usize = 0,
     operations: usize = 0,
     interrupt_sync: bool = false,
+    lost_acknowledgement: bool = false,
 
     fn run(fix: *Fixture, compiled: plans.Plan, id: []const u8, env: dispatch.Policy.Environment, grant: ?*const capability.CapabilitySet, replay_only: bool) !scheduler.Report {
         const publish = fix.publisherStore();
@@ -314,6 +338,13 @@ const Fixture = struct {
             .recorder = history.recorder(),
             .boundary = measurement,
         };
+        const driver = fix.writer.client;
+        var ack: LostAcknowledgement = .{ .driver = driver };
+        if (fix.scenario == .bind_ack_lost and !fix.lost_acknowledgement) fix.writer.client = ack.client();
+        defer {
+            fix.writer.client = driver;
+            fix.lost_acknowledgement = fix.lost_acknowledgement or ack.lost;
+        }
         return scheduler.run(fix.writer.allocator, fix.writer.io, compiled, .{
             .run_id = id,
             .source_id = "placed-fixture",
@@ -376,6 +407,10 @@ const Fixture = struct {
             .ledger = fix.ledger,
             .staging = fix.staging,
             .checkpoint = fix.checkpoint,
+            .escrow = switch (fix.scenario) {
+                .successful, .guest_failure, .interrupted_install, .bind_ack_lost => .{ .root = fix.escrow, .ledger = fix.ledger },
+                else => null,
+            },
             .cache_policy = fix.cachePolicy(),
             .rename = .{ .context = fix, .rename = rename },
             .sync = .{ .context = fix, .sync = sync },
@@ -519,8 +554,53 @@ const Fixture = struct {
         try testing.expectEqual(@as(?i64, expected), actual);
     }
 
+    fn countBound(fix: *const Fixture, execution: []const u8, expected: i64) !void {
+        const sql = "SELECT count(*) FROM flows_attempts WHERE run_id=";
+        const query = switch (fix.writer.client.dialect) {
+            .sqlite => sql ++ "?1 AND instr(meta_json, 'nativeCopyBackEscrow')>0",
+            .postgres => sql ++ "$1 AND strpos(meta_json, 'nativeCopyBackEscrow')>0",
+        };
+        var actual: ?i64 = null;
+        try fix.writer.query(query, &.{.{ .text = execution }}, .{ .context = &actual, .row = countRow });
+        try testing.expectEqual(@as(?i64, expected), actual);
+    }
+
     fn data(context: ?*anyopaque) ?*Fixture {
         return @ptrCast(@alignCast(context orelse return null));
+    }
+};
+
+const LostAcknowledgement = struct {
+    driver: db.SqlClient,
+    bound: bool = false,
+    rolled_back: bool = false,
+    lost: bool = false,
+
+    fn client(fixture: *LostAcknowledgement) db.SqlClient {
+        return .{ .context = fixture, .vtable = &.{ .execute = execute, .control = control }, .dialect = fixture.driver.dialect };
+    }
+
+    fn execute(context: *anyopaque, allocator: Allocator, io: Io, query: []const u8, params: []const db.Value, sink: ?db.RowSink) db.DatabaseError!u64 {
+        const fixture: *LostAcknowledgement = @ptrCast(@alignCast(context));
+        const count = try fixture.driver.execute(allocator, io, query, params, sink);
+        if (count == 1 and std.mem.startsWith(u8, query, "UPDATE flows_attempts SET meta_json=") and params.len == 4 and
+            params[3] == .text and std.mem.indexOf(u8, params[3].text, "\"nativeCopyBackEscrow\"") != null) fixture.bound = true;
+        return count;
+    }
+
+    fn control(context: *anyopaque, io: Io, command: db.Command) db.DatabaseError!void {
+        const fixture: *LostAcknowledgement = @ptrCast(@alignCast(context));
+        // The driver's transaction is already closed when its copied reply
+        // is dropped. The writer may request rollback of that closed scope.
+        if (command == .rollback and fixture.lost and !fixture.rolled_back) {
+            fixture.rolled_back = true;
+            return;
+        }
+        try fixture.driver.control(io, command);
+        if (command == .commit and fixture.bound and !fixture.lost) {
+            fixture.lost = true;
+            return error.DatabaseIo;
+        }
     }
 };
 

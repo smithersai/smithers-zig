@@ -59,6 +59,7 @@ pub const Controller = struct {
     openers: directory.Openers = .{},
     rename: checkout.Rename = .{},
     sync: checkout.SyncDirectory = .{},
+    escrow: ?attempt.boundary.CopyBackReference = null,
 
     /// First authenticates the sealed sandbox transcript/result. The
     /// attempt's work and coordinates must be frozen through this call.
@@ -83,6 +84,9 @@ pub const Controller = struct {
             .destination = input.destination,
             .records = &.{},
         };
+        if (controller.escrow) |reference| {
+            if (!same(&reference.ticket, &(try plan.id(controller.digest())))) return error.CopyBackNotAdmitted;
+        }
         const initial = try controller.stageOutputs(arena, io, input);
         return controller.run(allocator, input.request, input.prepared, .{ .start = .{ .plan = plan, .outputs = initial } });
     }
@@ -126,6 +130,7 @@ pub const Controller = struct {
         defer observed.deinit();
         if (observed.value != .observed or observed.value.observed.state != .running)
             return error.CopyBackNotAdmitted;
+        if (!attempt.boundary.CopyBackReference.sameOptional(observed.value.observed.copy_back, controller.escrow)) return error.CopyBackNotAdmitted;
         return wire.dispatch(arena, controller.digest(), request, prepared, store.attempts.history.source, observed.value.observed.step_key_digest, destination);
     }
 
@@ -385,6 +390,7 @@ const Operation = struct {
                 break :ticket try first.plan.id(controller.digest());
             },
         };
+        if (controller.escrow) |reference| if (!same(&reference.ticket, &id)) return error.CopyBackNotAdmitted;
         const existing = try log.plan(arena, id);
         if (existing) |plan| if (!same(&plan.dispatch, &dispatch)) return error.CopyBackNotAdmitted;
         if (existing == null and op.command == .resuming) return error.CopyBackTicketUnknown;

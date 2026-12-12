@@ -21,6 +21,7 @@ const mediation = @import("step_boundary_mediation.zig");
 const receipt = @import("step_boundary_tree_receipt.zig");
 const code = @import("step_boundary_codemode.zig");
 const copy_back = @import("step_boundary_copy_back.zig");
+const copy_back_escrow = @import("step_boundary_copy_back_escrow.zig");
 const checkout = @import("../jj_wasm/simple/checkout_apply.zig");
 
 const Allocator = std.mem.Allocator;
@@ -56,6 +57,7 @@ pub const Runtime = struct {
     ledger: *const mediation.Ledger,
     staging: Dir,
     checkpoint: *artifacts.filesystem.FileStore,
+    escrow: ?copy_back_escrow.Store = null,
     reserved_paths: []const []const u8 = &.{},
     rename: checkout.Rename = .{},
     sync: checkout.SyncDirectory = .{},
@@ -120,6 +122,7 @@ pub const Executor = struct {
             !same(&script.digest, &pinned.digest) or !same(&script.digest, &selected.script_digest))
             return error.BoundaryUnavailable;
         if (runtime.restore) |restore| if (restore.capture != runtime.destination) return error.BoundaryUnavailable;
+        if (runtime.escrow) |escrow| if (escrow.ledger != runtime.ledger) return error.BoundaryUnavailable;
 
         var scoped: Scoped = .{ .selection = selected, .runtime = runtime, .ordinary = executor.measured.host };
         var measured = executor.measured;
@@ -228,18 +231,36 @@ const Scoped = struct {
             .rename = live.rename,
             .sync = live.sync,
         };
-        const copied = physical.apply(arena, evidence_input, mediation_ref) catch |err| return switch (err) {
-            error.MaterializationConflict => conflictFailure(arena),
+        const reference: ?copy_back_escrow.Reference = if (live.escrow) |escrow| retained: {
+            const reference = escrow.retain(arena, settlement, evidence_input, mediation_ref, .{
+                .profile = live.profile,
+                .script_digest = live.script.digest,
+                .environment = live.environment,
+            }) catch |err| return map(err);
+            // Until this transactional bind succeeds, no physical ticket is
+            // reserved, and an uncertain acknowledgement cannot start a guest.
+            escrow.bind(arena, settlement, reference) catch |err| return switch (err) {
+                error.DatabaseIo, error.RollbackFailed, error.PublicationFailed => error.AttemptAdmissionRejected,
+                else => map(err),
+            };
+            break :retained reference;
+        } else null;
+        const applied = if (reference) |bound|
+            live.escrow.?.beginCopyBack(arena, physical, bound)
+        else
+            physical.apply(arena, evidence_input, mediation_ref);
+        const copied = applied catch |err| return switch (err) {
+            error.MaterializationConflict => if (reference == null) conflictFailure(arena) else error.AttemptAdmissionRejected,
             // Beyond preflight an interrupted or uncertain application owns
             // its ticket, regardless of whether this caller obtained its ID.
             else => map(err),
         };
         settlement.verifiers = physical.verifiers();
-        var committed = settlement.settle(arena, .{ .input = evidence_input, .references = .{
-            .mediation = mediation_ref,
-            .preflight = &copied.id,
-            .copy_back = &copied.id,
-        } }) catch |err| return map(err);
+        var committed = settlement.settle(arena, .{
+            .input = evidence_input,
+            .references = .{ .mediation = mediation_ref, .preflight = &copied.id, .copy_back = &copied.id },
+            .escrow = if (reference) |bound| bound.binding() else null,
+        }) catch |err| return map(err);
         defer committed.deinit();
         if (committed.value != .finished or committed.value.finished.state != .succeeded) return error.InvalidSettlement;
         return .{ .completed = .{
@@ -357,6 +378,7 @@ fn map(err: anyerror) Error {
         error.IneligibleAssessment,
         => error.BoundaryUnavailable,
         error.BoundaryPreparationChanged,
+        error.CopyBackEscrowChanged,
         error.PreparationNotAdmitted,
         error.RecoveryRequired,
         error.WorkspaceCommitBusy,

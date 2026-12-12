@@ -38,6 +38,7 @@ pub const step_boundary_native_replay = @import("engine_store_upstream/step_boun
 pub const step_boundary_tree = @import("engine_store_upstream/step_boundary_tree.zig");
 pub const step_boundary_tree_receipt = @import("engine_store_upstream/step_boundary_tree_receipt.zig");
 pub const step_boundary_copy_back = @import("engine_store_upstream/step_boundary_copy_back.zig");
+pub const step_boundary_copy_back_escrow = @import("engine_store_upstream/step_boundary_copy_back_escrow.zig");
 pub const step_boundary_mediation = @import("engine_store_upstream/step_boundary_mediation.zig");
 pub const step_boundary_codemode = @import("engine_store_upstream/step_boundary_codemode.zig");
 pub const plan_codemode_admission = @import("engine_store_upstream/plan_codemode_admission.zig");

@@ -72,6 +72,7 @@ pub const Record = struct {
     metadata_json: []const u8,
     checkpoint_json: ?[]const u8,
     preparation: ?boundary.Prepared = null,
+    copy_back: ?boundary.CopyBackReference = null,
     state: union(enum) { running, suspended, succeeded: ?[]const u8, failed: []const u8 },
 };
 
@@ -91,6 +92,7 @@ pub const Command = union(enum) {
     boundary_converge: boundary.Authority,
     boundary_prepare: boundary.Plan,
     boundary_check: boundary.Plan,
+    boundary_bind_escrow: boundary.BindCopyBack,
     boundary_finish: boundary.Completion,
     /// Repairs a legacy missing finish announcement after verifying current ownership.
     converge: runs.OwnerId,
@@ -152,6 +154,7 @@ const Metadata = struct {
     crossing: ?Crossing,
     external_evidence: bool,
     preparation: ?boundary.Prepared,
+    copy_back: ?boundary.CopyBackReference,
 };
 
 const Operation = struct {
@@ -196,6 +199,7 @@ const Operation = struct {
             .finish => |value| value.owner,
             .boundary_open, .boundary_converge => |value| value.owner,
             .boundary_prepare, .boundary_check => |value| value.authority.owner,
+            .boundary_bind_escrow => |value| value.authority.owner,
             .boundary_finish => |value| value.authority.owner,
         };
         if (owner) |current| {
@@ -216,7 +220,7 @@ const Operation = struct {
         var document = try cause.parseJson(scratch, held.meta, false);
         defer document.deinit();
         const meta = try metadata(document.value, op.invocation);
-        const record = try project(scratch, held, meta.preparation);
+        const record = try project(scratch, held, meta.preparation, meta.copy_back);
         switch (op.command) {
             .observe => return .{ .observed = record },
             .begin => |current| {
@@ -233,6 +237,7 @@ const Operation = struct {
             },
             .recover => |recovery| {
                 if (record.state != .running) return .{ .observed = record };
+                if (meta.copy_back != null) return error.AttemptAdmissionRejected;
                 const previous = meta.owner orelse return error.AttemptAdmissionRejected;
                 if (!try recovery.permit.verify(recovery.permit.context, tx, op.invocation, previous, recovery.owner)) return error.AttemptAdmissionRejected;
                 if (meta.crossing == .succeeded) {
@@ -258,7 +263,10 @@ const Operation = struct {
                     try op.emitInvoked(tx, scratch, current.owner);
                     try op.emitStepFact(tx, scratch, current.owner, record);
                     try op.convergeDeviation(tx, scratch, current.owner, record, document.value);
-                } else try verifyRunningBoundary(meta, record, current.owner);
+                } else {
+                    if (meta.copy_back != null) return error.AttemptAdmissionRejected;
+                    try verifyRunningBoundary(meta, record, current.owner);
+                }
                 return .{ .observed = record };
             },
             .boundary_converge => |current| {
@@ -271,6 +279,7 @@ const Operation = struct {
                 return .{ .observed = record };
             },
             .boundary_check, .boundary_prepare => |request| return op.prepareBoundary(tx, scratch, request, record, meta, document.value, op.command == .boundary_prepare),
+            .boundary_bind_escrow => |request| return op.bindEscrow(tx, scratch, request, held, record, meta, document.value),
             .boundary_finish => |request| return op.finishBoundary(tx, scratch, request, held, record, meta),
         }
     }
@@ -293,6 +302,7 @@ const Operation = struct {
             return .{ .observed = record };
         }
         try verifyRunningBoundary(meta, record, request.authority.owner);
+        if (persist and meta.copy_back != null) return error.AttemptAdmissionRejected;
         if (meta.preparation) |saved| {
             if (!saved.eql(request.prepared)) return error.BoundaryPreparationChanged;
             return .{ .observed = record };
@@ -304,11 +314,34 @@ const Operation = struct {
         return .{ .observed = try op.read(tx, scratch) };
     }
 
+    fn bindEscrow(op: *const Operation, tx: *Tx, scratch: Allocator, request: boundary.BindCopyBack, row: rows.Row, record: Record, meta: Metadata, original: Json) Error!Outcome {
+        try op.checkBoundaryGeneration(tx, request.authority);
+        try verifyRunningBoundary(meta, record, request.authority.owner);
+        if (!request.prepared.valid() or request.prepared.generation != request.authority.generation or
+            !request.prepared.read_set_verified or request.prepared.mode != .hard) return error.InvalidBoundaryEvidence;
+        const prepared = meta.preparation orelse return error.BoundaryPreparationChanged;
+        if (!prepared.eql(request.prepared)) return error.BoundaryPreparationChanged;
+        if (meta.external_evidence or meta.crossing != null or row.success != null or row.failure != null)
+            return error.UnsupportedBoundary;
+        if (meta.copy_back) |recorded| {
+            if (!boundary.CopyBackReference.sameOptional(recorded, request.reference)) return error.CopyBackEscrowChanged;
+            return .{ .observed = record };
+        }
+        var next = try cloneFields(scratch, original);
+        try next.object.put(scratch, boundary.escrow_member, try request.reference.encode(scratch));
+        if (!try rows.patchMeta(tx, op.address, try encodeMeta(scratch, next))) return error.FenceLost;
+        return .{ .observed = try op.read(tx, scratch) };
+    }
+
     fn finishBoundary(op: *const Operation, tx: *Tx, scratch: Allocator, request: boundary.Completion, previous: rows.Row, record: Record, meta: Metadata) Error!Outcome {
         try op.checkBoundaryGeneration(tx, request.authority);
         if (request.prepared) |prepared| {
             if (!prepared.valid() or prepared.generation != request.authority.generation) return error.InvalidBoundaryEvidence;
         } else if (request.result != .refusal) return error.InvalidBoundaryEvidence;
+        if (terminal(record) == null) {
+            if (!boundary.CopyBackReference.sameOptional(meta.copy_back, request.escrow)) return error.CopyBackEscrowChanged;
+            if (meta.copy_back != null and request.result != .success) return error.AttemptAdmissionRejected;
+        }
         var final_meta = try declarationValue(scratch, op.invocation, null);
         var violation: ?std.json.Parsed(Json) = null;
         defer if (violation) |*document| document.deinit();
@@ -485,7 +518,7 @@ const Operation = struct {
         if (status == .succeeded and op.store.facts.observesResult()) {
             const stored = try rows.get(tx, scratch, op.address, false) orelse return error.PersistedFactOutcomeMissing;
             if (!equal(stored.state, "succeeded") or stored.success == null) return error.PersistedFactOutcomeMissing;
-            committed = try project(scratch, stored, null);
+            committed = try project(scratch, stored, null, null);
         }
         try op.finishHistory(tx, scratch, owner, status, committed, deviation);
     }
@@ -533,7 +566,7 @@ const Operation = struct {
         const row = try rows.get(tx, allocator, op.address, false) orelse return error.DecodeFailed;
         var document = try cause.parseJson(allocator, row.meta, false);
         defer document.deinit();
-        return project(allocator, row, try boundary.Prepared.fromMeta(document.value));
+        return project(allocator, row, try boundary.Prepared.fromMeta(document.value), try boundary.CopyBackReference.fromMeta(document.value));
     }
 };
 
@@ -578,7 +611,10 @@ fn metadata(value: Json, invocation: Invocation) Error!Metadata {
         owner = current;
     }
     const crossing: ?Crossing = if (fields.get("effectCrossing")) |raw| std.meta.stringToEnum(Crossing, jsonString(raw) orelse return error.DecodeFailed) orelse return error.DecodeFailed else null;
-    return .{ .owner = owner, .crossing = crossing, .preparation = try boundary.Prepared.fromMeta(value), .external_evidence = fields.contains("boundary") or fields.contains("snapshotId") or
+    const prepared = try boundary.Prepared.fromMeta(value);
+    const copy_back = try boundary.CopyBackReference.fromMeta(value);
+    if (copy_back != null and prepared == null) return error.InvalidBoundaryEvidence;
+    return .{ .owner = owner, .crossing = crossing, .preparation = prepared, .copy_back = copy_back, .external_evidence = fields.contains("boundary") or fields.contains("snapshotId") or
         fields.contains("boundarySnapshot") or fields.contains("hardViolation") or fields.contains("evidenceQuarantined") };
 }
 
@@ -621,7 +657,7 @@ fn cloneFields(allocator: Allocator, data: Json) Error!Json {
     return .{ .object = try data.object.clone(allocator) };
 }
 
-fn project(allocator: Allocator, row: rows.Row, preparation: ?boundary.Prepared) Error!Record {
+fn project(allocator: Allocator, row: rows.Row, preparation: ?boundary.Prepared, copy_back: ?boundary.CopyBackReference) Error!Record {
     const state = std.meta.stringToEnum(std.meta.Tag(@FieldType(Record, "state")), row.state) orelse return error.DecodeFailed;
     if (row.checkpoint) |checkpoint| (try cause.parseJson(allocator, checkpoint, false)).deinit();
     if (row.success) |raw| (try cause.parseJson(allocator, raw, false)).deinit();
@@ -635,6 +671,7 @@ fn project(allocator: Allocator, row: rows.Row, preparation: ?boundary.Prepared)
         .metadata_json = row.meta,
         .checkpoint_json = row.checkpoint,
         .preparation = if (preparation) |prepared| try prepared.copy(allocator) else null,
+        .copy_back = copy_back,
         .state = switch (state) {
             .running => .running,
             .suspended => .suspended,
