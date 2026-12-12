@@ -2,13 +2,13 @@
 const std = @import("std");
 const arguments = @import("redaction_arguments.zig");
 const tokens = @import("redaction_tokens.zig");
+const nesting = @import("redaction_nesting.zig");
 
 const Allocator = std.mem.Allocator;
 const KeyCheck = *const fn ([]const u8) bool;
 const Kind = enum { credential, cookie_session, header, header_pair };
 const Match = struct { name: []const u8, value: usize, delimiter: ?u8 };
 const Extent = struct { end: usize, closed: bool = false };
-const Open = struct { close: u8, depth: ?usize = null, string: ?usize = null };
 const max_nesting = 256;
 const container_window = 4096;
 
@@ -43,8 +43,7 @@ const Scanner = struct {
     mode: tokens.Mode,
     credential: KeyCheck,
     remaining: usize,
-    stack: [max_nesting]Open = undefined,
-    depth: usize = 0,
+    stack: nesting.Stack(max_nesting) = .{},
     tracked: usize = 0,
     line: Range = .{},
     angle: Range = .{},
@@ -71,7 +70,7 @@ const Scanner = struct {
             if (scanner.kind == .credential or scanner.kind == .header) try scanner.track(name.value);
             if (scanner.functionKey(name)) continue;
             const prefix = slashEnd(text, name.value);
-            const quotation = prefix < text.len and quote(text[prefix]);
+            const quotation = prefix < text.len and nesting.isQuote(text[prefix]);
             const extent = switch (scanner.kind) {
                 .cookie_session => cookieValue(text, name.value),
                 .header_pair => extentOfQuote(text, prefix, prefix - name.value, 2 * (prefix - name.value + 1), text.len),
@@ -113,7 +112,7 @@ const Scanner = struct {
 
     fn functionKey(scanner: *Scanner, name: Match) bool {
         if (scanner.mode != .durable or name.delimiter != '=' or !std.mem.eql(u8, name.name, "key")) return false;
-        const entry = scanner.top() orelse return false;
+        const entry = scanner.stack.top() orelse return false;
         if (entry.close != ')' or entry.depth != null) return false;
         const text = scanner.text;
         if (!std.ascii.isAlphabetic(text[name.value]) and text[name.value] != '_') return false;
@@ -136,14 +135,14 @@ const Scanner = struct {
                 if (!equalsAny(name, &.{ "authorization", "proxy-authorization", "cookie", "cookies", "set-cookie", "set-cookies" }))
                     return null;
                 if (kind == .header_pair) return headerPair(text, name, end);
-                if (start > 0 and headerByte(text[start - 1]) and !quote(text[start - 1])) return null;
+                if (start > 0 and headerByte(text[start - 1]) and !nesting.isQuote(text[start - 1])) return null;
                 if (start >= 2 and (text[start - 1] == '\'' or text[start - 1] == '`') and headerByte(text[start - 2])) return null;
             },
         }
         var at = end;
         const close = slashEnd(text, end);
-        if (close < text.len and quote(text[close])) {
-            if (kind == .header and text[close] != '"' and (start == 0 or !quote(text[start - 1]))) return null;
+        if (close < text.len and nesting.isQuote(text[close])) {
+            if (kind == .header and text[close] != '"' and (start == 0 or !nesting.isQuote(text[start - 1]))) return null;
             at = close + 1;
         }
         const delimiter = space(text, at, mode);
@@ -158,60 +157,9 @@ const Scanner = struct {
     }
 
     fn track(scanner: *Scanner, to: usize) tokens.Error!void {
-        const text = scanner.text;
-        var slashes: usize = trailingSlashes(text, scanner.tracked, 0);
-        for (text[scanner.tracked..to]) |byte| {
-            defer slashes = if (byte == '\\') slashes + 1 else 0;
-            if (quote(byte)) {
-                const inner = scanner.stringIndex();
-                if (inner) |index| {
-                    if (scanner.stack[index].close != byte) continue;
-                    var candidate: ?usize = index;
-                    while (candidate) |entry| {
-                        const opened = scanner.stack[entry];
-                        const depth = opened.depth orelse return error.RedactionLimitExceeded;
-                        if (slashes % (2 * (depth + 1)) == depth) {
-                            scanner.depth = entry;
-                            break;
-                        }
-                        candidate = if (entry == 0) null else scanner.stack[entry - 1].string;
-                    }
-                    if (candidate != null) continue;
-                }
-                // Each nested string doubles escaping. The trailing one bits
-                // recover the quote's escape depth from its backslash run.
-                const depth = (slashes ^ (slashes + 1)) >> 1;
-                try scanner.push(.{ .close = byte, .depth = depth, .string = scanner.depth });
-                continue;
-            }
-            if (closer(byte)) |close| {
-                try scanner.push(.{ .close = close, .string = scanner.stringIndex() });
-            } else if (scanner.top()) |entry| {
-                if (entry.depth == null and entry.close == byte) scanner.depth -= 1;
-            }
-        }
+        scanner.stack.slashes = trailingSlashes(scanner.text, scanner.tracked, 0);
+        try scanner.stack.track(scanner.text[scanner.tracked..to]);
         scanner.tracked = to;
-    }
-
-    fn push(scanner: *Scanner, open: Open) tokens.Error!void {
-        if (scanner.depth == scanner.stack.len) return error.RedactionLimitExceeded;
-        scanner.stack[scanner.depth] = open;
-        scanner.depth += 1;
-    }
-
-    fn top(scanner: *const Scanner) ?Open {
-        if (scanner.depth == 0) return null;
-        return scanner.stack[scanner.depth - 1];
-    }
-
-    fn stringIndex(scanner: *const Scanner) ?usize {
-        const entry = scanner.top() orelse return null;
-        return entry.string;
-    }
-
-    fn stringContext(scanner: *const Scanner) ?Open {
-        const index = scanner.stringIndex() orelse return null;
-        return scanner.stack[index];
     }
 
     fn cachedUntil(scanner: *Scanner, start: usize, cache: *Range, bytes: []const u8) usize {
@@ -228,7 +176,7 @@ const Scanner = struct {
         const text = scanner.text;
         var cursor = start;
         while (cursor < text.len) {
-            if (!quoted or (cursor > 0 and quote(text[cursor - 1]))) {
+            if (!quoted or (cursor > 0 and nesting.isQuote(text[cursor - 1]))) {
                 if (scanner.nameAt(cursor, .credential, .durable) != null) break;
                 if (scanner.nameAt(cursor, .header, .diagnostic)) |header| {
                     if (header.delimiter != null) break;
@@ -245,7 +193,7 @@ const Scanner = struct {
         const depth = opener - start;
         const modulus = 2 * (depth + 1);
         var extent = extentOfQuote(text, opener, depth, modulus, text.len);
-        if (scanner.stringContext()) |inner| {
+        if (scanner.stack.stringContext()) |inner| {
             if (inner.close != text[opener]) {
                 extent = extentOfQuote(text, opener, depth, modulus *| (2 * (inner.depth.? + 1)), text.len);
             }
@@ -265,7 +213,7 @@ const Scanner = struct {
                 const plus = continuationSpace(text, extent.end);
                 if (plus == text.len or text[plus] != '+') break;
                 const next = continuationSpace(text, plus + 1);
-                if (next == text.len or !quote(text[next])) break;
+                if (next == text.len or !nesting.isQuote(text[next])) break;
                 extent = extentOfQuote(text, next, 0, 2, text.len);
             }
         }
@@ -276,7 +224,7 @@ const Scanner = struct {
         const text = scanner.text;
         const header = scanner.kind == .header;
         const bound = if (scanner.mode == .diagnostic) text.len else scanner.cachedUntil(start, &scanner.line, "\r\n");
-        const inner = scanner.stringContext();
+        const inner = scanner.stack.stringContext();
         var end = start;
         var next = scanner.nextName(start + 1, header);
         while (end < text.len) {
@@ -284,7 +232,7 @@ const Scanner = struct {
             if (end > next) next = scanner.nextName(end, header);
             if (end == next) break;
             const byte = text[end];
-            if (closer(byte) != null) {
+            if (nesting.closer(byte) != null) {
                 const open = end;
                 const extent = try scanner.container(open, bound);
                 end = extent.end;
@@ -301,12 +249,12 @@ const Scanner = struct {
                 }
             }
             const open = slashEnd(text, end);
-            if (open < text.len and quote(text[open])) {
+            if (open < text.len and nesting.isQuote(text[open])) {
                 const depth = open - end;
                 if (inner) |string| {
                     const level = string.depth.?;
                     if (text[open] == string.close and depth % (2 * (level + 1)) <= level) break;
-                } else if (!header and scanner.depth > 0) break;
+                } else if (!header and scanner.stack.len > 0) break;
                 if (open == end and end > start and end + 1 < text.len and wordByte(text[end - 1]) and wordByte(text[end + 1])) {
                     end += 1;
                     continue;
@@ -318,7 +266,7 @@ const Scanner = struct {
             }
             if (byte == '\r' or byte == '\n') break;
             if (!header and ((byte == '&' and separates(text, end)) or
-                ((byte == ',' or byte == ';') and (scanner.depth > 0 or separates(text, end))))) break;
+                ((byte == ',' or byte == ';') and (scanner.stack.len > 0 or separates(text, end))))) break;
             if (!header and scanner.mode == .durable and (byte == ' ' or byte == '\t')) {
                 const after = space(text, end, .durable);
                 if (!constructor(text[start..end], text, after)) break;
@@ -336,9 +284,9 @@ const Scanner = struct {
         const byte = scanner.text[end];
         if (byte != ')' and byte != ']' and byte != '}') return false;
         var at = end;
-        var count = scanner.depth;
+        var count = scanner.stack.len;
         while (count > 0 and at < scanner.text.len) {
-            const entry = scanner.stack[count - 1];
+            const entry = scanner.stack.entries[count - 1];
             if (entry.depth != null or entry.close != scanner.text[at]) break;
             at += 1;
             count -= 1;
@@ -347,7 +295,7 @@ const Scanner = struct {
         const text = scanner.text;
         if (at == text.len or whitespaceAt(text, at) > at or std.mem.indexOfScalar(u8, ",;\"'`", text[at]) != null) return true;
         const first = slashEnd(text, at);
-        return first != at and first < text.len and quote(text[first]);
+        return first != at and first < text.len and nesting.isQuote(text[first]);
     }
 
     fn container(scanner: *Scanner, start: usize, bound: usize) tokens.Error!Extent {
@@ -454,10 +402,6 @@ fn trimSpace(text: []const u8, start: usize, end: usize) usize {
     return right;
 }
 
-fn quote(byte: u8) bool {
-    return byte == '"' or byte == '\'' or byte == '`';
-}
-
 fn slashEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] == '\\') end += 1;
@@ -480,15 +424,6 @@ fn extentOfQuote(text: []const u8, open: usize, depth: usize, modulus: usize, li
     return .{ .end = at };
 }
 
-fn closer(byte: u8) ?u8 {
-    return switch (byte) {
-        '{' => '}',
-        '[' => ']',
-        '(' => ')',
-        else => null,
-    };
-}
-
 fn extentOfContainer(text: []const u8, start: usize, limit: usize) tokens.Error!Extent {
     var stack: [max_nesting]u8 = undefined;
     var depth: usize = 0;
@@ -496,14 +431,14 @@ fn extentOfContainer(text: []const u8, start: usize, limit: usize) tokens.Error!
     var slashes: usize = 0;
     while (at < limit) {
         const byte = text[at];
-        if (quote(byte)) {
+        if (nesting.isQuote(byte)) {
             const extent = extentOfQuote(text, at, slashes, 2 * (slashes + 1), limit);
             if (!extent.closed) return extent;
             at = extent.end;
             slashes = 0;
             continue;
         }
-        if (closer(byte)) |close| {
+        if (nesting.closer(byte)) |close| {
             if (depth == stack.len) return error.RedactionLimitExceeded;
             stack[depth] = close;
             depth += 1;
@@ -541,12 +476,12 @@ fn cookieAssignment(text: []const u8, start: usize) ?Match {
 
 fn headerPair(text: []const u8, name: []const u8, end: usize) ?Match {
     const close = slashEnd(text, end);
-    if (close == text.len or !quote(text[close])) return null;
+    if (close == text.len or !nesting.isQuote(text[close])) return null;
     const comma = space(text, close + 1, .diagnostic);
     if (comma == text.len or text[comma] != ',') return null;
     const start = space(text, comma + 1, .diagnostic);
     const open = slashEnd(text, start);
-    if (open == text.len or !quote(text[open])) return null;
+    if (open == text.len or !nesting.isQuote(text[open])) return null;
     return .{ .name = name, .value = start, .delimiter = null };
 }
 
@@ -576,7 +511,7 @@ fn continuationSpace(text: []const u8, start: usize) usize {
 
 fn constructor(run: []const u8, text: []const u8, next: usize) bool {
     if (std.mem.eql(u8, run, "new")) return true;
-    if (next == text.len or closer(text[next]) == null or run.len == 0) return false;
+    if (next == text.len or nesting.closer(text[next]) == null or run.len == 0) return false;
     if (std.mem.indexOfScalar(u8, ")]>", run[run.len - 1]) != null) return true;
     for (run) |byte| if (!wordByte(byte) and byte != '$' and byte != '.') return false;
     return true;
@@ -588,13 +523,13 @@ fn separates(text: []const u8, end: usize) bool {
     if (text[end] != '&') {
         if (at == text.len or whitespaceAt(text, at) > at) return true;
         at = slashEnd(bounded, at);
-        if (at < bounded.len and quote(bounded[at])) at += 1;
+        if (at < bounded.len and nesting.isQuote(bounded[at])) at += 1;
     }
     if (at == bounded.len or !(std.ascii.isAlphabetic(bounded[at]) or bounded[at] == '_')) return false;
     while (at < bounded.len and (nameByte(bounded[at]) or bounded[at] == '.')) at += 1;
     if (text[end] == '&') return at < bounded.len and bounded[at] == '=';
     at = slashEnd(bounded, at);
-    if (at < bounded.len and quote(bounded[at])) at += 1;
+    if (at < bounded.len and nesting.isQuote(bounded[at])) at += 1;
     at = space(bounded, at, .diagnostic);
     return at < bounded.len and (bounded[at] == '=' or bounded[at] == ':');
 }

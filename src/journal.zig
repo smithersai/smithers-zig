@@ -3,6 +3,7 @@ const std = @import("std");
 const crypto = @import("crypto.zig");
 const model = @import("journal/model.zig");
 const redaction = @import("journal/redaction.zig");
+const lines = @import("journal/line_redactor.zig");
 const encoding = @import("journal/encoding.zig");
 
 pub const MemoryStore = @import("journal/memory.zig");
@@ -24,6 +25,8 @@ pub const Redactor = redaction.Redactor;
 pub const RedactionMode = redaction.RedactionMode;
 pub const redactTokenSpans = redaction.redactTokenSpans;
 pub const redactText = redaction.redactText;
+pub const LineRedactor = lines.LineRedactor;
+pub const LineRedactionPolicy = lines.Policy;
 pub const JsonStringLimits = redaction.JsonStringLimits;
 pub const redactJsonString = redaction.redactJsonString;
 pub const RunId = model.RunId;
@@ -258,6 +261,7 @@ fn hashEvent(
 test {
     _ = @import("journal/conformance.zig");
     _ = redaction;
+    _ = lines;
     _ = engine_event;
     _ = engine_projection.testing;
     _ = engine_supervisor.testing;
