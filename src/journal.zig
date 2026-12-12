@@ -21,6 +21,8 @@ pub const step_fact = @import("journal/step_fact.zig");
 pub const call_fact = @import("journal/call_fact.zig");
 pub const action_fact_projection = @import("journal/action_fact_projection.zig");
 pub const Redactor = redaction.Redactor;
+pub const JsonStringLimits = redaction.JsonStringLimits;
+pub const redactJsonString = redaction.redactJsonString;
 pub const RunId = model.RunId;
 pub const SourceId = model.SourceId;
 pub const Seq = model.Seq;
@@ -252,6 +254,7 @@ fn hashEvent(
 
 test {
     _ = @import("journal/conformance.zig");
+    _ = redaction;
     _ = engine_event;
     _ = engine_projection.testing;
     _ = engine_supervisor.testing;

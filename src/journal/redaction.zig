@@ -1,7 +1,9 @@
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const model = @import("model.zig");
 
 pub const placeholder = "[REDACTED]";
+const encoded_placeholder = "\"" ++ placeholder ++ "\"";
 pub const max_depth = 256;
 
 /// Reproduces structural credential redaction and serves as the injection port
@@ -11,6 +13,7 @@ pub const Redactor = struct {
     apply_fn: *const fn (?*anyopaque, std.mem.Allocator, std.json.Value, usize) model.JournalError!std.json.Value,
 
     pub const structural: Redactor = .{ .context = null, .apply_fn = applyStructural };
+    pub const noop: Redactor = .{ .context = null, .apply_fn = applyNoop };
 
     pub fn apply(
         redactor: Redactor,
@@ -19,6 +22,84 @@ pub const Redactor = struct {
         budget: usize,
     ) model.JournalError!std.json.Value {
         return redactor.apply_fn(redactor.context, arena, value, budget);
+    }
+};
+
+fn applyNoop(_: ?*anyopaque, _: std.mem.Allocator, value: std.json.Value, _: usize) model.JournalError!std.json.Value {
+    return value;
+}
+
+pub const JsonStringLimits = struct {
+    input_bytes: usize = model.default_max_entry_bytes,
+    output_bytes: usize = model.default_max_entry_bytes,
+    walk_budget: usize = model.default_max_entry_bytes,
+};
+
+const JsonStringError = std.mem.Allocator.Error || std.Io.Cancelable || error{RedactionLimitExceeded};
+
+/// Redacts already-encoded display JSON. The caller owns the returned bytes.
+/// Malformed documents within the input bound pass through byte for byte.
+/// A failed redaction or unencodable value emits only the JSON marker.
+pub fn redactJsonString(
+    allocator: std.mem.Allocator,
+    redactor: Redactor,
+    json: []const u8,
+    limits: JsonStringLimits,
+) JsonStringError![]u8 {
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const parsed = canonical.parseLegacyDocument(arena, json, .{
+        .max_bytes = limits.input_bytes,
+        .max_depth = canonical.max_depth,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.CanonicalMalformed => return copyWithin(allocator, json, limits.output_bytes),
+        error.CanonicalDocumentTooLarge => return error.RedactionLimitExceeded,
+        error.CanonicalDuplicateMember => return copyWithin(allocator, encoded_placeholder, limits.output_bytes),
+    };
+    defer parsed.deinit();
+    const safe = redactor.apply(arena, parsed.value, limits.walk_budget) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |cause| return cause,
+        else => return copyWithin(allocator, encoded_placeholder, limits.output_bytes),
+    };
+    return renderJson(allocator, safe, limits.output_bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.WriteFailed => error.RedactionLimitExceeded,
+        else => copyWithin(allocator, encoded_placeholder, limits.output_bytes),
+    };
+}
+
+fn copyWithin(allocator: std.mem.Allocator, bytes: []const u8, limit: usize) JsonStringError![]u8 {
+    if (bytes.len > limit) return error.RedactionLimitExceeded;
+    return allocator.dupe(u8, bytes);
+}
+
+fn renderJson(allocator: std.mem.Allocator, value: std.json.Value, limit: usize) canonical.CanonicalError![]u8 {
+    const options: canonical.Options = .{
+        .lone_surrogates = .escape,
+        .non_finite = .stringify_null,
+        .object_order = .javascript_insertion,
+    };
+    var counter: Counter = .{ .remaining = limit };
+    try canonical.writeWith(allocator, &counter.writer, value, options);
+    const bytes = try allocator.alloc(u8, limit - counter.remaining);
+    errdefer allocator.free(bytes);
+    var output: std.Io.Writer = .fixed(bytes);
+    try canonical.writeWith(allocator, &output, value, options);
+    return bytes;
+}
+
+const Counter = struct {
+    remaining: usize,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const counter: *Counter = @alignCast(@fieldParentPtr("writer", writer));
+        const count = std.Io.Writer.countSplat(data, splat);
+        if (count > counter.remaining) return error.WriteFailed;
+        counter.remaining -= count;
+        return count;
     }
 };
 
@@ -198,4 +279,70 @@ test "credential suffixes respect key boundaries and naming" {
     try std.testing.expect(isSensitiveKey("connectionString"));
     try std.testing.expect(!isSensitiveKey("idempotencyKey"));
     try std.testing.expect(!isSensitiveKey("monkey"));
+}
+
+test "redactJsonString preserves malformed bytes and stringifies admitted JSON as Effect does" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, output: []const u8, redactor: Redactor = .structural }{
+        .{ .input = "{ not json", .output = "{ not json" },
+        .{ .input = "{\"token\":\"synthetic-value\"}", .output = "{\"token\":\"[REDACTED]\"}" },
+        .{
+            .input = " {\"z\":0,\"10\":1,\"2\":2,\"z\":3,\"a\":[1e400,-0,\"\\ud800\",9007199254740993]}",
+            .output = "{\"2\":2,\"10\":1,\"z\":3,\"a\":[null,0,\"\\ud800\",9007199254740992]}",
+            .redactor = .noop,
+        },
+    };
+    for (cases) |case| {
+        const bytes = try redactJsonString(allocator, case.redactor, case.input, .{});
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings(case.output, bytes);
+    }
+}
+
+test "redactJsonString fails closed after a redactor refusal or an encoding refusal" {
+    const Probe = struct {
+        fn refuse(_: ?*anyopaque, _: std.mem.Allocator, _: std.json.Value, _: usize) model.JournalError!std.json.Value {
+            return error.InvalidEvent;
+        }
+
+        fn cycle(_: ?*anyopaque, arena: std.mem.Allocator, _: std.json.Value, _: usize) model.JournalError!std.json.Value {
+            var array = try std.json.Array.initCapacity(arena, 1);
+            array.appendAssumeCapacity(.null);
+            array.items[0] = .{ .array = array };
+            return .{ .array = array };
+        }
+
+        fn invalid(_: ?*anyopaque, _: std.mem.Allocator, _: std.json.Value, _: usize) model.JournalError!std.json.Value {
+            return .{ .number_string = "secret fixture" };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const original = "{\"password\":\"synthetic-value\"}";
+    for ([_]Redactor{
+        .{ .context = null, .apply_fn = Probe.refuse },
+        .{ .context = null, .apply_fn = Probe.cycle },
+        .{ .context = null, .apply_fn = Probe.invalid },
+    }) |redactor| {
+        const bytes = try redactJsonString(allocator, redactor, original, .{});
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings(encoded_placeholder, bytes);
+    }
+}
+
+test "redactJsonString bounds both input bytes and redactor output" {
+    const Probe = struct {
+        const zeroes: [32]u8 = @splat(0);
+
+        fn large(_: ?*anyopaque, _: std.mem.Allocator, _: std.json.Value, _: usize) model.JournalError!std.json.Value {
+            return .{ .string = &zeroes };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const guarded: Redactor = .{ .context = null, .apply_fn = Probe.large };
+    try std.testing.expectError(error.RedactionLimitExceeded, redactJsonString(allocator, .noop, "\"outside the bound\"", .{ .input_bytes = 12 }));
+    try std.testing.expectError(error.RedactionLimitExceeded, redactJsonString(allocator, guarded, "null", .{ .output_bytes = 64 }));
+    const exact = try redactJsonString(allocator, .noop, "null", .{ .input_bytes = 4, .output_bytes = 4 });
+    defer allocator.free(exact);
+    try std.testing.expectEqualStrings("null", exact);
 }

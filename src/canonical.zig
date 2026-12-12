@@ -23,6 +23,7 @@ pub const CanonicalError = std.mem.Allocator.Error || std.Io.Writer.Error || Ref
 
 pub const Options = struct {
     lone_surrogates: enum { reject, escape } = .reject,
+    non_finite: enum { reject, stringify_null } = .reject,
     /// Ordinary JSON.stringify enumerates array-index names first, even
     /// after a model sorts its object keys lexically.
     object_order: enum { lexical, javascript, javascript_insertion } = .lexical,
@@ -336,6 +337,7 @@ const Walk = struct {
     }
 
     fn writeFloat(walk: Walk, number: f64, edge: ?issue_path.Segment) CanonicalError!void {
+        if (walk.options.non_finite == .stringify_null and !std.math.isFinite(number)) return walk.writer.writeAll("null");
         if (std.math.isNan(number)) return walk.refuse(error.CanonicalNan, "NaN", edge, null);
         if (!std.math.isFinite(number)) return walk.refuse(error.CanonicalNonFinite, if (number < 0) "-Infinity" else "Infinity", edge, null);
         return writeNumber(walk.writer, number);
