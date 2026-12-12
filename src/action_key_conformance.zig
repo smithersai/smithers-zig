@@ -1,4 +1,5 @@
 const std = @import("std");
+const capability = @import("capability.zig");
 const key = @import("action_key.zig");
 const keys = @import("keys.zig");
 
@@ -72,4 +73,65 @@ test "caller ActionKey ignores names and schema while an irreversible key keeps 
     const site = try action.ordinalScope(allocator, .standard, "β🪐");
     defer allocator.free(site);
     try std.testing.expectEqualStrings("action/7:🚀/step/g:3:β🪐/v:2:🚀", site);
+}
+
+test "sealed composition keys match the pinned environment and effective ceiling wire" {
+    const allocator = std.testing.allocator;
+    const Json = std.json.Value;
+    const value = try std.json.parseFromSlice(Json, allocator, "{\"lookup\":1}", .{});
+    defer value.deinit();
+    const descriptor = try std.json.parseFromSlice(Json, allocator,
+        \\{"readSet":[{"path":"a","digest":"b"}],"writeSet":[],"boundaryMode":"hard"}
+    , .{});
+    defer descriptor.deinit();
+    const action: key.ActionIdentity = .{
+        .name = "ActionKeys/object",
+        .idempotency_key = .{ .object = value.value.object },
+        .implementation_version = "🚀",
+        .nondeterministic = true,
+        .schemas = .{ .current = .{ .success = .null, .failure = .null } },
+        .boundary_digest = try keys.deriveKey(allocator, .standard, descriptor.value),
+    };
+    var authority = try capability.CapabilitySet.fromGroups(allocator, &.{
+        &.{.{ .action = .@"fs:read", .resource = "src/main.zig" }},
+        &.{
+            .{ .action = .@"net:get", .resource = "api.example" },
+            .{ .action = .@"fs:read", .resource = "src/**" },
+        },
+    });
+    defer authority.deinit();
+    const caps: []const key.CacheEnvironment.Group = &.{
+        .{ .name = "net", .patterns = &.{} },
+        .{ .name = "fs", .patterns = &.{ "ref-a", "ref-b" } },
+    };
+    var context: key.CacheContext = .{
+        .environment = .{ .layers = &.{ "runtime/2", "tools/1" }, .capabilities = caps },
+        .ceiling = &authority,
+    };
+    const first = try action.compositionCandidates(allocator, .standard, "first", "scope", 1, context);
+    const second = try action.compositionCandidates(allocator, .standard, "second", "another-scope", 7, context);
+    try std.testing.expectEqual(first.current, second.current);
+    try std.testing.expectEqualStrings("key1_4991b8c1afd11ca5e2b9bce326aa70a9b14ae6bd79c1810db0be54c1e30f68a8", &first.current.text());
+    try std.testing.expectEqualSlices(keys.StoredKey, first.older(), second.older());
+    const local_first = try action.invocationKey(allocator, .standard, "first", "scope", 1, .v4);
+    const local_second = try action.invocationKey(allocator, .standard, "second", "scope", 1, .v4);
+    try std.testing.expect(!std.mem.eql(u8, &local_first.hash, &local_second.hash));
+
+    var unrestricted = try capability.CapabilitySet.fromGroups(allocator, &.{});
+    defer unrestricted.deinit();
+    context.ceiling = &unrestricted;
+    const no_ceiling = try action.compositionKey(allocator, .standard, "first", "scope", 1, .v4, context);
+    try std.testing.expectEqualStrings("key1_51b48034bd5a9c6384d9e3bb2c66c40dc8787934f1fc23d2ce327f372316b603", &no_ceiling.text());
+    var denied = try capability.CapabilitySet.fromGroups(allocator, &.{&.{}});
+    defer denied.deinit();
+    context.ceiling = &denied;
+    const empty_group = try action.compositionKey(allocator, .standard, "first", "scope", 1, .v4, context);
+    try std.testing.expectEqualStrings("key1_853760f733073ca238027777e77fd2a75379f24819c76f3fee94f5bc305f8f33", &empty_group.text());
+
+    context.ceiling = &authority;
+    context.environment.layers = &.{ "tools/1", "runtime/2" };
+    const new_order = try action.compositionKey(allocator, .standard, "first", "scope", 1, .v4, context);
+    try std.testing.expect(!std.mem.eql(u8, &first.current.hash, &new_order.hash));
+    context.environment.capabilities = &.{ caps[0], caps[0] };
+    try std.testing.expectError(error.InvalidActionKey, action.compositionKey(allocator, .standard, "first", "scope", 1, .v4, context));
 }

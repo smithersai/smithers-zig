@@ -11,6 +11,8 @@ const Json = std.json.Value;
 pub const Error = local.Error || identity.IdentityError;
 pub const Encoding = local.Encoding;
 pub const IdempotencyKey = identity.AllocationIdentity.Idempotency;
+pub const CacheEnvironment = local.CacheEnvironment;
+pub const CacheContext = local.CacheContext;
 pub const encodings: [4]Encoding = .{ .v4, .v3, .v2, .v1 };
 
 pub const Schemas = struct {
@@ -77,8 +79,12 @@ pub const ActionIdentity = struct {
     }
 
     pub fn invocationKey(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, execution: []const u8, scope: []const u8, ordinal: u64, encoding: Encoding) Error!keys.StoredKey {
+        return action.compositionKey(allocator, digest, execution, scope, ordinal, encoding, null);
+    }
+
+    pub fn compositionKey(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, execution: []const u8, scope: []const u8, ordinal: u64, encoding: Encoding, cache: ?CacheContext) Error!keys.StoredKey {
         if (action.tier == .sealed) {
-            if (action.idempotency_key) |idempotency| return action.sealedKey(allocator, digest, execution, idempotency, encoding);
+            if (action.idempotency_key) |idempotency| return action.sealedKey(allocator, digest, address(execution, cache), idempotency, encoding);
         }
         return identity.invocationKey(allocator, digest, .{
             .run_id = execution,
@@ -92,7 +98,7 @@ pub const ActionIdentity = struct {
         });
     }
 
-    fn sealedKey(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, execution: []const u8, idempotency: IdempotencyKey, encoding: Encoding) Error!keys.StoredKey {
+    fn sealedKey(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, place: local.Address, idempotency: IdempotencyKey, encoding: Encoding) Error!keys.StoredKey {
         const material: local.Declaration = switch (idempotency) {
             .object => |object| .{ .caller = .{ .object = object } },
             .string => |value| .{ .declared = .{
@@ -101,7 +107,7 @@ pub const ActionIdentity = struct {
                 .declaration_key = try declarationDigest(allocator, digest, action.schemas.at(encoding) orelse return error.InvalidActionKey),
             } },
         };
-        return local.derive(allocator, digest, execution, .{
+        return local.deriveAddress(allocator, digest, place, .{
             .encoding = encoding,
             .declaration = material,
             .implementation_version = action.implementation_version,
@@ -111,16 +117,24 @@ pub const ActionIdentity = struct {
     }
 
     pub fn candidates(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, execution: []const u8, scope: []const u8, ordinal: u64) Error!CandidateKeys {
-        var result: CandidateKeys = .{ .current = try action.invocationKey(allocator, digest, execution, scope, ordinal, .v4) };
+        return action.compositionCandidates(allocator, digest, execution, scope, ordinal, null);
+    }
+
+    pub fn compositionCandidates(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, execution: []const u8, scope: []const u8, ordinal: u64, cache: ?CacheContext) Error!CandidateKeys {
+        var result: CandidateKeys = .{ .current = try action.compositionKey(allocator, digest, execution, scope, ordinal, .v4, cache) };
         if (action.tier != .sealed) return result;
         const idempotency = action.idempotency_key orelse return result;
         for (encodings[1..]) |encoding| {
             if (idempotency == .string and action.schemas.at(encoding) == null) continue;
-            result.append(try action.sealedKey(allocator, digest, execution, idempotency, encoding));
+            result.append(try action.sealedKey(allocator, digest, address(execution, cache), idempotency, encoding));
         }
         return result;
     }
 };
+
+fn address(execution: []const u8, cache: ?CacheContext) local.Address {
+    return if (cache) |complete| .{ .cache = complete } else .{ .run = execution };
+}
 
 fn declarationDigest(allocator: Allocator, digest: crypto.Digest, schemas: Schemas) Error!keys.StoredKey {
     var fields: std.json.ObjectMap = .empty;

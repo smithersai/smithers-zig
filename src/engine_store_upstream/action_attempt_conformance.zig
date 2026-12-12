@@ -1,6 +1,7 @@
 //! Isolated SQLite and PostgreSQL verification of the keyed action attempt boundary.
 const std = @import("std");
 const action_key = @import("../action_key.zig");
+const capability = @import("../capability.zig");
 const native = @import("action_attempt.zig");
 const db = @import("../database.zig");
 const journal = @import("../journal.zig");
@@ -42,21 +43,16 @@ pub fn verifyReader(writer: *db.DurableWriter) !void {
 }
 
 fn checkReplayKeys(harness: *Harness, store: native.Store, writer: *db.DurableWriter) !void {
-    const Deriver = struct {
-        fn candidates(context: ?*anyopaque, allocator: Allocator, _: Io, id: []const u8, _: native.replay_key.Scope) native.replay_key.Error!action_key.CandidateKeys {
-            const action: *const action_key.ActionIdentity = @ptrCast(@alignCast(context orelse return error.InvalidActionKey));
-            return action.candidates(allocator, .standard, id, "unused", 1);
-        }
-    };
     const allocator = writer.allocator;
     const child = "key-replay-child";
     const parent = "key-replay-parent";
-    var declaration: action_key.ActionIdentity = .{
+    const declaration: action_key.ActionIdentity = .{
         .name = "Replay/action",
         .idempotency_key = .{ .object = .empty },
         .schemas = .{ .current = .{ .success = .null, .failure = .null } },
     };
-    const derive: native.replay_key.Derivation = .{ .context = &declaration, .candidates = Deriver.candidates };
+    var authored: native.replay_key.Authored = .{ .action = declaration, .digest = .standard, .ordinal_scope = "unused", .ordinal = 1 };
+    const derive = authored.derivation();
     const run_store = harness.runsStore(writer);
     try create(run_store, child, owner);
     try create(run_store, parent, owner);
@@ -94,6 +90,19 @@ fn checkReplayKeys(harness: *Harness, store: native.Store, writer: *db.DurableWr
     defer historic.deinit();
     try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, child, &.{}, derive));
     try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, child, &.{parent}, derive));
+
+    var ceiling = try capability.CapabilitySet.fromGroups(allocator, &.{});
+    defer ceiling.deinit();
+    authored.cache = .{ .environment = .{ .layers = &.{"authored-runtime/1"}, .capabilities = &.{} }, .ceiling = &ceiling };
+    const composed = try declaration.compositionCandidates(allocator, .standard, child, "unused", 1, authored.cache);
+    const environment_run = "key-replay-environment";
+    try create(run_store, environment_run, owner);
+    attempt.run = environment_run;
+    attempt.key = composed.older()[0];
+    var cache_record = try store.apply(allocator, attempt, .{ .begin = owner });
+    defer cache_record.deinit();
+    try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, environment_run, &.{}, derive));
+    try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, environment_run, &.{parent}, derive));
 }
 
 pub fn verifySqliteFile(allocator: Allocator, io: Io, library: *const sqlite.Library, path: [:0]const u8) !void {

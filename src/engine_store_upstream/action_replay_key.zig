@@ -1,6 +1,7 @@
 //! Pinned replay-key lookup against attempts owned by the dispatching run.
 const std = @import("std");
 const action = @import("../action_key.zig");
+const crypto = @import("../crypto.zig");
 const keys = @import("../keys.zig");
 const db = @import("../database.zig");
 
@@ -12,6 +13,25 @@ pub const Scope = enum { run, composition };
 pub const Derivation = struct {
     context: ?*anyopaque,
     candidates: *const fn (?*anyopaque, Allocator, Io, []const u8, Scope) Error!action.CandidateKeys,
+};
+
+pub const Authored = struct {
+    action: action.ActionIdentity,
+    digest: crypto.Digest,
+    ordinal_scope: []const u8,
+    ordinal: u64,
+    cache: ?action.CacheContext = null,
+
+    pub fn derivation(authored: *Authored) Derivation {
+        return .{ .context = authored, .candidates = derive };
+    }
+
+    fn derive(context: ?*anyopaque, allocator: Allocator, io: Io, execution: []const u8, scope: Scope) Error!action.CandidateKeys {
+        const authored: *const Authored = @ptrCast(@alignCast(context orelse return error.InvalidActionKey));
+        try io.checkCancel();
+        const cache = if (scope == .composition) authored.cache else null;
+        return authored.action.compositionCandidates(allocator, authored.digest, execution, authored.ordinal_scope, authored.ordinal, cache);
+    }
 };
 
 pub const Probe = struct {
