@@ -18,6 +18,8 @@ const insert_edge = "INSERT INTO memory_note_supersedes " ++
     "ON CONFLICT (namespace_kind, namespace_id, superseder_id, target_id) DO NOTHING";
 
 pub const Clock = model.Clock;
+pub const Cursor = struct { ms: i64, id: []const u8 };
+pub const ReadOptions = struct { newest_first: bool = false, after: ?Cursor = null, transaction: ?*db.Transaction = null };
 
 pub const Index = struct {
     context: ?*anyopaque,
@@ -116,9 +118,17 @@ pub const Store = struct {
     }
 
     pub fn listNotes(store: Store, allocator: Allocator, input: model.ListNotesInput) model.Error!model.OwnedNotes {
+        return store.readNotes(allocator, input, .{});
+    }
+
+    pub fn readNotes(store: Store, allocator: Allocator, input: model.ListNotesInput, options: ReadOptions) model.Error!model.OwnedNotes {
         const namespace = try store.admit(allocator, input.namespace, .read);
         if (input.prefix) |prefix| if (!scope.validText(prefix)) return error.InvalidArgument;
         if (input.limit) |limit| if (limit > model.max_safe_integer) return error.InvalidArgument;
+        if (options.after) |after| {
+            if (!options.newest_first or !model.validTime(after.ms)) return error.InvalidArgument;
+            try model.requireId(after.id);
+        }
         const arena = try model.newArena(allocator);
         errdefer model.release(arena);
         const mask = statusMask(input.status);
@@ -142,10 +152,12 @@ pub const Store = struct {
         const row_limit: ?usize = if (paged) @min(256, @max(64, input.limit.?)) else input.limit;
         reader.page_size = if (paged) row_limit else null;
         const statement = switch (store.writer.client.dialect) {
-            .sqlite => selectNotes(.sqlite),
-            .postgres => db.bindSql(selectNotes(.postgres), .postgres),
+            inline else => |dialect| if (options.newest_first)
+                db.bindSql(selectNotes(dialect, true), dialect)
+            else
+                db.bindSql(selectNotes(dialect, false), dialect),
         };
-        var cursor: ?RowKey = null;
+        var cursor = options.after;
         while (true) {
             reader.count = 0;
             reader.next = null;
@@ -160,7 +172,7 @@ pub const Store = struct {
                 .{ .integer = if (row_limit) |limit| @intCast(limit) else -1 },
                 textValue(ids),
             };
-            store.writer.query(statement, &args, .{ .context = &reader, .row = ListRows.read }) catch |err|
+            store.writer.queryScoped(options.transaction, statement, &args, .{ .context = &reader, .row = ListRows.read }) catch |err|
                 return reader.refusal orelse model.fromDatabase(err);
             if (reader.reachedLimit()) break;
             cursor = reader.next orelse break;
@@ -465,9 +477,14 @@ fn eqlOptional(left: ?[]const u8, right: ?[]const u8) bool {
     return right == null;
 }
 
-fn selectNotes(comptime backend: db.Dialect) []const u8 {
+fn selectNotes(comptime backend: db.Dialect, comptime newest_first: bool) []const u8 {
     const id_rows = if (backend == .sqlite) "SELECT value FROM json_each(?9)" else "SELECT json_array_elements_text(CAST(?9 AS JSON))";
     const limit = if (backend == .sqlite) "?8" else "NULLIF(CAST(?8 AS BIGINT), -1)";
+    const cursor = if (newest_first)
+        "notes.created_at_ms<?6 OR (notes.created_at_ms=?6 AND notes.id>?7)"
+    else
+        "(notes.created_at_ms,notes.id)>(?6,?7)";
+    const order = if (newest_first) "notes.created_at_ms DESC,notes.id" else "notes.created_at_ms,notes.id";
     return "SELECT " ++ rows.columns ++ " FROM memory_notes notes " ++
         \\WHERE notes.namespace_kind = ?1 AND notes.namespace_id = ?2
         \\  AND (CAST(?3 AS TEXT) IS NULL OR substr(notes.id, 1, length(?3)) = ?3)
@@ -480,9 +497,9 @@ fn selectNotes(comptime backend: db.Dialect) []const u8 {
         \\    WHERE edges.namespace_kind = notes.namespace_kind AND edges.namespace_id = notes.namespace_id
         \\      AND edges.target_id = notes.id AND superseder.status = 'accepted'
         \\  ))
-        \\  AND (CAST(?6 AS BIGINT) IS NULL OR (notes.created_at_ms, notes.id) > (?6, ?7))
-    ++ " AND (CAST(?9 AS TEXT) IS NULL OR notes.id IN (" ++ id_rows ++ "))" ++
-        " ORDER BY notes.created_at_ms, notes.id LIMIT " ++ limit;
+    ++ " AND (CAST(?6 AS NUMERIC) IS NULL OR " ++ cursor ++ ")" ++
+        " AND (CAST(?9 AS TEXT) IS NULL OR notes.id IN (" ++ id_rows ++ "))" ++
+        " ORDER BY " ++ order ++ " LIMIT " ++ limit;
 }
 
 fn statusMask(status: model.StatusFilter) u3 {
@@ -497,7 +514,6 @@ fn statusMask(status: model.StatusFilter) u3 {
     }
 }
 
-const RowKey = struct { ms: i64, id: []const u8 };
 const ListRows = struct {
     arena: Allocator,
     scratch: *std.heap.ArenaAllocator,
@@ -507,7 +523,7 @@ const ListRows = struct {
     page_size: ?usize = null,
     count: usize = 0,
     notes: std.ArrayList(model.Note) = .empty,
-    next: ?RowKey = null,
+    next: ?Cursor = null,
     refusal: ?model.Error = null,
 
     fn reachedLimit(reader: ListRows) bool {

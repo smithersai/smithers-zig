@@ -66,6 +66,6 @@ above applies to those dependencies as well as to the vendored engine source.
 
 ## Unicode Character Database
 
-The NFC tables in src/unicode_nfc/ucd.zig were generated from Unicode 16.0.0. The generator records the two input digests. [Unicode Character Database](https://www.unicode.org/Public/16.0.0/ucd/) · [Unicode license](LICENSE-UNICODE)
+The NFC tables in `src/unicode_nfc/ucd.zig` and the NFKC extension and search character ranges in `src/unicode_nfc/search_ucd.zig` are generated from Unicode 16.0.0. The generators record the input digests. [Unicode Character Database](https://www.unicode.org/Public/16.0.0/ucd/) · [Unicode license](LICENSE-UNICODE)
 
 The MCP client name normalizer in `src/mcp/client_unicode_data.zig` uses Unicode 17.0.0 character and normalization properties. The target label case tables in `src/targets/unicode_lower_data.zig` and plan path uppercase tables in `src/plan/unicode_upper_data.zig` use Unicode 17.0.0 casing rules. [Unicode Character Database](https://www.unicode.org/Public/17.0.0/ucd/) · [Unicode license](LICENSE-UNICODE)

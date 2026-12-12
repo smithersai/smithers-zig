@@ -121,6 +121,13 @@ pub const DurableWriter = struct {
         _ = try writer.client.execute(writer.allocator, writer.io, sql, args, sink);
     }
 
+    /// Share the caller's snapshot when a reader participates in a larger pass.
+    pub fn queryScoped(writer: *DurableWriter, scope: ?*Transaction, sql: []const u8, args: []const Value, sink: RowSink) DatabaseError!void {
+        const tx = scope orelse return writer.query(sql, args, sink);
+        if (tx.writer != writer) return error.InvalidTransaction;
+        _ = try tx.execute(sql, args, sink);
+    }
+
     pub fn write(writer: *DurableWriter, body: Body) DatabaseError!void {
         if (writer.client.read_only) return error.UnsupportedBackend;
         return writer.transact(body);

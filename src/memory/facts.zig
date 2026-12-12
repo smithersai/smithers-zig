@@ -50,6 +50,7 @@ pub const ReadOptions = struct {
     newest_first: bool = false,
     keys: ?[]const []const u8 = null,
     after: ?struct { key: []const u8, updated_at_ms: i64 } = null,
+    transaction: ?*Tx = null,
 };
 pub const OwnedFact = model.Owned(Fact);
 pub const OwnedFacts = model.Owned([]const Fact);
@@ -85,7 +86,7 @@ pub const Store = struct {
         var pass: Put = .{
             .namespace = namespace,
             .key = input.key,
-            .searchable = searchable(value, value_json),
+            .searchable = searchableString(value) orelse value_json,
             .args = args(namespace, input.key) ++ [_]db.Value{
                 .{ .text = value_json },                                textValue(tags_json),
                 if (input.ttl_ms) |ttl| .{ .integer = ttl } else .null, .{ .text = provenance_json },
@@ -103,7 +104,7 @@ pub const Store = struct {
         defer if (owned) model.release(arena);
         const statement = db.bindSql("SELECT " ++ columns ++ " FROM memory_facts WHERE " ++ key_predicate ++ " LIMIT 1", store.writer.client.dialect);
         var result: Capture = .{ .allocator = arena.allocator(), .namespace = namespace };
-        try store.scan(statement, &args(namespace, input.key), &result);
+        try store.scan(null, statement, &args(namespace, input.key), &result);
         if (result.facts.items.len == 0) return null;
         if (result.facts.items.len != 1) return error.Store;
         const fact = result.facts.items[0];
@@ -148,7 +149,7 @@ pub const Store = struct {
                 db.bindSql(selectScoped(dialect, false), dialect),
         };
         var result: Capture = .{ .allocator = arena.allocator(), .namespace = namespace };
-        try store.scan(statement, &.{
+        try store.scan(options.transaction, statement, &.{
             .{ .text = @tagName(namespace.kind) },
             .{ .text = namespace.id },
             .{ .integer = try store.now() },
@@ -168,7 +169,7 @@ pub const Store = struct {
         const statement = "SELECT " ++ columns ++ " FROM memory_facts WHERE ttl_ms IS NULL OR updated_at_ms+ttl_ms>?1 " ++
             "ORDER BY namespace_kind,namespace_id,fact_key";
         var result: Capture = .{ .allocator = arena.allocator() };
-        try store.scan(db.bindSql(statement, store.writer.client.dialect), &.{.{ .integer = try store.now() }}, &result);
+        try store.scan(null, db.bindSql(statement, store.writer.client.dialect), &.{.{ .integer = try store.now() }}, &result);
         return .{ .arena = arena, .value = result.facts.items };
     }
 
@@ -179,8 +180,8 @@ pub const Store = struct {
         return pass.deleted;
     }
 
-    fn scan(store: Store, statement: []const u8, bindings: []const db.Value, capture: *Capture) Error!void {
-        store.writer.query(statement, bindings, .{ .context = capture, .row = Capture.read }) catch |err|
+    fn scan(store: Store, transaction: ?*Tx, statement: []const u8, bindings: []const db.Value, capture: *Capture) Error!void {
+        store.writer.queryScoped(transaction, statement, bindings, .{ .context = capture, .row = Capture.read }) catch |err|
             return capture.refusal orelse model.fromDatabase(err);
     }
 
@@ -358,12 +359,17 @@ fn selectScoped(comptime dialect: db.Dialect, comptime newest_first: bool) []con
         "ORDER BY " ++ order ++ " LIMIT " ++ limit;
 }
 
-fn searchable(value: Json, serialized: []const u8) []const u8 {
+pub fn searchableText(allocator: Allocator, value: Json) Error![]const u8 {
+    if (searchableString(value)) |text| return allocator.dupe(u8, text);
+    return json.render(allocator, value);
+}
+
+fn searchableString(value: Json) ?[]const u8 {
     if (value == .string) return value.string;
     if (value == .object) if (value.object.get("content")) |entry| {
         if (entry == .string) return entry.string;
     };
-    return serialized;
+    return null;
 }
 
 fn textValue(value: ?[]const u8) db.Value {

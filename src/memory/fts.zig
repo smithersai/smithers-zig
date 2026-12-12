@@ -9,13 +9,13 @@ const Tx = db.Transaction;
 const Error = db.DatabaseError;
 pub const RecordKind = enum { fact, note };
 
-pub const postgres_search =
-    \\search TSVECTOR GENERATED ALWAYS AS (
-    \\  to_tsvector('simple', regexp_replace(normalize(regexp_replace(
-    \\    normalize((record_key || ' ' || text) COLLATE "pg_c_utf8", NFD),
-    \\    '[\u0300-\u036f]+', '', 'g'), NFC), '[^[:alnum:]]+', ' ', 'g'))
-    \\) STORED
-;
+pub const postgres_search = "search TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple'," ++
+    postgresWords("record_key || ' ' || text") ++ ")) STORED";
+
+pub fn postgresWords(comptime expression: []const u8) []const u8 {
+    return "regexp_replace(normalize(regexp_replace(normalize((" ++ expression ++
+        ") COLLATE \"pg_c_utf8\",NFD),'[\\u0300-\\u036f]+','','g'),NFC),'[^[:alnum:]]+',' ','g')";
+}
 
 pub fn enable(writer: *db.DurableWriter, kind: scope.Kind, now_ms: i64) model.Error!void {
     if (!model.validTime(now_ms)) return error.InvalidArgument;

@@ -1,6 +1,7 @@
 //! Unicode Normalization Form C using pinned UCD tables and algorithmic Hangul.
 const std = @import("std");
 const ucd = @import("unicode_nfc/ucd.zig");
+const search_ucd = @import("unicode_nfc/search_ucd.zig");
 const Allocator = std.mem.Allocator;
 
 pub const version = "16.0.0";
@@ -26,6 +27,16 @@ const syllables_per_initial = vowel_count * trailing_count;
 const syllable_count = leading_count * syllables_per_initial;
 
 pub fn normalize(allocator: Allocator, text: []const u8) Error![]u8 {
+    return normalizeForm(allocator, text, .canonical);
+}
+
+pub fn normalizeCompatibility(allocator: Allocator, text: []const u8) Error![]u8 {
+    return normalizeForm(allocator, text, .compatibility);
+}
+
+const Form = enum { canonical, compatibility };
+
+fn normalizeForm(allocator: Allocator, text: []const u8, comptime form: Form) Error![]u8 {
     for (text) |byte| {
         if (!std.ascii.isAscii(byte)) break;
     } else return allocator.dupe(u8, text);
@@ -33,7 +44,18 @@ pub fn normalize(allocator: Allocator, text: []const u8) Error![]u8 {
     var cursor = view.iterator();
     var points: std.ArrayList(Point) = .empty;
     defer points.deinit(allocator);
-    while (cursor.nextCodepoint()) |character| try decompose(allocator, &points, character);
+    while (cursor.nextCodepoint()) |character| {
+        if (form == .compatibility) {
+            if (std.sort.binarySearch(search_ucd.Mapping, &search_ucd.mappings, character, compareMapping)) |index| {
+                const entry = search_ucd.mappings[index];
+                for (search_ucd.points[entry.offset..][0..entry.len]) |component| {
+                    try points.append(allocator, .{ .value = component, .class = combiningClass(component) });
+                }
+                continue;
+            }
+        }
+        try decompose(allocator, &points, character);
+    }
 
     var start: usize = 0;
     for (points.items, 0..) |point, i| {
@@ -125,6 +147,20 @@ fn compareDecomposition(key: u21, entry: ucd.Decomposition) std.math.Order {
     return std.math.order(key, entry.point);
 }
 
+fn compareMapping(key: u21, entry: search_ucd.Mapping) std.math.Order {
+    return std.math.order(key, entry.point);
+}
+
+pub fn isLetterOrNumber(point: u21) bool {
+    return std.sort.binarySearch(search_ucd.Range, &search_ucd.letters_and_numbers, point, compareRange) != null;
+}
+
+fn compareRange(point: u21, entry: search_ucd.Range) std.math.Order {
+    if (point < entry.first) return .lt;
+    if (point > entry.last) return .gt;
+    return .eq;
+}
+
 fn comparePair(key: u42, entry: ucd.Composition) std.math.Order {
     return std.math.order(key, entry.pair);
 }
@@ -137,4 +173,15 @@ test "normalization reorders marks, preserves equal-class blocking, and composes
         try std.testing.expectEqualStrings(expected, normalized);
     }
     try std.testing.expectError(error.InvalidText, normalize(allocator, "\xed\xa0\x80"));
+}
+
+test "compatibility normalization expands formatting variants and selects Unicode letter and number categories" {
+    const allocator = std.testing.allocator;
+    const normalized = try normalizeCompatibility(allocator, "ℌＡﬃ ｶﾞ ① \u{00a0}e\u{0301}");
+    defer allocator.free(normalized);
+    try std.testing.expectEqualStrings("HAffi ガ 1  é", normalized);
+    try std.testing.expect(isLetterOrNumber(0x00e9));
+    try std.testing.expect(isLetterOrNumber(0x2163));
+    try std.testing.expect(!isLetterOrNumber(0x0301));
+    try std.testing.expect(!isLetterOrNumber(0x1f600));
 }
