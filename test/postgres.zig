@@ -2,6 +2,10 @@ const std = @import("std");
 const smithers = @import("smithers");
 const options = @import("postgres_options");
 
+test "Score observations migrate and commit idempotent claims on PostgreSQL" {
+    try smithers.scorers.ScoreStore.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "Effect SQL queue fences claims and preserves retry and delayed delivery on PostgreSQL" {
     try smithers.effect_queue.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }

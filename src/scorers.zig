@@ -19,6 +19,7 @@ pub const ScorerErrorCode = common.Code;
 pub const Custom = common.Custom;
 pub const Sampling = @import("scorers/sampling.zig").Sampling;
 pub const ScoreGate = @import("scorers/gate.zig");
+pub const ScoreStore = @import("scorers/score_store.zig");
 pub const diff = @import("scorers/diff.zig");
 pub const Command = builtins.Command;
 pub const DiffOptions = builtins.DiffOptions;

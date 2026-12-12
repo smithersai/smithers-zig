@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "Score observations migrate and commit idempotent claims on SQLite" {
+    try smithers.scorers.ScoreStore.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "Effect SQL queue fences claims and preserves retry and delayed delivery on SQLite" {
     try smithers.effect_queue.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
