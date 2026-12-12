@@ -8,7 +8,7 @@ const Ladder = @import("disaster_recovery_fence.zig").Ladder;
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const Error = model.Error;
-const DecodeError = Allocator.Error || error{ArtifactRootDecodeError};
+pub const DecodeError = Allocator.Error || error{ArtifactRootDecodeError};
 pub const Addresses = std.AutoHashMapUnmanaged(artifact.Digest, void);
 
 pub const Snapshot = struct {
@@ -32,6 +32,21 @@ pub fn inspect(allocator: Allocator, writer: *db.DurableWriter) Error!Snapshot {
         else => return error.Sql,
     };
     return snapshot;
+}
+
+/// Add a durable root row. The caller owns the live set; JSON and its
+/// traversal storage are released after each row.
+pub fn addRow(
+    roots: *Addresses,
+    allocator: Allocator,
+    scratch_allocator: Allocator,
+    meta: []const u8,
+    checkpoint: ?[]const u8,
+) DecodeError!void {
+    var scratch: std.heap.ArenaAllocator = .init(scratch_allocator);
+    defer scratch.deinit();
+    try metadata(roots, allocator, scratch.allocator(), meta);
+    if (checkpoint) |bytes| try checkpointRoots(roots, allocator, scratch.allocator(), bytes);
 }
 
 const Inspection = struct {
@@ -64,12 +79,7 @@ const Inspection = struct {
     }
 
     fn scan(inspection: *Inspection, meta: []const u8, checkpoint: ?[]const u8) DecodeError!void {
-        var scratch: std.heap.ArenaAllocator = .init(inspection.snapshot.arena.child_allocator);
-        defer scratch.deinit();
-        const arena = inspection.snapshot.arena.allocator();
-        const roots = &inspection.snapshot.artifacts;
-        try metadata(roots, arena, scratch.allocator(), meta);
-        if (checkpoint) |bytes| try checkpointRoots(roots, arena, scratch.allocator(), bytes);
+        try addRow(&inspection.snapshot.artifacts, inspection.snapshot.arena.allocator(), inspection.snapshot.arena.child_allocator, meta, checkpoint);
     }
 
     fn refuse(inspection: *Inspection, err: DecodeError) db.DatabaseError {

@@ -332,3 +332,11 @@ test "terminal children repair parked parent wakes from committed SQLite evidenc
 test "native retention previews and deletes terminal SQLite histories child first" {
     try smithers.engine_store_upstream.retention.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
+
+test "cross-store SQLite execution roots preserve live ancestors and validate their identities" {
+    try smithers.engine_store_upstream.execution_snapshot_roots.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
+test "native artifact collection preserves marked SQLite roots and the backup lease" {
+    try smithers.engine_store_upstream.artifact_gc.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
