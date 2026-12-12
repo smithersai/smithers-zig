@@ -40,6 +40,7 @@ pub const plan_scheduler_journal = @import("engine_store_upstream/plan_scheduler
 pub const plan_result_executor = @import("engine_store_upstream/plan_result_executor.zig");
 pub const step_cache_fold = @import("engine_store_upstream/step_cache_fold.zig");
 pub const step_cache_publish = @import("engine_store_upstream/step_cache_publish.zig");
+pub const step_cache_replay = @import("engine_store_upstream/step_cache_replay.zig");
 pub const testing = @import("engine_store_upstream/conformance.zig");
 
 /// The caller supplies its engine's join rules for execution identity and
