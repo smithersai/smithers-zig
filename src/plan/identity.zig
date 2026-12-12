@@ -15,13 +15,6 @@ pub fn node(
     resolved: []const ?KeyText,
 ) Error!Json {
     const material = draft.material;
-    var body = try wire.object(arena, &.{
-        .{ .name = "version", .value = wire.str(model.material_version) },
-        .{ .name = "declaration", .value = material.body },
-        .{ .name = "effects", .value = try wire.effects(arena, draft.effects) },
-    });
-    if (material.nondeterministic) try body.object.put(arena, "nondeterministic", .{ .bool = true });
-    if (material.placement) |placement| try body.object.put(arena, "placement", placement);
     var inputs: std.json.ObjectMap = .empty;
     for (material.inputs, 0..) |input, i| {
         const index = try std.fmt.allocPrint(arena, "{d}", .{i});
@@ -33,13 +26,25 @@ pub fn node(
     const sealed = material.kind == .sealed;
     var identity = try wire.object(arena, &.{
         .{ .name = "kind", .value = wire.str(if (sealed) "content" else "plan-declaration") },
-        .{ .name = "body", .value = body },
+        .{ .name = "body", .value = try materialBody(arena, draft) },
         .{ .name = "inputs", .value = .{ .object = inputs } },
         .{ .name = "layers", .value = try sortedStrings(arena, material.layers) },
         .{ .name = "capabilities", .value = capabilities },
     });
     if (!sealed) try identity.object.put(arena, "tier", wire.str(@tagName(material.kind)));
     return identity;
+}
+
+pub fn materialBody(arena: Allocator, draft: model.NodeDraft) Allocator.Error!Json {
+    const material = draft.material;
+    var body = try wire.object(arena, &.{
+        .{ .name = "version", .value = wire.str(model.material_version) },
+        .{ .name = "declaration", .value = material.body },
+        .{ .name = "effects", .value = try wire.effects(arena, draft.effects) },
+    });
+    if (material.nondeterministic) try body.object.put(arena, "nondeterministic", .{ .bool = true });
+    if (material.placement) |placement| try body.object.put(arena, "placement", placement);
+    return body;
 }
 
 fn inputIdentity(
@@ -52,11 +57,15 @@ fn inputIdentity(
     const from = input.dependency() orelse return error.InvalidNode;
     const index = indices.get(from) orelse return error.UnknownDependency;
     const key = resolved[index] orelse return error.UnknownDependency;
+    return referenceIdentity(arena, input, try arena.dupe(u8, &key));
+}
+
+pub fn referenceIdentity(arena: Allocator, input: model.InputRef, digest: []const u8) Allocator.Error!Json {
     const projected = input == .ref and input.ref.path.len != 0;
     const reference = if (projected) "ref-projected" else if (input == .ref) "ref" else "pending";
     var out = try wire.object(arena, &.{
         .{ .name = "kind", .value = wire.str("digest") },
-        .{ .name = "digest", .value = wire.str(try arena.dupe(u8, &key)) },
+        .{ .name = "digest", .value = wire.str(digest) },
         .{ .name = "reference", .value = wire.str(reference) },
     });
     if (projected) try out.object.put(arena, "path", try wire.strings(arena, input.ref.path));

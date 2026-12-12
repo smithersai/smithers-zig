@@ -64,7 +64,7 @@ fn declarations(allocator: Allocator, values: []const file_set.Declaration) Allo
     return out;
 }
 
-fn entryValue(allocator: Allocator, entry: file_set.Entry) Allocator.Error!Json {
+pub fn entryValue(allocator: Allocator, entry: file_set.Entry) Allocator.Error!Json {
     return switch (entry) {
         .path => |path| str(path),
         .tree_artifact => |path| object(allocator, &.{

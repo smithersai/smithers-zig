@@ -10,6 +10,7 @@ const identity = @import("plan/identity.zig");
 const wire = @import("plan/wire.zig");
 
 pub const file_set = @import("plan/file_set.zig");
+pub const dispatch_identity = @import("plan/dispatch_identity.zig");
 pub const scheduling = @import("plan/scheduling.zig");
 pub const authoring = @import("plan/node.zig");
 pub const Node = authoring.Node;
@@ -476,5 +477,6 @@ test "cyclic, unknown, duplicate and forbidden plans fail before dispatch" {
 
 test {
     _ = authoring;
+    _ = dispatch_identity;
     _ = scheduling;
 }
