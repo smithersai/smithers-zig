@@ -94,6 +94,16 @@ pub fn Plan(comptime Row: type) type {
             try plan.validate();
             const input = try source.toArray(allocator);
             defer allocator.free(input);
+            return plan.runValidated(allocator, input);
+        }
+
+        /// Evaluates a local, already materialized source view.
+        pub fn runRows(plan: Self, allocator: std.mem.Allocator, input: []const Row) (std.mem.Allocator.Error || ExpressionError || OptionsError)![]Row {
+            try plan.validate();
+            return plan.runValidated(allocator, input);
+        }
+
+        fn runValidated(plan: Self, allocator: std.mem.Allocator, input: []const Row) std.mem.Allocator.Error![]Row {
             var shown: std.ArrayList(Ranked) = .empty;
             defer shown.deinit(allocator);
             const Eval = Evaluator(Row);

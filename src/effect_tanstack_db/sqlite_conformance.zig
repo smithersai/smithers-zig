@@ -5,6 +5,8 @@ const collection = @import("collection.zig");
 const schema = @import("schema.zig");
 const local = @import("sqlite.zig");
 const wire = @import("sqlite_wire.zig");
+const planner = @import("query.zig");
+const reactive = @import("live_query.zig");
 
 const Allocator = std.mem.Allocator;
 const packed_tag = "{\"__tanstack_db_persisted_type__\":\"Temporal.Instant\",\"value\":\"x\"}";
@@ -124,6 +126,7 @@ pub fn conformance(allocator: Allocator, io: std.Io, library_path: []const u8) !
     const table = try wire.tableName(initial.allocator(), zero.id, false);
     const query = try std.fmt.allocPrint(initial.allocator(), "SELECT count(*) FROM {s} WHERE key = 'n:-0'", .{table});
     try expectInt(&writer_a, query, 1);
+    try liveQuery(allocator, io, library_path);
 }
 
 fn pinnedFixture(writer: *db.DurableWriter) !void {
@@ -186,4 +189,162 @@ fn expectInt(writer: *db.DurableWriter, sql: []const u8, expected: i64) !void {
     var query: Query = .{};
     try writer.query(sql, &.{}, .{ .context = &query, .row = Query.row });
     try std.testing.expectEqual(@as(?i64, expected), query.value);
+}
+
+const Rank = struct { id: []const u8, rank: u32 };
+const Ranked = collection.Collection(Rank);
+const RankQuery = reactive.LiveQuery(Rank);
+const rank_codec = schema.JsonCodec(Rank, rankKey, rankValid);
+
+fn rankKey(row: Rank) schema.Key {
+    return .{ .string = row.id };
+}
+
+fn rankValid(_: Rank) bool {
+    return true;
+}
+
+fn rankField(_: ?*const anyopaque, row: Rank, name: []const u8) planner.Value {
+    return if (std.mem.eql(u8, name, "rank")) .{ .number = @floatFromInt(row.rank) } else .missing;
+}
+
+pub fn liveQuery(allocator: Allocator, io: std.Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try temp.dir.realPath(io, &path_buffer);
+    const filename = try std.fmt.allocPrintSentinel(allocator, "{s}/view.sqlite", .{path_buffer[0..len]}, 0);
+    defer allocator.free(filename);
+    const definition: collection.Definition = .{ .id = "queries:ranked", .schemaVersion = 1 };
+    const rank: planner.Expr = .{ .field = "rank" };
+    const zero: planner.Expr = .{ .literal = .{ .number = 0 } };
+    const admitted: planner.Expr = .{ .gt = .{ .left = &rank, .right = &zero } };
+    const plan: planner.Plan(Rank) = .{
+        .fields = .{ .get = rankField },
+        .where = &admitted,
+        .order = .{ .by = &rank, .direction = .desc },
+        .window = .{ .limit = 1 },
+    };
+    const immediate: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+    const deadline: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(4000) };
+
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer connection.close() catch |err| std.log.err("closing SQL live query source: {t}", .{err});
+    var writer: db.DurableWriter = .{ .client = connection.service(), .allocator = allocator, .io = io, .observer = observer };
+    const store: local.Store = .{ .writer = &writer, .clock = clock };
+    {
+        var seed = (try Ranked.open(allocator, io, definition, rank_codec, .{}, store.storage())).ok;
+        defer seed.deinit();
+        const tx = (try seed.insert(&.{
+            "{\"id\":\"a\",\"rank\":2}", "{\"id\":\"b\",\"rank\":4}", "{\"id\":\"c\",\"rank\":1}", "{\"id\":\"hidden\",\"rank\":0}",
+        })).ok;
+        try std.testing.expectEqual(.persisted, try seed.persist(io, tx));
+    }
+
+    var source = (try Ranked.open(allocator, io, definition, rank_codec, .{}, store.storage())).ok;
+    defer source.deinit();
+    const first_mutation: collection.Mutation = .{ .update = .{ .key = .{ .string = "a" }, .value = "{\"id\":\"a\",\"rank\":7}" } };
+    const pending = (try source.prepare(&.{first_mutation})).ok;
+    const committed = (try RankQuery.open(allocator, io, &source, plan, .{ .result_bytes = 30 })).ok;
+    defer committed.deinit() catch |err| std.log.err("closing SQL committed live query: {t}", .{err});
+    const optimistic = (try RankQuery.open(allocator, io, &source, plan, .{ .view = .optimistic })).ok;
+    defer optimistic.deinit() catch |err| std.log.err("closing SQL optimistic live query: {t}", .{err});
+
+    var settled = try committed.subscribeRows();
+    var overlay = try optimistic.subscribeRows();
+    var initial = (try settled.next(immediate)).ok;
+    defer initial.deinit();
+    try std.testing.expectEqual(@as(u64, 0), initial.sourceVersion());
+    try std.testing.expectEqualStrings("b", initial.rows()[0].id);
+    var initial_overlay = (try overlay.next(immediate)).ok;
+    defer initial_overlay.deinit();
+    try std.testing.expectEqualStrings("a", initial_overlay.rows()[0].id);
+    try std.testing.expectEqual(@as(u32, 7), initial_overlay.rows()[0].rank);
+
+    const table = try wire.tableName(allocator, definition.id, false);
+    defer allocator.free(table);
+    const failure = try std.fmt.allocPrint(allocator, "CREATE TRIGGER live_forced_failure BEFORE UPDATE ON {s} " ++
+        "WHEN NEW.key='s:a' BEGIN SELECT RAISE(ABORT,'synthetic query write failure'); END", .{table});
+    defer allocator.free(failure);
+    try execute(&writer, failure, &.{});
+    try std.testing.expectEqual(error.Constraint, (try source.persist(io, pending)).failed.cause);
+    try std.testing.expectError(error.Timeout, settled.next(immediate));
+    var rejected = (try overlay.next(immediate)).ok;
+    defer rejected.deinit();
+    try std.testing.expectEqualStrings("b", rejected.rows()[0].id);
+    try execute(&writer, "DROP TRIGGER live_forced_failure", &.{});
+
+    var waiter = try io.concurrent(RankQuery.Rows.next, .{ &settled, deadline });
+    defer if (waiter.any_future != null) {
+        if (waiter.cancel(io)) |result| {
+            if (result == .ok) {
+                var owned = result.ok;
+                owned.deinit();
+            }
+        } else |err| switch (err) {
+            error.Canceled, error.Closed => {},
+            else => std.log.err("canceling SQL live query waiter: {t}", .{err}),
+        }
+    };
+    const saved = (try source.prepare(&.{ first_mutation, .{ .delete = .{ .string = "b" } } })).ok;
+    try std.testing.expectEqual(.persisted, try source.persist(io, saved));
+    var second_read = (try waiter.await(io)).ok;
+    defer second_read.deinit();
+    try std.testing.expectEqual(saved.id, second_read.sourceVersion());
+    try std.testing.expectEqualStrings("a", second_read.rows()[0].id);
+    try std.testing.expectEqual(@as(u32, 7), second_read.rows()[0].rank);
+    try std.testing.expectEqualStrings("b", initial.rows()[0].id);
+    try std.testing.expectError(error.Timeout, settled.next(immediate));
+
+    for ([_]u32{ 8, 9, 10 }) |number| {
+        const next_row = try std.fmt.allocPrint(allocator, "{{\"id\":\"a\",\"rank\":{d}}}", .{number});
+        defer allocator.free(next_row);
+        const tx = (try source.prepare(&.{.{ .update = .{ .key = .{ .string = "a" }, .value = next_row } }})).ok;
+        try std.testing.expectEqual(.persisted, try source.persist(io, tx));
+    }
+    var latest = (try settled.next(immediate)).ok;
+    defer latest.deinit();
+    try std.testing.expectEqual(@as(u32, 10), latest.rows()[0].rank);
+    try std.testing.expectError(error.Timeout, settled.next(immediate));
+
+    const too_large = try committed.setWindow(null, 2);
+    try std.testing.expectEqual(error.ResultLimit, too_large.fail.cause);
+    try std.testing.expectEqual(@as(usize, 1), committed.getWindow().?.limit);
+    try std.testing.expectError(error.Timeout, settled.next(immediate));
+    try std.testing.expectEqual(.ok, try committed.setWindow(1, null));
+    var shifted = (try settled.next(immediate)).ok;
+    defer shifted.deinit();
+    try std.testing.expectEqualStrings("c", shifted.rows()[0].id);
+
+    var closing = try io.concurrent(RankQuery.Rows.next, .{ &settled, deadline });
+    defer if (closing.any_future != null) {
+        if (closing.cancel(io)) |result| {
+            if (result == .ok) {
+                var owned = result.ok;
+                owned.deinit();
+            }
+        } else |err| switch (err) {
+            error.Canceled, error.Closed => {},
+            else => std.log.err("canceling SQL closing query waiter: {t}", .{err}),
+        }
+    };
+    try committed.close();
+    try std.testing.expectError(error.Closed, closing.await(io));
+    try std.testing.expectEqualStrings("b", initial.rows()[0].id);
+
+    var second_connection = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer second_connection.close() catch |err| std.log.err("closing SQL restored query source: {t}", .{err});
+    var second_writer: db.DurableWriter = .{ .client = second_connection.service(), .allocator = allocator, .io = io, .observer = observer };
+    const restored_store: local.Store = .{ .writer = &second_writer, .clock = clock };
+    var restored = (try Ranked.open(allocator, io, definition, rank_codec, .{}, restored_store.storage())).ok;
+    defer restored.deinit();
+    const restored_query = (try RankQuery.open(allocator, io, &restored, plan, .{})).ok;
+    defer restored_query.deinit() catch |err| std.log.err("closing SQL restored live query: {t}", .{err});
+    var newest = (try restored_query.current()).ok;
+    defer newest.deinit();
+    try std.testing.expectEqual(@as(u64, 0), newest.sourceVersion());
+    try std.testing.expectEqualStrings("a", newest.rows()[0].id);
+    try std.testing.expectEqual(@as(u32, 10), newest.rows()[0].rank);
 }

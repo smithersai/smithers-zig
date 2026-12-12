@@ -7,6 +7,7 @@ const Arena = std.heap.ArenaAllocator;
 const Key = schema.Key;
 pub const HostError = Allocator.Error || std.Io.Cancelable;
 pub const Operation = enum { insert, update, delete };
+pub const View = enum { optimistic, committed };
 pub const Definition = struct { id: []const u8, schemaVersion: u32 = 0 };
 pub const Limits = struct {
     rows: usize = 65_536,
@@ -75,7 +76,15 @@ pub fn Collection(comptime Row: type) type {
             /// publication. Read APIs are permitted inside the callback.
             publish: *const fn (?*anyopaque, []const Change) void,
         };
-        const Registration = struct { id: u64, listener: Listener };
+        pub const CommitListener = struct {
+            context: ?*anyopaque,
+            /// Inline after a complete local settlement. In committed views,
+            /// rows are already durable and the pending overlay is gone.
+            publish: *const fn (?*anyopaque, u64) void,
+        };
+        const Subscription = union(enum) { visible: Listener, committed: CommitListener };
+        const Registration = struct { id: u64, listener: Subscription };
+        const SubscribeError = Allocator.Error || error{ Busy, SubscriptionLimit };
 
         allocator: Allocator,
         definition: Definition,
@@ -84,6 +93,7 @@ pub fn Collection(comptime Row: type) type {
         limits: Limits,
         rows: Rows = .empty,
         committed_bytes: usize = 0,
+        committed_version: u64 = 0,
         pending: ?Batch = null,
         listeners: std.ArrayList(Registration) = .empty,
         next_id: u64 = 1,
@@ -150,13 +160,21 @@ pub fn Collection(comptime Row: type) type {
 
         /// Returned row data borrows the collection until its next mutation.
         pub fn get(self: *const Self, key: Key) ?Row {
-            if (self.pending) |pending| {
-                if (pending.index.get(key)) |index| {
-                    const fresh = pending.edits[index].fresh orelse return null;
-                    return fresh.value;
+            return if (self.rowForView(key, .optimistic)) |owned| owned.value else null;
+        }
+
+        /// Wire bytes belong to the selected row and borrow the source.
+        pub fn rowBytes(self: *const Self, key: Key, view: View) ?[]const u8 {
+            return if (self.rowForView(key, view)) |owned| owned.encoded else null;
+        }
+
+        fn rowForView(self: *const Self, key: Key, view: View) ?*Owned {
+            if (view == .optimistic) {
+                if (self.pending) |pending| {
+                    if (pending.index.get(key)) |index| return pending.edits[index].fresh;
                 }
             }
-            return if (self.rows.get(key)) |owned| owned.value else null;
+            return self.rows.get(key);
         }
 
         pub fn isSynced(self: *const Self, key: Key) bool {
@@ -171,25 +189,36 @@ pub fn Collection(comptime Row: type) type {
         /// The returned slice is caller-owned. The rows borrow the collection
         /// until its next mutation.
         pub fn toArray(self: *const Self, allocator: Allocator) Allocator.Error![]Row {
+            return self.rowsForView(allocator, .optimistic);
+        }
+
+        /// The slice is owned, with rows borrowing the serialized source.
+        pub fn rowsForView(self: *const Self, allocator: Allocator, view: View) Allocator.Error![]Row {
             var rows: std.ArrayList(Row) = .empty;
             defer rows.deinit(allocator);
             try rows.ensureTotalCapacity(allocator, self.rows.count());
             for (self.rows.keys()) |key| {
-                if (self.get(key)) |row| rows.appendAssumeCapacity(row);
+                if (self.rowForView(key, view)) |row| rows.appendAssumeCapacity(row.value);
             }
-            if (self.pending) |pending| {
-                for (pending.edits) |edit| {
-                    if (edit.type == .insert) try rows.append(allocator, edit.fresh.?.value);
+            if (view == .optimistic) {
+                if (self.pending) |pending| {
+                    for (pending.edits) |edit| {
+                        if (edit.type == .insert) try rows.append(allocator, edit.fresh.?.value);
+                    }
                 }
             }
             return rows.toOwnedSlice(allocator);
         }
 
+        /// A version local to this open collection. Restored rows start at
+        /// version zero and each later successful write advances it.
+        pub fn committedVersion(self: *const Self) u64 {
+            return self.committed_version;
+        }
+
         /// Registers before sending an optional initial insert batch.
-        pub fn subscribe(self: *Self, listener: Listener, initial: bool) (Allocator.Error || error{ Busy, SubscriptionLimit })!u64 {
-            if (self.busy) return error.Busy;
-            if (self.listeners.items.len == self.limits.listeners or self.next_listener == std.math.maxInt(u64)) return error.SubscriptionLimit;
-            const id = self.next_listener;
+        pub fn subscribe(self: *Self, listener: Listener, initial: bool) SubscribeError!u64 {
+            try self.checkSubscription();
             var scratch: Arena = .init(self.allocator);
             defer scratch.deinit();
             const changes = if (initial) blk: {
@@ -198,13 +227,37 @@ pub fn Collection(comptime Row: type) type {
                 for (rows, events) |row, *event| event.* = .{ .type = .insert, .key = self.codec.get_key(self.codec.context, row), .value = row };
                 break :blk events;
             } else &.{};
-            try self.listeners.append(self.allocator, .{ .id = id, .listener = listener });
-            self.next_listener += 1;
+            const id = try self.register(.{ .visible = listener });
             if (initial) {
                 self.busy = true;
                 defer self.busy = false;
                 listener.publish(listener.context, changes);
             }
+            return id;
+        }
+
+        /// Registers before optional replay of the installed version. Source
+        /// controls and mutations share one serialized collection owner.
+        pub fn subscribeCommitted(self: *Self, listener: CommitListener, initial: bool) SubscribeError!u64 {
+            try self.checkSubscription();
+            const id = try self.register(.{ .committed = listener });
+            if (initial) {
+                self.busy = true;
+                defer self.busy = false;
+                listener.publish(listener.context, self.committed_version);
+            }
+            return id;
+        }
+
+        fn checkSubscription(self: *const Self) SubscribeError!void {
+            if (self.busy) return error.Busy;
+            if (self.listeners.items.len == self.limits.listeners or self.next_listener == std.math.maxInt(u64)) return error.SubscriptionLimit;
+        }
+
+        fn register(self: *Self, listener: Subscription) Allocator.Error!u64 {
+            const id = self.next_listener;
+            try self.listeners.append(self.allocator, .{ .id = id, .listener = listener });
+            self.next_listener += 1;
             return id;
         }
 
@@ -371,6 +424,13 @@ pub fn Collection(comptime Row: type) type {
                 };
             }
             self.accept();
+            self.committed_version = tx.id;
+            for (self.listeners.items) |registration| {
+                if (registration.listener == .committed) {
+                    const listener = registration.listener.committed;
+                    listener.publish(listener.context, tx.id);
+                }
+            }
             return .persisted;
         }
 
@@ -420,7 +480,12 @@ pub fn Collection(comptime Row: type) type {
             const previous = self.busy;
             self.busy = true;
             defer self.busy = previous;
-            for (self.listeners.items) |registration| registration.listener.publish(registration.listener.context, changes);
+            for (self.listeners.items) |registration| {
+                if (registration.listener == .visible) {
+                    const listener = registration.listener.visible;
+                    listener.publish(listener.context, changes);
+                }
+            }
         }
 
         fn decode(self: *const Self, encoded: []const u8) (schema.CodecError || error{InvalidKey})!*Owned {

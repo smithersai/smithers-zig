@@ -275,3 +275,114 @@ test "TanStack stage and rollback release owned rows at every allocation failure
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
+
+test "TanStack live query coalesces optimistic publications and owns retained rows" {
+    const allocator = std.testing.allocator;
+    const runtime = std.testing.io;
+    var source = (try Items.local(allocator, definition, codec, .{}, &.{a})).ok;
+    defer source.deinit();
+    const order: db.query.Expr = .{ .field = "n" };
+    const open = try db.LiveQuery(Item).open(allocator, runtime, &source, .{
+        .fields = .{ .get = field },
+        .order = .{ .by = &order, .direction = .desc },
+    }, .{ .view = .optimistic });
+    const live = open.ok;
+    var released = false;
+    defer if (!released) live.deinit() catch |err| std.log.err("closing local live query: {t}", .{err});
+    var stream = try live.subscribeRows();
+    const immediate: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+    var first = (try stream.next(immediate)).ok;
+    defer first.deinit();
+    try equal(@as(usize, 1), first.rows().len);
+    try string("a", first.rows()[0].id);
+    const tx = (try source.insert(&.{b})).ok;
+    _ = try source.rollback(tx, error.Rejected);
+    const later = (try source.insert(&.{c})).ok;
+    try equal(.persisted, try source.persist(runtime, later));
+    var last = (try stream.next(immediate)).ok;
+    defer last.deinit();
+    try equal(@as(usize, 2), last.rows().len);
+    try string("c", last.rows()[0].id);
+    try string("a", last.rows()[1].id);
+    try live.deinit();
+    released = true;
+    try string("a", first.rows()[0].id);
+    try string("c", last.rows()[0].id);
+}
+
+test "TanStack live query keeps its settled result when a projection fails and recovers on a later commit" {
+    const allocator = std.testing.allocator;
+    const runtime = std.testing.io;
+    var source = (try Items.local(allocator, definition, codec, .{}, &.{a})).ok;
+    defer source.deinit();
+    const live = (try db.LiveQuery(Item).open(allocator, runtime, &source, .{
+        .fields = .{ .get = field },
+    }, .{ .result_bytes = 50 })).ok;
+    defer live.deinit() catch |err| std.log.err("closing local live query: {t}", .{err});
+    var stream = try live.subscribeRows();
+    const immediate: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+    var first = (try stream.next(immediate)).ok;
+    defer first.deinit();
+    const too_large = (try source.prepare(&.{.{ .update = .{
+        .key = .{ .string = "a" },
+        .value = "{\"id\":\"a\",\"n\":2,\"tag\":\"This is an ordinary valid source row that exceeds the query budget\"}",
+    } }})).ok;
+    try equal(.persisted, try source.persist(runtime, too_large));
+    const broken = (try stream.next(immediate)).fail;
+    try string("LoadFailed", broken._tag);
+    try equal(error.ResultLimit, broken.cause);
+    var settled = (try live.current()).ok;
+    defer settled.deinit();
+    try equal(@as(i32, 1), settled.rows()[0].n);
+    try equal(@as(i32, 2), source.get(.{ .string = "a" }).?.n);
+    const repair = (try source.prepare(&.{.{ .update = .{
+        .key = .{ .string = "a" },
+        .value = "{\"id\":\"a\",\"n\":3}",
+    } }})).ok;
+    try equal(.persisted, try source.persist(runtime, repair));
+    var recovered = (try stream.next(immediate)).ok;
+    defer recovered.deinit();
+    try equal(@as(i32, 3), recovered.rows()[0].n);
+    try equal(repair.id, recovered.sourceVersion());
+}
+
+test "TanStack live query releases projections and subscriptions across allocation failures" {
+    const Exercise = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const runtime = std.testing.io;
+            var source = (try Items.local(allocator, definition, codec, .{}, &.{a})).ok;
+            defer source.deinit();
+            const rank: db.query.Expr = .{ .field = "n" };
+            const opened = try db.LiveQuery(Item).open(allocator, runtime, &source, .{
+                .fields = .{ .get = field },
+                .order = .{ .by = &rank },
+                .window = .{ .limit = 2 },
+            }, .{});
+            const live = switch (opened) {
+                .ok => |owner| owner,
+                .fail => |failure| return failure.cause,
+            };
+            defer live.deinit() catch |err| std.log.err("closing allocation-test live query: {t}", .{err});
+            var stream = try live.subscribeRows();
+            const immediate: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+            var initial = switch (try stream.next(immediate)) {
+                .ok => |snapshot| snapshot,
+                .fail => |failure| return failure.cause,
+            };
+            defer initial.deinit();
+            const tx = (try source.insert(&.{c})).ok;
+            try equal(.persisted, try source.persist(runtime, tx));
+            var latest = switch (try stream.next(immediate)) {
+                .ok => |snapshot| snapshot,
+                .fail => |failure| return failure.cause,
+            };
+            defer latest.deinit();
+            try equal(@as(usize, 2), latest.rows().len);
+            switch (try live.setWindow(1, 1)) {
+                .ok => {},
+                .fail => |failure| return failure.cause,
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+}
