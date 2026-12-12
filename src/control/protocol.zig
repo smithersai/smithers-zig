@@ -231,12 +231,19 @@ pub const ControlError = union(enum) {
     PlanDenied: []const u8,
     LaunchFailed: []const u8,
     AlreadyResolved: []const u8,
+    NotificationError: NotificationFailure,
     PlanDigestMismatch: PlanMismatch,
     EnvelopeMismatch: PlanMismatch,
     InvalidInput: []const u8,
     PersistenceError: []const u8,
     Unavailable: []const u8,
 
+    pub const NotificationFailure = struct {
+        code: @import("../notifications.zig").NotificationErrorCode,
+        notificationId: []const u8,
+        message: []const u8,
+        path: ?[]const u8 = null,
+    };
     pub const PlanMismatch = struct { planId: []const u8, expected: []const u8, actual: []const u8 };
 
     pub fn encode(fault: ControlError, allocator: std.mem.Allocator) !json.Json {
@@ -253,6 +260,13 @@ pub const ControlError = union(enum) {
             .PlanDenied => |id| objectFrom(allocator, .{ ._tag = "/control/PlanDenied", .code = "plan_denied", .planId = id }),
             .LaunchFailed => |id| objectFrom(allocator, .{ ._tag = "/control/LaunchFailed", .code = "launch_failed", .runId = id, .message = "The host could not admit the approved execution" }),
             .AlreadyResolved => |id| objectFrom(allocator, .{ ._tag = "/control/AlreadyResolved", .code = "already_resolved", .requestId = id }),
+            .NotificationError => |notice| objectFrom(allocator, .{
+                ._tag = "/notifications/NotificationError",
+                .code = notice.code,
+                .notificationId = notice.notificationId,
+                .message = notice.message,
+                .path = notice.path,
+            }),
             .PlanDigestMismatch, .EnvelopeMismatch => |values| objectFrom(allocator, .{
                 ._tag = if (fault == .PlanDigestMismatch) "/control/PlanDigestMismatch" else "/control/EnvelopeMismatch",
                 .code = if (fault == .PlanDigestMismatch) "plan_digest_mismatch" else "envelope_mismatch",
@@ -272,6 +286,8 @@ pub const ControlError = union(enum) {
                     "Could not commit the plan and its creation entry"
                 else if (std.mem.eql(u8, operation, "run"))
                     "Could not commit the native run and its launch receipt"
+                else if (std.mem.eql(u8, operation, "control.steer.notification"))
+                    "Could not record the steering notification"
                 else
                     "Could not read durable run state",
             }),

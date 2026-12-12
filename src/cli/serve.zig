@@ -100,6 +100,10 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const service = native.service();
     const cancel: smithers.control.cancel.Service = .{ .history = &history, .redactor = .structural, .store = service.store };
     if (arguments.writable) try cancel.initialize();
+    const steer: ?smithers.control.steer.SqliteService = if (arguments.writable and try native.hasTable("control_mutations"))
+        .{ .history = &history, .redactor = .structural, .store = service.store }
+    else
+        null;
     var discovery: flow_discovery.FlowDiscovery = undefined;
     if (arguments.flow_root) |path| try discovery.init(allocator, io, path);
     defer if (arguments.flow_root != null) discovery.deinit();
@@ -139,6 +143,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .plans = native.catalog.plans(),
         },
         .cancel_service = if (arguments.writable) cancel.port() else null,
+        .steer_service = if (steer) |*admission| admission.service() else null,
         .flow_source = if (arguments.flow_root != null) discovery.source() else null,
         .trigger_store = trigger_store,
         .execution_source = if (executions) |*engine| engine.service() else null,
