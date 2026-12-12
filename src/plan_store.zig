@@ -7,6 +7,10 @@ const storage = @import("engine_store.zig");
 const model = @import("plan_store/model.zig");
 const snapshot = @import("plan_store/snapshot.zig");
 
+pub const sql = @import("plan_store/sql.zig");
+pub const migrations = @import("plan_store/migrations.zig").set;
+pub const testing = @import("plan_store/sql_conformance.zig");
+
 const Allocator = std.mem.Allocator;
 pub const PlanStoreError = model.PlanStoreError;
 pub const PlanStoreErrorCode = model.PlanStoreErrorCode;

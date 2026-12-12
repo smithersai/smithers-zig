@@ -115,7 +115,12 @@ pub fn decode(allocator: Allocator, digest: crypto.Digest, bytes: []const u8) Er
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidPlan,
     };
-    const input = try decode_wire.plan(arena, value);
+    return decodeValue(allocator, arena, digest, value);
+}
+
+/// Verifies a decoded wire value and returns a plan with independent ownership.
+pub fn decodeValue(allocator: Allocator, scratch: Allocator, digest: crypto.Digest, value: Json) Error!Plan {
+    const input = try decode_wire.plan(scratch, value);
     var checked = build(allocator, digest, input.plan_id, input.flow, input.generation, input.sources) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.DigestFailed, error.GraphTooLarge => |specific| specific,
@@ -129,6 +134,27 @@ pub fn decode(allocator: Allocator, digest: crypto.Digest, bytes: []const u8) Er
     defer allocator.free(expected);
     if (!std.mem.eql(u8, supplied, expected)) return error.InvalidPlan;
     return checked;
+}
+
+/// Encodes a full plan node using the same projection as the plan wire format.
+pub fn encodeNode(allocator: Allocator, node: PlanNode) canonical.CanonicalError![]u8 {
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    return canonical.serialize(allocator, try nodeValue(scratch.allocator(), node, true));
+}
+
+/// Derives the prior generation's approval identity from a verified snapshot.
+pub fn prefixDigest(allocator: Allocator, digest: crypto.Digest, verified: Plan) Error!keys.StoredKey {
+    if (verified.generation == 0) return error.InvalidPlan;
+    const first = generationStart(verified);
+    if (first == verified.nodes.len) return error.InvalidPlan;
+    return approvalDigest(allocator, digest, verified.plan_id, verified.flow, verified.nodes[0..first]);
+}
+
+pub fn generationStart(plan: Plan) usize {
+    var start = plan.nodes.len;
+    while (start > 0 and plan.nodes[start - 1].generation == plan.generation) start -= 1;
+    return start;
 }
 
 pub fn append(plan: Plan, allocator: Allocator, digest: crypto.Digest, nodes: []const NodeDraft) Error!Plan {

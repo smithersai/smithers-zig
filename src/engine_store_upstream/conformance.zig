@@ -122,6 +122,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try step_cache_fold.verify(writer);
     try plan_inputs.verify(writer);
     try plan_scheduler.verify(writer);
+    try @import("../plan_store.zig").testing.verify(writer);
     try plan_result.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
