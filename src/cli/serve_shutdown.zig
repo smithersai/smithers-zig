@@ -1,4 +1,4 @@
-//! POSIX termination joins gateway request scopes before the CLI flushes telemetry.
+//! POSIX termination joins server request scopes before releasing CLI services.
 const builtin = @import("builtin");
 const std = @import("std");
 const smithers = @import("smithers");
@@ -16,6 +16,10 @@ pub const Signals = if (supported) PosixSignals else struct {
     pub fn deinit(_: @This()) void {}
 
     pub fn run(_: @This(), _: *Server, _: std.mem.Allocator, _: Io, _: usize) error{OtlpSignalsUnavailable}!u8 {
+        return error.OtlpSignalsUnavailable;
+    }
+
+    pub fn runTask(_: @This(), _: Io, comptime task: anytype, _: std.meta.ArgsTuple(@TypeOf(task))) error{OtlpSignalsUnavailable}!u8 {
         return error.OtlpSignalsUnavailable;
     }
 };
@@ -44,13 +48,17 @@ const PosixSignals = struct {
         posix.sigaction(.INT, &signals.interrupt, null);
     }
 
-    pub fn run(_: PosixSignals, server: *Server, allocator: std.mem.Allocator, io: Io, connections: usize) !u8 {
+    pub fn run(signals: PosixSignals, server: *Server, allocator: std.mem.Allocator, io: Io, connections: usize) !u8 {
+        return signals.runTask(io, Server.run, .{ server, allocator, io, connections });
+    }
+
+    pub fn runTask(_: PosixSignals, io: Io, comptime task: anytype, args: std.meta.ArgsTuple(@TypeOf(task))) !u8 {
         const Result = union(enum) { listening: anyerror!void, signal: Io.Cancelable!u8 };
         var results: [2]Result = undefined;
         var tasks: Io.Select(Result) = .init(io, &results);
         defer tasks.cancelDiscard();
         try tasks.concurrent(.signal, wait, .{io});
-        try tasks.concurrent(.listening, Server.run, .{ server, allocator, io, connections });
+        try tasks.concurrent(.listening, task, args);
         return switch (try tasks.await()) {
             .listening => |outcome| block: {
                 try outcome;

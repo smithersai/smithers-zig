@@ -95,6 +95,17 @@ zig-out/bin/smithers-zig runs count --state /path/to/workspace.sqlite \
   --sqlite-library /path/to/libsqlite3.so --since 2026-12-01
 ```
 
+## Local build cache
+
+`serve-cache` starts the native result cache on loopback. Use an existing private directory, a trusted SQLite library with JSON support, and a cache namespace. The cache creates its own SQLite database and object directories under that root.
+
+```sh
+zig-out/bin/smithers-zig serve-cache --cache-root /path/to/private-cache \
+  --sqlite-library /path/to/libsqlite3.so --namespace project-cache
+```
+
+Set `CACHE_READ_TOKEN` and `CACHE_WRITE_TOKEN` to distinct lowercase SHA-256 digests of the client bearer credentials. `CACHE_READ_NAMESPACE_PREFIX` optionally narrows read access to action keys below a prefix ending in `/`. The default endpoint is `127.0.0.1:7332`, with a public loopback health check at `/healthz`. Pass `--port 0` to select an available port and print it at startup.
+
 ## Zig Code Mode
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.
