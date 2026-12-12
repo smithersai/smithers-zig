@@ -9,6 +9,7 @@ const Io = std.Io;
 
 test {
     _ = @import("terminal_multiplexer_conformance.zig");
+    _ = @import("terminal_websocket_conformance.zig");
 }
 
 const session_id = "93fb25d8-da5a-47f1-b212-2fd245a27d5a".*;

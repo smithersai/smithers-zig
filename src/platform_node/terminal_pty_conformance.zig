@@ -325,3 +325,46 @@ test "terminal multiplexer keeps one attached POSIX PTY and independent viewer o
     try std.testing.expect(!existing.in_use.load(.acquire));
     try std.testing.expect(policy.owner.finish != null);
 }
+
+test "terminal WebSocket forwards unmasked server frames over an existing POSIX master" {
+    if (comptime !native.supported) return error.SkipZigTest;
+    const loopback = @import("terminal_websocket_conformance.zig");
+    const pair = try Pair.init();
+    defer pair.close();
+    var child = try Child.start(pair);
+    defer child.stop() catch |err| std.log.err("stopping fixture PTY child: {t}", .{err});
+    const identity: terminal.Identity = .{ .pid = @intCast(child.pid), .birth = @splat(7) };
+    const request: terminal.Request = .{ .id = id, .child = identity, .size = .{ .cols = 80, .rows = 24 } };
+    var policy: Policy = .{ .owner = &child };
+    const auth: terminal.Authorizer = .{ .context = &policy, .check = Policy.grant };
+    var existing: pty.Existing = .{
+        .master = pair.master,
+        .id = id,
+        .child = identity,
+        .owner = .{ .context = &policy, .check = Policy.prove },
+        .authorizer = auth,
+    };
+    var session = try terminal.multiplexer.Session.init(allocator, io, existing.driver(), auth, request, .{
+        .principal = @splat(0x42),
+        .incarnation = @splat(0x13),
+    }, .{});
+    defer _ = session.deinit(io) catch unreachable;
+    var recorder: loopback.Loopback = .{};
+    defer recorder.deinit();
+    var connection = try terminal.websocket.Connection.open(allocator, io, &session, recorder.channel(), .{
+        .terminal_id = id,
+        .admission = .{ .principal = @splat(0x19), .authorizer = auth },
+    });
+    defer connection.deinit(io);
+    try recorder.checkServer(.text, "{\"type\":\"ready\",\"access\":\"read\"}");
+    try std.testing.expectEqual(4, (try native.write(pair.slave.handle, "\x00ABC")).bytes);
+    var scratch: [32]u8 = undefined;
+    try std.testing.expectEqual(4, (try session.pump(io, &scratch, .none)).output);
+    _ = try connection.step(io, .none);
+    try recorder.checkServer(.binary, "\x00ABC");
+    try recorder.feed(.close, "\x03\xe8");
+    try std.testing.expectEqual(.closed, try connection.step(io, .none));
+    try recorder.checkServer(.close, "\x03\xe8");
+    try std.testing.expect(existing.in_use.load(.acquire));
+    try std.testing.expect(policy.owner.finish != null);
+}

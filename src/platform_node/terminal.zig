@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const protocol = @import("terminal_protocol.zig");
 pub const multiplexer = @import("terminal_multiplexer.zig");
+pub const websocket = @import("terminal_websocket.zig");
 pub const Access = protocol.Access;
 pub const Size = protocol.Size;
 pub const EndReason = protocol.EndReason;
