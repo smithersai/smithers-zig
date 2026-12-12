@@ -148,6 +148,11 @@ pub fn matches(group: *const TagGroup, tags: []const []const u8) bool {
     return evaluate(group, tags, &nodes, 1) orelse false;
 }
 
+pub fn validateGroup(group: *const TagGroup) error{InvalidTag}!void {
+    var nodes: usize = 0;
+    _ = evaluate(group, &.{}, &nodes, 1) orelse return error.InvalidTag;
+}
+
 fn evaluate(group: *const TagGroup, tags: []const []const u8, nodes: *usize, depth: usize) ?bool {
     if (depth > max_tag_group_depth or nodes.* == max_tag_group_nodes) return null;
     nodes.* += 1;

@@ -70,6 +70,49 @@ pub fn verify(writer: *db.DurableWriter) !void {
     try std.testing.expectEqualStrings("recent", utf16_page.value[0].id);
 
     try verifyCompaction(store, ns, allocator);
+    try verifyCollector(store, ns, allocator);
+}
+
+fn verifyCollector(store: memory.MemoryStore, ns: memory.NamespaceInput, allocator: std.mem.Allocator) !void {
+    const Fixture = struct {
+        io: std.Io,
+        passes: std.atomic.Value(usize) = .init(0),
+        failures: std.atomic.Value(usize) = .init(0),
+        removed: std.Io.Event = .unset,
+
+        fn admin(context: ?*anyopaque, _: std.Io, operation: memory.facts.Administration.Operation) (std.mem.Allocator.Error || std.Io.Cancelable || error{AuthorityUnavailable})!bool {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            if (operation != .expire) return true;
+            return fixture.passes.fetchAdd(1, .monotonic) != 0;
+        }
+
+        fn report(context: ?*anyopaque, event: memory.maintenance.TtlEvent) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            switch (event) {
+                .failed => |err| if (err == error.InvalidNamespace) {
+                    _ = fixture.failures.fetchAdd(1, .monotonic);
+                },
+                .deleted => fixture.removed.set(fixture.io),
+            }
+        }
+    };
+    const io = store.search_service.facts.writer.io;
+    var fixture: Fixture = .{ .io = io };
+    var service = store.maintenanceService(.standard);
+    service.facts.administration = .{ .context = &fixture, .check = Fixture.admin };
+    try service.facts.putFact(allocator, .{
+        .namespace = ns,
+        .key = "expired-for-collector",
+        .value = .{ .string = "old" },
+        .ttl_ms = 0,
+        .provenance = .{ .object = .empty },
+    });
+    var collector = try memory.maintenance.TtlCollector.start(service, 25, .{ .context = &fixture, .report = Fixture.report });
+    defer collector.deinit();
+    try std.testing.expectEqual(@as(usize, 1), fixture.failures.load(.monotonic));
+    try fixture.removed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    collector.deinit();
+    try std.testing.expectEqual(@as(u64, 0), (try service.ttlGc()).deleted_facts);
 }
 
 fn verifyCompaction(store: memory.MemoryStore, ns: memory.NamespaceInput, allocator: std.mem.Allocator) !void {

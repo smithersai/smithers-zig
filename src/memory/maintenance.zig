@@ -11,11 +11,62 @@ const Io = std.Io;
 const Error = model.Error;
 const page_size = 256;
 pub const default_max_messages_per_summary = 1024;
+pub const default_ttl_interval_ms = 10 * std.time.ms_per_min;
 
 pub const TtlGcResult = struct { deleted_facts: u64 };
 pub const TokenLimiterOptions = struct { max_tokens: f64, chars_per_token: f64 = 4 };
 pub const TokenLimiterResult = struct { deleted_messages: u64 };
 pub const CompactionResult = struct { compacted_threads: u64 = 0, deleted_messages: u64 = 0 };
+
+pub const TtlEvent = union(enum) { deleted: u64, failed: Error };
+pub const TtlObserver = struct {
+    context: ?*anyopaque,
+    report: *const fn (?*anyopaque, TtlEvent) void,
+};
+
+/// Compatibility collector. The caller owns this lifetime and joins it before
+/// closing the writer. Durable hosts can schedule Service.ttlGc directly.
+pub const TtlCollector = struct {
+    io: Io,
+    worker: Io.Future(void),
+
+    pub fn start(service: Service, interval_ms: i64, observer: TtlObserver) Error!TtlCollector {
+        if (!model.validTime(interval_ms) or interval_ms == 0) return error.InvalidArgument;
+        const io = service.facts.writer.io;
+        try pass(service, observer);
+        const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(interval_ms), .clock = .awake } };
+        const first = duration.toDeadline(io);
+        const worker = io.concurrent(loop, .{ service, observer, io, duration, first }) catch return error.Store;
+        return .{ .io = io, .worker = worker };
+    }
+
+    pub fn deinit(collector: *TtlCollector) void {
+        collector.worker.cancel(collector.io);
+    }
+
+    fn pass(service: Service, observer: TtlObserver) Io.Cancelable!void {
+        const result = service.ttlGc() catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                observer.report(observer.context, .{ .failed = err });
+                return;
+            },
+        };
+        if (result.deleted_facts != 0) observer.report(observer.context, .{ .deleted = result.deleted_facts });
+    }
+
+    fn loop(service: Service, observer: TtlObserver, io: Io, duration: Io.Timeout, first: Io.Timeout) void {
+        var next = first;
+        while (true) : (next = duration.toDeadline(io)) {
+            next.sleep(io) catch |err| switch (err) {
+                error.Canceled => return,
+            };
+            pass(service, observer) catch |err| switch (err) {
+                error.Canceled => return,
+            };
+        }
+    }
+};
 
 pub const SummarizerInput = struct {
     thread_id: []const u8,

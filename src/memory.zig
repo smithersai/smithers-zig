@@ -20,6 +20,8 @@ pub const snapshot = @import("memory/snapshot.zig");
 pub const source = @import("memory/source.zig");
 pub const source_memo = @import("memory/source_memo.zig");
 pub const opening = @import("memory/opening.zig");
+pub const with_memory = @import("memory/with_memory.zig");
+pub const flows = @import("memory/flows.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -130,6 +132,8 @@ test {
     _ = source;
     _ = source_memo;
     _ = opening;
+    _ = with_memory;
+    _ = flows;
     _ = maintenance;
     _ = @import("memory/vector_bytes.zig");
 }

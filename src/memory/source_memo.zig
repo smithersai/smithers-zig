@@ -73,6 +73,7 @@ pub const Memo = struct {
 
     pub fn read(memo: *Memo, allocator: Allocator, input: source.Input) Error!snapshot.Snapshot {
         _ = try recall.validate(input.recall);
+        for (input.recall.tag_groups) |*group| try namespace.validateGroup(group);
         if (!namespace.validText(input.identity.lineage_id) or input.identity.iteration > model.max_safe_integer) return error.InvalidArgument;
         var memory: std.heap.ArenaAllocator = .init(allocator);
         defer memory.deinit();
@@ -336,6 +337,11 @@ test "source memo freezes only successful input, reports changed fields, and evi
         .recall = .{ .banks = &.{"main"}, .query = "initial" },
     };
     try std.testing.expectError(error.EmbeddingUnavailable, memo.read(allocator, input));
+    var cycle: namespace.TagGroup = undefined;
+    cycle = .{ .not = &cycle };
+    var invalid = input;
+    invalid.recall.tag_groups = &.{cycle};
+    try std.testing.expectError(error.InvalidTag, memo.read(allocator, invalid));
     var original = try memo.declared(allocator, input);
     defer original.deinit();
     input.recall.query = "next";
