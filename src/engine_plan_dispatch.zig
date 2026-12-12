@@ -108,6 +108,7 @@ pub fn prepare(
     return .{
         .key = key catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
             else => return error.KeyUncomputable,
         },
         .environment_digest = environment_digest,

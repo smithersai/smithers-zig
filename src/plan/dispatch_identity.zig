@@ -8,11 +8,13 @@ const file_set = @import("file_set.zig");
 const identity = @import("identity.zig");
 const model = @import("model.zig");
 const wire = @import("wire.zig");
+const memoization = @import("digest_memo.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const KeyMaterialError = error{ InvalidEnvironment, MissingDependency, NonContentMaterial };
-pub const Error = KeyMaterialError || keys.KeyDerivationError;
+pub const Error = KeyMaterialError || memoization.Error;
+pub const DigestMemo = memoization.DigestMemo;
 
 pub const Results = struct {
     context: ?*const anyopaque,
@@ -44,6 +46,7 @@ pub const Options = struct {
     results: Results,
     hermetic: Hermetic,
     environment: ?EnvironmentIdentity = null,
+    digest_memo: ?*DigestMemo = null,
 };
 
 pub fn derive(allocator: Allocator, digest: crypto.Digest, options: Options) Error!keys.StoredKey {
@@ -64,7 +67,10 @@ pub fn derive(allocator: Allocator, digest: crypto.Digest, options: Options) Err
                     .settled => |value| value,
                 };
                 const projected = if (settled) |value| identity.project(value, ref.path) else null;
-                const key = try valueDigest(allocator, digest, projected);
+                const key = if (options.digest_memo) |memo| memoized: {
+                    var compute: ProjectedDigest = .{ .allocator = allocator, .digest = digest, .value = projected };
+                    break :memoized try memo.digest(ref.from, ref.path, .{ .context = &compute, .run = ProjectedDigest.run });
+                } else try valueDigest(allocator, digest, projected);
                 break :blk try identity.referenceIdentity(arena, input, try arena.dupe(u8, &key.text()));
             },
         };
@@ -84,6 +90,17 @@ pub fn derive(allocator: Allocator, digest: crypto.Digest, options: Options) Err
     if (environment) |value| try document.object.put(arena, "environment", value);
     return keys.deriveKey(allocator, digest, document);
 }
+
+const ProjectedDigest = struct {
+    allocator: Allocator,
+    digest: crypto.Digest,
+    value: ?Json,
+
+    fn run(context: ?*anyopaque, _: std.Io) memoization.Error!keys.StoredKey {
+        const compute: *const ProjectedDigest = @ptrCast(@alignCast(context.?));
+        return valueDigest(compute.allocator, compute.digest, compute.value);
+    }
+};
 
 pub fn environmentIdentity(allocator: Allocator, digest: crypto.Digest, environment: ?EnvironmentIdentity) Error!keys.StoredKey {
     var scratch: std.heap.ArenaAllocator = .init(allocator);
@@ -301,6 +318,24 @@ test "dispatch content and environment match pinned StepKey and Effect 4.1.1" {
 
     const first_key = try derive(allocator, .standard, options);
     try std.testing.expectEqualStrings("key1_88c8b8ffc5f321c1c46fd30f49956f8a5ee9714ac6858e1bb2185b6388ba46b7", &first_key.text());
+    const Count = struct {
+        fn sha256(context: ?*anyopaque, bytes: []const u8) crypto.DigestError![32]u8 {
+            const calls: *usize = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return crypto.Digest.standard.hash(bytes);
+        }
+    };
+    var calls: usize = 0;
+    var counting = crypto.Digest.standard;
+    counting.context = &calls;
+    counting.sha256_fn = Count.sha256;
+    var memo = DigestMemo.init(allocator, std.testing.io);
+    defer memo.deinit();
+    options.digest_memo = &memo;
+    try std.testing.expectEqual(first_key, try derive(allocator, counting, options));
+    try std.testing.expectEqual(first_key, try derive(allocator, counting, options));
+    try std.testing.expectEqual(@as(usize, 3), calls);
+    options.digest_memo = null;
     harness.value = changed.value;
     harness.name = "renamed";
     inputs[2].ref.from = "renamed";
