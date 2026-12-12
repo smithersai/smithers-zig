@@ -84,6 +84,7 @@ pub const Recovery = struct {
 pub const Services = struct {
     actions: engine.Actions,
     authority: ?*const capability.CapabilitySet = null,
+    dispatch_policy: ?engine.plan_dispatch.Policy = null,
     execution_ids: flow.ExecutionIdSource,
     random: std.Random,
     transitions: engine.Observer,
@@ -166,6 +167,7 @@ pub const Runtime = struct {
             .policy = policy.value,
             .lease_ms = options.lease_ms,
             .authority = services.authority,
+            .dispatch_policy = services.dispatch_policy,
         };
         runtime.stores = stores;
         runtime.owner = .{
@@ -333,6 +335,7 @@ pub const Runtime = struct {
             .policy = runtime.host.policy,
             .observer = runtime.host.observer,
             .lease_ms = runtime.host.lease_ms,
+            .dispatch_policy = runtime.host.dispatch_policy,
         };
     }
 };

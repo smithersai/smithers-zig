@@ -3,6 +3,7 @@ const std = @import("std");
 const canonical = @import("canonical.zig");
 const capability = @import("capability.zig");
 const crypto = @import("crypto.zig");
+const keys = @import("keys.zig");
 const ownership = @import("ownership.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
@@ -12,8 +13,9 @@ const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const Ceiling = capability.CapabilitySet;
 pub const proxy = @import("flow_proxy.zig");
+pub const plan_dispatch = @import("engine_plan_dispatch.zig");
 
-pub const RuntimeError = storage.StoreError || plan.Error || error{
+pub const RuntimeError = storage.StoreError || plan.Error || plan_dispatch.SchedulerError || error{
     ActionDispatchFailed,
     UnresolvedAction,
     ImplementationVersionMismatch,
@@ -73,6 +75,7 @@ pub const State = struct {
     capabilityCeilings: ?[]const Ceiling.Group = null,
     retryOf: ?RetryOrigin = null,
     retryDigest: ?[]const u8 = null,
+    environmentDigest: ?[]const u8 = null,
 
     /// Checks inherited outputs before they feed a dispatch or another retry.
     pub fn verifyRetryPrefix(state: State, allocator: Allocator, digest: crypto.Digest, id: []const u8, compiled: plan.Plan) RuntimeError!void {
@@ -93,7 +96,10 @@ pub const State = struct {
         try writer.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |field| {
             const value = @field(state, field);
-            if (comptime std.mem.eql(u8, field, "capabilityCeilings") or std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest")) {
+            if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
+                std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest") or
+                std.mem.eql(u8, field, "environmentDigest"))
+            {
                 if (value != null) {
                     try writer.objectField(field);
                     try writer.write(value.?);
@@ -150,6 +156,7 @@ pub const ActionRequest = struct {
     resume_value: ?Json,
     authority: ?*const Ceiling = null,
     fence: ?DispatchFence = null,
+    dispatch: ?plan_dispatch.Dispatch = null,
 };
 
 pub const DispatchFence = struct { owner: ownership.OwnerId, revision: u64 };
@@ -187,6 +194,7 @@ pub const Runtime = struct {
     observer: Observer,
     lease_ms: i64 = 30_000,
     authority: ?*const Ceiling = null,
+    dispatch_policy: ?plan_dispatch.Policy = null,
 
     /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
     pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
@@ -208,6 +216,7 @@ pub const Runtime = struct {
         defer checked.deinit();
         const payload_digest = try canonicalKey(runtime.allocator, runtime.digest, payload);
         const plan_digest = checked.digest.text();
+        const environment_digest: ?plan_dispatch.KeyText = if (try runtime.environmentKey(id)) |key| key.text() else null;
         var sealed = if (runtime.authority) |authority| try copyCeiling(runtime.allocator, authority.groups) else null;
         defer if (sealed) |*ceiling| ceiling.deinit();
         var state: State = .{
@@ -216,6 +225,7 @@ pub const Runtime = struct {
             .payload = payload,
             .payloadDigest = &payload_digest,
             .capabilityCeilings = if (sealed) |ceiling| ceiling.groups else null,
+            .environmentDigest = if (environment_digest) |*text| text else null,
         };
         var retry_digest: [64]u8 = undefined;
         if (seed) |retry_seed| {
@@ -242,6 +252,7 @@ pub const Runtime = struct {
 
     fn sameAdmission(runtime: Runtime, saved: State, requested: State, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
         if (!same(saved.retryDigest orelse "", requested.retryDigest orelse "")) return error.ExecutionIdentityConflict;
+        if (!same(saved.environmentDigest orelse "", requested.environmentDigest orelse "")) return error.ExecutionIdentityConflict;
         const relationship: AdmissionDiagnostic.Conflict = if (!same(saved.flowName, requested.flowName))
             .{ .field = .flow, .expected = saved.flowName, .actual = requested.flowName, .status = saved.status }
         else if (!same(saved.payloadDigest, requested.payloadDigest))
@@ -258,6 +269,11 @@ pub const Runtime = struct {
             return saved.status;
         if (diagnostic) |detail| try recordAdmission(detail, relationship);
         return error.ExecutionIdentityConflict;
+    }
+
+    fn environmentKey(runtime: Runtime, id: []const u8) RuntimeError!?keys.StoredKey {
+        const policy = runtime.dispatch_policy orelse return null;
+        return try plan_dispatch.environmentKey(runtime.allocator, runtime.digest, policy.capture(id));
     }
 
     fn hashCeiling(runtime: Runtime, ceiling: ?[]const Ceiling.Group) RuntimeError![64]u8 {
@@ -295,6 +311,7 @@ pub const Runtime = struct {
         if (state.version != 1 or state.attempt == 0) return error.InvalidRunState;
         if ((state.retryOf != null) != (state.retryDigest != null)) return error.InvalidRunState;
         if (state.retryDigest) |digest| _ = crypto.parseDigest(digest) catch return error.InvalidRunState;
+        if (state.environmentDigest) |digest| _ = keys.StoredKey.parse(digest) catch return error.InvalidRunState;
         if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
         if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
         return .{ .arena = arena, .revision = snapshot.revision, .state = state };
@@ -309,6 +326,11 @@ pub const Runtime = struct {
             return error.ExecutionIdentityConflict;
         }
         if (terminal(state.status)) return state.status;
+        const environment = try runtime.environmentKey(id);
+        if (environment) |key| {
+            if (!same(state.environmentDigest orelse return error.ExecutionIdentityConflict, &key.text()))
+                return error.ExecutionIdentityConflict;
+        } else if (state.environmentDigest != null) return error.ExecutionIdentityConflict;
         if (state.settled.len > compiled.nodes.len or runtime.lease_ms <= 0) return error.InvalidRunState;
         try state.verifyRetryPrefix(runtime.allocator, runtime.digest, id, compiled);
         const now = try runtime.clock.now(runtime.io);
@@ -335,7 +357,7 @@ pub const Runtime = struct {
         }
         var scoped = try runtime.dispatchCeiling(run.state.capabilityCeilings);
         defer if (scoped) |*ceiling| ceiling.deinit();
-        return runtime.dispatch(id, compiled, &run, node, now, if (scoped) |*ceiling| ceiling else null);
+        return runtime.dispatch(id, compiled, &run, node, now, if (scoped) |*ceiling| ceiling else null, environment);
     }
 
     pub fn wake(runtime: Runtime, id: []const u8, token: []const u8, value: Json) RuntimeError!void {
@@ -388,6 +410,7 @@ pub const Runtime = struct {
         node: *const plan.PlanNode,
         now: i64,
         authority: ?*const Ceiling,
+        environment: ?keys.StoredKey,
     ) RuntimeError!Status {
         if (authority) |ceiling| {
             for (node.material.capabilities) |declaration| {
@@ -397,7 +420,17 @@ pub const Runtime = struct {
         }
         const arena = execution.arena.allocator();
         const state = &execution.state;
-        const input = try resolve(arena, compiled, state.settled, node.material.inputs);
+        const prior: PriorResults = .{ .compiled = compiled, .settled = state.settled };
+        const input = try prior.resolve(arena, node.material.inputs, environment == null);
+        const dispatch_identity: ?plan_dispatch.Dispatch = if (runtime.dispatch_policy) |policy|
+            try plan_dispatch.prepare(arena, runtime.io, runtime.digest, policy, environment orelse return error.ExecutionIdentityConflict, .{
+                .execution_id = id,
+                .compiled = &compiled,
+                .step = node,
+                .authority = authority,
+            }, .{ .context = &prior, .find = PriorResults.find })
+        else
+            null;
         const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
         state.firstAttemptAt = state.firstAttemptAt orelse now;
         state.status = .running;
@@ -413,6 +446,7 @@ pub const Runtime = struct {
             .input = input,
             .resume_value = if (state.hasResumeValue) state.resumeValue orelse .null else null,
             .authority = authority,
+            .dispatch = dispatch_identity,
         });
         try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len);
         _ = try runtime.persist(id, revision, state.*);
@@ -515,20 +549,35 @@ fn validateJson(allocator: Allocator, value: Json) RuntimeError!void {
     allocator.free(bytes);
 }
 
-fn resolve(arena: Allocator, compiled: plan.Plan, settled: []const Json, inputs: []const plan.InputRef) RuntimeError![]const ?Json {
-    const values = try arena.alloc(?Json, inputs.len);
-    for (values, inputs) |*out, input| out.* = switch (input) {
-        .literal => |value| value,
-        .pending => |name| try priorValue(compiled, settled, name),
-        .ref => |ref| plan.project(try priorValue(compiled, settled, ref.from), ref.path),
-    };
-    return values;
-}
+const PriorResults = struct {
+    compiled: plan.Plan,
+    settled: []const Json,
 
-fn priorValue(compiled: plan.Plan, settled: []const Json, id: []const u8) RuntimeError!Json {
-    for (compiled.nodes[0..settled.len], settled) |node, value| if (same(node.id, id)) return value;
-    return error.InvalidRunState;
-}
+    fn resolve(prior: PriorResults, arena: Allocator, inputs: []const plan.InputRef, legacy: bool) RuntimeError![]const ?Json {
+        const values = try arena.alloc(?Json, inputs.len);
+        for (values, inputs) |*out, input| out.* = switch (input) {
+            .literal => |value| value,
+            .pending => |name| blk: {
+                const value = prior.get(name) orelse return error.InvalidRunState;
+                break :blk if (legacy) value else null;
+            },
+            .ref => |ref| plan.project(prior.get(ref.from) orelse return error.InvalidRunState, ref.path),
+        };
+        return values;
+    }
+
+    fn get(prior: PriorResults, id: []const u8) ?Json {
+        for (prior.compiled.nodes[0..prior.settled.len], prior.settled) |node, value| {
+            if (same(node.id, id)) return value;
+        }
+        return null;
+    }
+
+    fn find(context: ?*const anyopaque, id: []const u8) plan.dispatch_identity.Results.Lookup {
+        const prior: *const PriorResults = @ptrCast(@alignCast(context orelse return .absent));
+        return if (prior.get(id)) |value| .{ .settled = value } else .absent;
+    }
+};
 
 fn terminal(status: Status) bool {
     return switch (status) {
@@ -684,4 +733,109 @@ test "durable admission seals authority into a run and dispatch intersects any c
     try std.testing.expectEqual(@as(u64, 1), snapshot.revision);
     try std.testing.expectEqual(.completed, try runtime.advance("first", permitted));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "a measured native dispatch pins the environment and keys from observed inputs" {
+    const Harness = struct {
+        key: ?keys.StoredKey = null,
+        reads: []const plan.dispatch_identity.Hermetic.Read = &.{.{ .path = "source.txt", .digest = "abc" }},
+        calls: usize = 0,
+        measurements: usize = 0,
+
+        fn measure(context: ?*anyopaque, _: Allocator, _: std.Io, request: plan_dispatch.BoundaryRequest) plan_dispatch.SchedulerError![]const plan.dispatch_identity.Hermetic.Read {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.measurements += 1;
+            if (same(request.step.id, "collect")) return &.{};
+            if (!same(request.compiled.flow, "measured") or !same(request.step.id, "use"))
+                return error.InvalidBoundary;
+            return self.reads;
+        }
+
+        fn run(context: ?*anyopaque, _: Allocator, _: std.Io, request: ActionRequest) RuntimeError!ActionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const dispatch_identity = request.dispatch orelse return error.ActionDispatchFailed;
+            self.calls += 1;
+            if (same(request.step.id, "collect")) return .{ .success = .{ .integer = 7 } };
+            if (request.input.len != 2 or request.input[0].?.integer != 7 or request.input[1] != null)
+                return error.ActionDispatchFailed;
+            if (dispatch_identity.boundary.write_set.len != 1 or
+                !same(dispatch_identity.boundary.write_set[0].path, "output.txt") or
+                dispatch_identity.boundary.read_set.len != 1 or
+                !same(dispatch_identity.boundary.read_set[0].digest, self.reads[0].digest))
+                return error.ActionDispatchFailed;
+            self.key = dispatch_identity.key;
+            return .{ .success = .{ .integer = 8 } };
+        }
+
+        fn clock(_: ?*anyopaque, _: std.Io) i64 {
+            return 100;
+        }
+
+        fn transition(_: ?*anyopaque, _: []const u8, _: u64, _: Status, _: usize) void {}
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var prng = std.Random.DefaultPrng.init(0);
+    var harness: Harness = .{};
+    var drafts: [2]plan.NodeDraft = .{
+        .{ .id = "collect", .material = .{ .body = .{ .integer = 1 } } },
+        .{
+            .id = "use",
+            .material = .{ .body = .null, .inputs = &.{ .{ .ref = .{ .from = "collect" } }, .{ .pending = "collect" } } },
+            .effects = .{ .reads = &.{.{ .path = "source.txt" }}, .writes = &.{.{ .path = "output.txt" }} },
+        },
+    };
+    var first = try plan.compile(allocator, .standard, .{ .plan_id = "original", .flow = "measured", .nodes = &drafts });
+    defer first.deinit();
+    drafts[0].material.body = .{ .integer = 2 };
+    var second = try plan.compile(allocator, .standard, .{ .plan_id = "revised", .flow = "measured", .nodes = &drafts });
+    defer second.deinit();
+    try std.testing.expect(!same(&first.nodes[1].key.hash, &second.nodes[1].key.hash));
+    const policy: plan_dispatch.Policy = .{
+        .measure = .{ .context = &harness, .measure = Harness.measure },
+        .environment = .{ .declared = true, .layers = &.{"fixture/v1"} },
+    };
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = store.service(),
+        .actions = .{ .context = &harness, .run = Harness.run },
+        .clock = .{ .context = null, .now_ms = Harness.clock },
+        .digest = .standard,
+        .random = prng.random(),
+        .policy = retry.default_policy,
+        .observer = .{ .context = null, .transition = Harness.transition },
+        .dispatch_policy = policy,
+    };
+    try std.testing.expectEqual(.pending, try runtime.admit("first", first, .null));
+    try std.testing.expectEqual(.pending, try runtime.advance("first", first));
+    var reopened: Runtime = runtime;
+    reopened.dispatch_policy = null;
+    try std.testing.expectError(error.ExecutionIdentityConflict, reopened.advance("first", first));
+    reopened.dispatch_policy = policy;
+    reopened.dispatch_policy.?.environment.layers = &.{"fixture/v2"};
+    try std.testing.expectError(error.ExecutionIdentityConflict, reopened.advance("first", first));
+    try std.testing.expectEqual(@as(usize, 1), harness.measurements);
+    try std.testing.expectEqual(.completed, try runtime.advance("first", first));
+    const key = harness.key orelse return error.ActionDispatchFailed;
+
+    try std.testing.expectEqual(.pending, try runtime.admit("second", second, .null));
+    try std.testing.expectEqual(.pending, try runtime.advance("second", second));
+    try std.testing.expectEqual(.completed, try runtime.advance("second", second));
+    try std.testing.expectEqual(key, harness.key.?);
+
+    try std.testing.expectEqual(.pending, try runtime.admit("third", second, .null));
+    try std.testing.expectEqual(.pending, try runtime.advance("third", second));
+    harness.reads = &.{.{ .path = "../source.txt", .digest = "abc" }};
+    try std.testing.expectError(error.InvalidBoundary, runtime.advance("third", second));
+    var saved = try runtime.poll("third");
+    defer saved.deinit();
+    try std.testing.expectEqual(.pending, saved.state.status);
+    try std.testing.expectEqual(@as(usize, 5), harness.calls);
+    harness.reads = &.{.{ .path = "source.txt", .digest = "new-content" }};
+    try std.testing.expectEqual(.completed, try runtime.advance("third", second));
+    try std.testing.expect(!same(&key.hash, &harness.key.?.hash));
 }
