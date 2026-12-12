@@ -46,6 +46,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     try contract(allocator, &writer);
     try step_cache_publish.verify(&writer);
     try step_cache_replay.verify(&writer);
+    try plan_result.verifyCache(&writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
     if (@import("builtin").is_test) {
         var tmp = testing.tmpDir(.{});
@@ -100,6 +101,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try step_cache_publish.verifyCompetition(&writer, &other);
     try step_cache_replay.verify(&writer);
     try step_cache_replay.verifyCompetition(&writer, &other);
+    try plan_result.verifyCache(&writer);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }

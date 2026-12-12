@@ -19,6 +19,7 @@ pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispat
     DispatchFailed,
     AttemptAdmissionRejected,
     AttemptSuspended,
+    CacheCorruptionDetected,
     IrreversibleRetryRequiresIdempotencyKey,
     ReplayRequired,
     ScheduleRecordFailed,

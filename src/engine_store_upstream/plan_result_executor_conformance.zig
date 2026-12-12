@@ -128,3 +128,158 @@ fn clock(_: ?*anyopaque, _: Io) journal.JournalError!u64 {
 fn now(_: ?*anyopaque, _: Io) runs.RunStoreError!i64 {
     return 1150;
 }
+
+pub fn verifyCache(writer: *db.DurableWriter) !void {
+    const Replay = @import("step_cache_replay.zig");
+    const Publisher = @import("step_cache_publish.zig").Publisher;
+    const allocator = writer.allocator;
+    const io = writer.io;
+    const origin = "plan-result-cache-origin";
+    const consumer = "plan-result-cache-consumer";
+    const Setup = struct {
+        measured: usize = 0,
+        materialized: usize = 0,
+
+        fn unused(_: ?*const anyopaque, _: []const u8) plan.dispatch_identity.Results.Lookup {
+            return .absent;
+        }
+
+        fn policy(_: ?*anyopaque, _: Allocator, _: Io, _: scheduler.Invocation) scheduler.Error!?native.CachePolicy {
+            return .{ .scope = .flow, .ttl_ms = 100 };
+        }
+
+        fn measureReads(context: ?*anyopaque, _: Allocator, _: Io, _: Replay.Descriptor) (Allocator.Error || Io.Cancelable)!?[]const Replay.Read {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.measured += 1;
+            return &.{};
+        }
+
+        fn materialize(context: ?*anyopaque, _: Allocator, _: Io, candidate: Replay.Candidate) (Allocator.Error || Io.Cancelable)!Replay.Materialization {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.materialized += 1;
+            if (candidate.approved.outputs.len != 0 or candidate.approved.trees.len != 0) return .host;
+            return .restored;
+        }
+
+        fn proof(_: ?*anyopaque, _: Allocator, _: Io, _: @import("step_cache_publish.zig").Candidate) (Allocator.Error || Io.Cancelable)!bool {
+            return true;
+        }
+
+        fn shouldNotRun(_: ?*anyopaque, _: Allocator, _: Io, _: scheduler.Invocation) scheduler.Error!native.Result {
+            return error.DispatchFailed;
+        }
+    };
+    const run_store: runs.Store = .{
+        .writer = writer,
+        .clock = .{ .context = null, .now_ms = now },
+        .consensus = .sql,
+        .transitions = .{ .context = null, .record = ignore },
+    };
+    try create(run_store, origin);
+    try create(run_store, consumer);
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "cache-plan",
+        .flow = flow,
+        .nodes = &.{.{ .id = "read", .material = .{ .body = .{ .string = "cache fixture" } } }},
+    });
+    defer compiled.deinit();
+    const policy: dispatch.Policy = .{ .measure = .{ .context = null, .measure = measure }, .environment = .{ .declared = true } };
+    const environment = try dispatch.environmentKey(allocator, .standard, policy.capture(origin));
+    var temporary: std.heap.ArenaAllocator = .init(allocator);
+    defer temporary.deinit();
+    const arena = temporary.allocator();
+    const key = try dispatch.prepare(arena, io, .standard, policy, .{
+        .compiled = &compiled,
+        .step = &compiled.nodes[0],
+        .execution_id = origin,
+        .environment_digest = environment,
+        .authority = null,
+    }, .{ .context = null, .find = Setup.unused }, null);
+    const origin_run: scheduler.RunIdentity = .{
+        .run_id = origin,
+        .source_id = "fixture-cache-coordinator",
+        .flow = flow,
+        .owner = owner,
+        .plan_id = compiled.plan_id,
+        .plan_key = compiled.digest,
+        .environment = environment,
+    };
+    const address = (try native.scopedCacheKey(arena, .standard, .{
+        .run = origin_run,
+        .node = &compiled.nodes[0],
+        .attempt = 1,
+        .dispatch = key,
+        .inputs = &.{},
+        .authority = null,
+    }, .flow)).?;
+    const stored = key.key.text();
+    const unscoped = try @import("../crypto.zig").Digest.standard.digest(&stored);
+    try std.testing.expect(!std.mem.eql(u8, &address, &unscoped));
+    const evidence = "{\"tier\":\"sealed\",\"keyed\":true,\"readSetVerified\":true," ++
+        "\"boundary\":{\"hermeticReadsVerified\":true,\"wholeTreeWritesVerified\":true," ++
+        "\"diffIdentity\":\"fixture-empty-output\",\"declaredOutputs\":{\"outputs\":[]}}}";
+    const insert = switch (writer.client.dialect) {
+        .sqlite => "INSERT INTO flows_attempts(run_id,step_key_digest,attempt,state,started_at_ms,finished_at_ms,outcome_json,meta_json) " ++
+            "VALUES(?1,?2,1,'succeeded',1140,1150,?3,?4)",
+        .postgres => "INSERT INTO flows_attempts(run_id,step_key_digest,attempt,state,started_at_ms,finished_at_ms,outcome_json,meta_json) " ++
+            "VALUES($1,$2,1,'succeeded',1140,1150,$3,$4)",
+    };
+    _ = try writer.client.execute(allocator, io, insert, &.{ .{ .text = origin }, .{ .text = &unscoped }, .{ .text = "41" }, .{ .text = evidence } }, null);
+    const journal_port: records.Journal = .{
+        .journal_store = .{ .writer = writer, .consensus = .sql },
+        .services = .{ .clock = .{ .context = null, .now = clock }, .redactor = .structural, .digest = .standard },
+    };
+    const publisher: Publisher = .{
+        .journal_store = journal_port.journal_store,
+        .journal_services = journal_port.services,
+        .consensus = .sql,
+        .clock = run_store.clock,
+    };
+    const fence = try publisher.capture(.{ .flow = flow, .execution = origin, .owner = owner });
+    const saved = try publisher.publish(allocator, .{
+        .fence = fence,
+        .invocation = .{ .flow = flow, .run = origin, .key = key.key, .number = 1, .tier = .sealed, .cache_key = address },
+        .key_digest = &address,
+        .source_id = "fixture-cache-origin",
+        .artifacts = .{ .context = null, .verify = Setup.proof },
+    });
+    try std.testing.expectEqual(.inserted, saved.outcome);
+    var state: Setup = .{};
+    var gate = native.AdmissionGate.init(allocator, io);
+    defer gate.deinit() catch |err| std.log.err("cached plan admission cleanup: {t}", .{err});
+    const executor: native.Executor = .{
+        .store = .{
+            .history = .{ .store = publisher.journal_store, .services = publisher.journal_services, .source = "fixture-cache" },
+            .clock = publisher.clock,
+            .consensus = .sql,
+        },
+        .admission_gate = &gate,
+        .handler = .{ .context = null, .run = Setup.shouldNotRun },
+        .cache = .{
+            .store = .{ .publisher = publisher, .host = .{ .context = &state, .measure = Setup.measureReads, .materialize = Setup.materialize } },
+            .context = null,
+            .policy = Setup.policy,
+        },
+        .replay_only = true,
+    };
+    const services: scheduler.Services = .{ .digest = .standard, .boundary = policy, .executor = executor.service(), .recorder = journal_port.recorder() };
+    const options: scheduler.Options = .{ .run_id = consumer, .source_id = "fixture-cache-coordinator", .owner = owner, .steps = 1 };
+    var hit = try scheduler.run(allocator, io, compiled, options, services);
+    defer hit.deinit();
+    try std.testing.expectEqual(.clean, hit.settlements[0].outcome);
+    try std.testing.expectEqual(@as(i64, 41), hit.values[0].?.integer);
+    try std.testing.expectEqual(@as(usize, 1), state.measured);
+    try std.testing.expectEqual(@as(usize, 1), state.materialized);
+
+    const retired = try publisher.retire(allocator, .{
+        .fence = fence,
+        .ref = .{ .key_digest = &address, .recorded_by = .{ .run_id = origin, .event_seq = saved.recorded_event_seq } },
+        .reason = .stale_read_set,
+    });
+    try std.testing.expect(retired.evicted);
+    var replayed = try scheduler.run(allocator, io, compiled, options, services);
+    defer replayed.deinit();
+    try std.testing.expectEqual(.clean, replayed.settlements[0].outcome);
+    try std.testing.expectEqual(@as(i64, 41), replayed.values[0].?.integer);
+    try std.testing.expectEqual(@as(usize, 1), state.materialized);
+}
