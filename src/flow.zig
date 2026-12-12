@@ -6,9 +6,11 @@ const keys = @import("keys.zig");
 const plan = @import("plan.zig");
 
 pub const HumanTask = @import("human_task.zig");
+pub const HumanTaskRuntime = @import("human_task_runtime.zig");
 
 test {
     _ = HumanTask;
+    _ = HumanTaskRuntime;
 }
 
 const Allocator = std.mem.Allocator;

@@ -42,6 +42,15 @@ pub const HumanAnswerInvalid = struct {
     message: []const u8,
 };
 
+pub const Clock = struct {
+    context: ?*anyopaque,
+    now_ms: *const fn (?*anyopaque, Io) Error!i64,
+
+    pub const Error = Io.Cancelable || error{InvalidClock};
+};
+
+const Time = union(enum) { observed: i64, read: struct { io: Io, clock: Clock } };
+
 pub const Request = struct {
     kind: Kind,
     options: ?[]const []const u8 = null,
@@ -89,10 +98,20 @@ pub const Task = struct {
     timeout_ms: ?f64 = null,
 
     pub const Preparation = union(enum) { ready: Prepared, failed: HumanTaskFailed };
+    pub const PrepareError = schema.Error || Clock.Error;
 
     /// The task borrows its declaration. A returned failure message belongs to the caller.
     /// The caller supplies the clock observation used to admit a deadline.
-    pub fn prepare(task: Task, allocator: Allocator, now_ms: i64) schema.Error!Preparation {
+    pub fn prepare(task: Task, allocator: Allocator, now_ms: i64) PrepareError!Preparation {
+        return task.prepareAt(allocator, .{ .observed = now_ms });
+    }
+
+    /// Reads the injected clock only for a deadline and after admitting the attempt budget.
+    pub fn prepareWithClock(task: Task, allocator: Allocator, io: Io, clock: Clock) PrepareError!Preparation {
+        return task.prepareAt(allocator, .{ .read = .{ .io = io, .clock = clock } });
+    }
+
+    fn prepareAt(task: Task, allocator: Allocator, time: Time) PrepareError!Preparation {
         if (!textFits(task.name, max_task_name_bytes))
             return task.invalid(try std.fmt.allocPrint(allocator, "task name must be well-formed text within {d} encoded bytes", .{max_task_name_bytes}));
         if (!textFits(task.prompt, max_prompt_bytes))
@@ -124,10 +143,18 @@ pub const Task = struct {
             return task.invalid(try badNumber(allocator, "maxAttempts", limit, "A question is asked at least once."));
         if (limit > max_attempt_budget)
             return task.invalid(try badNumber(allocator, "maxAttempts", limit, "A question asked more than 1000 times is a stuck question."));
+        var duration: ?f64 = null;
         if (task.timeout_ms) |timeout| {
+            const now_ms = switch (time) {
+                .observed => |ms| ms,
+                .read => |source| try source.clock.now_ms(source.clock.context, source.io),
+            };
+            if (now_ms < 0) return error.InvalidClock;
             if (timeout < 0 or @as(f64, @floatFromInt(now_ms)) + timeout > max_safe_integer) {
                 return task.invalid(try badNumber(allocator, "timeoutMs", timeout, "A deadline must be non-negative, with an absolute due time at most 9007199254740991."));
             }
+            // Effect stores fractional milliseconds as rounded nanoseconds.
+            duration = if (@trunc(timeout) == timeout) timeout else @round(timeout * std.time.ns_per_ms) / std.time.ns_per_ms;
         }
         const kind = task.request.kind;
         if (task.request.schema != null and kind != .json)
@@ -147,7 +174,7 @@ pub const Task = struct {
         if (task.request.schema) |definition| {
             if (try schema.validate(allocator, definition)) |issue| return task.invalid(issue);
         }
-        return .{ .ready = .{ .task = task, .max_attempts = @intFromFloat(limit) } };
+        return .{ .ready = .{ .task = task, .max_attempts = @intFromFloat(limit), .duration_ms = duration } };
     }
 
     fn invalid(task: Task, message: []const u8) Preparation {
@@ -164,6 +191,7 @@ pub const Task = struct {
 pub const Prepared = struct {
     task: Task,
     max_attempts: u16,
+    duration_ms: ?f64,
 
     pub fn question(prepared: Prepared, allocator: Allocator, attempt: u16) (schema.Error || error{InvalidAttempt})![]u8 {
         if (attempt == 0 or attempt > prepared.max_attempts) return error.InvalidAttempt;
