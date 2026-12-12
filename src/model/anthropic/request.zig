@@ -1,6 +1,7 @@
 //! Lowering for the pinned Anthropic Messages protocol.
 const std = @import("std");
 const json = @import("../../rpc/json.zig");
+const model_catalog = @import("../catalog.zig");
 const route = @import("../route.zig");
 const tools_wire = @import("tools.zig");
 
@@ -267,19 +268,11 @@ fn optionalNat(raw: Json, name: []const u8) Error!?u64 {
     return @intCast(numeric);
 }
 
-fn modelPolicy(_: ?*const anyopaque, name: []const u8) Policy {
-    var buffer: [128]u8 = undefined;
-    if (name.len > buffer.len) return .{};
-    const model = std.ascii.lowerString(buffer[0..name.len], name);
-    const family = if (model.len > 9 and model[model.len - 9] == '-' and digits(model[model.len - 8 ..])) model[0 .. model.len - 9] else model;
-    const large = generation5(family, "claude-opus", false) or generation5(family, "claude-sonnet", false) or
-        generation5(family, "claude-fable", true) or generation5(family, "claude-mythos", true) or
-        oneOf(family, &.{ "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6" });
-    const adaptive = generation5(family, "claude-opus", false) or generation5(family, "claude-sonnet", false) or
-        generation5(family, "claude-haiku", false) or generation5(family, "claude-fable", false) or
-        generation5(family, "claude-mythos", false) or oneOf(family, &.{ "claude-opus-4-7", "claude-opus-4-8", "claude-mythos-preview" });
-    const effort: ?Support = if (generation5(model, "claude-opus", false) or generation5(model, "claude-sonnet", false) or
-        generation5(model, "claude-fable", true) or generation5(model, "claude-mythos", true) or
+fn modelPolicy(_: ?*const anyopaque, model: []const u8) Policy {
+    const effort: ?Support = if (model_catalog.matchesGenerationFive(model, "claude-opus", false) or
+        model_catalog.matchesGenerationFive(model, "claude-sonnet", false) or
+        model_catalog.matchesGenerationFive(model, "claude-fable", true) or
+        model_catalog.matchesGenerationFive(model, "claude-mythos", true) or
         oneOf(model, &.{ "claude-opus-4-7", "claude-opus-4-8", "claude-haiku-5-5" }))
         .{ .max = .max, .xhigh = true, .adaptive = true }
     else if (oneOf(model, &.{ "claude-opus-4-6", "claude-sonnet-4-6" }))
@@ -288,28 +281,15 @@ fn modelPolicy(_: ?*const anyopaque, name: []const u8) Policy {
         .{ .max = .high, .xhigh = false, .adaptive = false }
     else
         null;
-    return .{ .max_output_tokens = if (large) 128_000 else null, .adaptive_only = adaptive, .effort = effort };
-}
-
-fn generation5(model: []const u8, family: []const u8, multi: bool) bool {
-    if (!std.mem.startsWith(u8, model, family)) return false;
-    const version = model[family.len..];
-    if (equal(version, "-5")) return true;
-    if (!std.mem.startsWith(u8, version, "-5-")) return false;
-    if (!multi) return version.len <= 5 and digits(version[3..]);
-    var fields = std.mem.splitScalar(u8, version[3..], '-');
-    while (fields.next()) |field_name| if (!digits(field_name)) return false;
-    return true;
-}
-
-fn digits(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |byte| if (!std.ascii.isDigit(byte)) return false;
-    return true;
+    return .{
+        .max_output_tokens = model_catalog.maxOutputTokensFor(model),
+        .adaptive_only = model_catalog.adaptiveThinkingOnly(model),
+        .effort = effort,
+    };
 }
 
 fn oneOf(value: []const u8, choices: []const []const u8) bool {
-    for (choices) |choice| if (equal(value, choice)) return true;
+    for (choices) |choice| if (std.ascii.eqlIgnoreCase(value, choice)) return true;
     return false;
 }
 

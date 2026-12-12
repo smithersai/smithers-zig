@@ -2,6 +2,7 @@
 const std = @import("std");
 pub const affinity = @import("model/affinity.zig");
 pub const anthropic = @import("model/anthropic.zig");
+pub const catalog = @import("model/catalog.zig");
 pub const classifier = @import("model/classifier.zig");
 pub const endpoint = @import("model/endpoint.zig");
 pub const evaluator = @import("model/evaluator.zig");
@@ -13,6 +14,7 @@ pub const framing = @import("model/framing.zig");
 pub const gemini = @import("model/gemini.zig");
 pub const openai_chat = @import("model/openai_chat.zig");
 pub const openai_responses = @import("model/openai_responses.zig");
+pub const pricing = @import("model/pricing.zig");
 pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
 pub const Model = route.Model;
@@ -22,6 +24,7 @@ pub const ModelErrorCode = failure.ModelErrorCode;
 test {
     _ = affinity;
     _ = anthropic;
+    _ = catalog;
     _ = classifier;
     _ = endpoint;
     _ = evaluator;
@@ -33,6 +36,7 @@ test {
     _ = gemini;
     _ = openai_chat;
     _ = openai_responses;
+    _ = pricing;
     _ = retry;
     _ = route;
 }
