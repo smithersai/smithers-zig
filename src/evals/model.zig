@@ -29,6 +29,12 @@ pub const Observation = struct {
     step_key: []const u8,
     at: []const u8,
     outcome: Outcome,
+    /// A copied observation retains the source identity for report references.
+    origin: ?*const Observation = null,
+
+    pub fn reference(observation: *const Observation) *const Observation {
+        return observation.origin orelse observation;
+    }
 
     pub const Outcome = union(enum) {
         score: struct { value: f64, reason: ?[]const u8 = null, meta: ?common.Json = null },

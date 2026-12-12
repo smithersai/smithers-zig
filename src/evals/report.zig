@@ -2,6 +2,13 @@
 const std = @import("std");
 const common = @import("common.zig");
 const regression = @import("regression.zig");
+const wire = @import("report_json.zig");
+
+pub const version = wire.version;
+pub const data = wire.data;
+pub const writeJson = wire.writeJson;
+pub const json = wire.json;
+pub const CanonicalJson = wire.CanonicalJson;
 
 const Allocator = common.Allocator;
 const Writer = std.Io.Writer;
@@ -307,4 +314,8 @@ test "eval Markdown includes repeated trial estimates once" {
     const output = try markdown(allocator, report);
     defer allocator.free(output);
     try std.testing.expect(std.mem.endsWith(u8, output, "- pass@1: 0.750000\n- pass@2: 1.000000\n- pass^2: 0.500000\n- stderr: 0.176777\n"));
+}
+
+test {
+    _ = wire;
 }

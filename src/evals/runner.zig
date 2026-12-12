@@ -274,10 +274,11 @@ fn classifyDeadline(err: bounds.Error) Error {
 
 fn caseError(arena: Allocator, case_name: []const u8, path: []const u8, original: common.EvalError) Allocator.Error!common.EvalError {
     var cause: std.json.ObjectMap = .empty;
-    try cause.ensureTotalCapacity(arena, 5);
+    try cause.ensureTotalCapacity(arena, 6);
     cause.putAssumeCapacity("_tag", .{ .string = common.EvalError.tag });
     cause.putAssumeCapacity("code", .{ .string = @tagName(original.code) });
     cause.putAssumeCapacity("message", .{ .string = original.message });
+    cause.putAssumeCapacity("name", .{ .string = common.EvalError.tag });
     if (original.path) |field| cause.putAssumeCapacity("path", .{ .string = field });
     if (original.cause) |nested| cause.putAssumeCapacity("cause", nested);
     const raw = try std.fmt.allocPrint(arena, "Target failed for case '{s}': {s}", .{ case_name, original.message });

@@ -129,6 +129,7 @@ pub fn scoreTrial(allocator: Allocator, arena: Allocator, io: Io, runner: ScoreR
     const all = try arena.alloc(model.Observation, pending.items.len);
     for (pending.items, values, all) |item, observed, *out| {
         out.* = try project(allocator, arena, item.request, observed, context.at);
+        out.origin = out;
     }
     for (cases, 0..) |*case_, index| {
         case_.observations = all[offsets[index]..offsets[index + 1]];

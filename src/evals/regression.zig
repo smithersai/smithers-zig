@@ -60,7 +60,9 @@ pub fn compare(
     }
     var samples: std.ArrayList(model.Observation) = .empty;
     var inconclusive: std.ArrayList(model.Observation) = .empty;
-    for (run.observations) |observed| {
+    for (run.observations) |*observation| {
+        var observed = observation.*;
+        observed.origin = observation.reference();
         if (observed.outcome == .inconclusive) {
             try inconclusive.append(arena, observed);
             continue;

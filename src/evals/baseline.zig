@@ -226,7 +226,7 @@ fn validRecord(record: Record) bool {
     return true;
 }
 
-fn recordJson(arena: Allocator, record: Record) Allocator.Error!Json {
+pub fn recordJson(arena: Allocator, record: Record) Allocator.Error!Json {
     var object: std.json.ObjectMap = .empty;
     try object.ensureTotalCapacity(arena, 6);
     object.putAssumeCapacity("suite", .{ .string = record.suite });

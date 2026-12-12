@@ -45,7 +45,11 @@ pub fn assemble(
             const attempt = batch[index];
             if (first_error == null) first_error = attempt.failure;
             unbound = unbound or attempt.ungraded == .unbound;
-            try case_observations.appendSlice(arena, attempt.observations);
+            for (attempt.observations) |*observation| {
+                var retained = observation.*;
+                retained.origin = observation.reference();
+                try case_observations.append(arena, retained);
+            }
             if (attempt.ungraded == .sampled_out) continue;
             try outcomes.append(arena, passed(attempt));
         }
