@@ -137,6 +137,45 @@ pub fn includes(banks: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+pub const RecallChooser = struct {
+    context: ?*anyopaque,
+    choose: *const fn (?*anyopaque, Allocator, Io, []const recall.Result) anyerror![]const f64,
+};
+
+pub const RecallCost = struct {
+    context: ?*anyopaque,
+    count: *const fn (?*anyopaque, recall.Result) f64,
+};
+
+/// Select whole rows from the frozen recall output in the judge's order.
+pub fn selectRecall(service: recall.Service, allocator: Allocator, io: Io, input: recall.Input, chooser: RecallChooser, cost: RecallCost, token_budget: f64) anyerror!recall.Output {
+    var recalled = try service.recall(service.context, allocator, io, input);
+    errdefer recalled.deinit();
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    const choices = try chooser.choose(chooser.context, scratch, io, recalled.value);
+    const seen = try scratch.alloc(bool, recalled.value.len);
+    @memset(seen, false);
+    var remaining = if (std.math.isFinite(token_budget)) @floor(@max(0, token_budget)) else 0;
+    var selected: std.ArrayList(recall.Result) = .empty;
+    const owner = recalled.arena.allocator();
+    for (choices) |choice| {
+        try io.checkCancel();
+        if (!std.math.isFinite(choice) or choice < 0 or choice >= @as(f64, @floatFromInt(recalled.value.len)) or choice != @floor(choice)) continue;
+        const index: usize = @intFromFloat(choice);
+        if (seen[index]) continue;
+        seen[index] = true;
+        const row = recalled.value[index];
+        const tokens = cost.count(cost.context, row);
+        if (!std.math.isFinite(tokens) or tokens < 0 or tokens > remaining) break;
+        try selected.append(owner, row);
+        remaining -= tokens;
+    }
+    recalled.value = selected.items;
+    return recalled;
+}
+
 test "source reads accepted primer notes in bank order and clips the complete fence" {
     const Fixture = struct {
         fn read(_: ?*const anyopaque, allocator: Allocator, _: Io, input: search.Input) model.Error!search.OwnedRows {
@@ -180,4 +219,31 @@ test "source reads accepted primer notes in bank order and clips the complete fe
     try std.testing.expectEqualStrings("first", result.value[0].bank);
     try std.testing.expectEqualStrings("second", result.value[1].bank);
     try std.testing.expectEqualStrings("x🧋", result.value[2].text);
+}
+
+test "source chooses whole recall rows in judge order and stops at the first over-budget row" {
+    const Fixture = struct {
+        fn get(_: ?*const anyopaque, allocator: Allocator, _: Io, _: recall.Input) model.Error!recall.Output {
+            return recall.capRecallResults(allocator, &.{
+                .{ .bank = "b", .key = "first", .text = "short", .score = 3 },
+                .{ .bank = "b", .key = "second", .text = "longer", .score = 2 },
+                .{ .bank = "b", .key = "third", .text = "a", .score = 1 },
+            }, 1024);
+        }
+
+        fn choose(_: ?*anyopaque, _: Allocator, _: Io, _: []const recall.Result) anyerror![]const f64 {
+            return &.{ -1, 2, 2, 1, 0 };
+        }
+
+        fn cost(_: ?*anyopaque, row: recall.Result) f64 {
+            return @floatFromInt(row.text.len);
+        }
+    };
+    var selected = try selectRecall(.{ .context = null, .recall = Fixture.get }, std.testing.allocator, std.testing.io, .{
+        .banks = &.{"b"},
+        .query = "example",
+    }, .{ .context = null, .choose = Fixture.choose }, .{ .context = null, .count = Fixture.cost }, 6);
+    defer selected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), selected.value.len);
+    try std.testing.expectEqualStrings("third", selected.value[0].key);
 }

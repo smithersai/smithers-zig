@@ -1,5 +1,6 @@
 //! Namespace-authorized, transactional note operations over an injected SQL writer.
 const std = @import("std");
+const instrument = @import("instrument.zig");
 const db = @import("../database.zig");
 const canonical = @import("../canonical.zig");
 const resource = @import("../capability/resource.zig");
@@ -28,12 +29,17 @@ pub const Index = struct {
 };
 
 pub const Store = struct {
+    observer: ?instrument.Observer = null,
     writer: *db.DurableWriter,
     authority: scope.Authority,
     clock: Clock,
     index: ?Index = null,
 
     pub fn getNote(store: Store, allocator: Allocator, input: model.GetNoteInput) model.Error!?model.OwnedNote {
+        return instrument.invoke(store.observer, store.writer.io, .getNote, instrument.Attributes.input(input.namespace, null), getNoteImpl, .{ store, allocator, input });
+    }
+
+    fn getNoteImpl(store: Store, allocator: Allocator, input: model.GetNoteInput) model.Error!?model.OwnedNote {
         const namespace = try store.admit(allocator, input.namespace, .read);
         try model.requireId(input.id);
         const arena = try model.newArena(allocator);
@@ -48,6 +54,10 @@ pub const Store = struct {
     }
 
     pub fn putNote(store: Store, allocator: Allocator, input: model.PutNoteInput) model.Error!model.OwnedNote {
+        return instrument.invoke(store.observer, store.writer.io, .putNote, instrument.Attributes.input(input.namespace, null), putNoteImpl, .{ store, allocator, input });
+    }
+
+    fn putNoteImpl(store: Store, allocator: Allocator, input: model.PutNoteInput) model.Error!model.OwnedNote {
         const namespace = try store.admit(allocator, input.namespace, .write);
         try model.requireId(input.id);
         if (!std.unicode.utf8ValidateSlice(input.text)) return error.InvalidArgument;
@@ -84,6 +94,10 @@ pub const Store = struct {
     }
 
     pub fn setNoteStatus(store: Store, allocator: Allocator, input: model.SetNoteStatusInput) model.Error!void {
+        return instrument.invoke(store.observer, store.writer.io, .setNoteStatus, instrument.Attributes.input(input.namespace, null), setNoteStatusImpl, .{ store, allocator, input });
+    }
+
+    fn setNoteStatusImpl(store: Store, allocator: Allocator, input: model.SetNoteStatusInput) model.Error!void {
         const namespace = try store.admit(allocator, input.namespace, .write);
         try model.requireId(input.id);
         if (input.accepted_todo) |todo| {
@@ -103,6 +117,10 @@ pub const Store = struct {
     }
 
     pub fn supersede(store: Store, allocator: Allocator, input: model.SupersedeInput) model.Error!void {
+        return instrument.invoke(store.observer, store.writer.io, .supersede, instrument.Attributes.input(input.namespace, null), supersedeImpl, .{ store, allocator, input });
+    }
+
+    fn supersedeImpl(store: Store, allocator: Allocator, input: model.SupersedeInput) model.Error!void {
         const namespace = try store.admit(allocator, input.namespace, .write);
         try model.requireId(input.superseder_id);
         try model.requireId(input.target_id);
@@ -118,6 +136,10 @@ pub const Store = struct {
     }
 
     pub fn listNotes(store: Store, allocator: Allocator, input: model.ListNotesInput) model.Error!model.OwnedNotes {
+        return instrument.invoke(store.observer, store.writer.io, .listNotes, instrument.Attributes.input(input.namespace, input.limit), listNotesImpl, .{ store, allocator, input });
+    }
+
+    fn listNotesImpl(store: Store, allocator: Allocator, input: model.ListNotesInput) model.Error!model.OwnedNotes {
         return store.readNotes(allocator, input, .{});
     }
 

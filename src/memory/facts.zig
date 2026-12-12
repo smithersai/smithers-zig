@@ -1,5 +1,6 @@
 //! Last-write-wins memory facts, scoped reads, and transactional expiry.
 const std = @import("std");
+const instrument = @import("instrument.zig");
 const db = @import("../database.zig");
 const fts = @import("fts.zig");
 const rows = @import("row.zig");
@@ -58,12 +59,17 @@ pub const OwnedFacts = model.Owned([]const Fact);
 pub const Administration = model.Administration;
 
 pub const Store = struct {
+    observer: ?instrument.Observer = null,
     writer: *db.DurableWriter,
     authority: scope.Authority,
     clock: model.Clock,
     administration: ?Administration = null,
 
     pub fn putFact(store: Store, allocator: Allocator, input: PutFactInput) Error!void {
+        return instrument.invoke(store.observer, store.writer.io, .putFact, instrument.Attributes.input(input.namespace, null), putFactImpl, .{ store, allocator, input });
+    }
+
+    fn putFactImpl(store: Store, allocator: Allocator, input: PutFactInput) Error!void {
         const namespace = try store.admit(allocator, input.namespace, .write);
         try model.requireId(input.key);
         if (input.ttl_ms) |ttl| if (!model.validTime(ttl)) return error.InvalidArgument;
@@ -97,6 +103,10 @@ pub const Store = struct {
     }
 
     pub fn getFact(store: Store, allocator: Allocator, input: GetFactInput) Error!?OwnedFact {
+        return instrument.invoke(store.observer, store.writer.io, .getFact, instrument.Attributes.input(input.namespace, null), getFactImpl, .{ store, allocator, input });
+    }
+
+    fn getFactImpl(store: Store, allocator: Allocator, input: GetFactInput) Error!?OwnedFact {
         const namespace = try store.admit(allocator, input.namespace, .read);
         try model.requireId(input.key);
         const arena = try model.newArena(allocator);
@@ -114,6 +124,10 @@ pub const Store = struct {
     }
 
     pub fn deleteFact(store: Store, allocator: Allocator, input: GetFactInput) Error!bool {
+        return instrument.invoke(store.observer, store.writer.io, .deleteFact, instrument.Attributes.input(input.namespace, null), deleteFactImpl, .{ store, allocator, input });
+    }
+
+    fn deleteFactImpl(store: Store, allocator: Allocator, input: GetFactInput) Error!bool {
         const namespace = try store.admit(allocator, input.namespace, .write);
         try model.requireId(input.key);
         var pass: Delete = .{ .namespace = namespace, .key = input.key };
@@ -122,6 +136,10 @@ pub const Store = struct {
     }
 
     pub fn listFacts(store: Store, allocator: Allocator, input: ListFactsInput) Error!OwnedFacts {
+        return instrument.invoke(store.observer, store.writer.io, .listFacts, instrument.Attributes.input(input.namespace, input.limit), listFactsImpl, .{ store, allocator, input });
+    }
+
+    fn listFactsImpl(store: Store, allocator: Allocator, input: ListFactsInput) Error!OwnedFacts {
         return store.readFacts(allocator, input, .{});
     }
 
@@ -163,6 +181,10 @@ pub const Store = struct {
     }
 
     pub fn listAllFacts(store: Store, allocator: Allocator) Error!OwnedFacts {
+        return instrument.invoke(store.observer, store.writer.io, .listAllFacts, .{}, listAllFactsImpl, .{ store, allocator });
+    }
+
+    fn listAllFactsImpl(store: Store, allocator: Allocator) Error!OwnedFacts {
         try store.administer(.list_all);
         const arena = try model.newArena(allocator);
         errdefer model.release(arena);
@@ -174,6 +196,10 @@ pub const Store = struct {
     }
 
     pub fn deleteExpiredFacts(store: Store) Error!u64 {
+        return instrument.invoke(store.observer, store.writer.io, .deleteExpiredFacts, .{}, deleteExpiredFactsImpl, .{store});
+    }
+
+    fn deleteExpiredFactsImpl(store: Store) Error!u64 {
         try store.administer(.expire);
         var pass: Expire = .{ .now = try store.now() };
         store.writer.write(.{ .context = &pass, .run = Expire.run }) catch |err| return model.fromDatabase(err);

@@ -91,6 +91,51 @@ pub fn verify(writer: *db.DurableWriter) !void {
 
     try verifyScan(store.vectors_service, writer);
     try verifyRepair(store, namespace, source, writer);
+    try verifyObservation(store, writer);
+}
+
+fn verifyObservation(store: memory.MemoryStore, writer: *db.DurableWriter) !void {
+    const Obs = memory.instrument;
+    const Trace = struct {
+        method: ?Obs.Operation = null,
+        attributes: Obs.Attributes = .{},
+        outcome: Obs.Outcome = .failure,
+        sizes: Obs.Result = .none,
+        events: usize = 0,
+
+        fn start(context: ?*anyopaque, _: std.Io, _: []const u8, attributes: Obs.Attributes) u64 {
+            const trace: *@This() = @ptrCast(@alignCast(context.?));
+            trace.attributes = attributes;
+            return 1;
+        }
+
+        fn finish(context: ?*anyopaque, _: std.Io, _: u64, method: Obs.Operation, outcome: Obs.Outcome, sizes: Obs.Result) void {
+            const trace: *@This() = @ptrCast(@alignCast(context.?));
+            trace.method = method;
+            trace.outcome = outcome;
+            trace.sizes = sizes;
+            trace.events += 1;
+        }
+    };
+    var capture: Trace = .{};
+    const observer: Obs.Observer = .{ .context = &capture, .start = Trace.start, .finish = Trace.finish };
+    var observed = store;
+    observed.search_service.observer = observer;
+    observed.search_service.facts.observer = observer;
+    var rows = try observed.search_service.searchRows(writer.allocator, .{
+        .namespace = .{ .namespace = .{ .kind = .flow, .id = "vector-fixture" } },
+        .limit = 1,
+    });
+    defer rows.deinit();
+    try std.testing.expectEqual(@as(?Obs.Operation, .searchRows), capture.method);
+    try std.testing.expectEqual(Obs.Attributes{ .namespace_kind = .flow, .limit = 1 }, capture.attributes);
+    try std.testing.expectEqual(Obs.Outcome.success, capture.outcome);
+    try std.testing.expectEqual(@as(usize, 1), capture.sizes.rows);
+    try std.testing.expectError(error.InvalidNamespace, observed.search_service.facts.getFact(writer.allocator, .{ .namespace = .{ .bank = "foreign" }, .key = "remembered" }));
+    try std.testing.expectEqual(@as(?Obs.Operation, .getFact), capture.method);
+    try std.testing.expectEqual(Obs.Attributes{}, capture.attributes);
+    try std.testing.expectEqual(Obs.Outcome.failure, capture.outcome);
+    try std.testing.expectEqual(@as(usize, 2), capture.events);
 }
 
 fn verifyRepair(store: memory.MemoryStore, namespace: memory.NamespaceInput, source: memory.facts.PutFactInput, writer: *db.DurableWriter) !void {

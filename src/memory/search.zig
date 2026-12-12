@@ -1,5 +1,6 @@
 //! Ordered authoritative fact and note rows used by native recall bindings.
 const std = @import("std");
+const instrument = @import("instrument.zig");
 const db = @import("../database.zig");
 const resource = @import("../capability/resource.zig");
 const scope = @import("namespace.zig");
@@ -48,6 +49,7 @@ pub const Reader = struct {
 };
 
 pub const Store = struct {
+    observer: ?instrument.Observer = null,
     facts: facts.Store,
     notes: notes.Store,
 
@@ -62,7 +64,7 @@ pub const Store = struct {
     }
 
     pub fn searchRows(store: Store, allocator: Allocator, input: Input) Error!OwnedRows {
-        return store.read(allocator, input, null);
+        return instrument.invoke(store.observer, store.facts.writer.io, .searchRows, instrument.Attributes.input(input.namespace, input.limit), read, .{ store, allocator, input, null });
     }
 
     pub fn searchRowsInTransaction(store: Store, allocator: Allocator, input: Input, transaction: *db.Transaction) Error!OwnedRows {

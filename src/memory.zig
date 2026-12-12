@@ -23,6 +23,7 @@ pub const opening = @import("memory/opening.zig");
 pub const with_memory = @import("memory/with_memory.zig");
 pub const flows = @import("memory/flows.zig");
 pub const trellis = @import("memory/trellis.zig");
+pub const instrument = @import("memory/instrument.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -57,16 +58,18 @@ pub const MemoryStore = struct {
         random: crypto.host.SecureRandom,
         authority: namespace.Authority,
         administration: ?model.Administration = null,
+        observer: ?instrument.Observer = null,
     };
 
     /// Use an already migrated catalog.
     pub fn init(services: Services) MemoryStore {
         return .{
             .search_service = .{
-                .notes = .{ .writer = services.writer, .clock = services.clock, .authority = services.authority, .index = fts.noteIndex() },
-                .facts = .{ .writer = services.writer, .clock = services.clock, .authority = services.authority, .administration = services.administration },
+                .observer = services.observer,
+                .notes = .{ .writer = services.writer, .clock = services.clock, .authority = services.authority, .index = fts.noteIndex(), .observer = services.observer },
+                .facts = .{ .writer = services.writer, .clock = services.clock, .authority = services.authority, .administration = services.administration, .observer = services.observer },
             },
-            .threads = .{ .writer = services.writer, .clock = services.clock, .random = services.random, .authority = services.authority, .administration = services.administration },
+            .threads = .{ .writer = services.writer, .clock = services.clock, .random = services.random, .authority = services.authority, .administration = services.administration, .observer = services.observer },
             .vectors_service = .{ .writer = services.writer, .authority = services.authority },
         };
     }
@@ -82,6 +85,10 @@ pub const MemoryStore = struct {
     }
 
     pub fn enableFts(store: MemoryStore, kind: namespace.Kind) Error!void {
+        return instrument.invoke(store.search_service.observer, store.search_service.facts.writer.io, .enableFts, .{}, enableFtsImpl, .{ store, kind });
+    }
+
+    fn enableFtsImpl(store: MemoryStore, kind: namespace.Kind) Error!void {
         const facts_service = store.search_service.facts;
         const writer = facts_service.writer;
         try fts.enable(writer, kind, try facts_service.clock.sample(writer.io));
@@ -136,6 +143,7 @@ test {
     _ = with_memory;
     _ = flows;
     _ = trellis;
+    _ = instrument;
     _ = maintenance;
     _ = @import("memory/vector_bytes.zig");
 }

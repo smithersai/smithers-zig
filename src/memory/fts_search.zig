@@ -1,5 +1,6 @@
 //! Stable ranked FTS pages resolved against authoritative memory rows.
 const std = @import("std");
+const instrument = @import("instrument.zig");
 const db = @import("../database.zig");
 const fts = @import("fts.zig");
 const scope = @import("namespace.zig");
@@ -45,6 +46,10 @@ pub const Store = struct {
     }
 
     pub fn searchFts(store: Store, allocator: Allocator, input: Input) Error!Output {
+        return instrument.invoke(store.search.observer, store.search.notes.writer.io, .searchFts, instrument.Attributes.input(input.namespace, input.limit), searchFtsImpl, .{ store, allocator, input });
+    }
+
+    fn searchFtsImpl(store: Store, allocator: Allocator, input: Input) Error!Output {
         const writer = store.search.notes.writer;
         if (writer != store.search.facts.writer) return error.Store;
         if (input.limit > model.max_safe_integer) return error.InvalidArgument;

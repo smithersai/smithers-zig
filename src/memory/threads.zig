@@ -1,5 +1,6 @@
 //! Namespace-scoped durable threads and idempotent message append.
 const std = @import("std");
+const instrument = @import("instrument.zig");
 const db = @import("../database.zig");
 const crypto = @import("../crypto.zig");
 const json = @import("json.zig");
@@ -53,6 +54,7 @@ pub const OwnedMessage = model.Owned(Message);
 pub const OwnedMessages = model.Owned([]const Message);
 
 pub const Store = struct {
+    observer: ?instrument.Observer = null,
     writer: *db.DurableWriter,
     clock: model.Clock,
     random: crypto.host.SecureRandom,
@@ -60,6 +62,10 @@ pub const Store = struct {
     administration: ?model.Administration = null,
 
     pub fn createThread(store: Store, allocator: Allocator, input: CreateThreadInput) Error!OwnedThread {
+        return instrument.invoke(store.observer, store.writer.io, .createThread, instrument.Attributes.input(input.namespace, null), createThreadImpl, .{ store, allocator, input });
+    }
+
+    fn createThreadImpl(store: Store, allocator: Allocator, input: CreateThreadInput) Error!OwnedThread {
         const namespace = try model.admitNamespace(store.authority, allocator, store.writer.io, input.namespace, .write);
         var generated: [36]u8 = undefined;
         const id = input.id orelse value: {
@@ -89,6 +95,10 @@ pub const Store = struct {
     }
 
     pub fn getThread(store: Store, allocator: Allocator, input: GetThreadInput) Error!?OwnedThread {
+        return instrument.invoke(store.observer, store.writer.io, .getThread, instrument.Attributes.input(input.namespace, null), getThreadImpl, .{ store, allocator, input });
+    }
+
+    fn getThreadImpl(store: Store, allocator: Allocator, input: GetThreadInput) Error!?OwnedThread {
         const id = try store.admit(allocator, input, .read);
         const arena = try model.newArena(allocator);
         var transfer = false;
@@ -105,6 +115,10 @@ pub const Store = struct {
     }
 
     pub fn listThreads(store: Store, allocator: Allocator, input: ?scope.Input) Error!OwnedThreads {
+        return instrument.invoke(store.observer, store.writer.io, .listThreads, instrument.Attributes.input(input, null), listThreadsImpl, .{ store, allocator, input });
+    }
+
+    fn listThreadsImpl(store: Store, allocator: Allocator, input: ?scope.Input) Error!OwnedThreads {
         const select = "SELECT " ++ thread_columns ++ " FROM memory_threads";
         const order = " ORDER BY created_at_ms,thread_id";
         const arena = try model.newArena(allocator);
@@ -122,6 +136,10 @@ pub const Store = struct {
     }
 
     pub fn listThreadRefs(store: Store, allocator: Allocator) Error!OwnedThreadRefs {
+        return instrument.invoke(store.observer, store.writer.io, .listThreadRefs, .{}, listThreadRefsImpl, .{ store, allocator });
+    }
+
+    fn listThreadRefsImpl(store: Store, allocator: Allocator) Error!OwnedThreadRefs {
         try model.Administration.require(store.administration, store.writer.io, .list_thread_refs);
         const arena = try model.newArena(allocator);
         errdefer model.release(arena);
@@ -132,6 +150,10 @@ pub const Store = struct {
     }
 
     pub fn deleteThread(store: Store, allocator: Allocator, input: GetThreadInput) Error!bool {
+        return instrument.invoke(store.observer, store.writer.io, .deleteThread, instrument.Attributes.input(input.namespace, null), deleteThreadImpl, .{ store, allocator, input });
+    }
+
+    fn deleteThreadImpl(store: Store, allocator: Allocator, input: GetThreadInput) Error!bool {
         const id = try store.admit(allocator, input, .write);
         const Delete = struct {
             id: ThreadRef,
@@ -150,6 +172,10 @@ pub const Store = struct {
     }
 
     pub fn appendMessageOnce(store: Store, allocator: Allocator, input: AppendMessageOnceInput) Error!OwnedMessage {
+        return instrument.invoke(store.observer, store.writer.io, .appendMessageOnce, instrument.Attributes.input(input.namespace, null), appendMessageOnceImpl, .{ store, allocator, input });
+    }
+
+    fn appendMessageOnceImpl(store: Store, allocator: Allocator, input: AppendMessageOnceInput) Error!OwnedMessage {
         const id = try store.admit(allocator, .{ .namespace = input.namespace, .thread_id = input.thread_id }, .write);
         try model.requireId(input.id);
         try model.requireId(input.role);
@@ -164,9 +190,13 @@ pub const Store = struct {
     }
 
     pub fn appendMessage(store: Store, allocator: Allocator, input: AppendMessageInput) Error!void {
+        return instrument.invoke(store.observer, store.writer.io, .appendMessage, instrument.Attributes.input(input.namespace, null), appendMessageImpl, .{ store, allocator, input });
+    }
+
+    fn appendMessageImpl(store: Store, allocator: Allocator, input: AppendMessageInput) Error!void {
         const message = input.message;
         if (!model.validTime(message.at)) return error.InvalidArgument;
-        var receipt = try store.appendMessageOnce(allocator, .{
+        var receipt = try store.appendMessageOnceImpl(allocator, .{
             .namespace = input.namespace,
             .thread_id = message.thread_id,
             .id = message.id,
@@ -178,6 +208,10 @@ pub const Store = struct {
     }
 
     pub fn listMessages(store: Store, allocator: Allocator, input: ListMessagesInput) Error!OwnedMessages {
+        return instrument.invoke(store.observer, store.writer.io, .listMessages, instrument.Attributes.input(input.thread.namespace, input.limit), listMessagesImpl, .{ store, allocator, input });
+    }
+
+    fn listMessagesImpl(store: Store, allocator: Allocator, input: ListMessagesInput) Error!OwnedMessages {
         const id = try store.admit(allocator, input.thread, .read);
         if (input.limit) |limit| if (limit > model.max_safe_integer) return error.InvalidArgument;
         const arena = try model.newArena(allocator);
@@ -201,6 +235,10 @@ pub const Store = struct {
     }
 
     pub fn countMessages(store: Store, allocator: Allocator, input: GetThreadInput) Error!u64 {
+        return instrument.invoke(store.observer, store.writer.io, .countMessages, instrument.Attributes.input(input.namespace, null), countMessagesImpl, .{ store, allocator, input });
+    }
+
+    fn countMessagesImpl(store: Store, allocator: Allocator, input: GetThreadInput) Error!u64 {
         const id = try store.admit(allocator, input, .read);
         const statement = db.bindSql("SELECT count(*) FROM memory_messages WHERE " ++ scoped_thread, store.writer.client.dialect);
         var result: ?u64 = null;
@@ -209,6 +247,10 @@ pub const Store = struct {
     }
 
     pub fn messageStats(store: Store, allocator: Allocator, input: GetThreadInput) Error!MessageStats {
+        return instrument.invoke(store.observer, store.writer.io, .messageStats, instrument.Attributes.input(input.namespace, null), messageStatsImpl, .{ store, allocator, input });
+    }
+
+    fn messageStatsImpl(store: Store, allocator: Allocator, input: GetThreadInput) Error!MessageStats {
         const id = try store.admit(allocator, input, .read);
         const prefix = "SELECT count(*),COALESCE(SUM(length(text)),0),COALESCE(SUM(";
         const suffix = "),0) FROM memory_messages WHERE " ++ scoped_thread;
@@ -222,6 +264,10 @@ pub const Store = struct {
     }
 
     pub fn deleteMessages(store: Store, allocator: Allocator, input: DeleteMessagesInput) Error!u64 {
+        return instrument.invoke(store.observer, store.writer.io, .deleteMessages, instrument.Attributes.input(input.thread.namespace, null), deleteMessagesImpl, .{ store, allocator, input });
+    }
+
+    fn deleteMessagesImpl(store: Store, allocator: Allocator, input: DeleteMessagesInput) Error!u64 {
         const id = try store.admit(allocator, input.thread, .write);
         for (input.ids) |key| if (!scope.validText(key)) return error.InvalidArgument;
         if (input.ids.len == 0) return 0;
@@ -231,6 +277,10 @@ pub const Store = struct {
     }
 
     pub fn compactMessages(store: Store, allocator: Allocator, input: CompactMessagesInput) Error!u64 {
+        return instrument.invoke(store.observer, store.writer.io, .compactMessages, instrument.Attributes.input(input.thread.namespace, null), compactMessagesImpl, .{ store, allocator, input });
+    }
+
+    fn compactMessagesImpl(store: Store, allocator: Allocator, input: CompactMessagesInput) Error!u64 {
         const id = try store.admit(allocator, input.thread, .write);
         try validateMessage(input.summary, id.thread_id);
         var storage: std.heap.ArenaAllocator = .init(allocator);
