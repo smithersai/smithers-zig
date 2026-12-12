@@ -18,6 +18,7 @@ pub const semantic_projection = @import("memory/semantic_projection.zig");
 pub const maintenance = @import("memory/maintenance.zig");
 pub const snapshot = @import("memory/snapshot.zig");
 pub const source = @import("memory/source.zig");
+pub const source_memo = @import("memory/source_memo.zig");
 pub const opening = @import("memory/opening.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
@@ -127,6 +128,7 @@ test {
     _ = semantic_projection;
     _ = snapshot;
     _ = source;
+    _ = source_memo;
     _ = opening;
     _ = maintenance;
     _ = @import("memory/vector_bytes.zig");
