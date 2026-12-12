@@ -10,6 +10,7 @@ pub const discovery = @import("registry/discovery.zig");
 pub const execution_snapshot = @import("registry/execution_snapshot.zig");
 pub const execution_snapshot_publish = @import("registry/execution_snapshot_publish.zig");
 pub const execution_snapshot_restore = @import("registry/execution_snapshot_restore.zig");
+pub const historical_source = @import("registry/historical_source.zig");
 pub const snapshot_lease = @import("registry/snapshot_lease.zig");
 pub const lockfiles = @import("registry/lockfiles.zig");
 pub const module_resolver = @import("registry/module_resolver.zig");
@@ -424,6 +425,7 @@ test {
     _ = execution_snapshot;
     _ = execution_snapshot_publish;
     _ = execution_snapshot_restore;
+    _ = historical_source;
     _ = snapshot_lease;
     _ = lockfiles;
     _ = module_resolver;
