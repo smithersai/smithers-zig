@@ -42,9 +42,14 @@ const Harness = struct {
     calls: u32 = 0,
     complete: u32 = 0,
     failure: ?linux.Failure = null,
+    compile_entered: std.Io.Event = .unset,
+    tool_entered: std.Io.Event = .unset,
+    tool_finished: std.Io.Event = .unset,
+    wait_for_cancel: ?*std.Io.Event = null,
 
     fn observe(context: ?*anyopaque, _: [64]u8, phase: linux.Phase) void {
         const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (phase == .compile) self.compile_entered.set(std.testing.io);
         if (phase == .complete) self.complete += 1;
     }
 
@@ -53,10 +58,13 @@ const Harness = struct {
         self.failure = event;
     }
 
-    fn call(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, request: runner.Request) runner.ScriptFailure!std.json.Value {
+    fn call(context: ?*anyopaque, _: std.mem.Allocator, io: std.Io, request: runner.Request) runner.ScriptFailure!std.json.Value {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         self.calls += 1;
         if (!self.allow or !std.mem.eql(u8, request.name, "echo") or request.ordinal != 0) return error.ToolDenied;
+        self.tool_entered.set(io);
+        defer self.tool_finished.set(io);
+        if (self.wait_for_cancel) |hold| try hold.wait(io);
         return request.payload;
     }
 
@@ -72,6 +80,14 @@ const Harness = struct {
 
     fn handler(self: *Harness) runner.Handler {
         return .{ .context = self, .call_fn = call };
+    }
+
+    fn authorize(_: ?*anyopaque, _: std.Io, request: smithers.chain.Authorization) smithers.chain.AuthorizeError!void {
+        if (!std.mem.eql(u8, request.name, "echo")) return error.Denied;
+    }
+
+    fn tool(context: ?*anyopaque, arena: std.mem.Allocator, io: std.Io, payload: std.json.Value, slot: smithers.chain.catalog.CallSlot) runner.ScriptFailure!smithers.chain.catalog.Result {
+        return .{ .value = try call(context, arena, io, .{ .name = "echo", .payload = payload, .ordinal = slot.key.ordinal }) };
     }
 };
 
@@ -99,6 +115,98 @@ test "native code mode settles tools and enforces filesystem and socket restrict
     try std.testing.expectEqual(@as(u32, 2), harness.complete);
     var entries = scratch_dir.iterateAssumeFirstIteration();
     try std.testing.expectEqual(null, try entries.next(io));
+}
+
+test "native Code Mode joins timed-out tools and preserves their uncertain durable call slots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true, .follow_symlinks = false });
+    defer scratch.close(io);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try scratch.realPath(io, &path);
+    var hold: std.Io.Event = .unset;
+    var harness: Harness = .{ .allow = true, .wait_for_cancel = &hold };
+    var sandbox = harness.sandbox(path[0..len]);
+    sandbox.execution_timeout_ms = 1200;
+    const script = try runner.Script.make(.standard, echo);
+    const store: smithers.engine_store.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var catalog = try smithers.chain.catalog.Catalog.make(allocator, .standard, &.{.{
+        .name = "echo",
+        .description = "Echo after an interruptible wait",
+        .capabilities = &.{},
+        .invoke = Harness.tool,
+        .context = &harness,
+    }});
+    defer catalog.deinit();
+    const chain: smithers.chain.Chain = .{
+        .interpreter = sandbox.runnerService(),
+        .store = store.service(),
+        .catalog = &catalog,
+        .authorize = .{ .context = null, .check = Harness.authorize },
+        .digest = .standard,
+    };
+    try std.testing.expectError(error.ResourceLimit, chain.runLink(allocator, io, "deadline-fixture", 0, script));
+    try std.testing.expect(harness.tool_entered.isSet());
+    try std.testing.expect(harness.tool_finished.isSet());
+    try std.testing.expectEqual(@as(u32, 1), harness.calls);
+    try std.testing.expectEqual(@as(u32, 0), harness.complete);
+    const failure = harness.failure orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.execute, failure.phase);
+    try std.testing.expectEqual(error.ResourceLimit, failure.reason);
+    try std.testing.expectError(error.CallUncertain, chain.runLink(allocator, io, "deadline-fixture", 0, script));
+    try std.testing.expectEqual(@as(u32, 1), harness.calls);
+    var entries = scratch.iterateAssumeFirstIteration();
+    try std.testing.expectEqual(null, try entries.next(io));
+
+    sandbox.execution_timeout_ms = 5001;
+    try std.testing.expectError(error.ResourceLimit, sandbox.preflight(allocator, io));
+    sandbox.execution_timeout_ms = 0;
+    try std.testing.expectError(error.ResourceLimit, sandbox.runnerService().run(allocator, io, script, harness.handler()));
+    try std.testing.expectEqual(@as(u32, 1), harness.calls);
+}
+
+test "native Code Mode keeps caller cancellation typed and cleans the exact compile or tool scope" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]linux.Phase{ .compile, .execute }) |phase| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "scratch", .fromMode(0o700));
+        const scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true, .follow_symlinks = false });
+        defer scratch.close(io);
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const len = try scratch.realPath(io, &path);
+        var hold: std.Io.Event = .unset;
+        var harness: Harness = .{ .allow = true, .wait_for_cancel = &hold };
+        const sandbox = harness.sandbox(path[0..len]);
+        const script = try runner.Script.make(.standard, echo);
+        var job = try io.concurrent(runner.Runner.run, .{ sandbox.runnerService(), allocator, io, script, harness.handler() });
+        var joined = false;
+        defer if (!joined) {
+            if (job.cancel(io)) |outcome| {
+                var value = outcome;
+                value.deinit();
+            } else |err| {
+                if (err != error.Canceled) std.log.err("cancel Code Mode fixture: {t}", .{err});
+            }
+        };
+        const started = if (phase == .compile) &harness.compile_entered else &harness.tool_entered;
+        try started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+        if (phase == .compile) try io.sleep(.fromMilliseconds(15), .awake);
+        const result = job.cancel(io);
+        joined = true;
+        try std.testing.expectError(error.Canceled, result);
+        const failure = harness.failure orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(phase, failure.phase);
+        try std.testing.expectEqual(error.Canceled, failure.reason);
+        try std.testing.expectEqual(phase == .execute, harness.tool_finished.isSet());
+        try std.testing.expectEqual(@as(u32, 0), harness.complete);
+        var entries = scratch.iterateAssumeFirstIteration();
+        try std.testing.expectEqual(null, try entries.next(io));
+    }
 }
 
 test "native code mode refuses compiler failures, unauthorized calls and exhausted execution" {

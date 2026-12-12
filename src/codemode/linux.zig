@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const crypto = @import("../crypto.zig");
 const host = @import("linux_host.zig");
 const metadata = @import("../platform_node/metadata.zig");
+const process_io = @import("../platform_node/process_io.zig");
 const runner = @import("runner.zig");
 const seccomp = @import("seccomp.zig");
 const wire = @import("wire.zig");
@@ -12,6 +13,7 @@ const guest_source = @embedFile("guest.zig");
 const compiler_limit = 16 * 1024 * 1024;
 const source_limit = 1024 * 1024;
 const missing_file = error.RunnerUnavailable;
+const execution_ceiling_ms: u32 = 5000;
 
 const isolation = [_][]const u8{
     "--unshare-all",     "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--new-session",
@@ -51,6 +53,9 @@ pub const Sandbox = struct {
     digester: crypto.Digest,
     observer: Observer,
     max_calls: u32 = 64,
+    /// Total guest execution and host exchange time. Caller-supplied values
+    /// can tighten the native ceiling. Handlers must honor Io cancellation.
+    execution_timeout_ms: u32 = execution_ceiling_ms,
 
     pub fn runnerService(sandbox: *const Sandbox) runner.Runner {
         return .{ .context = sandbox, .run_fn = run };
@@ -62,6 +67,7 @@ pub const Sandbox = struct {
     pub fn preflight(sandbox: *const Sandbox, allocator: std.mem.Allocator, io: std.Io) runner.ScriptFailure!void {
         if (comptime builtin.os.tag != .linux or (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64))
             return error.RunnerUnavailable;
+        try sandbox.validateLimits();
         const pins = try host.Prerequisites.acquire(allocator, io, sandbox.paths());
         defer pins.release(io);
         const fd = try std.fmt.allocPrint(allocator, "{d}", .{pins.zig_exe.file.handle});
@@ -84,6 +90,10 @@ pub const Sandbox = struct {
         return .{ .zig = sandbox.zig_root, .bubblewrap = sandbox.bubblewrap, .timeout = sandbox.timeout, .prlimit = sandbox.prlimit, .scratch = sandbox.scratch };
     }
 
+    fn validateLimits(sandbox: *const Sandbox) runner.ScriptFailure!void {
+        if (sandbox.execution_timeout_ms == 0 or sandbox.execution_timeout_ms > execution_ceiling_ms) return error.ResourceLimit;
+    }
+
     fn run(
         context: *const anyopaque,
         allocator: std.mem.Allocator,
@@ -99,6 +109,7 @@ pub const Sandbox = struct {
         };
         const sandbox: *const Sandbox = @ptrCast(@alignCast(context));
         sandbox.observer.emit(script, .validate);
+        try sandbox.validateLimits();
         if (script.text.len > source_limit) return error.ResourceLimit;
         if (!std.unicode.utf8ValidateSlice(script.text)) return error.Compile;
         var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -191,8 +202,9 @@ pub const Sandbox = struct {
     ) runner.ScriptFailure!runner.OwnedOutcome {
         const fd = try std.fmt.allocPrint(arena, "{d}", .{prepared.filter.handle});
         const executable = try std.fmt.allocPrint(arena, "{d}", .{program.file.handle});
+        const timeout = try std.fmt.allocPrint(arena, "{d}.{d:0>3}s", .{ sandbox.execution_timeout_ms / 1000, sandbox.execution_timeout_ms % 1000 });
         const argv = [_][]const u8{
-            sandbox.timeout, "--signal=KILL",    "--kill-after=1s", "5s",        sandbox.prlimit,
+            sandbox.timeout, "--signal=KILL",    "--kill-after=1s", timeout,     sandbox.prlimit,
             "--core=0",      "--as=268435456",   "--cpu=3",         "--fsize=0", "--nofile=64",
             "--",            sandbox.bubblewrap,
         } ++ isolation ++ [_][]const u8{
@@ -204,6 +216,7 @@ pub const Sandbox = struct {
         try cell.verify(io, pins.scratch, sandbox.scratch);
         try prepared.verify(io, cell.dir);
         try program.verify(io, prepared.output.dir);
+        const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(sandbox.execution_timeout_ms) });
         var child = std.process.spawn(io, .{
             .exe = .{ .file = pins.timeout.file },
             .argv = &argv,
@@ -213,24 +226,80 @@ pub const Sandbox = struct {
             .stdout = .pipe,
             .stderr = .ignore,
         }) catch |err| return translate(err);
-        defer child.kill(io);
-        const stdin = child.stdin orelse return missing_file;
-        const stdout = child.stdout orelse return missing_file;
-        const buffer = try arena.alloc(u8, wire.max_frame + 1);
-        var read = stdout.readerStreaming(io, buffer);
-        var write = stdin.writerStreaming(io, &.{});
-        var result = runner.exchange(allocator, io, sandbox.digester, &read.interface, &write.interface, handler, sandbox.max_calls) catch |err| {
-            if (err != error.InvalidOutcome) return err;
-            const term = child.wait(io) catch |wait_err| return translate(wait_err);
-            if (!term.success()) return guestFailure(term);
-            return err;
-        };
-        errdefer result.deinit();
-        const term = child.wait(io) catch |err| return translate(err);
-        if (!term.success()) return guestFailure(term);
+        const result = watchExchange(allocator, io, &child, sandbox.digester, handler, sandbox.max_calls, deadline);
+        errdefer if (result) |value| {
+            var owned = value;
+            owned.deinit();
+        } else |_| {};
+        try reap(io, &child);
         return result;
     }
 };
+
+fn watchExchange(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    child: *std.process.Child,
+    digester: crypto.Digest,
+    handler: runner.Handler,
+    max_calls: u32,
+    deadline: std.Io.Clock.Timestamp,
+) runner.ScriptFailure!runner.OwnedOutcome {
+    const Result = union(enum) { exchange: runner.ScriptFailure!runner.OwnedOutcome, timer: std.Io.Cancelable!void };
+    var buffer: [2]Result = undefined;
+    var tasks: std.Io.Select(Result) = .init(io, &buffer);
+    defer while (tasks.cancel()) |discarded| switch (discarded) {
+        .timer => {},
+        .exchange => |result| if (result) |value| {
+            var owned = value;
+            owned.deinit();
+        } else |_| {},
+    };
+    const timeout: std.Io.Timeout = .{ .deadline = deadline };
+    tasks.concurrent(.timer, std.Io.Timeout.sleep, .{ timeout, io }) catch |err| return translate(err);
+    tasks.concurrent(.exchange, finishExchange, .{ allocator, io, child, digester, handler, max_calls, deadline }) catch |err| return translate(err);
+    return switch (try tasks.await()) {
+        .exchange => |result| result,
+        .timer => |result| {
+            try result;
+            return error.ResourceLimit;
+        },
+    };
+}
+
+fn finishExchange(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    child: *std.process.Child,
+    digester: crypto.Digest,
+    handler: runner.Handler,
+    max_calls: u32,
+    deadline: std.Io.Clock.Timestamp,
+) runner.ScriptFailure!runner.OwnedOutcome {
+    const stdin = child.stdin orelse return missing_file;
+    const stdout = child.stdout orelse return missing_file;
+    const buffer = try allocator.alloc(u8, wire.max_frame + 1);
+    defer allocator.free(buffer);
+    var read = stdout.readerStreaming(io, buffer);
+    var write = stdin.writerStreaming(io, &.{});
+    var result = runner.exchange(allocator, io, digester, &read.interface, &write.interface, handler, max_calls) catch |err| {
+        if (read.err) |failure| if (failure == error.Canceled) return error.Canceled;
+        const broken_pipe = if (write.err) |failure| switch (failure) {
+            error.Canceled => return error.Canceled,
+            error.BrokenPipe => true,
+            else => false,
+        } else false;
+        if (err == error.InvalidOutcome or broken_pipe) {
+            const term = try wait(io, child, deadline);
+            if (!term.success()) return guestFailure(term);
+        }
+        return err;
+    };
+    errdefer result.deinit();
+    const term = try wait(io, child, deadline);
+    if (!term.success()) return guestFailure(term);
+    return result;
+}
 
 const Prepared = struct {
     input: WorkspaceDir,
@@ -321,6 +390,7 @@ fn runBounded(
 ) runner.ScriptFailure!std.process.RunResult {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = duration });
     var child = std.process.spawn(io, .{
         .exe = .{ .file = pins.timeout.file },
         .argv = argv,
@@ -331,15 +401,28 @@ fn runBounded(
         .stdout = .pipe,
         .stderr = .pipe,
     }) catch |err| return translate(err);
-    defer child.kill(io);
+    const result = captureBounded(allocator, io, &child, deadline);
+    errdefer if (result) |output| {
+        allocator.free(output.stdout);
+        allocator.free(output.stderr);
+    } else |_| {};
+    try reap(io, &child);
+    return result;
+}
+
+fn captureBounded(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    child: *std.process.Child,
+    deadline: std.Io.Clock.Timestamp,
+) runner.ScriptFailure!std.process.RunResult {
     const output = child.stdout orelse return error.RunnerUnavailable;
     const diagnostics = child.stderr orelse return error.RunnerUnavailable;
     var buffers: std.Io.File.MultiReader.Buffer(2) = undefined;
     var readers: std.Io.File.MultiReader = undefined;
     readers.init(allocator, io, buffers.toStreams(), &.{ output, diagnostics });
     defer readers.deinit();
-    const deadline: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = duration } }).toDeadline(io);
-    while (readers.fill(64, deadline)) |_| {
+    while (readers.fill(64, .{ .deadline = deadline })) |_| {
         if (readers.reader(0).buffered().len > 64 * 1024 or readers.reader(1).buffered().len > 64 * 1024)
             return error.ResourceLimit;
     } else |err| switch (err) {
@@ -347,11 +430,31 @@ fn runBounded(
         else => return translate(err),
     }
     readers.checkAnyError() catch |err| return translate(err);
-    const term = child.wait(io) catch |err| return translate(err);
+    const term = try wait(io, child, deadline);
     const stdout = readers.toOwnedSlice(0) catch |err| return translate(err);
     errdefer allocator.free(stdout);
     const stderr = readers.toOwnedSlice(1) catch |err| return translate(err);
     return .{ .term = term, .stdout = stdout, .stderr = stderr };
+}
+
+fn wait(io: std.Io, child: *std.process.Child, deadline: std.Io.Clock.Timestamp) runner.ScriptFailure!std.process.Child.Term {
+    // Polling retains the child and its pipes on interruption so the owner
+    // still has the process identity needed for cleanup.
+    const port: process_io.Port = .native;
+    while (true) {
+        try io.checkCancel();
+        const remaining = deadline.durationFromNow(io).raw.nanoseconds;
+        if (remaining <= 0) return error.ResourceLimit;
+        if (port.poll(port.context, io, child) catch |err| return translate(err)) |term| return term;
+        try io.sleep(.fromNanoseconds(@min(remaining, 5 * std.time.ns_per_ms)), .awake);
+    }
+}
+
+fn reap(io: std.Io, child: *std.process.Child) runner.ScriptFailure!void {
+    const port: process_io.Port = .native;
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    port.reap(port.context, io, child) catch |err| return translate(err);
 }
 
 fn translate(err: anyerror) runner.ScriptFailure {
@@ -366,12 +469,13 @@ fn translate(err: anyerror) runner.ScriptFailure {
 fn guestFailure(term: std.process.Child.Term) runner.ScriptFailure {
     return switch (term) {
         .signal => |sig| if (sig == .KILL or sig == .XCPU or sig == .XFSZ) error.ResourceLimit else error.Runtime,
-        .exited => |code| if (code == 124 or code == 137 or code == 153) error.ResourceLimit else error.Runtime,
+        .exited => |code| if (code == 124 or code == 137 or code == 152 or code == 153) error.ResourceLimit else error.Runtime,
         else => error.Runtime,
     };
 }
 
 test "Code Mode distinguishes resource limits from a guest runtime error" {
     try std.testing.expectEqual(error.ResourceLimit, guestFailure(.{ .signal = .KILL }));
+    try std.testing.expectEqual(error.ResourceLimit, guestFailure(.{ .exited = 152 }));
     try std.testing.expectEqual(error.Runtime, guestFailure(.{ .exited = 1 }));
 }

@@ -47,6 +47,8 @@ pub const Request = struct {
 
 pub const Handler = struct {
     context: ?*anyopaque,
+    /// Calls are serial. Implementations must honor cancellation on the
+    /// supplied I/O and finish their cleanup before returning.
     call_fn: *const fn (?*anyopaque, std.mem.Allocator, std.Io, Request) ScriptFailure!std.json.Value,
 
     fn call(handler: Handler, arena: std.mem.Allocator, io: std.Io, request: Request) ScriptFailure!std.json.Value {
@@ -94,6 +96,7 @@ pub fn exchange(
 ) ScriptFailure!OwnedOutcome {
     var ordinal: u32 = 0;
     while (true) {
+        try io.checkCancel();
         const line = try readLine(read) orelse return error.InvalidOutcome;
         const frame = try allocator.create(std.heap.ArenaAllocator);
         frame.* = std.heap.ArenaAllocator.init(allocator);
@@ -115,7 +118,9 @@ pub fn exchange(
         const name = call.object.get("name") orelse return error.InvalidFrame;
         if (name != .string or name.string.len == 0 or name.string.len > 256) return error.InvalidFrame;
         const payload = call.object.get("payload") orelse .null;
+        try io.checkCancel();
         const result = try handler.call(arena, io, .{ .name = name.string, .payload = payload, .ordinal = ordinal });
+        try io.checkCancel();
         try respond(arena, write, result);
         frame.deinit();
         allocator.destroy(frame);
