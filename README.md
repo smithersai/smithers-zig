@@ -84,6 +84,8 @@ On Linux, add `--run-markdown` to `serve --write-control --flow-root /absolute/p
 
 Set `SMITHERS_MARKDOWN_SEAT` to the seat named in the flow and `SMITHERS_MARKDOWN_MODEL` to its provider model ID. Set `SMITHERS_MARKDOWN_MODEL_URL` to the exact OpenAI-compatible Chat Completions endpoint. The optional `SMITHERS_MARKDOWN_MODEL_TOKEN` supplies its bearer credential. The flow must declare the matching `model:call` capability. For HTTPS the capability resource is `host/model-id`, using `host:port/model-id` for a nondefault port. For loopback HTTP the resource includes `http://`. Each authoring call asks for up to 4,096 output tokens. This host supplies an empty tool catalog to the sandbox.
 
+With a migrated signal inbox, an authenticated `Signal` named `cell-event` can wake a guest parked with `Client.park(.event, ...)`. The signal can arrive before the guest parks. The worker binds it to the exact wait and commits delivery with the wake. The next model request receives the JSON payload as resume data, up to 16 KiB.
+
 When the database has a migrated trigger store, `List` also accepts `triggers` and `fires`. Pass `--zoneinfo /absolute/path/to/zoneinfo` to evaluate IANA schedules from a pinned directory.
 
 `List` with `_tag` set to `executions` returns observations within an authorized run tree. For a separate migrated engine database, pass `--execution-store /path/to/engine.sqlite`. The gateway opens it read-only and pins the source revision for the whole observation and ancestry check.

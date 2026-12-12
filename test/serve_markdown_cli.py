@@ -16,6 +16,7 @@ import time
 GATEWAY_BEARER = "synthetic-native-gateway"
 MODEL_BEARER = "synthetic-native-provider"
 FLOW_ID = "fixture-markdown"
+EVENT_FLOW = "fixture-event"
 
 SOURCE = """```zig
 const std = @import("std");
@@ -28,6 +29,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 """
+PARK_SOURCE = SOURCE.replace('try client.done(.{ .value = 17 });', 'try client.park(.event, "Synthetic wait");')
 
 SCHEMA = """
 CREATE TABLE smithers_native_state(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload BLOB NOT NULL);
@@ -61,12 +63,27 @@ class Model(http.server.BaseHTTPRequestHandler):
         if request["model"] != "fixture" or request["stream"] is not True or request.get("tools") or request.get("max_tokens") != 4096:
             self.send_error(422)
             return
-        if not any("synthetic Markdown" in item["content"] for item in request["messages"]):
+        prompt = "\n".join(item["content"] for item in request["messages"])
+        if "synthetic Markdown" not in prompt:
             self.send_error(422)
             return
+        source = SOURCE
+        if "synthetic Markdown event" in prompt:
+            if 'Resume input (JSON data)\n{"n":41,"present":null}' in prompt:
+                source = SOURCE.replace("value = 17", "value = 41")
+            elif "Resume input (JSON data)" in prompt:
+                self.send_error(422)
+                return
+            else:
+                source = PARK_SOURCE
+                if self.server.hold_event:
+                    self.server.event_request.set()
+                    if not self.server.release_event.wait(10):
+                        self.send_error(504)
+                        return
         self.server.calls += 1
         events = [
-            {"choices": [{"index": 0, "delta": {"content": SOURCE}}]},
+            {"choices": [{"index": 0, "delta": {"content": source}}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
         ]
         body = ("".join("data: " + json.dumps(item) + "\n\n" for item in events) + "data: [DONE]\n\n").encode()
@@ -104,9 +121,10 @@ def settled(workspace, run, expected):
             ).fetchone()
         if row:
             result = json.loads(row[0])
-            if result["status"] in {"completed", "failed", "cancelled"}:
-                assert result["status"] == expected, result["status"]
+            if result["status"] == expected:
                 return result
+            if result["status"] in {"completed", "failed", "cancelled"}:
+                raise RuntimeError(f"run {run} settled as {result['status']} while waiting for {expected}")
         time.sleep(0.1)
     raise RuntimeError(f"run {run} failed to settle")
 
@@ -153,6 +171,9 @@ def exercise(args, server):
         other = flows / refused_flow
         other.mkdir()
         (other / "flow.mdx").write_text(source.read_text().replace(resource, resource + "-elsewhere"))
+        event = flows / EVENT_FLOW
+        event.mkdir()
+        (event / "flow.mdx").write_text(source.read_text().replace("synthetic Markdown fixture", "synthetic Markdown event fixture"))
         environment = {
             "PATH": "/usr/bin:/bin",
             "SMITHERS_TOKEN": GATEWAY_BEARER,
@@ -210,10 +231,52 @@ def exercise(args, server):
             assert call(port, "Run", retry)["_tag"] == "AlreadyApplied"
             assert server.calls == 2
 
+            card = call(port, "Plan", {"flowId": EVENT_FLOW, "idempotencyKey": "event-plan", "input": {"args": "signal"}})
+            assert call(port, "Approve", card["approval"])["_tag"] == "Accepted"
+            event_run = call(port, "Run", {
+                "_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"],
+                "idempotencyKey": "event-run",
+            })["runId"]
+            parked = settled(workspace, event_run, "suspended")
+            assert parked["waiting"]["reason"] == "event" and server.calls == 3
+            too_large = rpc(port, "Signal", {
+                "runId": event_run, "idempotencyKey": "event-too-large",
+                "signal": {"name": "cell-event", "payload": "x" * (16 * 1024)},
+            })
+            assert too_large["_tag"] == "Failure" and "NoMatchingWait" in json.dumps(too_large), too_large
+            assert settled(workspace, event_run, "suspended")["waiting"]["token"] == parked["waiting"]["token"]
+            signal = {
+                "runId": event_run, "idempotencyKey": "event-accepted",
+                "signal": {"name": "cell-event", "payload": {"present": None, "n": 41}},
+            }
+            accepted = call(port, "Signal", signal)
+            assert accepted["_tag"] == "Accepted"
+            assert settled(workspace, event_run, "completed")["result"] == {"value": 41}
+            assert server.calls == 4
+
+            server.hold_event = True
+            queued_run = call(port, "Run", {
+                "_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"],
+                "idempotencyKey": "event-queued-run",
+            })["runId"]
+            try:
+                assert server.event_request.wait(5), "provider did not hold the first frame"
+                assert call(port, "Signal", {
+                    "runId": queued_run, "idempotencyKey": "event-early",
+                    "signal": {"name": "cell-event", "payload": {"present": None, "n": 41}},
+                })["_tag"] == "Accepted"
+                with sqlite3.connect(workspace) as sql:
+                    assert sql.execute("SELECT state FROM control_signal_commands WHERE run_id=?", (queued_run,)).fetchone() == ("pending",)
+            finally:
+                server.release_event.set()
+            assert settled(workspace, queued_run, "completed")["result"] == {"value": 41}
+            assert server.calls == 6
+
         with gateway(command, environment) as port:
             assert call(port, "Run", request)["_tag"] == "AlreadyApplied"
             assert call(port, "Run", retry)["_tag"] == "AlreadyApplied"
-            assert server.calls == 2
+            assert call(port, "Signal", signal)["_tag"] == "AlreadyApplied"
+            assert server.calls == 6
         assert not list(scratch.iterdir())
 
 
@@ -226,6 +289,9 @@ def main():
     args = parser.parse_args()
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.calls = 0
+        server.hold_event = False
+        server.event_request = threading.Event()
+        server.release_event = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -233,7 +299,7 @@ def main():
         finally:
             server.shutdown()
             thread.join()
-    print("Installed gateway reviewed, compiled and ran the native Markdown fixture and retry")
+    print("Installed gateway compiled Zig for approved Markdown runs, retry and durable signals")
 
 
 if __name__ == "__main__":

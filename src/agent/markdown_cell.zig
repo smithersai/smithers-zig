@@ -101,7 +101,8 @@ pub const Executor = struct {
                 const wakes = executor.wake orelse return park(output, request, current.revision, wait.code);
                 if (!try wakes.authorize(wakes.context, arena, io, request, current.revision, wait.code))
                     return park(output, request, current.revision, wait.code);
-                _ = session.wake(&identity, current.revision, wait.code) catch |err| return handle(err);
+                const wake_input: ?cell.WakeInput = if (wait.code == .event) .{ .value = request.resume_value.? } else null;
+                _ = session.wakeWithInput(&identity, current.revision, wait.code, wake_input) catch |err| return handle(err);
             }
         } else {
             _ = session.start(&identity, request.prompt, executor.limits) catch |err| return handle(err);
@@ -217,14 +218,19 @@ const LinkScope = struct {
 
 fn park(output: Allocator, request: action.Request, revision: u64, code: cell.ParkCode) engine.RuntimeError!engine.ActionOutcome {
     const reason = @tagName(code);
-    const name = try std.fmt.allocPrint(output, "WaitFor/cell-{s}#{d}", .{ reason, revision });
-    defer output.free(name);
-    const address: deferred.Address = .{ .flow_name = request.flow, .execution_id = request.execution_id, .deferred_name = name };
     return .{ .park = .{
         .reason = reason,
-        .token = address.encode(output) catch |err| return handle(err),
+        .token = try waitToken(output, request.flow, request.execution_id, revision, code),
         .request = try std.fmt.allocPrint(output, "cell-{s}", .{reason}),
     } };
+}
+
+pub fn waitToken(output: Allocator, flow: []const u8, execution: []const u8, revision: u64, code: cell.ParkCode) engine.RuntimeError![]u8 {
+    const reason = @tagName(code);
+    const name = try std.fmt.allocPrint(output, "WaitFor/cell-{s}#{d}", .{ reason, revision });
+    defer output.free(name);
+    const address: deferred.Address = .{ .flow_name = flow, .execution_id = execution, .deferred_name = name };
+    return address.encode(output) catch |err| return handle(err);
 }
 
 fn document(allocator: Allocator, value: anytype) engine.RuntimeError!std.json.Value {

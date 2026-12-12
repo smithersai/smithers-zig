@@ -1,6 +1,7 @@
 //! Delivery to a concrete root wait in the same SQLite transaction as its inbox.
 const std = @import("std");
 const authority = @import("approval_authority.zig");
+const canonical = @import("../canonical.zig");
 const claimed = @import("../claimed_runtime.zig");
 const database = @import("../database.zig");
 const deferred = @import("../durable_deferred.zig");
@@ -26,11 +27,19 @@ pub const Observer = struct {
     record: *const fn (?*anyopaque, u64, Observation) void,
 };
 pub const Sweep = struct { after: u64 = 0, observed: usize = 0 };
+pub const WaitGuard = struct {
+    context: ?*anyopaque,
+    /// Applies host-specific limits before committing a wake and delivery.
+    check: *const fn (?*anyopaque, Allocator, Io, *const runs.RunRow, signal.Signal) Error!Admission,
+
+    pub const Admission = enum { accepted, pending, refused };
+};
 
 pub const Driver = struct {
     writer: *database.DurableWriter,
     runtime: claimed.ClaimedRuntime,
     approval: ?authority.Service = null,
+    waits: ?WaitGuard = null,
 
     /// Visits a bounded page and wraps when it reaches the end. Retrying the
     /// next page gives newer commands a chance even while an older wait is open.
@@ -85,6 +94,40 @@ pub const Binding = struct {
     fn deliver(context: *const anyopaque, allocator: Allocator, io: Io, id: []const u8) Error!Outcome {
         const binding: *const Binding = @ptrCast(@alignCast(context));
         return binding.driver.deliver(allocator, io, id, binding.claim);
+    }
+};
+
+/// Proves that the supplied value came from the command durably bound to the
+/// exact event wait. A wake from another runtime path cannot supply this proof.
+pub fn verifiesDelivery(writer: *database.DurableWriter, arena: Allocator, io: Io, run_id: []const u8, token: []const u8, expected: signal.Signal) Error!bool {
+    try io.checkCancel();
+    if (writer.client.dialect != .sqlite) return error.SignalDeliveryFailed;
+    var result: DeliveryPayload = .{ .arena = arena };
+    writer.query(
+        "SELECT payload_json FROM control_signal_commands WHERE wait_token=?1 AND run_id=?2 AND state='delivered'",
+        &.{ .{ .text = token }, .{ .text = run_id } },
+        .{ .context = &result, .row = DeliveryPayload.read },
+    ) catch |err| return driverError(err);
+    const saved = result.bytes orelse return false;
+    const received = sql.decode(arena, saved) catch |err| return driverError(err);
+    const fields = json.object(received) catch return error.SignalDeliveryFailed;
+    const name = json.field(fields, "name") catch return error.SignalDeliveryFailed;
+    if (!std.mem.eql(u8, expected.name, name)) return false;
+    const value = json.require(fields, "payload") catch return error.SignalDeliveryFailed;
+    const actual = canonical.serialize(arena, value) catch |err| return driverError(sql.sqlError(err));
+    const wanted = canonical.serialize(arena, expected.payload) catch |err| return driverError(sql.sqlError(err));
+    return std.mem.eql(u8, actual, wanted);
+}
+
+const DeliveryPayload = struct {
+    arena: Allocator,
+    bytes: ?[]const u8 = null,
+
+    fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
+        const result: *DeliveryPayload = @ptrCast(@alignCast(context orelse return error.Schema));
+        if (result.bytes != null or fields.len != 1 or fields[0].value != .text or fields[0].value.text.len > sql.max_bytes)
+            return error.Schema;
+        result.bytes = try result.arena.dupe(u8, fields[0].value.text);
     }
 };
 
@@ -155,6 +198,17 @@ const Operation = struct {
             op.outcome = .pending;
             return;
         }
+        if (op.driver.waits) |guard| switch (guard.check(guard.context, op.arena, op.io, row, command.signal) catch |err| return sql.sqlError(err)) {
+            .accepted => {},
+            .pending => {
+                op.outcome = .pending;
+                return;
+            },
+            .refused => {
+                try op.finish(tx, .no_match);
+                return;
+            },
+        };
         try op.complete(tx, command, row.waiting, runtime);
     }
 

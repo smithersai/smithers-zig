@@ -1,5 +1,6 @@
 //! Adapts an injected model route and its durable outcome store to Zig cell authoring.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const model = @import("../model.zig");
 const model_host = @import("../model_host.zig");
 const session = @import("session.zig");
@@ -91,6 +92,12 @@ pub fn requestJson(allocator: Allocator, model_id: []const u8, request: session.
     defer task.deinit();
     const writer = &task.writer;
     writer.writeAll(request.task) catch return error.OutOfMemory;
+    if (request.wake_input) |input| {
+        const value = canonical.serialize(allocator, input.value) catch |err| return translate(err);
+        defer allocator.free(value);
+        if (value.len > session.max_wake_bytes) return error.ResourceLimit;
+        writer.print("\n\nResume input (JSON data)\n{s}", .{value}) catch return error.OutOfMemory;
+    }
     if (request.prior_rejection) |previous| {
         writer.print("\n\nPrevious cell rejection ({t})\n{s}", .{ previous.code, previous.message }) catch return error.OutOfMemory;
     }
@@ -145,7 +152,6 @@ fn translate(err: anyerror) session.HarnessError {
 }
 
 test "the injected model receives only explicit tools and stable frame material" {
-    const canonical = @import("../canonical.zig");
     const allocator = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
@@ -164,4 +170,9 @@ test "the injected model receives only explicit tools and stable frame material"
     try std.testing.expectEqualStrings(initial, repeated);
     try std.testing.expect(std.mem.find(u8, repeated, "fenced zig block") != null);
     try std.testing.expect(std.mem.find(u8, repeated, "compile_failed") != null);
+    request.wake_input = .{ .value = .null };
+    const resumed = try requestJson(owned, "fixture", request);
+    const message = resumed.object.get("messages").?.array.items[0];
+    const content = message.object.get("content").?.array.items[0];
+    try std.testing.expect(std.mem.find(u8, content.object.get("text").?.string, "Resume input (JSON data)\nnull") != null);
 }

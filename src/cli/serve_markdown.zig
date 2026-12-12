@@ -21,6 +21,7 @@ pub const Services = struct {
     read: control.ReadService,
     backend: smithers.engine_store.Store,
     actor: control.protocol.Actor,
+    signal_inbox: bool,
 };
 
 pub const Host = struct {
@@ -50,6 +51,8 @@ pub const Host = struct {
     pauses: control.pause_run.SqliteService,
     resumes: control.resume_run.SqliteService,
     worker: control.worker.Worker,
+    signals: ?control.signal.SqliteService,
+    delivery: control.signal_delivery.Binding,
 
     pub fn init(host: *Host, process: std.process.Init, services: Services) !void {
         if (comptime builtin.os.tag != .linux) return error.NativeMarkdownUnavailable;
@@ -108,18 +111,21 @@ pub const Host = struct {
         rpc.retry_service = host.launch.retryService();
         rpc.pause_service = host.pauses.service();
         rpc.resume_service = host.resumes.service();
+        if (host.signals) |*port| rpc.signal_service = port.service();
     }
 
     pub fn serve(host: *Host, server: *smithers.gateway.http.Server, allocator: Allocator, io: Io) !void {
-        const Outcome = union(enum) { gateway: anyerror!void, worker: control.worker.Error!void };
-        var results: [2]Outcome = undefined;
+        const Outcome = union(enum) { gateway: anyerror!void, worker: control.worker.Error!void, signals: control.signal_delivery.Error!void };
+        var results: [3]Outcome = undefined;
         var group = Io.Select(Outcome).init(io, &results);
         defer group.cancelDiscard();
         try group.concurrent(.worker, control.worker.Worker.run, .{ host.worker, allocator, io });
+        if (host.signals != null) try group.concurrent(.signals, signalLoop, .{ host, allocator, io });
         try group.concurrent(.gateway, smithers.gateway.http.Server.run, .{ server, allocator, io, 8 });
         switch (try group.await()) {
             .gateway => |result| try result,
             .worker => |result| try result,
+            .signals => |result| try result,
         }
     }
 
@@ -176,6 +182,7 @@ pub const Host = struct {
             .digest = digest,
             .seats = host.one.service(),
             .limits = .{ .max_frames = 3, .total_ms = 120_000 },
+            .wake = if (services.signal_inbox) .{ .context = host, .authorize = eventWake } else null,
         };
         host.action = .{
             .store = store,
@@ -219,6 +226,20 @@ pub const Host = struct {
             },
             .observer = .{ .context = null, .outcome = workerEvent },
         };
+        host.delivery = .{
+            .driver = .{
+                .writer = services.history.writer,
+                .runtime = runtime,
+                .waits = .{ .context = host, .check = eventLimit },
+            },
+            .claim = host.worker.claim,
+        };
+        host.signals = if (services.signal_inbox) .{
+            .store = store,
+            .history = services.history,
+            .redactor = .structural,
+            .delivery = host.delivery.service(),
+        } else null;
     }
 
     fn releaseHeader(host: *Host) void {
@@ -359,4 +380,80 @@ fn workerEvent(_: ?*anyopaque, event: control.worker.Observer.Event) void {
             .read_failed => |failure| std.log.warn("Markdown run {s} read {t}", .{ run.id, failure }),
         },
     }
+}
+
+fn eventLimit(
+    context: ?*anyopaque,
+    arena: Allocator,
+    io: Io,
+    row: *const run_store.RunRow,
+    input: control.signal.Signal,
+) control.signal_delivery.Error!control.signal_delivery.WaitGuard.Admission {
+    const host: *const Host = @ptrCast(@alignCast(context orelse return error.SignalDeliveryFailed));
+    const launched = row.launch orelse return .pending;
+    const review = launched.review orelse return .pending;
+    const recorded = review.executionDigest orelse return .pending;
+    const wait = row.waiting orelse return .pending;
+    if (!same(wait.reason, "event") or !same(wait.request orelse return .pending, "cell-event")) return .pending;
+    if (row.controlPaused) return .pending;
+    const token = wait.token orelse return .pending;
+    var waiting = smithers.durable_deferred.TokenParsed.parse(arena, token) catch |err| return signalFailure(err);
+    defer waiting.deinit();
+    const address = waiting.address;
+    if (!same(address.execution_id, row.runId)) return .refused;
+    const pin = host.pins.current(host.pins.context, arena, io, address.flow_name) catch |err| return signalFailure(err);
+    if (!same(pin orelse return .pending, recorded)) return .pending;
+    const payload = smithers.canonical.serialize(arena, input.payload) catch |err| return signalFailure(err);
+    defer arena.free(payload);
+    return if (payload.len <= smithers.harness.session.max_wake_bytes) .accepted else .refused;
+}
+
+fn signalFailure(err: anyerror) control.signal_delivery.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => error.SignalDeliveryFailed,
+    };
+}
+
+fn eventWake(
+    context: ?*anyopaque,
+    arena: Allocator,
+    io: Io,
+    request: smithers.agent.markdown_action.Request,
+    revision: u64,
+    code: smithers.harness.session.ParkCode,
+) smithers.engine.RuntimeError!bool {
+    if (code != .event) return false;
+    const host: *const Host = @ptrCast(@alignCast(context orelse return error.ActionDispatchFailed));
+    const payload = request.resume_value orelse return false;
+    const token = try smithers.agent.markdown_cell.waitToken(arena, request.flow, request.execution_id, revision, code);
+    return control.signal_delivery.verifiesDelivery(host.launch.history.writer, arena, io, request.execution_id, token, .{
+        .name = "cell-event",
+        .payload = payload,
+    }) catch |err| switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.SignalDeliveryFailed => error.ActionDispatchFailed,
+    };
+}
+
+fn signalLoop(host: *const Host, allocator: Allocator, io: Io) control.signal_delivery.Error!void {
+    var after: u64 = 0;
+    while (true) {
+        if (host.delivery.driver.sweep(allocator, io, host.delivery.claim, after, 16, .{
+            .context = null,
+            .record = signalEvent,
+        })) |page| {
+            after = page.after;
+        } else |err| switch (err) {
+            error.SignalDeliveryFailed => std.log.warn("Markdown signal inbox {t}", .{err}),
+            else => return err,
+        }
+        try Io.sleep(io, .fromMilliseconds(host.worker.sweep_interval_ms), .awake);
+    }
+}
+
+fn signalEvent(_: ?*anyopaque, sequence: u64, event: control.signal_delivery.Observation) void {
+    if (event == .failed) std.log.warn("Markdown signal delivery failed sequence={d}", .{sequence});
 }

@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const HarnessError = runner.ScriptFailure || engine_store.StoreError || error{ InvalidRun, InvalidState, InvalidWake, AuthorUnavailable };
 pub const ParkCode = @FieldType(@FieldType(runner.Outcome, "park"), "code");
+pub const max_wake_bytes = 16 * 1024;
+pub const WakeInput = struct { value: Json };
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -30,6 +32,7 @@ pub const Request = struct {
     prior_rejection: ?cell.Rejected,
     tools: []const chain.catalog.Entry,
     remaining_ms: u64,
+    wake_input: ?WakeInput = null,
 };
 
 pub const Author = struct {
@@ -76,6 +79,24 @@ pub const State = struct {
     wait: ?Wait = null,
     last_rejection: ?cell.Rejected = null,
     output: Json = .null,
+    wakeInput: ?WakeInput = null,
+
+    pub fn jsonStringify(state: State, writer: *std.json.Stringify) std.Io.Writer.Error!void {
+        try writer.beginObject();
+        inline for (@typeInfo(State).@"struct".field_names) |field| {
+            const value = @field(state, field);
+            if (comptime std.mem.eql(u8, field, "wakeInput")) {
+                if (value != null) {
+                    try writer.objectField(field);
+                    try writer.write(value.?);
+                }
+            } else {
+                try writer.objectField(field);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const Progress = struct { status: Status, frame: u32, revision: u64 };
@@ -150,6 +171,7 @@ pub const Session = struct {
                 .prior_rejection = state.last_rejection,
                 .tools = session.catalog.entries,
                 .remaining_ms = available,
+                .wake_input = state.wakeInput,
             });
             const candidate = switch (authored) {
                 .source_reply => |text| try cell.extract(temporary, session.digest, text),
@@ -169,6 +191,7 @@ pub const Session = struct {
             if (err == error.ApprovalRequired) {
                 state.status = .parked;
                 state.wait = .{ .code = .approval, .message = "A tool call requires approval" };
+                state.wakeInput = null;
                 return session.save(&key, revision, state);
             }
             const rejection = cell.fromScriptFailure(err) orelse return err;
@@ -178,6 +201,7 @@ pub const Session = struct {
 
         state.pending = null;
         state.last_rejection = null;
+        state.wakeInput = null;
         state.frame += 1;
         switch (result.value) {
             .done => |value| {
@@ -202,6 +226,10 @@ pub const Session = struct {
     /// Wake the exact observation the caller authorized. A late wake cannot
     /// advance a newer park that happens to reuse the same reason.
     pub fn wake(session: Session, id: []const u8, expected_revision: u64, reason: ParkCode) HarnessError!Progress {
+        return session.wakeWithInput(id, expected_revision, reason, null);
+    }
+
+    pub fn wakeWithInput(session: Session, id: []const u8, expected_revision: u64, reason: ParkCode, input: ?WakeInput) HarnessError!Progress {
         const key = try session.storageId(id);
         var snapshot = (try session.load(&key)) orelse return error.InvalidRun;
         defer snapshot.deinit();
@@ -209,6 +237,7 @@ pub const Session = struct {
         var state = snapshot.state();
         if (state.status != .parked or state.wait.?.code != reason) return error.InvalidWake;
         state.wait = null;
+        state.wakeInput = input;
         state.status = if (state.pending == null) .awaiting_source else .source_admitted;
         if (session.remaining(state) == 0) return session.exhaust(&key, snapshot.revision, state);
         return session.save(&key, snapshot.revision, state);
@@ -228,6 +257,7 @@ pub const Session = struct {
         var state = initial;
         state.status = .exhausted;
         state.pending = null;
+        state.wakeInput = null;
         return session.save(id, revision, state);
     }
 
@@ -278,6 +308,15 @@ pub const Session = struct {
         }
         if (state.wait) |value| {
             if (value.message.len != 0 and !validText(value.message, 64 * 1024)) return error.InvalidState;
+        }
+        if (state.wakeInput) |input| {
+            if (state.status != .awaiting_source and state.status != .source_admitted) return error.InvalidState;
+            const bytes = canonical.serialize(session.allocator, input.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidState,
+            };
+            defer session.allocator.free(bytes);
+            if (bytes.len > max_wake_bytes) return error.ResourceLimit;
         }
         if (state.status == .completed) {
             const bytes = canonical.serialize(session.allocator, state.output) catch |err| switch (err) {

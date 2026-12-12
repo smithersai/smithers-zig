@@ -110,6 +110,7 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     try history.writer.write(.{ .context = null, .run = Fixture.sabotage });
     try std.testing.expect((try port.submit(port.context, scratch, io, access, input)).fail == .PersistenceError);
     try std.testing.expect((try inbox.read(scratch, id)).?.token == null);
+    try std.testing.expect(!try delivery.verifiesDelivery(history.writer, scratch, io, run, fixture.token, input.signal));
     var held = try store.get(run);
     defer held.deinit();
     try std.testing.expectEqual(.suspended, held.row().snapshot.status);
@@ -121,6 +122,12 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     const delivered = (try inbox.read(scratch, id)).?;
     try std.testing.expectEqual(.delivered, delivered.state);
     try std.testing.expectEqualStrings(fixture.token, delivered.token.?);
+    try std.testing.expect(try delivery.verifiesDelivery(history.writer, scratch, io, run, fixture.token, input.signal));
+    try std.testing.expect(!try delivery.verifiesDelivery(history.writer, scratch, io, human, fixture.token, input.signal));
+    try std.testing.expect(!try delivery.verifiesDelivery(history.writer, scratch, io, run, fixture.token, .{
+        .name = input.signal.name,
+        .payload = .{ .integer = 19 },
+    }));
     try std.testing.expectEqual(.delivered, try binding.driver.deliver(allocator, io, id, claim));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqual(.completed, try runtime.advance(run, graph, claim));

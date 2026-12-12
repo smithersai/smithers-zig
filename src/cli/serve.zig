@@ -217,6 +217,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .read = service,
             .backend = native.snapshots.service(),
             .actor = gateway_actor,
+            .signal_inbox = signal != null,
         });
         markdown.mount(&control);
     }
