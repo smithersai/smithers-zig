@@ -11,9 +11,9 @@ pub const Pins = std.StringHashMapUnmanaged([]const u8);
 pub const Error = Allocator.Error || std.Io.Cancelable || error{CorruptState};
 
 pub const Writers = struct {
-    context: ?*anyopaque,
+    context: ?*const anyopaque,
     /// Only transitive predecessors contribute writer scopes.
-    before: *const fn (?*anyopaque, Allocator, std.Io, *const plan.PlanNode) Error![]const files.Entry,
+    before: *const fn (?*const anyopaque, Allocator, std.Io, *const plan.PlanNode) Error![]const files.Entry,
 };
 
 /// The returned map borrows its strings from the snapshot and existing pins.
@@ -109,7 +109,7 @@ fn same(left: []const u8, right: []const u8) bool {
 
 test "plan observations pin sources and exclude the preceding writer's version" {
     const Setup = struct {
-        fn before(_: ?*anyopaque, _: Allocator, _: std.Io, _: *const plan.PlanNode) Error![]const files.Entry {
+        fn before(_: ?*const anyopaque, _: Allocator, _: std.Io, _: *const plan.PlanNode) Error![]const files.Entry {
             return &.{.{ .path = "generated/STRASSE.zig" }};
         }
     };

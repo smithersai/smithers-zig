@@ -423,10 +423,11 @@ pub const Runtime = struct {
         const prior: PriorResults = .{ .compiled = compiled, .settled = state.settled };
         const input = try prior.resolve(arena, node.material.inputs, environment == null);
         const dispatch_identity: ?plan_dispatch.Dispatch = if (runtime.dispatch_policy) |policy|
-            try plan_dispatch.prepare(arena, runtime.io, runtime.digest, policy, environment orelse return error.ExecutionIdentityConflict, .{
+            try plan_dispatch.prepare(arena, runtime.io, runtime.digest, policy, .{
                 .execution_id = id,
                 .compiled = &compiled,
                 .step = node,
+                .environment_digest = environment orelse return error.ExecutionIdentityConflict,
                 .authority = authority,
             }, .{ .context = &prior, .find = PriorResults.find })
         else

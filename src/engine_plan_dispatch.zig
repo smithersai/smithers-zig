@@ -23,6 +23,7 @@ pub const BoundaryRequest = struct {
     execution_id: []const u8,
     compiled: *const plan.Plan,
     step: *const plan.PlanNode,
+    environment_digest: keys.StoredKey,
     authority: ?*const capability.CapabilitySet,
 };
 
@@ -73,7 +74,6 @@ pub fn prepare(
     io: Io,
     digest: crypto.Digest,
     policy: Policy,
-    environment_digest: keys.StoredKey,
     request: BoundaryRequest,
     results: identity.Results,
 ) SchedulerError!Dispatch {
@@ -111,7 +111,7 @@ pub fn prepare(
             error.Canceled => return error.Canceled,
             else => return error.KeyUncomputable,
         },
-        .environment_digest = environment_digest,
+        .environment_digest = request.environment_digest,
         .boundary = boundary,
     };
 }

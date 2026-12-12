@@ -32,6 +32,7 @@ pub const sealed_rejection = @import("engine_store_upstream/sealed_rejection.zig
 pub const human_turn = @import("engine_store_upstream/human_turn.zig");
 pub const action_attempt = @import("engine_store_upstream/action_attempt.zig");
 pub const plan_inputs = @import("engine_store_upstream/plan_inputs.zig");
+pub const plan_observations = @import("engine_store_upstream/plan_observations.zig");
 pub const step_cache_fold = @import("engine_store_upstream/step_cache_fold.zig");
 pub const testing = @import("engine_store_upstream/conformance.zig");
 

@@ -12,6 +12,19 @@ pub fn matchesGlob(allocator: Allocator, glob: files.Glob, path: []const u8) Err
     return !try matchesAny(allocator, glob.exclude orelse &.{}, path, false);
 }
 
+pub fn contains(allocator: Allocator, scope: files.Entry, path: []const u8) Error!bool {
+    const target = try canonical(allocator, path);
+    defer allocator.free(target);
+    return switch (scope) {
+        .path, .tree_artifact => |name| match: {
+            const source = try canonical(allocator, name);
+            defer allocator.free(source);
+            break :match exactOrDescendant(source, target, scope == .tree_artifact);
+        },
+        .glob => |glob| matchesGlob(allocator, glob, target),
+    };
+}
+
 /// Prior writer scopes ignore excludes when testing case and spelling aliases.
 pub fn overlapsPath(allocator: Allocator, writer: files.Entry, path: []const u8) Error!bool {
     const target = try folded(allocator, path);
@@ -20,12 +33,16 @@ pub fn overlapsPath(allocator: Allocator, writer: files.Entry, path: []const u8)
         .path, .tree_artifact => |name| match: {
             const source = try folded(allocator, name);
             defer allocator.free(source);
-            if (std.mem.eql(u8, source, target)) break :match true;
-            break :match writer == .tree_artifact and source.len < target.len and
-                std.mem.startsWith(u8, target, source) and target[source.len] == '/';
+            break :match exactOrDescendant(source, target, writer == .tree_artifact);
         },
         .glob => |glob| matchesAny(allocator, glob.include, target, true),
     };
+}
+
+fn exactOrDescendant(source: []const u8, target: []const u8, descend: bool) bool {
+    if (std.mem.eql(u8, source, target)) return true;
+    return descend and source.len < target.len and
+        std.mem.startsWith(u8, target, source) and target[source.len] == '/';
 }
 
 fn matchesAny(allocator: Allocator, patterns: []const []const u8, path: []const u8, fold: bool) Error!bool {
