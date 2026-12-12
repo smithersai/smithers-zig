@@ -8,7 +8,8 @@ const human_attempt = @import("human_attempt.zig");
 const journal = @import("../journal.zig");
 const journal_model = @import("../journal/model.zig");
 const keys = @import("../keys.zig");
-const lineage = @import("provenance.zig");
+const history = @import("action_history.zig");
+const rows = @import("action_attempt_rows.zig");
 const native_journal = @import("../journal_upstream_store.zig");
 const owner_lock = @import("../owned_flow_wait.zig");
 const runs = @import("../run_store_upstream.zig");
@@ -192,10 +193,11 @@ const Operation = struct {
         const scope: owner_lock.Scope = .{ .execution = address.execution_id, .flow = address.flow_name, .owner = op.owner };
         const consensus = op.store.consensus;
         if (!try scope.matches(tx) or !try consensus.vtable.guard(consensus.context, tx, address.execution_id, op.owner)) return error.FenceLost;
-        const select, const insert, const rehome, const finish = switch (tx.writer.client.dialect) {
-            .sqlite => .{ select_sqlite, insert_sqlite, rehome_sqlite, finish_sqlite },
-            .postgres => .{ select_postgres, insert_postgres, rehome_postgres, finish_postgres },
+        const select = switch (tx.writer.client.dialect) {
+            .sqlite => select_sqlite,
+            .postgres => select_postgres,
         };
+        const attempt_address = op.attemptAddress();
         const key = [_]db.Value{
             .{ .text = address.execution_id }, .{ .text = &op.identity.step_key_digest }, .{ .integer = op.coordinates.durable_attempt },
         };
@@ -207,7 +209,7 @@ const Operation = struct {
             if (!saved.clean or !try matchesMeta(op.allocator, saved.meta orelse return error.RejectionConflict) or
                 !try matchesOutcome(op.allocator, outcome, op.rejection)) return error.RejectionConflict;
             // Pinned successful replay converges the finished announcement.
-            try op.emit(tx, .finished);
+            try op.emit(tx, .{ .finished = .succeeded });
             return op.makeReceipt(.replayed, outcome, saved.started, finished);
         };
 
@@ -221,11 +223,11 @@ const Operation = struct {
             // Adopt only the narrow pure action's unfinished admission format.
             if (!equal(saved.state, "running") or !saved.clean or saved.finished != null or saved.outcome != null or
                 !try priorAdmission(op.allocator, saved.meta orelse return error.AttemptAdmissionRejected)) return error.AttemptAdmissionRejected;
-            if (try tx.execute(rehome, &(key ++ [_]db.Value{.{ .text = initial }}), null) != 1) return error.AttemptAdmissionRejected;
+            if (!try rows.patchMeta(tx, attempt_address, initial)) return error.AttemptAdmissionRejected;
             break :stamp saved.started;
         } else stamp: {
             const first = try op.now();
-            if (try tx.execute(insert, &(key ++ [_]db.Value{ .{ .integer = first }, .{ .text = initial } }), null) != 1) return error.AttemptAdmissionRejected;
+            if (!try rows.insert(tx, attempt_address, first, initial)) return error.AttemptAdmissionRejected;
             break :stamp first;
         };
         try op.emit(tx, .started);
@@ -236,8 +238,8 @@ const Operation = struct {
             .reason = op.rejection.reason,
         }, .{});
         const finished = try op.now();
-        if (try tx.execute(finish, &(key ++ [_]db.Value{ .{ .integer = finished }, .{ .text = outcome }, .{ .text = terminal_meta } }), null) != 1) return error.AttemptAdmissionRejected;
-        try op.emit(tx, .finished);
+        if (!try rows.finish(tx, attempt_address, .succeeded, finished, outcome, null, terminal_meta)) return error.AttemptAdmissionRejected;
+        try op.emit(tx, .{ .finished = .succeeded });
         return op.makeReceipt(if (capture.row == null) .recorded else .adopted, outcome, started, finished);
     }
 
@@ -251,40 +253,13 @@ const Operation = struct {
         return stamp;
     }
 
-    const Phase = enum { started, snapshot, finished };
+    fn attemptAddress(op: *const Operation) history.Address {
+        return .{ .run = op.rejection.address.execution_id, .digest = op.identity.step_key_digest, .number = op.coordinates.durable_attempt };
+    }
 
-    fn emit(op: *const Operation, tx: *Tx, phase: Phase) Error!void {
-        const scratch = op.allocator;
-        const run_id = op.rejection.address.execution_id;
-        const source_id = try std.fmt.allocPrint(scratch, "{s}:attempt:{s}:{d}:{s}", .{
-            op.store.source_id, &op.identity.step_key_digest, op.coordinates.durable_attempt, @tagName(phase),
-        });
-        const payload = try lineage.object(scratch, &.{
-            .{ "runId", .{ .string = run_id } },
-            .{ "stepKeyDigest", .{ .string = &op.identity.step_key_digest } },
-            .{ "attempt", .{ .integer = op.coordinates.durable_attempt } },
-            switch (phase) {
-                .started => .{ "tier", .{ .string = "sealed" } },
-                .snapshot => .{ "carried", .{ .bool = true } },
-                .finished => .{ "state", .{ .string = "succeeded" } },
-            },
-        });
-        const meta = try lineage.object(scratch, &.{
-            .{ "lineageId", .{ .string = try lineage.journalLineage(scratch, run_id) } },
-            .{ "cacheKey", .{ .string = &op.identity.step_key_digest } },
-        });
-        _ = try op.store.journal_store.appendInTransaction(tx, scratch, .{
-            .run_id = run_id,
-            .source_id = source_id,
-            .source_seq = 0,
-            .event_type = switch (phase) {
-                .started => "flows.engine.attempt-started",
-                .snapshot => "flows.engine.snapshot-identified",
-                .finished => "flows.engine.attempt-finished",
-            },
-            .payload = payload,
-            .meta = meta,
-        }, .{ .owned = op.owner }, op.store.services);
+    fn emit(op: *const Operation, tx: *Tx, phase: history.Phase) Error!void {
+        const sink: history.Sink = .{ .store = op.store.journal_store, .services = op.store.services, .source = op.store.source_id };
+        return sink.append(tx, op.allocator, op.owner, op.attemptAddress(), .sealed, op.identity.step_key_digest, phase);
     }
 
     fn makeReceipt(op: *const Operation, disposition: @FieldType(Receipt, "disposition"), outcome: []const u8, started: i64, finished: i64) Error!Receipt {
@@ -342,15 +317,6 @@ const select_postgres = "SELECT state,started_at_ms::bigint,finished_at_ms::bigi
     " CASE WHEN octet_length(outcome_json)<=$4 THEN outcome_json END, CASE WHEN octet_length(meta_json)<=$4 THEN meta_json END," ++
     " CASE WHEN checkpoint_json IS NULL AND error_json IS NULL AND (outcome_json IS NULL OR octet_length(outcome_json)<=$4) THEN 1 ELSE 0 END" ++
     " FROM flows_attempts WHERE run_id=$1 AND step_key_digest=$2 AND attempt=$3 FOR UPDATE";
-const insert_sqlite = "INSERT INTO flows_attempts (run_id,step_key_digest,attempt,state,started_at_ms,meta_json) VALUES(?1,?2,?3,'running',?4,?5)";
-const insert_postgres = "INSERT INTO flows_attempts (run_id,step_key_digest,attempt,state,started_at_ms,meta_json) VALUES($1,$2,$3,'running',$4,$5)";
-const rehome_sqlite = "UPDATE flows_attempts SET meta_json=?4 WHERE run_id=?1 AND step_key_digest=?2 AND attempt=?3 AND state='running'";
-const rehome_postgres = "UPDATE flows_attempts SET meta_json=$4 WHERE run_id=$1 AND step_key_digest=$2 AND attempt=$3 AND state='running'";
-const finish_sqlite = "UPDATE flows_attempts SET state='succeeded',finished_at_ms=?4,outcome_json=?5,meta_json=?6" ++
-    " WHERE run_id=?1 AND step_key_digest=?2 AND attempt=?3 AND state='running'";
-const finish_postgres = "UPDATE flows_attempts SET state='succeeded',finished_at_ms=$4,outcome_json=$5,meta_json=$6" ++
-    " WHERE run_id=$1 AND step_key_digest=$2 AND attempt=$3 AND state='running'";
-
 fn decode(allocator: Allocator, bytes: []const u8) Error!std.json.Parsed(Json) {
     return canonical.parseLegacyDocument(allocator, bytes, .{ .max_bytes = max_outcome_bytes }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,

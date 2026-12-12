@@ -30,6 +30,7 @@ pub const approval = @import("engine_store_upstream/approval.zig");
 pub const human_attempt = @import("engine_store_upstream/human_attempt.zig");
 pub const sealed_rejection = @import("engine_store_upstream/sealed_rejection.zig");
 pub const human_turn = @import("engine_store_upstream/human_turn.zig");
+pub const action_attempt = @import("engine_store_upstream/action_attempt.zig");
 pub const testing = @import("engine_store_upstream/conformance.zig");
 
 /// The caller supplies its engine's join rules for execution identity and
