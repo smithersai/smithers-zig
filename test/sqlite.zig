@@ -44,6 +44,10 @@ test "native runtime publishes state through the same row that fences run owners
     try smithers.claimed_runtime.testing.sqliteClaimedRuntimeConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "upstream run-store ownership and journal transitions share SQLite transactions" {
+    try smithers.run_store_upstream.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "control authorizes native SQLite run pages and binds pagination to the principal" {
     try smithers.control.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

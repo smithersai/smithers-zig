@@ -97,3 +97,7 @@ test "upstream journal deferred writes preserve committed loss and sticky produc
     const sqlite = options.sqlite_library orelse return error.SkipZigTest;
     try smithers.journal_upstream_store.deferred_testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
+
+test "upstream run-store ownership and journal transitions share PostgreSQL transactions" {
+    try smithers.run_store_upstream.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
