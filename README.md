@@ -137,3 +137,19 @@ On Linux, run the sandbox integration suite with the same Zig and Bubblewrap pat
 zig build test-codemode -Dcodemode-zig-root="$SMITHERS_ZIG_ROOT" \
   -Dcodemode-bubblewrap="$SMITHERS_BUBBLEWRAP"
 ```
+
+## Project evaluations
+
+On Linux, place a Zig evaluation module under your project's `evals/` directory and use the same sandbox settings as Code Mode. The module calls `evaluation.input` to receive a `describe`, `case`, or `score` request and responds with `client.done`. [The echo module](examples/echo.eval.zig) shows declarative cases, a built-in scorer and a scorer implemented in Zig.
+
+```sh
+mkdir -p /path/to/project/evals
+cp examples/echo.eval.zig /path/to/project/evals/
+zig-out/bin/smithers-zig eval run echo --root /path/to/project \
+  --sqlite-library /path/to/libsqlite3.so --run-id demo
+zig-out/bin/smithers-zig eval baseline demo --root /path/to/project
+zig-out/bin/smithers-zig eval compare demo --root /path/to/project
+zig-out/bin/smithers-zig eval scores demo --root /path/to/project
+```
+
+The CLI persists admitted inputs and observations in `.flows/engine.db` and publishes completed runs under `.flows/evals/runs/`. Repeating an interrupted run ID resumes its recorded inputs. A saved artifact occupies that run ID. Comparisons exit with status 1 for regressions or nondeterminism and 5 for inconclusive results.

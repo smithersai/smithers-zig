@@ -103,3 +103,36 @@ test "evaluation discovery only inspects visible portable suite modules" {
     try std.testing.expectEqualStrings("z", found[2].name);
     try std.testing.expectEqualStrings("/project/evals/folder/b.eval.zig", found[1].file);
 }
+
+/// Resolves a discovered suite or an explicit Zig module and opens every
+/// directory beneath the project's evals root without following links.
+pub fn readModule(allocator: Allocator, io: Io, root: Dir, root_path: []const u8, selector: []const u8) ![]u8 {
+    const files = @import("evaluation_files.zig");
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const available = try list(arena, io, root, root_path);
+    var selected: ?[]const u8 = null;
+    for (available) |entry| {
+        if (!std.mem.eql(u8, entry.name, selector)) continue;
+        if (selected != null) return error.AmbiguousEvaluationSuite;
+        selected = entry.file;
+    }
+    const file = selected orelse try std.fs.path.resolve(arena, &.{ root_path, selector });
+    if (!std.mem.endsWith(u8, file, ".eval.zig")) return error.InvalidEvaluationModule;
+    const prefix = try std.fs.path.join(arena, &.{ root_path, "evals" });
+    if (!std.mem.startsWith(u8, file, prefix) or file.len <= prefix.len + 1 or !std.fs.path.isSep(file[prefix.len]))
+        return error.InvalidEvaluationSelector;
+    var path = std.mem.splitScalar(u8, file[prefix.len + 1 ..], std.fs.path.sep);
+    var directory = try root.openDir(io, "evals", .{ .follow_symlinks = false });
+    defer directory.close(io);
+    while (path.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.indexOfScalar(u8, part, 0) != null)
+            return error.InvalidEvaluationSelector;
+        if (path.peek() == null) return files.readSource(allocator, io, directory, part, @import("codemode/wire.zig").max_frame);
+        const nested = try directory.openDir(io, part, .{ .follow_symlinks = false });
+        directory.close(io);
+        directory = nested;
+    }
+    return error.InvalidEvaluationSelector;
+}

@@ -46,6 +46,7 @@ pub const evaluation_files = @import("evaluation_files.zig");
 pub const evaluation_discovery = @import("evaluation_discovery.zig");
 pub const evaluation_request = @import("evaluation_request.zig");
 pub const evaluation_runtime = @import("evaluation_runtime.zig");
+pub const evaluation_module = @import("evaluation_module.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
 pub const flow_proxy = @import("flow_proxy.zig");
@@ -163,6 +164,7 @@ test {
     _ = evaluation_discovery;
     _ = evaluation_request;
     _ = evaluation_runtime;
+    _ = evaluation_module;
     _ = flow;
     _ = flow_runtime;
     _ = flow_proxy;

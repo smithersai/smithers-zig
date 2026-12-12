@@ -22,7 +22,7 @@ const help =
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig alerts report|list|ack --run <id> --sqlite-library <library> [--root <dir>] [--json]
-    \\       smithers-zig eval list|baseline|compare|scores
+    \\       smithers-zig eval list|run|baseline|compare|scores
     \\       smithers-zig --version
     \\       smithers-zig --migration-notice
     \\canonical and key accept JSON on stdin.

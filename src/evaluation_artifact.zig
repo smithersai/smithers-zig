@@ -486,3 +486,4 @@ fn resolve(pool: []const Json, reference: Json) Error!Json {
 }
 
 pub const observationsJson = encodeObservations;
+pub const numberText = common.numberText;

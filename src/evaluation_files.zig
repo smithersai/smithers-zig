@@ -428,3 +428,20 @@ test "evaluation files close owned handles and clean only exclusive names" {
     try std.testing.expectEqual(.unblocked, fixture.protection);
     try std.testing.expectEqualSlices(Fixtures.Stage, &.{ .prepare, .open, .write, .close, .remove, .end }, fixture.stages[0..fixture.count]);
 }
+
+/// An occupied ID is refused even if the existing run cannot be decoded.
+pub fn runExists(allocator: Allocator, io: Io, root: Dir, id: []const u8) !bool {
+    if (!validId(id)) return error.InvalidRunId;
+    const dir = openRunDirectory(root, io, false) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    const leaf = try filename(allocator, id);
+    defer allocator.free(leaf);
+    _ = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}

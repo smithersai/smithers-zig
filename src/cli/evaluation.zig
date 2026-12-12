@@ -2,6 +2,7 @@
 const std = @import("std");
 const smithers = @import("smithers");
 const project_root = @import("project_root.zig");
+const run_command = @import("evaluation_run.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -12,16 +13,21 @@ const store = smithers.scorers.ScoreStore;
 
 pub const help =
     \\Usage: smithers-zig eval list [--root <directory>]
+    \\       smithers-zig eval run <suite> [--root <directory>] [--sqlite-library <library>] [--run-id <id>] [--at <utc>] [--trials <n>] [--k <n>] [--output <path>]
     \\       smithers-zig eval baseline <run> [--root <directory>] [--output <path>] [--force]
     \\       smithers-zig eval compare <run> [--root <directory>] [--baseline <path>] [--mean <score>] [--min <score>] [--output <path>]
     \\       smithers-zig eval scores <run> [--root <directory>] [--sqlite-library <library>]
     \\\\
 ;
-const Action = enum { list, baseline, compare, scores };
+const Action = enum { list, run, baseline, compare, scores };
 const Options = struct {
     action: Action,
     run_id: ?[]const u8 = null,
     root: ?[]const u8 = null,
+    explicit_id: ?[]const u8 = null,
+    at: ?[]const u8 = null,
+    trials: ?usize = null,
+    k: ?usize = null,
     output: ?[]const u8 = null,
     baseline: ?[]const u8 = null,
     sqlite_library: ?[]const u8 = null,
@@ -58,14 +64,26 @@ const Options = struct {
                 slot.* = number;
                 continue;
             }
+            if (options.action == .run and (std.mem.eql(u8, arg, "--trials") or std.mem.eql(u8, arg, "--k"))) {
+                const slot = if (std.mem.eql(u8, arg, "--trials")) &options.trials else &options.k;
+                if (slot.* != null) return error.InvalidArguments;
+                const count = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+                if (count == 0 or count > evals.limits.trials) return error.InvalidArguments;
+                slot.* = count;
+                continue;
+            }
             const slot = if (std.mem.eql(u8, arg, "--root"))
                 &options.root
-            else if ((options.action == .baseline or options.action == .compare) and std.mem.eql(u8, arg, "--output"))
+            else if ((options.action == .baseline or options.action == .compare or options.action == .run) and std.mem.eql(u8, arg, "--output"))
                 &options.output
             else if (options.action == .compare and std.mem.eql(u8, arg, "--baseline"))
                 &options.baseline
-            else if (options.action == .scores and std.mem.eql(u8, arg, "--sqlite-library"))
+            else if ((options.action == .scores or options.action == .run) and std.mem.eql(u8, arg, "--sqlite-library"))
                 &options.sqlite_library
+            else if (options.action == .run and std.mem.eql(u8, arg, "--run-id"))
+                &options.explicit_id
+            else if (options.action == .run and std.mem.eql(u8, arg, "--at"))
+                &options.at
             else
                 return error.InvalidArguments;
             if (slot.* != null) return error.InvalidArguments;
@@ -94,7 +112,7 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8)
         error.RemoteEvaluation => return refusal(output, "UsageError", "Evaluation commands operate on local projects", 2),
         error.InvalidArguments => return refusal(output, "UsageError", "Invalid eval command arguments", 2),
     };
-    if (options.action == .scores) options.sqlite_library = options.sqlite_library orelse init.environ_map.get("SMITHERS_SQLITE_LIBRARY");
+    if (options.action == .scores or options.action == .run) options.sqlite_library = options.sqlite_library orelse init.environ_map.get("SMITHERS_SQLITE_LIBRARY");
     var scratch: std.heap.ArenaAllocator = .init(init.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -103,14 +121,38 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8)
     defer dir.close(init.io);
     const project: Project = .{ .allocator = init.gpa, .arena = arena, .io = init.io, .output = output, .dir = dir, .path = path };
 
-    return execute(project, options) catch |err| switch (err) {
+    const performed = if (options.action == .run) run_command.run(.{
+        .allocator = init.gpa,
+        .arena = arena,
+        .io = init.io,
+        .dir = dir,
+        .project_path = path,
+        .output = output,
+        .environment = init.environ_map,
+    }, .{
+        .selector = options.run_id orelse return error.InvalidArguments,
+        .id = options.explicit_id,
+        .at = options.at,
+        .trials = options.trials,
+        .k = options.k,
+        .sqlite_library = options.sqlite_library,
+        .additional_output = options.output,
+    }) else execute(project, options);
+    return performed catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.WriteFailed => |cause| return cause,
         error.InvalidRunId => refusal(output, "UsageError", "Run IDs must contain only letters, digits, '.', '_' or '-'", 2),
         error.EvalDirectoryUnreadable => refusal(output, "eval_directory_unreadable", "Cannot read the project's evals directory", 5),
-        error.SqliteLibraryRequired => refusal(output, "eval_scores_failed", "Pass --sqlite-library to open the project score store", 5),
+        error.SqliteLibraryRequired => refusal(
+            output,
+            if (options.action == .run) "eval_run_failed" else "eval_scores_failed",
+            "Pass --sqlite-library to open the project score store",
+            5,
+        ),
+        error.RunnerUnavailable => refusal(output, "eval_run_failed", "The Zig Code Mode sandbox is unavailable", 5),
         else => {
             const code = switch (options.action) {
                 .list => "eval_list_failed",
+                .run => "eval_run_failed",
                 .baseline => "eval_baseline_failed",
                 .compare => "eval_compare_failed",
                 .scores => "eval_scores_failed",

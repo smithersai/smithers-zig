@@ -190,7 +190,7 @@ fn samplingValue(arena: Allocator, value: scorers.Sampling) DecodeError!Json {
     };
 }
 
-fn parseSampling(value: Json) DecodeError!scorers.Sampling {
+pub fn parseSampling(value: Json) DecodeError!scorers.Sampling {
     if (value == .string) {
         if (std.mem.eql(u8, value.string, "all")) return .all;
         if (std.mem.eql(u8, value.string, "none")) return .none;
