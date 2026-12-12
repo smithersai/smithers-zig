@@ -7,6 +7,7 @@ const guarded = @import("platform_node/guarded.zig");
 const metadata = @import("platform_node/metadata.zig");
 const metadata_mutation = @import("platform_node/metadata_mutation.zig");
 const removal = @import("platform_node/removal.zig");
+const directory_read = @import("platform_node/directory_read.zig");
 
 pub const LocalFileSystem = local.LocalFileSystem;
 pub const FileSystemOptions = local.Options;
@@ -34,6 +35,9 @@ pub const FileMetadataMutator = metadata_mutation.Port;
 pub const FileMetadataChange = metadata_mutation.Change;
 pub const RemoveOptions = removal.Options;
 pub const Remover = removal.Remover;
+pub const ReadDirectoryOptions = directory_read.Options;
+pub const DirectoryListing = directory_read.Listing;
+pub const DirectoryEntries = directory_read.Entries;
 
 test {
     _ = @import("platform_node/conformance.zig");
@@ -42,4 +46,5 @@ test {
     _ = @import("platform_node/guarded_conformance.zig");
     _ = @import("platform_node/metadata_mutation_conformance.zig");
     _ = @import("platform_node/removal_conformance.zig");
+    _ = @import("platform_node/directory_read_conformance.zig");
 }

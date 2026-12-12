@@ -8,6 +8,9 @@ pub const Entropy = replacement.Entropy;
 pub const Observer = replacement.Observer;
 pub const GuardedFileSystem = node.GuardedFileSystem;
 pub const RemoveOptions = node.RemoveOptions;
+pub const ReadDirectoryOptions = node.ReadDirectoryOptions;
+pub const DirectoryListing = node.DirectoryListing;
+pub const DirectoryEntries = node.DirectoryEntries;
 
 test {
     _ = @import("platform_bun/conformance.zig");

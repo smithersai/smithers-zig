@@ -5,6 +5,7 @@ const capability = @import("../capability.zig");
 const kernel = @import("../kernel.zig");
 const filesystem = @import("filesystem.zig");
 const metadata = @import("metadata.zig");
+const directory_read = @import("directory_read.zig");
 const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
 const removal = @import("removal.zig");
@@ -14,7 +15,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const eql = std.mem.eql;
 
-pub const Error = removal.Error || error{AlreadyExists};
+pub const Error = removal.Error || directory_read.Error || error{AlreadyExists};
 
 pub const Rename = struct {
     context: ?*anyopaque,
@@ -72,6 +73,44 @@ pub const GuardedFileSystem = struct {
         try service.verifyBoundary(io);
         const current = try service.verify(allocator, io, path, entry);
         return current orelse error.NotFound;
+    }
+
+    pub fn readDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, options: directory_read.Options) Error!directory_read.Listing {
+        try options.validate();
+        const path = try service.absolute(allocator, name);
+        defer allocator.free(path);
+        try service.verifyBoundary(io);
+        var entry = try service.locateWithMissingParents(allocator, io, path);
+        defer entry.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:read", entry.resource);
+        try service.verifyBoundary(io);
+        var current = try service.locateWithMissingParents(allocator, io, path);
+        defer current.deinit(allocator, io);
+        if (!entry.sameLocation(current) or !sameEntry(entry.info, current.info)) return error.PermissionDenied;
+        const expected = current.info orelse return error.NotFound;
+        if (expected.kind != .directory) return error.InvalidResource;
+
+        const parent = try filesystem.pinnedDirectory(entry.parent);
+        const leaf = if (eql(u8, entry.resource, service.root.rootPath())) "." else std.fs.path.basename(entry.resource);
+        const dir = parent.openDir(io, leaf, .{ .follow_symlinks = false, .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => return error.Busy,
+            else => return publication.ioError(err),
+        };
+        defer dir.close(io);
+        var listing = try directory_read.read(allocator, io, dir, expected, service.probe, options);
+        errdefer listing.deinit();
+        try service.verifyBoundary(io);
+        const final = (try service.verify(allocator, io, path, entry)) orelse return error.Busy;
+        if (!directory_read.sameDirectory(expected, final)) return error.Busy;
+        return listing;
+    }
+
+    pub fn readDirectoryEntries(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8) Error!directory_read.Entries {
+        var listing = try service.readDirectory(allocator, io, name, .{});
+        errdefer listing.deinit();
+        const entries = try listing.arena.allocator().alloc(directory_read.Entries.Entry, listing.paths.len);
+        for (entries, listing.paths) |*entry, path| entry.* = .{ .name = path, .kind = .unknown };
+        return .{ .arena = listing.arena, .items = entries };
     }
 
     pub fn chmod(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, mode: i64) Error!void {
@@ -132,7 +171,7 @@ pub const GuardedFileSystem = struct {
         defer allocator.free(path);
         if (eql(u8, path, service.root.rootPath())) return error.PermissionDenied;
         try service.verifyBoundary(io);
-        var entry = try service.locateRemoval(allocator, io, path);
+        var entry = try service.locateWithMissingParents(allocator, io, path);
         defer entry.deinit(allocator, io);
         try service.authorize(allocator, io, .@"fs:write", entry.resource);
 
@@ -140,7 +179,7 @@ pub const GuardedFileSystem = struct {
         const shield = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(shield);
         try service.verifyBoundary(io);
-        var verified = service.locateRemoval(allocator, io, path) catch |err| switch (err) {
+        var verified = service.locateWithMissingParents(allocator, io, path) catch |err| switch (err) {
             error.InvalidResource => return error.PermissionDenied,
             else => return err,
         };
@@ -165,7 +204,7 @@ pub const GuardedFileSystem = struct {
 
         service.directory_sync.run(io, parent) catch return service.uncertain(.flush);
         service.verifyBoundary(io) catch return service.uncertain(.validate);
-        var result = service.locateRemoval(allocator, io, entry.resource) catch return service.uncertain(.validate);
+        var result = service.locateWithMissingParents(allocator, io, entry.resource) catch return service.uncertain(.validate);
         defer result.deinit(allocator, io);
         if (!entry.sameLocation(result) or result.info != null) return service.uncertain(.validate);
     }
@@ -253,7 +292,7 @@ pub const GuardedFileSystem = struct {
         }
     };
 
-    fn locateRemoval(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
+    fn locateWithMissingParents(service: GuardedFileSystem, allocator: Allocator, io: Io, path: []const u8) Error!Entry {
         return service.locate(allocator, io, path) catch |err| switch (err) {
             error.InvalidResource => service.locateMissingParent(allocator, io, path),
             else => err,
