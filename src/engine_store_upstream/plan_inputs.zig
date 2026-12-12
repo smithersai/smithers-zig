@@ -143,10 +143,8 @@ const Operation = struct {
         const address = operation.address;
         const owner = operation.owner;
         const scope: Value = .{ .text = address.run_id };
+        if (!try lockRunningOwner(tx, address.run_id, owner)) return error.FenceLost;
         var flag: Found = .{};
-        _ = try tx.execute(status.owner, &.{ scope, .{ .text = owner.host_id }, .{ .integer = @intCast(owner.pid) }, .{ .text = owner.nonce } }, flag.sink());
-        if (!flag.present) return error.FenceLost;
-        flag = .{};
         _ = try tx.execute(status.legacy, &.{scope}, flag.sink());
         if (flag.present) return error.IncompatibleState;
 
@@ -189,6 +187,16 @@ const Operation = struct {
         return try parse(local, staged.bytes, address.generation);
     }
 };
+
+/// Input and merge writes fence the same exact running owner.
+pub fn lockRunningOwner(tx: *Tx, run_id: []const u8, owner: run.OwnerId) DbError!bool {
+    const query = Queries.init(tx.writer.client.dialect).owner;
+    var found: Found = .{};
+    _ = try tx.execute(query, &.{
+        .{ .text = run_id }, .{ .text = owner.host_id }, .{ .integer = @intCast(owner.pid) }, .{ .text = owner.nonce },
+    }, found.sink());
+    return found.present;
+}
 
 fn parse(arena: Allocator, bytes: []const u8, generation: u64) Error!Snapshot {
     return snapshot_wire.decode(arena, bytes, generation) catch |err| switch (err) {

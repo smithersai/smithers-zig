@@ -2,7 +2,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const model = @import("model.zig");
-const clone = @import("clone.zig");
+const clone = @import("../json_clone.zig");
 const Allocator = common.Allocator;
 const Json = common.Json;
 

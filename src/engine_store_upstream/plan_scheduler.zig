@@ -4,9 +4,12 @@ const canonical = @import("../canonical.zig");
 const capability = @import("../capability.zig");
 const crypto = @import("../crypto.zig");
 const dispatch = @import("../engine_plan_dispatch.zig");
+const json_clone = @import("../json_clone.zig");
 const keys = @import("../keys.zig");
 const plan = @import("../plan.zig");
+const plan_model = @import("../plan/model.zig");
 const run_model = @import("../run_store_upstream/model.zig");
+const merges = @import("plan_merge_graph.zig");
 const runtime = @import("runtime_graph.zig");
 const writer_fences = @import("writer_fences.zig");
 
@@ -14,7 +17,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
 
-pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError || Io.ConcurrentError || error{
+pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError || merges.Error || Io.ConcurrentError || error{
     CapabilityOutsideGrant,
     DispatchFailed,
     AttemptAdmissionRejected,
@@ -25,6 +28,7 @@ pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispat
     ScheduleRecordFailed,
     InvalidSettlement,
     SchedulerInvariant,
+    PlanEvolutionFailed,
 };
 
 pub const ResolvedInput = struct {
@@ -46,12 +50,13 @@ pub const Outcome = union(enum) {
     built: ?Json,
     clean: ?Json,
     failed,
+    conflicted,
 
     fn tag(outcome: Outcome) runtime.Outcome {
         return switch (outcome) {
             .built => .built,
             .clean => .clean,
-            .failed => .failed,
+            .failed, .conflicted => .failed,
         };
     }
 };
@@ -102,7 +107,18 @@ pub const RunIdentity = struct {
     owner: run_model.OwnerId,
     plan_id: []const u8,
     plan_key: keys.StoredKey,
+    base_key: ?keys.StoredKey = null,
     environment: keys.StoredKey,
+};
+
+/// Durable plan growth is supplied by the host that owns the plan and the
+/// frozen source world. Read and append ports return only committed data.
+pub const Evolution = struct {
+    context: ?*anyopaque,
+    list: *const fn (?*anyopaque, Allocator, Io, RunIdentity) Error![]const merges.Decision,
+    open: *const fn (?*anyopaque, Allocator, Io, RunIdentity, plan.Plan, ?*const capability.CapabilitySet) Error!void,
+    intend: *const fn (?*anyopaque, Allocator, Io, RunIdentity, merges.Intent) Error!merges.Intent,
+    commit: *const fn (?*anyopaque, Allocator, Io, RunIdentity, plan.Plan, merges.Intent, merges.Prepared, ?*const capability.CapabilitySet) Error!void,
 };
 
 pub const Services = struct {
@@ -110,6 +126,7 @@ pub const Services = struct {
     boundary: dispatch.Policy,
     executor: Executor,
     recorder: Recorder,
+    evolution: ?Evolution = null,
 };
 
 pub const Options = struct {
@@ -118,20 +135,33 @@ pub const Options = struct {
     owner: run_model.OwnerId,
     steps: ?usize = null,
     agents: ?usize = null,
+    rebase_limit: u32 = 3,
     authority: ?*const capability.CapabilitySet = null,
 };
 
 pub const Report = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: *std.heap.ArenaAllocator,
     compiled: plan.Plan,
     jobs: []?Job = &.{},
+    retired: []Generation = &.{},
     settlements: []const Settlement = &.{},
     values: []const ?Json = &.{},
+    appended: []const []const u8 = &.{},
+
+    fn init(allocator: Allocator, digest: crypto.Digest, source: plan.Plan) Error!Report {
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        errdefer allocator.destroy(arena);
+        arena.* = .init(allocator);
+        return .{ .arena = arena, .compiled = try plan.verify(source, allocator, digest) };
+    }
 
     pub fn deinit(report: *Report) void {
         for (report.jobs) |*slot| if (slot.*) |*job| job.arena.deinit();
+        for (report.retired) |*generation| if (generation.plan) |*old| old.deinit();
         report.compiled.deinit();
+        const allocator = report.arena.child_allocator;
         report.arena.deinit();
+        allocator.destroy(report.arena);
         report.* = undefined;
     }
 };
@@ -139,7 +169,9 @@ pub const Report = struct {
 const Job = struct {
     arena: std.heap.ArenaAllocator,
     invocation: Invocation,
+    generation: u32,
 };
+const Generation = struct { plan: ?plan.Plan = null, active: usize = 0 };
 const Completion = union(enum) {
     node: struct { index: usize, outcome: Error!Outcome },
 };
@@ -150,19 +182,43 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
     if (!run_model.identifier(options.run_id) or !run_model.identifier(options.source_id) or
         !run_model.validOwner(options.owner)) return error.InvalidPlan;
     const limits = try plan.scheduling.Policy.make(options.steps, options.agents);
-    var report: Report = .{ .arena = .init(allocator), .compiled = try plan.verify(source, allocator, services.digest) };
+    var report = try Report.init(allocator, services.digest, source);
     errdefer report.deinit();
-    if (report.compiled.nodes.len == 0) return report;
     const arena = report.arena.allocator();
-    const jobs = try arena.alloc(?Job, report.compiled.nodes.len);
+    var identity: RunIdentity = .{
+        .run_id = options.run_id,
+        .flow = try arena.dupe(u8, report.compiled.flow),
+        .source_id = options.source_id,
+        .owner = options.owner,
+        .plan_id = try arena.dupe(u8, report.compiled.plan_id),
+        .plan_key = report.compiled.digest,
+        .base_key = report.compiled.base_digest,
+        .environment = try dispatch.environmentKey(allocator, services.digest, services.boundary.capture(options.run_id)),
+    };
+    const recovered = if (services.evolution) |evolution| restored: {
+        const decisions = try evolution.list(evolution.context, arena, io, identity);
+        if (decisions.len != 0) {
+            const rebuilt = try merges.recover(allocator, services.digest, report.compiled, decisions);
+            report.compiled.deinit();
+            report.compiled = rebuilt;
+            identity.plan_key = rebuilt.digest;
+        }
+        try evolution.open(evolution.context, allocator, io, identity, report.compiled, options.authority);
+        break :restored decisions;
+    } else &.{};
+    if (report.compiled.nodes.len == 0) return report;
+    const capacity = if (services.evolution != null) plan_model.maximum_nodes else report.compiled.nodes.len;
+    if (services.evolution != null) {
+        report.retired = try arena.alloc(Generation, plan_model.maximum_nodes + 1);
+        @memset(report.retired, .{});
+    }
+    const jobs = try arena.alloc(?Job, capacity);
     @memset(jobs, null);
     report.jobs = jobs;
-    const results = try arena.alloc(?Settlement, report.compiled.nodes.len);
+    const results = try arena.alloc(?Settlement, capacity);
     @memset(results, null);
-    const values = try arena.alloc(?Json, report.compiled.nodes.len);
+    const values = try arena.alloc(?Json, capacity);
     @memset(values, null);
-    report.values = values;
-    const environment = try dispatch.environmentKey(allocator, services.digest, services.boundary.capture(options.run_id));
 
     var graph = runtime.Graph.init(allocator);
     defer graph.deinit();
@@ -173,8 +229,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
     defer allocator.free(fences);
     try graph.append(io, report.compiled.nodes, fences);
 
-    const entries = try arena.alloc(Settlement, report.compiled.nodes.len);
-    const mailbox = try allocator.alloc(Completion, @min(limits.limits.steps, entries.len));
+    const mailbox = try allocator.alloc(Completion, @min(limits.limits.steps, capacity));
     defer allocator.free(mailbox);
     var workers: Io.Select(Completion) = .init(io, mailbox);
     defer workers.cancelDiscard();
@@ -183,15 +238,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
     var scheduler: Scheduler = .{
         .allocator = allocator,
         .io = io,
-        .identity = .{
-            .run_id = options.run_id,
-            .flow = report.compiled.flow,
-            .source_id = options.source_id,
-            .owner = options.owner,
-            .plan_id = report.compiled.plan_id,
-            .plan_key = report.compiled.digest,
-            .environment = environment,
-        },
+        .identity = identity,
         .limits = limits,
         .compiled = &report.compiled,
         .graph = &graph,
@@ -201,11 +248,22 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
         .values = values,
         .memo = &memo,
         .authority = options.authority,
+        .rebase_limit = options.rebase_limit,
+        .arena = arena,
+        .retired = report.retired,
         .services = services,
     };
+    try scheduler.recover(recovered);
     try scheduler.coordinate();
-    for (entries, results) |*entry, settled| entry.* = settled orelse return error.SchedulerInvariant;
+    if (report.retired.len != 0) {
+        for (report.retired) |generation| if (generation.active != 0 or generation.plan != null) return error.SchedulerInvariant;
+    }
+    const size = report.compiled.nodes.len;
+    const entries = try arena.alloc(Settlement, size);
+    for (entries, results[0..size]) |*entry, settled| entry.* = settled orelse return error.SchedulerInvariant;
     report.settlements = entries;
+    report.values = values[0..size];
+    report.appended = scheduler.appended.items;
     return report;
 }
 
@@ -214,7 +272,7 @@ const Scheduler = struct {
     io: Io,
     identity: RunIdentity,
     limits: plan.scheduling.Policy,
-    compiled: *const plan.Plan,
+    compiled: *plan.Plan,
     graph: *runtime.Graph,
     workers: *Io.Select(Completion),
     jobs: []?Job,
@@ -222,36 +280,179 @@ const Scheduler = struct {
     values: []?Json,
     memo: *plan.dispatch_identity.DigestMemo,
     authority: ?*const capability.CapabilitySet,
+    rebase_limit: u32,
+    arena: Allocator,
+    retired: []Generation,
     services: Services,
     active: plan.scheduling.Usage = .{},
+    pending_merges: std.ArrayList(merges.Intent) = .empty,
+    appended: std.ArrayList([]const u8) = .empty,
 
     fn coordinate(scheduler: *Scheduler) Error!void {
-        while (scheduler.graph.remaining != 0) {
+        while (true) {
             try scheduler.io.checkCancel();
-            try scheduler.skipBlocked();
-            if (scheduler.graph.remaining == 0) break;
+            try scheduler.advance();
+            if (scheduler.graph.remaining == 0) {
+                if (scheduler.pending_merges.items.len != 0) return error.CorruptState;
+                return;
+            }
             try scheduler.admit();
             if (scheduler.active.steps == 0) return error.SchedulerInvariant;
             const completed = (try scheduler.workers.await()).node;
             const outcome = try completed.outcome;
-            const job = if (scheduler.jobs[completed.index]) |*entry| entry else return error.SchedulerInvariant;
-            const invocation = job.invocation;
-            scheduler.active.steps -= 1;
-            if (invocation.node.kind == .agent) scheduler.active.agents -= 1;
+            const index = completed.index;
+            const job = if (scheduler.jobs[index]) |*entry| entry else return error.SchedulerInvariant;
+            const node = scheduler.graph.nodeAt(index) orelse return error.SchedulerInvariant;
+            const key = job.invocation.dispatch.key;
+            const attempt = job.invocation.attempt;
             const value = switch (outcome) {
-                .built, .clean => |result| result,
-                .failed => null,
+                .built, .clean => |result| if (result) |json| try scheduler.captureResult(json) else null,
+                .failed, .conflicted => null,
             };
-            if (value) |json| {
-                const encoded = canonical.serialize(scheduler.allocator, json) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidSettlement,
-                };
-                scheduler.allocator.free(encoded);
+            try scheduler.releaseJob(index, job);
+            if (outcome == .conflicted and try scheduler.rebase(index, node, attempt)) continue;
+            scheduler.active.steps -= 1;
+            if (node.kind == .agent) scheduler.active.agents -= 1;
+            if (outcome == .conflicted and node.kind != .merge and node.material.kind != .irreversible and
+                runtimeStrategy(node) == .@"stop-merge")
+            {
+                if (scheduler.services.evolution) |evolution| {
+                    try scheduler.stopForMerge(index, node, key, attempt, evolution);
+                    scheduler.graph.reconcile();
+                    continue;
+                }
             }
-            try scheduler.settle(completed.index, outcome.tag(), invocation.dispatch.key, invocation.attempt, value);
+            try scheduler.settle(index, outcome.tag(), key, attempt, value);
             scheduler.graph.reconcile();
         }
+    }
+
+    fn captureResult(scheduler: *Scheduler, value: Json) Error!Json {
+        const encoded = canonical.serialize(scheduler.allocator, value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSettlement,
+        };
+        defer scheduler.allocator.free(encoded);
+        return json_clone.copy(scheduler.arena, scheduler.allocator, value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSettlement,
+        };
+    }
+
+    fn releaseJob(scheduler: *Scheduler, index: usize, job: *Job) Error!void {
+        if (scheduler.retired.len != 0) {
+            const current = &scheduler.retired[job.generation];
+            if (current.active == 0) return error.SchedulerInvariant;
+            current.active -= 1;
+            if (current.active == 0) {
+                if (current.plan) |*old| old.deinit();
+                current.plan = null;
+            }
+        }
+        job.arena.deinit();
+        scheduler.jobs[index] = null;
+    }
+
+    fn recover(scheduler: *Scheduler, saved: []const merges.Decision) Error!void {
+        for (saved) |decision| {
+            const intent = decision.intent;
+            const index = scheduler.graph.names.get(intent.nodeId) orelse return error.CorruptState;
+            try scheduler.applyIntent(index, intent);
+            if (decision.completion == null) try scheduler.pending_merges.append(scheduler.arena, intent);
+        }
+        scheduler.graph.reconcile();
+    }
+
+    fn applyIntent(scheduler: *Scheduler, index: usize, intent: merges.Intent) Error!void {
+        const key = keys.StoredKey.parse(intent.dispatchKey) catch return error.CorruptState;
+        const attempts = std.math.cast(u32, intent.attempts) orelse return error.CorruptState;
+        const rebases = std.math.cast(u32, intent.rebases) orelse return error.CorruptState;
+        try scheduler.graph.progress(intent.nodeId, attempts, rebases, key);
+        try scheduler.settle(index, .skipped, key, attempts, null);
+    }
+
+    fn stopForMerge(scheduler: *Scheduler, index: usize, node: *const plan.PlanNode, key: keys.StoredKey, attempts: u32, evolution: Evolution) Error!void {
+        const state = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
+        var scratch: std.heap.ArenaAllocator = .init(scheduler.allocator);
+        defer scratch.deinit();
+        const peers = try merges.capturePeers(scratch.allocator(), node.*, scheduler.history());
+        const intent = try evolution.intend(evolution.context, scheduler.arena, scheduler.io, scheduler.identity, .{
+            .version = 1,
+            .nodeId = node.id,
+            .nodeKey = &node.key.text(),
+            .dispatchKey = &key.text(),
+            .attempts = attempts,
+            .rebases = state.rebases,
+            .peers = peers,
+        });
+        _ = try merges.validateIntent(scheduler.allocator, scheduler.compiled.*, intent);
+        if (!std.mem.eql(u8, intent.nodeId, node.id)) return error.CorruptState;
+        try scheduler.applyIntent(index, intent);
+        try scheduler.pending_merges.append(scheduler.arena, intent);
+    }
+
+    fn advance(scheduler: *Scheduler) Error!void {
+        while (true) {
+            try scheduler.skipBlocked();
+            const evolution = scheduler.services.evolution orelse return;
+            const before = scheduler.compiled.generation;
+            var index: usize = 0;
+            while (index < scheduler.pending_merges.items.len) {
+                const intent = scheduler.pending_merges.items[index];
+                if (try merges.prepare(scheduler.allocator, scheduler.services.digest, scheduler.compiled.*, intent, scheduler.history())) |grown| {
+                    try scheduler.appendMerge(evolution, intent, grown);
+                    _ = scheduler.pending_merges.orderedRemove(index);
+                    continue;
+                }
+                index += 1;
+            }
+            if (scheduler.compiled.generation == before) return;
+        }
+    }
+
+    fn appendMerge(scheduler: *Scheduler, evolution: Evolution, intent: merges.Intent, grown: merges.Prepared) Error!void {
+        var prepared = grown;
+        errdefer prepared.deinit();
+        try scheduler.io.checkCancel();
+        const first = scheduler.compiled.nodes.len;
+        const suffix = prepared.grown.nodes[first..];
+        const fences = writer_fences.infer(scheduler.allocator, scheduler.io, scheduler.compiled.nodes, suffix) catch |err| switch (err) {
+            error.InvalidText => return error.InvalidPlan,
+            else => |specific| return specific,
+        };
+        defer scheduler.allocator.free(fences);
+        const merge_id = try scheduler.arena.dupe(u8, prepared.completion.mergeId);
+        try scheduler.appended.ensureUnusedCapacity(scheduler.arena, 1);
+        try evolution.commit(evolution.context, scheduler.allocator, scheduler.io, scheduler.identity, scheduler.compiled.*, intent, prepared, scheduler.authority);
+        // Durable data is already recoverable if the in-memory append fails.
+        try scheduler.graph.append(scheduler.io, suffix, fences);
+        try scheduler.graph.rebind(prepared.grown.nodes);
+        var previous = scheduler.compiled.*;
+        if (scheduler.retired[previous.generation].active == 0) {
+            previous.deinit();
+        } else {
+            scheduler.retired[previous.generation].plan = previous;
+        }
+        scheduler.compiled.* = prepared.grown;
+        scheduler.identity.plan_key = prepared.grown.digest;
+        scheduler.appended.appendAssumeCapacity(merge_id);
+    }
+
+    fn history(scheduler: *const Scheduler) merges.History {
+        return .{ .context = scheduler, .state = peerState };
+    }
+
+    fn peerState(context: ?*const anyopaque, id: []const u8) merges.PeerState {
+        const scheduler: *const Scheduler = @ptrCast(@alignCast(context orelse return .pending));
+        const state = scheduler.graph.state(id) orelse return .pending;
+        return switch (state.status) {
+            .pending => .pending,
+            .running => .running,
+            .settled => switch (state.outcome) {
+                .built, .clean => .settled_with_result,
+                .failed, .skipped, .deferred => .settled_without_result,
+            },
+        };
     }
 
     fn skipBlocked(scheduler: *Scheduler) Error!void {
@@ -294,7 +495,22 @@ const Scheduler = struct {
                 if (!authority.allowsPattern(required)) return error.CapabilityOutsideGrant;
             }
         }
-        scheduler.jobs[index] = .{ .arena = .init(scheduler.allocator), .invocation = undefined };
+        try scheduler.dispatchNode(index, node, 1, 0, slot.waited);
+        scheduler.active.steps += 1;
+        if (node.kind == .agent) scheduler.active.agents += 1;
+    }
+
+    fn rebase(scheduler: *Scheduler, index: usize, node: *const plan.PlanNode, previous: u32) Error!bool {
+        if (node.kind == .merge or node.material.kind == .irreversible or runtimeStrategy(node) == .@"stop-merge") return false;
+        const state = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
+        if (state.rebases >= scheduler.rebase_limit) return false;
+        const attempt = std.math.add(u32, previous, 1) catch return error.InvalidSettlement;
+        try scheduler.dispatchNode(index, node, attempt, state.rebases + 1, state.waited);
+        return true;
+    }
+
+    fn dispatchNode(scheduler: *Scheduler, index: usize, node: *const plan.PlanNode, attempt: u32, rebases: u32, waited: usize) Error!void {
+        scheduler.jobs[index] = .{ .arena = .init(scheduler.allocator), .invocation = undefined, .generation = scheduler.compiled.generation };
         const job = if (scheduler.jobs[index]) |*entry| entry else return error.SchedulerInvariant;
         const arena = job.arena.allocator();
         const key = try dispatch.prepare(arena, scheduler.io, scheduler.services.digest, scheduler.services.boundary, .{
@@ -318,7 +534,6 @@ const Scheduler = struct {
                 .value = if (result) |value| plan.project(value, ref.path) else null,
             });
         }
-        const attempt: u32 = 1;
         job.invocation = .{
             .run = scheduler.identity,
             .node = node,
@@ -334,18 +549,17 @@ const Scheduler = struct {
             .dispatch_key = key.key,
             .attempt = attempt,
             .priority = node.priority,
-            .waited = slot.waited,
+            .waited = waited,
             .action = actionName(node),
         } });
-        try scheduler.graph.start(node.id);
-        try scheduler.graph.progress(node.id, attempt, 0, key.key);
+        if (attempt == 1) try scheduler.graph.start(node.id);
+        try scheduler.graph.progress(node.id, attempt, rebases, key.key);
         const args = .{ scheduler.services.executor, arena, scheduler.io, index, job.invocation };
         if (scheduler.limits.limits.steps == 1)
             scheduler.workers.async(.node, execute, args)
         else
             try scheduler.workers.concurrent(.node, execute, args);
-        scheduler.active.steps += 1;
-        if (node.kind == .agent) scheduler.active.agents += 1;
+        if (scheduler.retired.len != 0) scheduler.retired[job.generation].active += 1;
     }
 
     fn record(scheduler: *Scheduler, event: Event) Error!void {
@@ -355,14 +569,16 @@ const Scheduler = struct {
 
     fn settle(scheduler: *Scheduler, index: usize, outcome: runtime.Outcome, dispatch_key: ?keys.StoredKey, attempt: u32, result: ?Json) Error!void {
         const node = scheduler.graph.nodeAt(index) orelse return error.SchedulerInvariant;
+        const state = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
         if (scheduler.results[index] != null) return error.InvalidSettlement;
         const entry: Settlement = .{
-            .node_id = node.id,
+            .node_id = try scheduler.arena.dupe(u8, node.id),
             .plan_key = node.key,
             .dispatch_key = dispatch_key,
             .outcome = outcome,
             .attempts = attempt,
-            .action = actionName(node),
+            .rebases = state.rebases,
+            .action = if (actionName(node)) |name| try scheduler.arena.dupe(u8, name) else null,
         };
         try scheduler.record(.{ .settled = entry });
         try scheduler.graph.stage(node.id, outcome);
@@ -380,6 +596,11 @@ const Scheduler = struct {
         };
     }
 };
+
+fn runtimeStrategy(node: *const plan.PlanNode) plan.RuntimeStrategy {
+    for (node.conflicts) |conflict| if (conflict.runtime == .@"stop-merge") return .@"stop-merge";
+    return node.runtime;
+}
 
 fn execute(executor: Executor, allocator: Allocator, io: Io, index: usize, invocation: Invocation) @FieldType(Completion, "node") {
     return .{ .index = index, .outcome = executor.run(executor.context, allocator, io, invocation) };

@@ -102,6 +102,21 @@ pub const Graph = struct {
         graph.* = undefined;
     }
 
+    /// After a verified append, redirect existing vertices to the equivalent
+    /// nodes in the new plan before the previous plan is released.
+    pub fn rebind(graph: *Graph, nodes: []const plan.PlanNode) Error!void {
+        if (nodes.len != graph.vertices.items.len) return error.InvalidGraph;
+        for (graph.vertices.items, nodes) |vertex, *node| {
+            if (!std.mem.eql(u8, vertex.node.id, node.id) or vertex.node.generation != node.generation or
+                !std.mem.eql(u8, &vertex.node.key.hash, &node.key.hash) or !graph.names.contains(node.id)) return error.InvalidGraph;
+        }
+        for (graph.vertices.items, nodes) |*vertex, *node| {
+            const binding = graph.names.getEntry(node.id) orelse return error.InvalidGraph;
+            binding.key_ptr.* = node.id;
+            vertex.node = node;
+        }
+    }
+
     /// The published nodes remain borrowed. Only the new suffix is staged;
     /// failure leaves every existing vertex and frontier logically intact.
     pub fn append(graph: *Graph, io: Io, suffix: []const plan.PlanNode, fences: []const Fence) Error!void {

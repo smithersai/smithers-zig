@@ -1,0 +1,899 @@
+{
+  "source": "22e35152356d",
+  "effect": "4.1.1",
+  "base": {
+    "planId": "recovery-plan",
+    "flow": "test/Recovery",
+    "generation": 0,
+    "baseDigest": "key1_8b4f302b5a11ad03e2c4ad6eb3af44cfbab805c2b5ee5c6066ed235d33296297",
+    "digest": "key1_8b4f302b5a11ad03e2c4ad6eb3af44cfbab805c2b5ee5c6066ed235d33296297",
+    "nodes": [
+      {
+        "id": "a",
+        "kind": "step",
+        "key": "key1_5b24f4c17b7f52769e3d234b39f9b2770a83df3d4f76862461332bf40c7b4760",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "a",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "b",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "b",
+        "kind": "step",
+        "key": "key1_c79de78e263b1deedca41a99fa07c57563a6b06a3e1d64b92135861474085507",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "b",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "a",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "lane",
+        "runtime": "stop-merge",
+        "priority": 0,
+        "generation": 0
+      }
+    ]
+  },
+  "intent": {
+    "version": 1,
+    "nodeId": "b",
+    "nodeKey": "key1_c79de78e263b1deedca41a99fa07c57563a6b06a3e1d64b92135861474085507",
+    "dispatchKey": "dispatch",
+    "attempts": 1,
+    "rebases": 0,
+    "peers": [
+      "a"
+    ]
+  },
+  "grown": {
+    "completion": {
+      "version": 1,
+      "generation": 1,
+      "parentDigest": "key1_8b4f302b5a11ad03e2c4ad6eb3af44cfbab805c2b5ee5c6066ed235d33296297",
+      "planDigest": "key1_8aafc7107444fd8f2b9582f850466923df2ceb3f07459948b0a55651b0b9c3f1",
+      "mergeId": "b+merge",
+      "mergeKey": "key1_f5deed000051a6f12b5993cefba8ed5ce02f1469ef6e1a72dd78d5e0b0bee285",
+      "winners": [
+        "a"
+      ]
+    },
+    "node": {
+      "id": "b+merge",
+      "kind": "merge",
+      "key": "key1_f5deed000051a6f12b5993cefba8ed5ce02f1469ef6e1a72dd78d5e0b0bee285",
+      "material": {
+        "version": "flows/key-material/v2",
+        "kind": "sealed",
+        "body": {
+          "merge": {
+            "stopped": "b",
+            "winners": [
+              "a"
+            ]
+          }
+        },
+        "inputs": [
+          {
+            "_tag": "Pending",
+            "from": "a"
+          }
+        ],
+        "layers": [],
+        "capabilities": [],
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        }
+      },
+      "effects": {
+        "reads": [],
+        "writes": [
+          "shared"
+        ],
+        "boundaryMode": "hard"
+      },
+      "dependsOn": [
+        "a"
+      ],
+      "conflicts": [
+        {
+          "with": "b",
+          "paths": [
+            "shared"
+          ],
+          "strategy": "lane",
+          "runtime": "stop-merge"
+        }
+      ],
+      "strategy": "serialize",
+      "runtime": "delay-rebase",
+      "priority": 0,
+      "generation": 1
+    }
+  },
+  "intervening": {
+    "planId": "recovery-plan",
+    "flow": "test/Recovery",
+    "generation": 1,
+    "baseDigest": "key1_8b4f302b5a11ad03e2c4ad6eb3af44cfbab805c2b5ee5c6066ed235d33296297",
+    "digest": "key1_cb7f901d90d9f16fed99eb0b1672d1659544bfa6489ae2def62ac6c8fe4f586d",
+    "nodes": [
+      {
+        "id": "a",
+        "kind": "step",
+        "key": "key1_5b24f4c17b7f52769e3d234b39f9b2770a83df3d4f76862461332bf40c7b4760",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "a",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "b",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "b",
+        "kind": "step",
+        "key": "key1_c79de78e263b1deedca41a99fa07c57563a6b06a3e1d64b92135861474085507",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "b",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "a",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "lane",
+        "runtime": "stop-merge",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "approved-extra",
+        "kind": "step",
+        "key": "key1_cca95781ad1ea2ba72f54cb2f8390a04c09dc7df6dc682cbfbe7da7461290b4b",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "approved-extra",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "other"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "other"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 7,
+        "generation": 1
+      }
+    ]
+  },
+  "grownAfterIntervening": {
+    "completion": {
+      "version": 1,
+      "generation": 2,
+      "parentDigest": "key1_cb7f901d90d9f16fed99eb0b1672d1659544bfa6489ae2def62ac6c8fe4f586d",
+      "planDigest": "key1_c77e1977ed7bd1160d1ba9af86a4c6ed5dad6bb4007755bb9b6aad1948256dc8",
+      "mergeId": "b+merge",
+      "mergeKey": "key1_f5deed000051a6f12b5993cefba8ed5ce02f1469ef6e1a72dd78d5e0b0bee285",
+      "winners": [
+        "a"
+      ]
+    },
+    "node": {
+      "id": "b+merge",
+      "kind": "merge",
+      "key": "key1_f5deed000051a6f12b5993cefba8ed5ce02f1469ef6e1a72dd78d5e0b0bee285",
+      "material": {
+        "version": "flows/key-material/v2",
+        "kind": "sealed",
+        "body": {
+          "merge": {
+            "stopped": "b",
+            "winners": [
+              "a"
+            ]
+          }
+        },
+        "inputs": [
+          {
+            "_tag": "Pending",
+            "from": "a"
+          }
+        ],
+        "layers": [],
+        "capabilities": [],
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        }
+      },
+      "effects": {
+        "reads": [],
+        "writes": [
+          "shared"
+        ],
+        "boundaryMode": "hard"
+      },
+      "dependsOn": [
+        "a"
+      ],
+      "conflicts": [
+        {
+          "with": "b",
+          "paths": [
+            "shared"
+          ],
+          "strategy": "lane",
+          "runtime": "stop-merge"
+        }
+      ],
+      "strategy": "serialize",
+      "runtime": "delay-rebase",
+      "priority": 0,
+      "generation": 2
+    }
+  },
+  "multi": {
+    "planId": "winner-plan",
+    "flow": "test/ResultOrder",
+    "generation": 0,
+    "baseDigest": "key1_5a6d79144d140bfa8a3ba3b2087c7267c570ddb755d8e90bfbe565fb8369ab7a",
+    "digest": "key1_5a6d79144d140bfa8a3ba3b2087c7267c570ddb755d8e90bfbe565fb8369ab7a",
+    "nodes": [
+      {
+        "id": "win-z",
+        "kind": "step",
+        "key": "key1_6b35bfc7fc2dc224871e9c2889f8919fc74da00d9afccf6fc7d7abbc321fa472",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "win-z",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "win-a",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "failed",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "stop",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "win-a",
+        "kind": "step",
+        "key": "key1_1d8ffbdfeaed625cc81ebc59c4ffef3989350b0a409f610fd0cef85f7bb0e5ac",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "win-a",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [
+          "win-z"
+        ],
+        "conflicts": [
+          {
+            "with": "win-z",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "failed",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "stop",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "failed",
+        "kind": "step",
+        "key": "key1_3093269d43b71ad241c260646aaff2fffad1cd840b87d6320bebd2ac4ba1cb70",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "failed",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "shared"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "shared"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [
+          "win-z",
+          "win-a"
+        ],
+        "conflicts": [
+          {
+            "with": "win-z",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "win-a",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "serialize",
+            "runtime": "delay-rebase"
+          },
+          {
+            "with": "stop",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "stop",
+        "kind": "step",
+        "key": "key1_a43acc420954ccf245102bfd7c33604db03892119c8d5d4ca16c00cf51e03e18",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "stop",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [
+              "source.txt"
+            ],
+            "writes": [
+              "shared"
+            ],
+            "removes": [
+              "obsolete.txt"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [
+            "source.txt"
+          ],
+          "writes": [
+            "shared"
+          ],
+          "removes": [
+            "obsolete.txt"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [
+          {
+            "with": "win-z",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          },
+          {
+            "with": "win-a",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          },
+          {
+            "with": "failed",
+            "paths": [
+              "shared"
+            ],
+            "strategy": "lane",
+            "runtime": "stop-merge"
+          }
+        ],
+        "strategy": "lane",
+        "runtime": "stop-merge",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "stop+merge",
+        "kind": "step",
+        "key": "key1_dcd220593db39b9dec8bfbf74525d41305f7a70843490a8ee2af4809cefa9e0f",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "stop+merge",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "collision-one"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "collision-one"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      },
+      {
+        "id": "stop+merge#1",
+        "kind": "step",
+        "key": "key1_2621cc2489142d7237a711900a246048ae168777a90ff68020a849e373014170",
+        "material": {
+          "version": "flows/key-material/v2",
+          "kind": "sealed",
+          "body": "stop+merge#1",
+          "inputs": [],
+          "layers": [],
+          "capabilities": [],
+          "effects": {
+            "reads": [],
+            "writes": [
+              "collision-two"
+            ],
+            "boundaryMode": "hard"
+          }
+        },
+        "effects": {
+          "reads": [],
+          "writes": [
+            "collision-two"
+          ],
+          "boundaryMode": "hard"
+        },
+        "dependsOn": [],
+        "conflicts": [],
+        "strategy": "serialize",
+        "runtime": "delay-rebase",
+        "priority": 0,
+        "generation": 0
+      }
+    ]
+  },
+  "multiIntent": {
+    "version": 1,
+    "nodeId": "stop",
+    "nodeKey": "key1_a43acc420954ccf245102bfd7c33604db03892119c8d5d4ca16c00cf51e03e18",
+    "dispatchKey": "dispatch",
+    "attempts": 2,
+    "rebases": 0,
+    "peers": [
+      "win-z",
+      "failed",
+      "win-a"
+    ]
+  },
+  "ordered": {
+    "completion": {
+      "version": 1,
+      "generation": 1,
+      "parentDigest": "key1_5a6d79144d140bfa8a3ba3b2087c7267c570ddb755d8e90bfbe565fb8369ab7a",
+      "planDigest": "key1_4f5d65e02b180636692b9bca770c95f897ddaa48996ff5c3bc4a63e1af090bc7",
+      "mergeId": "stop+merge#2",
+      "mergeKey": "key1_767a410288a065419f39531e11fed971e911ac4b2bf83e7d335e6e14ca9a8086",
+      "winners": [
+        "win-z",
+        "win-a"
+      ]
+    },
+    "node": {
+      "id": "stop+merge#2",
+      "kind": "merge",
+      "key": "key1_767a410288a065419f39531e11fed971e911ac4b2bf83e7d335e6e14ca9a8086",
+      "material": {
+        "version": "flows/key-material/v2",
+        "kind": "sealed",
+        "body": {
+          "merge": {
+            "stopped": "stop",
+            "winners": [
+              "win-z",
+              "win-a"
+            ]
+          }
+        },
+        "inputs": [
+          {
+            "_tag": "Pending",
+            "from": "win-z"
+          },
+          {
+            "_tag": "Pending",
+            "from": "win-a"
+          }
+        ],
+        "layers": [],
+        "capabilities": [],
+        "effects": {
+          "reads": [
+            "source.txt"
+          ],
+          "writes": [
+            "shared"
+          ],
+          "removes": [
+            "obsolete.txt"
+          ],
+          "boundaryMode": "hard"
+        }
+      },
+      "effects": {
+        "reads": [
+          "source.txt"
+        ],
+        "writes": [
+          "shared"
+        ],
+        "removes": [
+          "obsolete.txt"
+        ],
+        "boundaryMode": "hard"
+      },
+      "dependsOn": [
+        "win-z",
+        "win-a",
+        "failed"
+      ],
+      "conflicts": [
+        {
+          "with": "failed",
+          "paths": [
+            "shared"
+          ],
+          "strategy": "serialize",
+          "runtime": "delay-rebase"
+        },
+        {
+          "with": "stop",
+          "paths": [
+            "shared",
+            "obsolete.txt"
+          ],
+          "strategy": "lane",
+          "runtime": "stop-merge"
+        }
+      ],
+      "strategy": "serialize",
+      "runtime": "delay-rebase",
+      "priority": 0,
+      "generation": 1
+    }
+  },
+  "recordedOrder": {
+    "completion": {
+      "version": 1,
+      "generation": 1,
+      "parentDigest": "key1_5a6d79144d140bfa8a3ba3b2087c7267c570ddb755d8e90bfbe565fb8369ab7a",
+      "planDigest": "key1_b3fc41ede3b0d89c8f8f09e3a58526aba4428d3bc9951ce9fbb784344dbb1a8f",
+      "mergeId": "stop+merge#2",
+      "mergeKey": "key1_56917b24188811bd09d37183440826c0c6c8fc09a8021291606a929ca16380ab",
+      "winners": [
+        "win-a",
+        "win-z"
+      ]
+    },
+    "node": {
+      "id": "stop+merge#2",
+      "kind": "merge",
+      "key": "key1_56917b24188811bd09d37183440826c0c6c8fc09a8021291606a929ca16380ab",
+      "material": {
+        "version": "flows/key-material/v2",
+        "kind": "sealed",
+        "body": {
+          "merge": {
+            "stopped": "stop",
+            "winners": [
+              "win-a",
+              "win-z"
+            ]
+          }
+        },
+        "inputs": [
+          {
+            "_tag": "Pending",
+            "from": "win-a"
+          },
+          {
+            "_tag": "Pending",
+            "from": "win-z"
+          }
+        ],
+        "layers": [],
+        "capabilities": [],
+        "effects": {
+          "reads": [
+            "source.txt"
+          ],
+          "writes": [
+            "shared"
+          ],
+          "removes": [
+            "obsolete.txt"
+          ],
+          "boundaryMode": "hard"
+        }
+      },
+      "effects": {
+        "reads": [
+          "source.txt"
+        ],
+        "writes": [
+          "shared"
+        ],
+        "removes": [
+          "obsolete.txt"
+        ],
+        "boundaryMode": "hard"
+      },
+      "dependsOn": [
+        "win-a",
+        "win-z",
+        "failed"
+      ],
+      "conflicts": [
+        {
+          "with": "failed",
+          "paths": [
+            "shared"
+          ],
+          "strategy": "serialize",
+          "runtime": "delay-rebase"
+        },
+        {
+          "with": "stop",
+          "paths": [
+            "shared",
+            "obsolete.txt"
+          ],
+          "strategy": "lane",
+          "runtime": "stop-merge"
+        }
+      ],
+      "strategy": "serialize",
+      "runtime": "delay-rebase",
+      "priority": 0,
+      "generation": 1
+    }
+  }
+}

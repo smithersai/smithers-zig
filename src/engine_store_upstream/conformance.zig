@@ -18,6 +18,7 @@ const step_cache_fold = @import("step_cache_fold_conformance.zig");
 const step_cache_publish = @import("step_cache_publish_conformance.zig");
 const step_cache_replay = @import("step_cache_replay_conformance.zig");
 const plan_inputs = @import("plan_inputs_conformance.zig");
+const plan_merge_store = @import("plan_merge_store_conformance.zig");
 const plan_scheduler = @import("plan_scheduler_journal_conformance.zig");
 const plan_result = @import("plan_result_executor_conformance.zig");
 const migrations = @import("../migrations.zig");
@@ -127,6 +128,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try plan_inputs.verify(writer);
     try plan_scheduler.verify(writer);
     try @import("../plan_store.zig").testing.verify(writer);
+    try plan_merge_store.verify(writer);
     try plan_result.verify(writer);
     var failure = false;
     const engine: native.Engine = .{

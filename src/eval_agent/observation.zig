@@ -2,7 +2,7 @@
 const std = @import("std");
 const bounded = @import("../bounded_json.zig");
 const eval_common = @import("../evals/common.zig");
-const clone = @import("../evals/clone.zig");
+const clone = @import("../json_clone.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const Text = []const u8;

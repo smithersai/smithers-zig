@@ -1,8 +1,7 @@
 //! Iterative structured cloning of native JSON, preserving shared and cyclic containers.
 const std = @import("std");
-const common = @import("common.zig");
-const Allocator = common.Allocator;
-const Json = common.Json;
+const Allocator = std.mem.Allocator;
+const Json = std.json.Value;
 
 pub const Error = Allocator.Error || error{InvalidData};
 const Key = struct { kind: enum { array, object }, address: usize, count: usize };
