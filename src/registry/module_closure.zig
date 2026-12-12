@@ -384,7 +384,7 @@ fn relativeFrom(allocator: Allocator, from: []const u8, to: []const u8) Allocato
 }
 
 /// WHATWG TextDecoder replacement and the leading UTF-8 BOM rule.
-fn decode(allocator: Allocator, input: []const u8, remaining: usize) Error![]const u8 {
+pub fn decode(allocator: Allocator, input: []const u8, remaining: usize) Error![]const u8 {
     const bytes = if (std.mem.startsWith(u8, input, "\xef\xbb\xbf")) input[3..] else input;
     if (bytes.len > remaining) return error.ModuleClosureLimit;
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
