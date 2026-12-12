@@ -4,6 +4,7 @@ const bounded = @import("bounded_json.zig");
 const canonical = @import("canonical.zig");
 const deferred = @import("durable_deferred.zig");
 const effect_clock = @import("effect_clock.zig");
+const wait_for = @import("flow_wait_for.zig");
 pub const schema = @import("human_schema.zig");
 
 const Allocator = std.mem.Allocator;
@@ -20,7 +21,7 @@ pub const max_option_bytes = 4 * 1024;
 pub const max_allowed_principals = 64;
 pub const max_safe_integer = std.math.maxInt(u53);
 pub const max_retained_rejection_chars = 8_192;
-const wait_prefix = "WaitFor/";
+const wait_prefix = wait_for.namespace;
 
 pub const Kind = enum { ask, confirm, select, rank, json };
 

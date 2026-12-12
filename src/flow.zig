@@ -9,11 +9,14 @@ pub const HumanTask = @import("human_task.zig");
 pub const HumanTaskRuntime = @import("human_task_runtime.zig");
 pub const Sleep = @import("flow_sleep.zig");
 pub const SleepSql = @import("flow_sleep_sql.zig");
+pub const WaitFor = @import("flow_wait_for.zig");
+pub const WaitForSql = @import("flow_wait_for_sql.zig");
 
 test {
     _ = HumanTask;
     _ = HumanTaskRuntime;
     _ = Sleep;
+    _ = WaitFor;
 }
 
 const Allocator = std.mem.Allocator;

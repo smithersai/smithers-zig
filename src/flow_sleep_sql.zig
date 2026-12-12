@@ -1,6 +1,7 @@
 //! SQL-backed timer port for the authored Sleep action.
 const std = @import("std");
 const db = @import("database.zig");
+const owner_lock = @import("owned_flow_wait.zig");
 const runs = @import("run_store_upstream.zig");
 const sleep = @import("flow_sleep.zig");
 const waits = @import("engine_store_upstream/waits.zig");
@@ -23,8 +24,7 @@ pub const Store = struct {
         if (store.waits.events == null) return error.InvalidTimerState;
         const limit = store.waits.limits.max_address_bytes;
         for ([_][]const u8{ deadline.execution, deadline.flow, deadline.clock_name, deadline.deferred_name, store.owner.host_id, store.owner.nonce }) |part| {
-            if (part.len == 0 or part.len > limit or std.mem.indexOfScalar(u8, part, 0) != null or !std.unicode.utf8ValidateSlice(part))
-                return error.InvalidTimerState;
+            if (!owner_lock.validAddressPart(part, limit)) return error.InvalidTimerState;
         }
         var operation: Operation = .{ .store = store, .allocator = allocator, .deadline = deadline };
         const body: db.Body = .{ .context = &operation, .run = Operation.run };
@@ -69,20 +69,8 @@ const Operation = struct {
         const store = try op.store.waits.inTransaction(tx);
         const deadline = op.deadline;
         const owner = op.store.owner;
-        const lock = switch (tx.writer.client.dialect) {
-            .sqlite => owner_sqlite,
-            .postgres => owner_postgres,
-        };
-        if (owner.pid == 0 or owner.pid > std.math.maxInt(i64)) return error.InvalidTimerState;
-        var matched = false;
-        _ = try tx.execute(lock, &.{
-            .{ .text = deadline.execution },
-            .{ .text = deadline.flow },
-            .{ .text = owner.host_id },
-            .{ .integer = @intCast(owner.pid) },
-            .{ .text = owner.nonce },
-        }, .{ .context = &matched, .row = matchedRow });
-        if (!matched) return error.FenceLost;
+        const scope: owner_lock.Scope = .{ .execution = deadline.execution, .flow = deadline.flow, .owner = owner };
+        if (!try scope.matches(tx)) return error.FenceLost;
 
         const address: waits.ClockAddress = .{
             .execution_id = deadline.execution,
@@ -142,12 +130,6 @@ fn readTime(store: waits.Store) EngineError!i64 {
     return now;
 }
 
-fn matchedRow(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
-    const matched: *bool = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-    if (matched.* or fields.len != 1 or fields[0].value != .integer or fields[0].value.integer != 1) return error.Schema;
-    matched.* = true;
-}
-
 fn mapError(err: EngineError) sleep.Timer.Error {
     return switch (err) {
         error.OutOfMemory,
@@ -162,16 +144,3 @@ fn mapError(err: EngineError) sleep.Timer.Error {
         else => error.StoreUnavailable,
     };
 }
-
-const owner_sqlite =
-    "SELECT 1 FROM flows_runs WHERE run_id=?1 AND status='running' AND owner_pid=?4" ++
-    " AND CAST(run_id AS BLOB)=CAST(?1 AS BLOB) AND json_type(state_json,'$.flowName')='text'" ++
-    " AND CAST(execution_flow AS BLOB)=CAST(?2 AS BLOB)" ++
-    " AND CAST(owner_host_id AS BLOB)=CAST(?3 AS BLOB) AND CAST(owner_nonce AS BLOB)=CAST(?5 AS BLOB)";
-const owner_postgres =
-    "SELECT 1 FROM flows_runs WHERE run_id=$1 AND status='running' AND owner_pid=$4" ++
-    " AND pg_catalog.convert_to(run_id,'UTF8')=pg_catalog.convert_to($1,'UTF8')" ++
-    " AND pg_catalog.jsonb_typeof(state_json::jsonb #> '{flowName}')='string'" ++
-    " AND pg_catalog.convert_to(execution_flow,'UTF8')=pg_catalog.convert_to($2,'UTF8')" ++
-    " AND pg_catalog.convert_to(owner_host_id,'UTF8')=pg_catalog.convert_to($3,'UTF8')" ++
-    " AND pg_catalog.convert_to(owner_nonce,'UTF8')=pg_catalog.convert_to($5,'UTF8') FOR UPDATE";

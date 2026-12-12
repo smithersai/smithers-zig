@@ -8,6 +8,8 @@ const native_journal = @import("../journal_upstream_store.zig");
 const crypto = @import("../crypto.zig");
 const sleep = @import("../flow_sleep.zig");
 const sleep_sql = @import("../flow_sleep_sql.zig");
+const wait_for = @import("../flow_wait_for.zig");
+const wait_for_sql = @import("../flow_wait_for_sql.zig");
 
 const Allocator = std.mem.Allocator;
 const Tx = db.Transaction;
@@ -40,6 +42,7 @@ pub fn run(writer: *db.DurableWriter) !void {
     try checkDeferred(allocator, store, sink.store);
     try checkClocks(allocator, store, run_store, &time, sink.store);
     try checkSleep(allocator, store, run_store, &time, sink.store);
+    try checkWaitFor(allocator, store, run_store, &time, sink.store);
     var state: Scoped = .{ .store = store, .allocator = allocator };
     try testing.expectError(error.Canceled, writer.write(.{ .context = &state, .run = Scoped.attempt }));
     try testing.expect(state.saw_row);
@@ -47,6 +50,61 @@ pub fn run(writer: *db.DurableWriter) !void {
     defer after.deinit();
     try testing.expect(after.value == null);
     try testing.expectEqual(@as(usize, 0), try countFact(allocator, sink.store, "wait-rollback", "flows.engine.deferred-completed"));
+}
+
+fn checkWaitFor(allocator: Allocator, store: native.Store, run_store: runs.Store, time: *i64, sink: native_journal.Store) !void {
+    const id = "authored-event";
+    try testing.expectEqual(.created, try run_store.apply(id, .{ .create = "{\"flowName\":\"Fixture\"}" }));
+    const owned_run = try run_store.apply(id, .{ .claim_and_own = .{ .claim = .{
+        .expected = .{},
+        .claimant = owner,
+        .now_ms = 1200,
+    } } });
+    try testing.expect(owned_run.claim_and_own == .activated);
+    time.* = 1200;
+    const io = store.writer.io;
+    const invocation: wait_for.Invocation = .{ .flow = "Fixture", .execution = id };
+    var binding: wait_for_sql.Store = .{ .waits = store, .owner = owner };
+    var waiting = try wait_for.drive(allocator, io, binding.port(), invocation, .{ .name = "review" });
+    defer waiting.deinit(allocator);
+    try testing.expectEqualStrings("event", waiting.waiting.reason);
+    const token = waiting.waiting.token;
+    const address: native.DeferredAddress = .{ .flow_name = "Fixture", .execution_id = id, .deferred_name = "WaitFor/review" };
+    var completion = try store.apply(allocator, .{ .complete_deferred = .{
+        .address = address,
+        .exit_json = "{\"_id\":\"Exit\",\"_tag\":\"Success\",\"value\":null}",
+        .completed_at_ms = 1201,
+    } });
+    defer completion.deinit();
+    try testing.expect(completion.value.complete_deferred == .completed);
+    time.* = 1202;
+    binding.owner = remote;
+    try testing.expectError(error.FenceLost, wait_for.drive(allocator, io, binding.port(), invocation, .{ .token = token }));
+    binding.owner = owner;
+    var settled = try wait_for.drive(allocator, io, binding.port(), invocation, .{ .token = token });
+    defer settled.deinit(allocator);
+    try testing.expect(settled.settled.value.success.? == .null);
+    time.* = 1203;
+    var replay = try wait_for.drive(allocator, io, binding.port(), invocation, .{ .name = "review" });
+    defer replay.deinit(allocator);
+    try testing.expect(replay.settled.value.success.? == .null);
+    var seen = try store.deferred(allocator, address);
+    defer seen.deinit();
+    try testing.expectEqual(@as(?i64, 1202), seen.value.?.consumed_at_ms);
+    try testing.expectEqual(@as(usize, 1), try countFact(allocator, sink, id, "flows.engine.deferred-consumed"));
+
+    var invalid_address = address;
+    invalid_address.deferred_name = "WaitFor/invalid";
+    var invalid = try store.apply(allocator, .{ .complete_deferred = .{
+        .address = invalid_address,
+        .exit_json = "{\"_id\":\"Exit\",\"_tag\":\"Success\"}",
+        .completed_at_ms = 1203,
+    } });
+    defer invalid.deinit();
+    try testing.expectError(error.InvalidWaitState, wait_for.drive(allocator, io, binding.port(), invocation, .{ .name = "invalid" }));
+    var unseen = try store.deferred(allocator, invalid_address);
+    defer unseen.deinit();
+    try testing.expectEqual(@as(?i64, null), unseen.value.?.consumed_at_ms);
 }
 
 fn checkSleep(allocator: Allocator, store: native.Store, run_store: runs.Store, time: *i64, sink: native_journal.Store) !void {
