@@ -95,3 +95,41 @@ test "legacy token rewriting and parsing release allocations on failure" {
     };
     try testing.checkAllAllocationFailures(allocator, attempt.run, .{});
 }
+
+test "bounded legacy lexical profile refuses normalized duplicates and retains number lexeme offsets" {
+    const Profile = canonical.LegacyDocumentProfile;
+    for ([_][]const u8{
+        \\{"\uD800":1,"\ud800":2}
+        ,
+        \\{"𐀀":1,"\uD800\uDC00":2,"\uD800":3}
+        ,
+        \\{"x":1,"\u0078":2}
+        ,
+    }) |wire| {
+        try testing.expectError(error.CanonicalDuplicateMember, canonical.parseLegacyDocument(allocator, wire, .{
+            .max_bytes = wire.len,
+            .duplicate_members = .reject,
+        }));
+    }
+    const document =
+        \\{"€\u0000\u0420\uE000\uD800\uE000":0.0,"\uE000":1234567890123456789,"\ud800":"\uD800\uD800\uDC00"}
+    ;
+    const profile: Profile = .{
+        .max_bytes = document.len,
+        .duplicate_members = .reject,
+        .preserve_number_lexemes = true,
+    };
+    const parsed = try canonical.parseLegacyDocument(allocator, document, profile);
+    defer parsed.deinit();
+    try testing.expectEqualStrings("0.0", parsed.value.object.get("€\x00Р\xed\xa0\x80").?.number_string);
+    try testing.expectEqualStrings("1234567890123456789", parsed.value.object.get("").?.number_string);
+    try testing.expectEqualStrings("\xed\xa0\x80𐀀", parsed.value.object.get("\xed\xa0\x80").?.string);
+    const malformed = "{\"\\ud800\":1,\"\\uD800\":2,}";
+    var malformed_profile = profile;
+    malformed_profile.max_bytes = malformed.len;
+    try testing.expectError(error.CanonicalMalformed, canonical.parseLegacyDocument(allocator, malformed, malformed_profile));
+    var smaller = profile;
+    smaller.max_bytes -= 1;
+    try testing.expectError(error.CanonicalDocumentTooLarge, canonical.parseLegacyDocument(allocator, document, smaller));
+    try testing.expectError(error.CanonicalMalformed, canonical.parseLegacyDocument(allocator, "\"\\ud800\xed\xa0\x80\"", profile));
+}

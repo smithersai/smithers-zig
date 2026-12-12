@@ -237,6 +237,202 @@ test "filesystem hosted publication reports creation and reuse while honoring it
     try expectStatus(&server, .{ .namespace = namespace, .method = .GET, .pathname = oversized_path, .proof = &reader }, 503);
 }
 
+test "hosted action cache preserves first bytes and arbitrates only the canonical result" {
+    const actions = @import("action_cache.zig");
+    var blobs = memory.MemoryStore.init(alloc);
+    defer blobs.deinit();
+    var rows = actions.Memory.init(alloc, .{});
+    defer rows.deinit();
+    var decision: Decisions = .{};
+    var server = try http.Server.init(namespace, .{ .memory = &blobs }, decision.authority(), decision.budget(), .{ .total = 1 });
+    server.actions = rows.service();
+
+    const target = "/ac/team%2Fplan";
+    const first = " { \"keyDigest\":\"team/plan\", \"result\":{\"y\":2,\"x\":1,\"\\ud800\":\"\\uDC00\"},\"createdAtMs\":1 }\n";
+    var body: Reader = .{ .bytes = "\xef\xbb\xbf" ++ first };
+    var put: http.Request = .{
+        .namespace = namespace,
+        .method = .PUT,
+        .pathname = target,
+        .proof = &writer,
+        .headers = json_media,
+        .body = body.service(),
+    };
+    var inserted = try server.handle(rt, alloc, put);
+    defer inserted.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 201), inserted.status);
+    try std.testing.expectEqualStrings("{\"keyDigest\":\"team/plan\"}", inserted.body);
+    try std.testing.expectEqualStrings("result-only-v1", inserted.header(http.contract_name).?);
+    try std.testing.expectEqual(@as(usize, 1), body.closes);
+    body = .{ .bytes = "{\"keyDigest\":\"team/plan\",\"result\":{\"x\":1,\"\\uD800\":\"\\udc00\",\"y\":2},\"createdAtMs\":3}" };
+    var retry = try server.handle(rt, alloc, put);
+    defer retry.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), retry.status);
+    try std.testing.expectEqual(@as(usize, 0), retry.body.len);
+    body = .{ .bytes = "{\"keyDigest\":\"team/plan\",\"result\":{\"x\":3,\"y\":2}}" };
+    var conflict = try server.handle(rt, alloc, put);
+    defer conflict.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 409), conflict.status);
+    try std.testing.expectEqual(@as(usize, 0), conflict.body.len);
+
+    const get: http.Request = .{ .namespace = namespace, .method = .GET, .pathname = target, .proof = &actions_only };
+    {
+        var cached = try server.handle(rt, alloc, get);
+        defer cached.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), cached.status);
+        try std.testing.expectEqualStrings(first, cached.body);
+        try std.testing.expectEqualStrings("application/json", cached.header("content-type").?);
+        try expectStatus(&server, get, 429);
+    }
+    var other = get;
+    other.pathname = "/ac/other%2Fplan";
+    try expectStatus(&server, other, 403);
+    other.pathname = "/cas/findMissing";
+    try expectStatus(&server, other, 403);
+    other = get;
+    other.namespace = "other/cache";
+    try expectStatus(&server, other, 404);
+    try std.testing.expectEqual(null, try server.actions.?.get(&rows, rt, alloc, .{ .namespace = other.namespace, .text = "team/plan" }, actions.max_body_bytes));
+    put.proof = &reader;
+    body = .{ .bytes = first };
+    try expectStatus(&server, put, 403);
+    try std.testing.expectEqual(@as(usize, 0), body.reads);
+    try std.testing.expectEqual(@as(usize, 1), body.closes);
+
+    var clear = get;
+    clear.method = .DELETE;
+    clear.proof = &writer;
+    clear.query = "recordedRunId=first&recordedEventSeq=1";
+    try expectStatus(&server, clear, 404);
+    clear.query = "";
+    try expectStatus(&server, clear, 200);
+    try expectStatus(&server, clear, 404);
+    try expectStatus(&server, get, 404);
+}
+
+test "hosted action cache validates bounded publication syntax and provenance wire receipts" {
+    const actions = @import("action_cache.zig");
+    var blobs = memory.MemoryStore.init(alloc);
+    defer blobs.deinit();
+    var rows = actions.Memory.init(alloc, .{});
+    defer rows.deinit();
+    var decision: Decisions = .{};
+    var server = try http.Server.init(namespace, .{ .memory = &blobs }, decision.authority(), null, .{});
+    server.actions = rows.service();
+    for ([_]struct { bytes: []const u8, status: u16, expected: []const u8 }{
+        .{ .bytes = "{\"a\":1,\"\\u0061\":2}", .status = 400, .expected = "duplicate object member name" },
+        .{ .bytes = "{\"a\":1.0}", .status = 400, .expected = "does not round-trip through a double" },
+        .{ .bytes = "{\"keyDigest\":\"not-the-key\",\"result\":null}", .status = 400, .expected = "must match the request path" },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null,\"createdAtMs\":-1}", .status = 400, .expected = "createdAtMs must be a non-negative safe integer" },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null,\"recordedRunId\":\"run\"}", .status = 400, .expected = "must be supplied together" },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null,\"recordedRunId\":\"run\",\"recordedEventSeq\":-1}", .status = 400, .expected = "publication provenance is invalid" },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null,\"recordedRunId\":\"run\",\"recordedEventSeq\":1}", .status = 422, .expected = "UNSUPPORTED_PROVENANCE" },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null,\"meta\":{\"boundary\":{\"declaredOutputs\":{\"outputs\":[{\"digest\":\"wrong\"}]}}}}", .status = 400, .expected = "invalid or unsupported cache metadata" },
+    }) |fixture| {
+        var body: Reader = .{ .bytes = fixture.bytes };
+        var reply = try server.handle(rt, alloc, .{
+            .namespace = namespace,
+            .method = .PUT,
+            .pathname = "/ac/k",
+            .proof = &writer,
+            .headers = json_media,
+            .body = body.service(),
+        });
+        defer reply.deinit(alloc);
+        try std.testing.expectEqual(fixture.status, reply.status);
+        try std.testing.expect(std.mem.find(u8, reply.body, fixture.expected) != null);
+        try std.testing.expectEqual(@as(usize, 1), body.closes);
+    }
+    var get: http.Request = .{ .namespace = namespace, .method = .GET, .pathname = "/ac/k", .proof = &reader };
+    try expectStatus(&server, get, 404);
+    get.query = "recorded%45ventSeq=garbage";
+    try expectStatus(&server, get, 422);
+    get.query = "";
+    get.method = .HEAD;
+    var head = try server.handle(rt, alloc, get);
+    defer head.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 405), head.status);
+    try std.testing.expectEqualStrings("GET, PUT, DELETE", head.header("allow").?);
+    get.method = .GET;
+    get.pathname = "/ac/%FF";
+    try expectStatus(&server, get, 400);
+    get.pathname = "/ac/%00";
+    try expectStatus(&server, get, 400);
+    get.pathname = "/ac/raw/slash";
+    try expectStatus(&server, get, 404);
+}
+
+test "hosted action cache checks and forwards unique blob references and atomic deletion fences" {
+    const actions = @import("action_cache.zig");
+    const a = "000000000000000000000000000000000000000000000000000000000000000a";
+    const b = "000000000000000000000000000000000000000000000000000000000000000b";
+    const Fixture = struct {
+        put_calls: usize = 0,
+        delete_calls: usize = 0,
+
+        fn get(_: ?*anyopaque, _: contract.Runtime, allocator: Allocator, _: actions.Key, _: usize) Error!?[]u8 {
+            return try allocator.dupe(u8, "{\"keyDigest\":\"wrong-key\"}");
+        }
+
+        fn put(context: ?*anyopaque, runtime: contract.Runtime, _: Allocator, key: actions.Key, entry: actions.Entry) Error!actions.Result {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            fixture.put_calls += 1;
+            if (!std.mem.eql(u8, key.namespace, namespace) or !std.mem.eql(u8, key.text, "k") or runtime.timeout != .deadline)
+                return error.InvalidConfiguration;
+            if (!std.mem.eql(u8, entry.result_json, "\"\\ud800\"") or entry.created_at_ms != 15 or entry.references.len != 2 or
+                !entry.references[0].eql(try Digest.parse(a)) or !entry.references[1].eql(try Digest.parse(b)))
+                return error.InvalidConfiguration;
+            return .inserted;
+        }
+
+        fn delete(context: ?*anyopaque, runtime: contract.Runtime, key: actions.Key, fence: ?actions.Fence) Error!bool {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            fixture.delete_calls += 1;
+            if (!std.mem.eql(u8, key.namespace, namespace) or !std.mem.eql(u8, key.text, "k") or runtime.timeout != .deadline)
+                return error.InvalidConfiguration;
+            const identity = fence orelse return false;
+            return identity.event_seq == 7 and
+                (std.mem.eql(u8, identity.run_id, "run id+tail") or std.mem.eql(u8, identity.run_id, "aï¿½b"));
+        }
+    };
+    var blobs = memory.MemoryStore.init(alloc);
+    defer blobs.deinit();
+    var fixture: Fixture = .{};
+    var decision: Decisions = .{};
+    var server = try http.Server.init(namespace, .{ .memory = &blobs }, decision.authority(), null, .{});
+    server.actions = .{ .context = &fixture, .get = Fixture.get, .put = Fixture.put, .delete = Fixture.delete };
+    var body: Reader = .{ .bytes = "{\"keyDigest\":\"k\",\"result\":\"\\ud800\",\"createdAtMs\":15,\"meta\":{\"boundary\":{\"declaredOutputs\":{\"outputs\":[" ++
+        "{\"digest\":\"" ++ a ++ "\"},{\"digest\":\"" ++ a ++ "\"},{\"digest\":\"" ++ b ++ "\"}," ++
+        "{\"digest\":\"inline\",\"content\":null},{\"digest\":null},{}]}}}}" };
+    try expectStatus(&server, .{
+        .namespace = namespace,
+        .method = .PUT,
+        .pathname = "/ac/k",
+        .proof = &writer,
+        .headers = json_media,
+        .body = body.service(),
+    }, 201);
+    try std.testing.expectEqual(@as(usize, 1), fixture.put_calls);
+    try expectStatus(&server, .{ .namespace = namespace, .method = .GET, .pathname = "/ac/k", .proof = &reader }, 503);
+
+    var request: http.Request = .{ .namespace = namespace, .method = .DELETE, .pathname = "/ac/k", .proof = &writer };
+    request.query = "recordedRunId=run+id%2Btail&recordedEventSeq=0007";
+    try expectStatus(&server, request, 200);
+    request.query = "recordedRunId=a%E2%82b&recordedEventSeq=7";
+    try expectStatus(&server, request, 200);
+    request.query = "recordedRunId=r&recordedRunId=r&recordedEventSeq=7";
+    try expectStatus(&server, request, 400);
+    request.query = "recordedEventSeq=7";
+    try expectStatus(&server, request, 400);
+    request.query = "recordedRunId=r&recordedEventSeq=9007199254740992";
+    try expectStatus(&server, request, 400);
+    request.query = "recordedRunId=r&recordedEventSeq=7";
+    try expectStatus(&server, request, 404);
+    request.query = "unrelated=%ZZ";
+    try expectStatus(&server, request, 404);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delete_calls);
+}
+
 fn expectStatus(server: *http.Server, request: http.Request, status: u16) !void {
     var response = try server.handle(rt, alloc, request);
     defer response.deinit(alloc);
@@ -263,7 +459,7 @@ const Decisions = struct {
         if (!std.mem.eql(u8, target, namespace) or timeout != .deadline) return error.InvalidConfiguration;
         decision.authorizations += 1;
         const role: *const Role = @ptrCast(@alignCast(proof orelse return .unauthenticated));
-        return .{ .allowed = .{ .access = if (role.* == .writer) .write else .read, .cas = role.* != .actions_only, .subject = proof } };
+        return .{ .allowed = .{ .access = if (role.* == .writer) .write else .read, .cas = role.* != .actions_only, .action_key_prefix = if (role.* == .actions_only) "team/" else "", .subject = proof } };
     }
 
     fn charge(context: ?*anyopaque, _: Io, timeout: Io.Timeout, target: []const u8, proof: http.Proof, kind: http.Budget.Kind) Error!bool {

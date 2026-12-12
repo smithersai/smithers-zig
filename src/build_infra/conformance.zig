@@ -311,3 +311,76 @@ test "action publication accounts for storage bytes even when the request fits i
         .content_type = "application/json",
     }));
 }
+
+// Fixtures checked against canonicalJson and jsonTextFault from the pinned
+// build-cache Worker in Node. The hosted profile retains these wire strings.
+test "hosted action profile matches Worker surrogate arbitration and keeps strict identity checks" {
+    const gpa = std.testing.allocator;
+    const media = "application/json";
+    const first =
+        \\{"keyDigest":"k","result":{"\uDC00":"\uD800","😀":"pair","\uD800":"€\u0000\u0420\uE000\uD800\uE000","A":1,"𐀀":"pair-low"},"createdAtMs":4}
+    ;
+    const retry =
+        \\{"result":{"𐀀":"pair-low","\ud800":"€\u0000Р\ud800","A":1,"\udc00":"\ud800","\uD83D\uDE00":"pair"},"keyDigest":"k"}
+    ;
+    const canonical =
+        \\{"A":1,"\ud800":"€\u0000Р\ud800","𐀀":"pair-low","😀":"pair","\udc00":"\ud800"}
+    ;
+    try std.testing.expectError(error.InvalidJson, pub_cache.parseAction(gpa, "k", .{ .bytes = first, .content_type = media }));
+    try std.testing.expectError(error.InvalidJson, pub_cache.validateStoredBody(gpa, "k", first));
+    var stored = try pub_cache.parseActionWith(gpa, "k", .{ .bytes = "\xef\xbb\xbf" ++ first, .content_type = media }, .hosted);
+    defer stored.deinit();
+    try std.testing.expectEqualStrings(first, stored.body);
+    try std.testing.expectEqualStrings(canonical, stored.result_json);
+    try std.testing.expectEqual(@as(?u64, 4), stored.created_at_ms);
+    var equivalent = try pub_cache.parseActionWith(gpa, "k", .{ .bytes = retry, .content_type = media }, .hosted);
+    defer equivalent.deinit();
+    try std.testing.expectEqual(.identical, pub_cache.arbitrate(stored.result_json, equivalent));
+    try pub_cache.validateStoredBodyWith(gpa, "k", first, .hosted);
+    try pub_cache.validateStoredBodyWith(gpa, "k", "{\"\\ud800\":1,\"\\uD800\":2}", .hosted);
+
+    for ([_]struct { bytes: []const u8, err: pub_cache.Error }{
+        .{ .bytes = "{\"\\ud800\":1,\"\\uD800\":2}", .err = error.DuplicateMember },
+        .{ .bytes = "{\"𐀀\":1,\"\\uD800\\uDC00\":2,\"\\uD800\":3}", .err = error.DuplicateMember },
+        .{ .bytes = "{\"result\":\"\\uD800\",\"other\":0.0}", .err = error.LossyNumber },
+        .{ .bytes = "{\"keyDigest\":\"\\ud800\",\"result\":0}", .err = error.KeyMismatch },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":\"\\ud800\",\"recordedRunId\":\"\\ud800\",\"recordedEventSeq\":0}", .err = error.InvalidProvenance },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":\"\\ud800\",\"createdAtMs\":-1}", .err = error.InvalidCreatedAt },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":\"\\ud800\",\"recordedEventSeq\":0}", .err = error.IncompleteProvenance },
+        .{ .bytes = "{\"keyDigest\":\"k\",\"result\":\"\\ud800\",\"meta\":{\"boundary\":{\"declaredOutputs\":{\"outputs\":[{\"digest\":\"\\ud800\"}]}}}}", .err = error.InvalidMetadata },
+        .{ .bytes = "\"\xed\xa0\x80\"", .err = error.InvalidUtf8 },
+    }) |fixture| {
+        try std.testing.expectError(fixture.err, pub_cache.parseActionWith(gpa, "k", .{ .bytes = fixture.bytes, .content_type = media }, .hosted));
+    }
+}
+
+test "hosted action profile enforces pinned structural bounds on escaped documents" {
+    const gpa = std.testing.allocator;
+    const width = pub_cache.max_json_depth;
+    const escaped = "\"\\ud800\"";
+    var exact: [2 * width + escaped.len]u8 = undefined;
+    @memset(exact[0..width], '[');
+    exact[width..][0..escaped.len].* = escaped.*;
+    @memset(exact[width + escaped.len ..], ']');
+    var allowed = try pub_cache.parseActionWith(gpa, "k", .{ .bytes = &exact, .content_type = "application/json" }, .hosted);
+    defer allowed.deinit();
+    try std.testing.expectEqualStrings(&exact, allowed.result_json);
+    var too_deep: [exact.len + 2]u8 = undefined;
+    too_deep[0] = '[';
+    too_deep[1..][0..exact.len].* = exact;
+    too_deep[too_deep.len - 1] = ']';
+    try std.testing.expectError(error.InvalidMetadata, pub_cache.parseActionWith(gpa, "k", .{
+        .bytes = &too_deep,
+        .content_type = "application/json",
+    }, .hosted));
+    const suffix = "\"\\ud800\"]";
+    const too_many = try gpa.alloc(u8, 1 + 2 * pub_cache.max_members + suffix.len);
+    defer gpa.free(too_many);
+    too_many[0] = '[';
+    for (0..pub_cache.max_members) |index| too_many[1 + 2 * index ..][0..2].* = "0,".*;
+    too_many[too_many.len - suffix.len ..][0..suffix.len].* = suffix.*;
+    try std.testing.expectError(error.InvalidMetadata, pub_cache.parseActionWith(gpa, "k", .{
+        .bytes = too_many,
+        .content_type = "application/json",
+    }, .hosted));
+}

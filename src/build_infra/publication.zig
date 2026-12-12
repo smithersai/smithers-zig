@@ -35,8 +35,10 @@ pub const Error = Allocator.Error || error{
     InvalidKey,
     KeyMismatch,
     InvalidMetadata,
+    InvalidCreatedAt,
     RowTooLarge,
     InvalidProvenance,
+    IncompleteProvenance,
     UnsupportedProvenance,
     InvalidDigest,
     DigestMismatch,
@@ -55,6 +57,7 @@ pub const Publication = struct {
     body: Text,
     result_json: Text,
     created_at_ms: ?u64,
+    references: []const [64]u8 = &.{},
 
     pub fn deinit(value: *Publication) void {
         value.arena.deinit();
@@ -70,7 +73,14 @@ pub fn arbitrate(existing_result: ?Text, candidate: Publication) PublicationResu
     return if (policy.equal(existing, candidate.result_json)) .identical else .conflict;
 }
 
+pub const Profile = enum { strict, hosted };
+
 pub fn parseAction(allocator: Allocator, key: Text, request: Body) Error!Publication {
+    return parseActionWith(allocator, key, request, .strict);
+}
+
+/// The hosted contract permits escaped lone UTF-16 units in ordinary JSON data.
+pub fn parseActionWith(allocator: Allocator, key: Text, request: Body, profile: Profile) Error!Publication {
     if (!admission.validKey(key)) return error.InvalidKey;
     var owned = std.heap.ArenaAllocator.init(allocator);
     errdefer owned.deinit();
@@ -79,7 +89,7 @@ pub fn parseAction(allocator: Allocator, key: Text, request: Body) Error!Publica
     defer scratch.deinit();
     const work = scratch.allocator();
 
-    const decoded = try parseRequest(work, request, max_action_body_bytes, true);
+    const decoded = try parseRequest(work, request, max_action_body_bytes, true, profile);
     const value = decoded.value;
     const key_field = field(value, "keyDigest");
     if (key_field) |input| {
@@ -87,21 +97,20 @@ pub fn parseAction(allocator: Allocator, key: Text, request: Body) Error!Publica
     }
     const result_field = field(value, "result");
     const enveloped = key_field != null and result_field != null;
-    try bound(work, value);
-    if (enveloped) try validateReferences(work, value);
-    const canonical_result = canonical.serialize(result, if (enveloped) result_field.? else value) catch |failure|
-        switch (failure) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidMetadata,
-        };
+    try bound(work, value, profile);
+    const references = if (enveloped) try validateReferences(work, result, value) else &.{};
+    const canonical_result = try serializeResult(result, if (enveloped) result_field.? else value, profile);
     if (key.len + decoded.text.len + canonical_result.len > max_row_bytes) return error.RowTooLarge;
 
     var created: ?u64 = null;
     if (enveloped) {
-        if (field(value, "createdAtMs")) |timestamp| created = safeNumber(timestamp) orelse return error.InvalidMetadata;
+        if (field(value, "createdAtMs")) |timestamp| {
+            created = safeNumber(timestamp) orelse return if (profile == .hosted) error.InvalidCreatedAt else error.InvalidMetadata;
+        }
         const run = field(value, "recordedRunId");
         const sequence = field(value, "recordedEventSeq");
-        if ((run == null) != (sequence == null)) return error.InvalidProvenance;
+        if ((run == null) != (sequence == null))
+            return if (profile == .hosted) error.IncompleteProvenance else error.InvalidProvenance;
         if (run) |run_id| {
             if (run_id != .string or !admission.validRunId(run_id.string) or safeNumber(sequence.?) == null)
                 return error.InvalidProvenance;
@@ -110,38 +119,44 @@ pub fn parseAction(allocator: Allocator, key: Text, request: Body) Error!Publica
     }
 
     const raw = try result.dupe(u8, decoded.text);
-    return .{ .arena = owned, .body = raw, .result_json = canonical_result, .created_at_ms = created };
+    return .{ .arena = owned, .body = raw, .result_json = canonical_result, .created_at_ms = created, .references = references };
 }
 
 pub fn validateStoredBody(allocator: Allocator, key: Text, bytes: Text) Error!void {
+    return validateStoredBodyWith(allocator, key, bytes, .strict);
+}
+
+pub fn validateStoredBodyWith(allocator: Allocator, key: Text, bytes: Text, profile: Profile) Error!void {
     const text = try textBody(.{ .bytes = bytes, .content_type = null }, max_action_body_bytes);
+    if (profile == .hosted and text.len != bytes.len) return error.InvalidJson;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const work = scratch.allocator();
-    const parsed = try parseJson(work, text, false);
+    const parsed = try parseJson(work, text, false, profile);
     try verifyNumbers(work, parsed, false);
-    try bound(work, parsed);
+    try bound(work, parsed, profile);
     if (field(parsed, "keyDigest")) |value| {
         if (value != .string or !policy.equal(value.string, key)) return error.KeyMismatch;
     }
 }
 
-fn validateReferences(allocator: Allocator, root: Json) Error!void {
-    const meta = field(root, "meta") orelse return;
-    const boundary = field(meta, "boundary") orelse return;
-    const declared = field(boundary, "declaredOutputs") orelse return;
-    const outputs = field(declared, "outputs") orelse return;
+fn validateReferences(allocator: Allocator, result: Allocator, root: Json) Error![]const [64]u8 {
+    const meta = field(root, "meta") orelse return &.{};
+    const boundary = field(meta, "boundary") orelse return &.{};
+    const declared = field(boundary, "declaredOutputs") orelse return &.{};
+    const outputs = field(declared, "outputs") orelse return &.{};
     if (outputs != .array) return error.InvalidMetadata;
-    var references: std.StringHashMapUnmanaged(void) = .empty;
+    var references: std.AutoArrayHashMapUnmanaged([64]u8, void) = .empty;
     defer references.deinit(allocator);
     for (outputs.array.items) |entry| {
         if (entry != .object) return error.InvalidMetadata;
         const digest = field(entry, "digest") orelse continue;
         if (digest == .null or field(entry, "content") != null) continue;
         if (digest != .string or !policy.isDigest(digest.string)) return error.InvalidMetadata;
-        try references.put(allocator, digest.string, {});
+        try references.put(allocator, digest.string[0..64].*, {});
         if (references.count() > max_referenced_digests) return error.InvalidMetadata;
     }
+    return result.dupe([64]u8, references.keys());
 }
 
 fn safeNumber(value: Json) ?u64 {
@@ -156,7 +171,15 @@ fn field(root: Json, key: Text) ?Json {
     return if (root == .object) root.object.get(key) else null;
 }
 
-fn bound(allocator: Allocator, value: Json) Error!void {
+fn bound(allocator: Allocator, value: Json, profile: Profile) Error!void {
+    if (profile == .hosted) {
+        var members: usize = 0;
+        try boundHostedShape(value, 0, &members);
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        try writeCanonical(allocator, &discard.writer, value, .hosted);
+        if (discard.fullCount() > max_canonical_bytes) return error.InvalidMetadata;
+        return;
+    }
     var checked = try bounded.admit(allocator, value, .{
         .max_bytes = max_canonical_bytes,
         .max_depth = max_json_depth,
@@ -168,17 +191,58 @@ fn bound(allocator: Allocator, value: Json) Error!void {
     if (checked != .ok) return error.InvalidMetadata;
 }
 
+fn boundHostedShape(value: Json, depth: usize, members: *usize) Error!void {
+    if (depth > max_json_depth) return error.InvalidMetadata;
+    const children = switch (value) {
+        .array => |array| array.items,
+        .object => |object| object.values(),
+        else => return,
+    };
+    if (children.len > max_members - members.*) return error.InvalidMetadata;
+    members.* += children.len;
+    for (children) |child| try boundHostedShape(child, depth + 1, members);
+}
+
+fn serializeResult(allocator: Allocator, value: Json, profile: Profile) Error!Text {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try writeCanonical(allocator, &output.writer, value, profile);
+    return output.toOwnedSlice();
+}
+
+fn writeCanonical(allocator: Allocator, writer: *std.Io.Writer, value: Json, profile: Profile) Error!void {
+    canonical.writeWith(allocator, writer, value, .{ .lone_surrogates = if (profile == .hosted) .escape else .reject }) catch |failure|
+        switch (failure) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return error.InvalidMetadata,
+        };
+}
+
 const Parsed = struct { text: Text, value: Json };
 
-fn parseRequest(allocator: Allocator, request: Body, maximum: usize, lossless: bool) Error!Parsed {
+fn parseRequest(allocator: Allocator, request: Body, maximum: usize, lossless: bool, profile: Profile) Error!Parsed {
     if (!jsonType(media(request.content_type))) return error.UnsupportedContentType;
     const text = try textBody(request, maximum);
-    const value = try parseJson(allocator, text, lossless);
+    const value = try parseJson(allocator, text, lossless, profile);
     if (lossless) try verifyNumbers(allocator, value, true);
     return .{ .text = text, .value = value };
 }
 
-fn parseJson(allocator: Allocator, text: Text, lossless: bool) Error!Json {
+fn parseJson(allocator: Allocator, text: Text, lossless: bool, profile: Profile) Error!Json {
+    if (profile == .hosted) {
+        // The surrounding request arena owns the parser arena and its value.
+        const parsed = canonical.parseLegacyDocument(allocator, text, .{
+            .max_bytes = max_action_body_bytes,
+            .duplicate_members = if (lossless) .reject else .use_last,
+            .preserve_number_lexemes = true,
+        }) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CanonicalDocumentTooLarge => return error.BodyTooLarge,
+            error.CanonicalDuplicateMember => return error.DuplicateMember,
+            error.CanonicalMalformed => return error.InvalidJson,
+        };
+        return parsed.value;
+    }
     return std.json.parseFromSliceLeaky(Json, allocator, text, .{
         .parse_numbers = false,
         .duplicate_field_behavior = if (lossless) .@"error" else .use_last,
@@ -272,7 +336,7 @@ pub fn parseFindMissing(allocator: Allocator, request: Body) Error!DigestList {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const work = scratch.allocator();
-    const parsed = try parseRequest(work, request, max_find_missing_body_bytes, true);
+    const parsed = try parseRequest(work, request, max_find_missing_body_bytes, true, .strict);
     const digests = field(parsed.value, "digests") orelse return error.InvalidMetadata;
     if (parsed.value.object.count() != 1 or digests != .array) return error.InvalidMetadata;
     if (digests.array.items.len > max_find_missing_digests) return error.BodyTooLarge;

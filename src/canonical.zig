@@ -83,6 +83,15 @@ pub fn parseDocumentWith(allocator: std.mem.Allocator, document: []const u8, opt
     };
 }
 
+pub const LegacyDocumentProfile = document_parser.Profile;
+pub const LegacyDocumentError = document_parser.ProfileError;
+
+/// Accepts escaped UTF-16 code units under explicit bounds and lexical rules.
+/// The input wire must be UTF-8. WTF-8 appears only inside the owned result.
+pub fn parseLegacyDocument(allocator: std.mem.Allocator, document: []const u8, profile: LegacyDocumentProfile) LegacyDocumentError!std.json.Parsed(std.json.Value) {
+    return document_parser.parseLegacyWith(allocator, document, profile);
+}
+
 const Container = union(enum) {
     array: []const std.json.Value,
     object: struct { map: std.json.ObjectMap, order: []usize, legacy: bool },

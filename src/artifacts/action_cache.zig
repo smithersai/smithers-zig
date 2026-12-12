@@ -1,0 +1,136 @@
+//! Atomic, result-only action-cache entries for the hosted HTTP contract.
+const std = @import("std");
+const admission = @import("../build_infra/admission.zig");
+const publication = @import("../build_infra/publication.zig");
+const contract = @import("store.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Digest = contract.Digest;
+const Runtime = contract.Runtime;
+const Error = contract.ArtifactStoreError;
+
+pub const Result = publication.PublicationResult;
+pub const Fence = admission.Fence;
+pub const max_body_bytes = publication.max_action_body_bytes;
+
+pub const Key = struct {
+    namespace: []const u8,
+    text: []const u8,
+};
+
+pub const Entry = struct {
+    body: []const u8,
+    result_json: []const u8,
+    created_at_ms: ?u64,
+    /// Unique external SHA-256 references in declaration order.
+    references: []const Digest,
+};
+
+pub const Store = struct {
+    context: ?*anyopaque,
+    /// Returned bytes belong to the requesting allocator. Check the bound
+    /// before allocating or reading the body.
+    get: *const fn (?*anyopaque, Runtime, Allocator, Key, usize) Error!?[]u8,
+    /// Compare the canonical result and preserve the first body's bytes. A
+    /// durable implementation can attach references in the same transaction.
+    put: *const fn (?*anyopaque, Runtime, Allocator, Key, Entry) Error!Result,
+    /// Compare any supplied fence and delete in one atomic operation.
+    delete: *const fn (?*anyopaque, Runtime, Key, ?Fence) Error!bool,
+};
+
+pub const Memory = struct {
+    pub const Limits = struct {
+        entries: usize = 4096,
+        bytes: usize = 64 * 1024 * 1024,
+    };
+    const Row = struct {
+        body: []const u8,
+        result_json: []const u8,
+    };
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.asBytes(&key.namespace.len));
+            hasher.update(key.namespace);
+            hasher.update(key.text);
+            return hasher.final();
+        }
+        pub fn eql(_: KeyContext, lhs: Key, rhs: Key) bool {
+            return std.mem.eql(u8, lhs.namespace, rhs.namespace) and std.mem.eql(u8, lhs.text, rhs.text);
+        }
+    };
+
+    allocator: Allocator,
+    limits: Limits,
+    gate: Io.Mutex = .init,
+    rows: std.HashMapUnmanaged(Key, Row, KeyContext, 80) = .empty,
+    bytes: usize = 0,
+
+    pub fn init(allocator: Allocator, limits: Limits) Memory {
+        return .{ .allocator = allocator, .limits = limits };
+    }
+
+    pub fn deinit(memory: *Memory) void {
+        var iterator = memory.rows.iterator();
+        while (iterator.next()) |row| memory.free(row.key_ptr.*, row.value_ptr.*);
+        memory.rows.deinit(memory.allocator);
+        memory.* = undefined;
+    }
+
+    pub fn service(memory: *Memory) Store {
+        return .{ .context = memory, .get = get, .put = put, .delete = delete };
+    }
+
+    fn get(context: ?*anyopaque, runtime: Runtime, allocator: Allocator, key: Key, maximum: usize) Error!?[]u8 {
+        const memory: *Memory = @ptrCast(@alignCast(context.?));
+        try memory.gate.lock(runtime.io);
+        defer memory.gate.unlock(runtime.io);
+        const row = memory.rows.get(key) orelse return null;
+        if (row.body.len > maximum) return error.Unavailable;
+        return try allocator.dupe(u8, row.body);
+    }
+
+    fn put(context: ?*anyopaque, runtime: Runtime, _: Allocator, key: Key, entry: Entry) Error!Result {
+        const memory: *Memory = @ptrCast(@alignCast(context.?));
+        try memory.gate.lock(runtime.io);
+        defer memory.gate.unlock(runtime.io);
+        if (memory.rows.get(key)) |row|
+            return if (std.mem.eql(u8, row.result_json, entry.result_json)) .identical else .conflict;
+        const size = key.namespace.len +| key.text.len +| entry.body.len +| entry.result_json.len;
+        if (memory.rows.count() >= memory.limits.entries or size > memory.limits.bytes - memory.bytes)
+            return error.Unavailable;
+
+        const allocator = memory.allocator;
+        const namespace = try allocator.dupe(u8, key.namespace);
+        errdefer allocator.free(namespace);
+        const name = try allocator.dupe(u8, key.text);
+        errdefer allocator.free(name);
+        const body = try allocator.dupe(u8, entry.body);
+        errdefer allocator.free(body);
+        const result = try allocator.dupe(u8, entry.result_json);
+        errdefer allocator.free(result);
+        try memory.rows.put(allocator, .{ .namespace = namespace, .text = name }, .{ .body = body, .result_json = result });
+        memory.bytes += size;
+        return .inserted;
+    }
+
+    fn delete(context: ?*anyopaque, runtime: Runtime, key: Key, fence: ?Fence) Error!bool {
+        const memory: *Memory = @ptrCast(@alignCast(context.?));
+        try memory.gate.lock(runtime.io);
+        defer memory.gate.unlock(runtime.io);
+        // Rows generated by the result-only tier have no provenance.
+        if (fence != null) return false;
+        const found = memory.rows.fetchRemove(key) orelse return false;
+        memory.bytes -= found.key.namespace.len + found.key.text.len + found.value.body.len + found.value.result_json.len;
+        memory.free(found.key, found.value);
+        return true;
+    }
+
+    fn free(memory: *Memory, key: Key, row: Row) void {
+        memory.allocator.free(key.namespace);
+        memory.allocator.free(key.text);
+        memory.allocator.free(row.body);
+        memory.allocator.free(row.result_json);
+    }
+};

@@ -8,6 +8,7 @@ pub const memory = @import("artifacts/memory.zig");
 pub const combined = @import("artifacts/combined.zig");
 pub const remote = @import("artifacts/remote.zig");
 pub const r2 = @import("artifacts/r2.zig");
+pub const action_cache = @import("artifacts/action_cache.zig");
 pub const http_server = @import("artifacts/http_server.zig");
 pub const immutable = @import("artifacts/immutable.zig");
 pub const ArtifactStoreError = contract.ArtifactStoreError;

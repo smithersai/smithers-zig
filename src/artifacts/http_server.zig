@@ -1,4 +1,4 @@
-//! Hosted HTTP CAS routes over an authorized namespace and artifact service.
+//! Hosted HTTP CAS and action-cache routes over an authorized namespace and artifact service.
 const std = @import("std");
 const json = @import("../rpc/json.zig");
 const contract = @import("store.zig");
@@ -6,6 +6,9 @@ const memory = @import("memory.zig");
 const filesystem = @import("filesystem.zig");
 const remote = @import("remote.zig");
 const r2 = @import("r2.zig");
+const action_cache = @import("action_cache.zig");
+const admission = @import("../build_infra/admission.zig");
+const publication = @import("../build_infra/publication.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -25,6 +28,8 @@ pub const Request = struct {
     namespace: []const u8,
     method: std.http.Method,
     pathname: []const u8,
+    /// The raw query component after the separating question mark.
+    query: []const u8 = "",
     headers: []const remote.Header = &.{},
     proof: Proof = null,
     /// Ownership transfers to handle. Every exit releases the request body.
@@ -39,6 +44,8 @@ pub const Admission = union(enum) {
 pub const Grant = struct {
     access: enum { read, write },
     cas: bool = true,
+    /// A nonempty prefix restricts a read grant to matching action keys.
+    action_key_prefix: []const u8 = "",
     /// The host's verified credential identity, borrowed for this request.
     subject: Proof = null,
 };
@@ -103,13 +110,14 @@ pub const Limits = struct {
     downloads: u16 = 16,
     uploads: u16 = 2,
     probes: u16 = 8,
+    action_publications: u16 = 4,
     body_total_ms: i64 = 60_000,
     body_idle_ms: i64 = 10_000,
     dependency_ms: i64 = 30_000,
 };
 
-const Slot = enum { download, upload, probe };
-const Active = struct { total: u16 = 0, download: u16 = 0, upload: u16 = 0, probe: u16 = 0 };
+const Slot = enum { download, upload, probe, action_publication };
+const Active = struct { total: u16 = 0, download: u16 = 0, upload: u16 = 0, probe: u16 = 0, action_publication: u16 = 0 };
 const Permit = struct {
     server: ?*Server,
     io: Io,
@@ -124,6 +132,7 @@ const Permit = struct {
             .download => server.limits.downloads,
             .upload => server.limits.uploads,
             .probe => server.limits.probes,
+            .action_publication => server.limits.action_publications,
         };
         if (count.* == limit) return false;
         count.* += 1;
@@ -172,6 +181,7 @@ pub const Response = struct {
 pub const Server = struct {
     namespace: []const u8,
     backend: Backend,
+    actions: ?action_cache.Store = null,
     authority: Authority,
     budget: ?Budget,
     limits: Limits,
@@ -184,7 +194,7 @@ pub const Server = struct {
         if (namespace.len == 0 or namespace.len > 1024 or !std.unicode.utf8ValidateSlice(namespace) or
             std.mem.findScalar(u8, namespace, 0) != null or limits.max_artifact_bytes == 0 or
             limits.max_artifact_bytes > r2.max_artifact_bytes or limits.total == 0 or limits.downloads == 0 or
-            limits.uploads == 0 or limits.probes == 0 or limits.body_total_ms <= 0 or limits.body_idle_ms <= 0 or limits.dependency_ms <= 0)
+            limits.uploads == 0 or limits.probes == 0 or limits.action_publications == 0 or limits.body_total_ms <= 0 or limits.body_idle_ms <= 0 or limits.dependency_ms <= 0)
             return error.InvalidConfiguration;
         return .{ .namespace = namespace, .backend = backend, .authority = authority, .budget = budget, .limits = limits };
     }
@@ -197,7 +207,7 @@ pub const Server = struct {
         };
         try runtime.io.checkCancel();
         if (!std.mem.eql(u8, request.namespace, server.namespace)) return .{ .status = 404 };
-        if (!validTarget(request.pathname)) return problem(400, "request URL is malformed");
+        if (!validTarget(request.pathname) or request.query.len > max_target_bytes) return problem(400, "request URL is malformed");
         if (request.headers.len > 128) return problem(400, "request headers exceed the configured bound");
         for (request.headers) |header_field| {
             if (header_field.name.len > 256 or header_field.value.len > 16 * 1024)
@@ -212,7 +222,7 @@ pub const Server = struct {
                 return problem(503, "the cache tier failed to answer");
             },
         };
-        if (request.method == .GET and response.status == 200 and permit.slot == .download) {
+        if (request.method == .GET and response.status == 200 and response.owned != null) {
             response.permit = permit;
             permit.server = null;
         }
@@ -224,6 +234,7 @@ pub const Server = struct {
             .download => &server.active.download,
             .upload => &server.active.upload,
             .probe => &server.active.probe,
+            .action_publication => &server.active.action_publication,
         };
     }
 
@@ -246,11 +257,15 @@ pub const Server = struct {
         try ready(bounded);
         if ((request.method == .PUT or request.method == .DELETE) and grant.access != .write) return forbidden();
         if (!try server.charge(runtime, grant, .request)) return throttled("this credential's request budget is spent");
+        if (std.mem.startsWith(u8, request.pathname, "/ac/")) {
+            const actions = server.actions orelse return .{ .status = 404 };
+            return server.action(actions, runtime, allocator, request, grant, permit);
+        }
         const prefix = "/cas/";
         if (!std.mem.startsWith(u8, request.pathname, prefix)) return .{ .status = 404 };
         const segment = request.pathname[prefix.len..];
         if (std.mem.findScalar(u8, segment, '/') != null) return .{ .status = 404 };
-        if (!grant.cas) return forbidden();
+        if (!grant.cas or (grant.access == .read and grant.action_key_prefix.len > 0)) return forbidden();
         if (std.mem.eql(u8, segment, "findMissing")) {
             if (!try permit.take(.probe)) return busy("too many simultaneous findMissing requests");
             if (!try server.charge(runtime, grant, .find_missing)) return throttled("this credential's findMissing budget is spent");
@@ -267,6 +282,101 @@ pub const Server = struct {
             .PUT => server.put(runtime, allocator, request, address),
             else => .{ .status = 405, .allow = "GET, HEAD, PUT" },
         };
+    }
+
+    fn action(server: *Server, store: action_cache.Store, runtime: Runtime, allocator: Allocator, request: Request, grant: Grant, permit: *Permit) Error!Response {
+        const segment = request.pathname["/ac/".len..];
+        if (std.mem.findScalar(u8, segment, '/') != null) return .{ .status = 404 };
+        var decoded: [max_target_bytes]u8 = undefined;
+        const name = decodeSegment(segment, &decoded) orelse return problem(400, "keyDigest must be valid URL encoding");
+        if (grant.access == .read and !std.mem.startsWith(u8, name, grant.action_key_prefix)) return forbidden();
+        if (request.method == .PUT and !try permit.take(.action_publication)) return busy("too many simultaneous action-cache publications");
+        if (name.len == 0) return problem(400, "empty keyDigest");
+        if (name.len > admission.max_key_bytes) return problem(400, "keyDigest must be at most 512 UTF-8 bytes");
+        if (!admission.validKey(name)) return problem(400, "keyDigest must not contain control characters");
+        const key: action_cache.Key = .{ .namespace = server.namespace, .text = name };
+        return switch (request.method) {
+            .GET => server.getAction(store, runtime, allocator, key, request.query),
+            .PUT => server.putAction(store, runtime, allocator, key, request),
+            .DELETE => server.deleteAction(store, runtime, key, request.query),
+            else => .{ .status = 405, .allow = "GET, PUT, DELETE" },
+        };
+    }
+
+    fn getAction(server: *const Server, store: action_cache.Store, runtime: Runtime, allocator: Allocator, key: action_cache.Key, query: []const u8) Error!Response {
+        const params = parseFenceQuery(query);
+        if (params.run != null or params.sequence != null) return unsupportedProvenance();
+        const bounded = runtime.bounded(server.limits.dependency_ms);
+        try ready(bounded);
+        const body = try store.get(store.context, bounded, allocator, key, action_cache.max_body_bytes);
+        errdefer if (body) |bytes| allocator.free(bytes);
+        try ready(bounded);
+        const bytes = body orelse return .{ .status = 404 };
+        publication.validateStoredBodyWith(allocator, key.text, bytes, .hosted) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unavailable,
+        };
+        return .{ .status = 200, .content_type = "application/json", .body = bytes, .owned = bytes };
+    }
+
+    fn putAction(server: *const Server, store: action_cache.Store, runtime: Runtime, allocator: Allocator, key: action_cache.Key, request: Request) Error!Response {
+        if (!isJson(mediaType(request.headers))) return problem(415, "content-type must be application/json");
+        const received = try readBody(runtime, allocator, request, action_cache.max_body_bytes, server.limits);
+        const body = switch (received) {
+            .refused => |response| return response,
+            .bytes => |bytes| bytes,
+        };
+        defer allocator.free(body);
+        var value = publication.parseActionWith(allocator, key.text, .{
+            .bytes = body,
+            .content_type = mediaType(request.headers),
+        }, .hosted) catch |err| return publicationProblem(err);
+        defer value.deinit();
+        const references = try allocator.alloc(Digest, value.references.len);
+        defer allocator.free(references);
+        for (value.references, references) |*name, *digest| digest.* = try Digest.parse(name);
+        const reply = try std.json.Stringify.valueAlloc(allocator, .{ .keyDigest = key.text }, .{});
+        var delivered = false;
+        defer if (!delivered) allocator.free(reply);
+        const bounded = runtime.bounded(server.limits.dependency_ms);
+        try ready(bounded);
+        const result = try store.put(store.context, bounded, allocator, key, .{
+            .body = value.body,
+            .result_json = value.result_json,
+            .created_at_ms = value.created_at_ms,
+            .references = references,
+        });
+        try ready(bounded);
+        return switch (result) {
+            .inserted => inserted: {
+                delivered = true;
+                break :inserted .{ .status = 201, .content_type = "application/json", .body = reply, .owned = reply };
+            },
+            .identical => .{ .status = 200 },
+            .conflict => .{ .status = 409 },
+        };
+    }
+
+    fn deleteAction(server: *const Server, store: action_cache.Store, runtime: Runtime, key: action_cache.Key, query: []const u8) Error!Response {
+        const params = parseFenceQuery(query);
+        if (params.repeated) return problem(400, "deletion fence parameters must not be repeated");
+        if ((params.run == null) != (params.sequence == null)) return incompleteFence();
+        var run_buffer: [admission.max_run_id_bytes]u8 = undefined;
+        const fence: ?action_cache.Fence = if (params.run) |run| parsed: {
+            var raw_buffer: [max_target_bytes]u8 = undefined;
+            const run_id = replaceMalformedUtf8(decodeQuery(run, &raw_buffer), &run_buffer) orelse
+                return problem(400, "recordedRunId must be a non-empty bounded string");
+            if (!admission.validRunId(run_id)) return problem(400, "recordedRunId must be a non-empty bounded string");
+            var seq_buffer: [max_target_bytes]u8 = undefined;
+            const event_seq = safeSequence(decodeQuery(params.sequence.?, &seq_buffer)) orelse
+                return problem(400, "recordedEventSeq must be a non-negative safe integer");
+            break :parsed .{ .run_id = run_id, .event_seq = event_seq };
+        } else null;
+        const bounded = runtime.bounded(server.limits.dependency_ms);
+        try ready(bounded);
+        const deleted = try store.delete(store.context, bounded, key, fence);
+        try ready(bounded);
+        return .{ .status = if (deleted) 200 else 404 };
     }
 
     fn charge(server: *const Server, runtime: Runtime, grant: Grant, kind: Budget.Kind) Error!bool {
@@ -389,6 +499,124 @@ pub const Server = struct {
     }
 };
 
+const FenceQuery = struct {
+    run: ?[]const u8 = null,
+    sequence: ?[]const u8 = null,
+    repeated: bool = false,
+};
+
+fn parseFenceQuery(query: []const u8) FenceQuery {
+    var result: FenceQuery = .{};
+    var entries = std.mem.splitScalar(u8, query, '&');
+    var buffer: [max_target_bytes]u8 = undefined;
+    while (entries.next()) |entry| {
+        const encoded, const value = std.mem.cutScalar(u8, entry, '=') orelse .{ entry, "" };
+        const name = decodeQuery(encoded, &buffer);
+        const slot = if (std.mem.eql(u8, name, "recordedRunId"))
+            &result.run
+        else if (std.mem.eql(u8, name, "recordedEventSeq"))
+            &result.sequence
+        else
+            continue;
+        if (slot.* != null) result.repeated = true;
+        slot.* = value;
+    }
+    return result;
+}
+
+fn decodeQuery(input: []const u8, buffer: *[max_target_bytes]u8) []const u8 {
+    var index: usize = 0;
+    var written: usize = 0;
+    while (index < input.len) : (written += 1) {
+        const byte = input[index];
+        if (byte == '%' and input.len - index >= 3) {
+            if (hexByte(input[index + 1], input[index + 2])) |decoded| {
+                buffer[written] = decoded;
+                index += 3;
+                continue;
+            }
+        }
+        buffer[written] = if (byte == '+') ' ' else byte;
+        index += 1;
+    }
+    return buffer[0..written];
+}
+
+fn hexByte(first: u8, second: u8) ?u8 {
+    const high = std.fmt.charToDigit(first, 16) catch return null;
+    const low = std.fmt.charToDigit(second, 16) catch return null;
+    return high * 16 + low;
+}
+
+/// URLSearchParams replaces malformed UTF-8 after form percent decoding.
+fn replaceMalformedUtf8(input: []const u8, buffer: *[admission.max_run_id_bytes]u8) ?[]const u8 {
+    var rest = input;
+    var written: usize = 0;
+    while (rest.len > 0) {
+        const first = rest[0];
+        const width: usize = switch (first) {
+            0...0x7f => 1,
+            0xc2...0xdf => 2,
+            0xe0...0xef => 3,
+            0xf0...0xf4 => 4,
+            else => 0,
+        };
+        var consumed: usize = 1;
+        while (consumed < @min(width, rest.len)) : (consumed += 1) {
+            const byte = rest[consumed];
+            if (byte < 0x80 or byte > 0xbf) break;
+            if (consumed != 1) continue;
+            if ((first == 0xe0 and byte < 0xa0) or (first == 0xed and byte > 0x9f) or
+                (first == 0xf0 and byte < 0x90) or (first == 0xf4 and byte > 0x8f)) break;
+        }
+        const bytes = if (consumed == width) rest[0..width] else "ï¿½";
+        if (bytes.len > buffer.len - written) return null;
+        @memcpy(buffer[written..][0..bytes.len], bytes);
+        written += bytes.len;
+        rest = rest[consumed..];
+    }
+    return buffer[0..written];
+}
+
+fn safeSequence(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseInt(u64, text, 10) catch return null;
+    return if (value <= admission.safe_integer) value else null;
+}
+
+fn unsupportedProvenance() Response {
+    return .{
+        .status = 422,
+        .content_type = "application/json",
+        .body = "{\"code\":\"UNSUPPORTED_PROVENANCE\",\"error\":\"the hosted cache supports result-only arbitration, not journal provenance\"}",
+    };
+}
+
+fn incompleteFence() Response {
+    return problem(400, "recordedRunId and recordedEventSeq must be supplied together");
+}
+
+fn publicationProblem(err: publication.Error) Error!Response {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsupportedContentType => problem(415, "content-type must be application/json"),
+        error.BodyTooLarge => problem(413, "request body exceeds the configured bound"),
+        error.InvalidUtf8 => problem(400, "body must be UTF-8 JSON"),
+        error.InvalidJson => problem(400, "body must be valid JSON"),
+        error.DuplicateMember => problem(400, "body contains a duplicate object member name"),
+        error.LossyNumber => problem(400, "body contains a JSON number that does not round-trip through a double"),
+        error.KeyMismatch => problem(400, "keyDigest must match the request path when supplied"),
+        error.RowTooLarge => problem(413, "publication and its result exceed the stored row bound"),
+        error.UnsupportedProvenance => unsupportedProvenance(),
+        error.InvalidMetadata => problem(400, "body contains invalid or unsupported cache metadata"),
+        error.InvalidCreatedAt => problem(400, "createdAtMs must be a non-negative safe integer"),
+        error.IncompleteProvenance => incompleteFence(),
+        error.InvalidProvenance => problem(400, "publication provenance is invalid"),
+        else => error.Unavailable,
+    };
+}
+
 const BodyResult = union(enum) { bytes: []u8, refused: Response };
 
 fn readBody(runtime: Runtime, allocator: Allocator, request: Request, limit: usize, limits: Limits) Error!BodyResult {
@@ -454,9 +682,7 @@ fn decodeSegment(segment: []const u8, output: *[max_target_bytes]u8) ?[]const u8
     while (i < segment.len) : (n += 1) {
         if (segment[i] == '%') {
             if (segment.len - i < 3) return null;
-            const high = std.fmt.charToDigit(segment[i + 1], 16) catch return null;
-            const low = std.fmt.charToDigit(segment[i + 2], 16) catch return null;
-            output[n] = high * 16 + low;
+            output[n] = hexByte(segment[i + 1], segment[i + 2]) orelse return null;
             i += 3;
         } else {
             output[n] = segment[i];

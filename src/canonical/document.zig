@@ -5,6 +5,12 @@ const Scanner = std.json.Scanner;
 const Parsed = std.json.Parsed(std.json.Value);
 
 pub const Error = Allocator.Error || error{CanonicalMalformed};
+pub const ProfileError = Error || error{ CanonicalDuplicateMember, CanonicalDocumentTooLarge };
+pub const Profile = struct {
+    max_bytes: usize,
+    duplicate_members: enum { use_last, reject } = .use_last,
+    preserve_number_lexemes: bool = false,
+};
 
 const parse_options: std.json.ParseOptions = .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last };
 
@@ -13,17 +19,35 @@ pub fn parseStrict(allocator: Allocator, document: []const u8) Error!Parsed {
 }
 
 pub fn parseLegacy(allocator: Allocator, document: []const u8) Error!Parsed {
+    return parseLegacyWith(allocator, document, .{ .max_bytes = document.len }) catch |err| return convertError(err);
+}
+
+pub fn parseLegacyWith(allocator: Allocator, document: []const u8, profile: Profile) ProfileError!Parsed {
+    if (document.len > profile.max_bytes) return error.CanonicalDocumentTooLarge;
+    if (!std.unicode.utf8ValidateSlice(document)) return error.CanonicalMalformed;
+    var options = parse_options;
+    options.max_value_len = document.len;
+    options.parse_numbers = !profile.preserve_number_lexemes;
+    options.duplicate_field_behavior = if (profile.duplicate_members == .reject) .@"error" else .use_last;
+
     var escaped = try Escaped.init(allocator, document);
     defer escaped.deinit(allocator);
-    const rewritten = escaped.document orelse return parseStrict(allocator, document);
+    const rewritten = escaped.document orelse
+        return std.json.parseFromSlice(std.json.Value, allocator, document, options) catch |err| profileError(allocator, document, err);
     var source: LegacyScanner = .{
         .scanner = Scanner.initCompleteInput(allocator, rewritten),
         .remaining = escaped.patches.items,
     };
     defer source.scanner.deinit();
-    var options = parse_options;
-    options.max_value_len = document.len;
-    return std.json.parseFromTokenSource(std.json.Value, allocator, &source, options) catch |err| convertError(err);
+    return std.json.parseFromTokenSource(std.json.Value, allocator, &source, options) catch |err| profileError(allocator, rewritten, err);
+}
+
+fn profileError(allocator: Allocator, document: []const u8, err: anyerror) ProfileError {
+    if (err != error.DuplicateField) return convertError(err);
+    // A duplicate can be detected before the parser reaches malformed tail text.
+    // Confirm the syntax before classifying the failure as a lexical refusal.
+    if (!(std.json.validate(allocator, document) catch return error.OutOfMemory)) return error.CanonicalMalformed;
+    return error.CanonicalDuplicateMember;
 }
 
 fn convertError(err: anyerror) Error {
