@@ -173,7 +173,7 @@ fn attached(text: []const u8, start: usize, flag: []const u8, mode: Mode, before
     return argumentMatch(text, argument, argumentEnd(text, argument));
 }
 
-fn isCredentialName(name: []const u8) bool {
+pub fn isCredentialName(name: []const u8) bool {
     if (name.len == 0) return false;
     const suffix = if (std.ascii.toLower(name[name.len - 1]) == 's') name[0 .. name.len - 1] else name;
     for ([_][]const u8{ "key", "token", "secret", "password", "passphrase", "credential" }) |part| {
@@ -288,7 +288,7 @@ fn skipWhitespace(text: []const u8, start: usize) usize {
     return offset;
 }
 
-fn whitespaceAt(text: []const u8, start: usize) usize {
+pub fn whitespaceAt(text: []const u8, start: usize) usize {
     const width = std.unicode.utf8ByteSequenceLength(text[start]) catch return start;
     if (width > text.len - start) return start;
     const code = std.unicode.wtf8Decode(text[start..][0..width]) catch return start;

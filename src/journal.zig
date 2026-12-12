@@ -23,6 +23,7 @@ pub const action_fact_projection = @import("journal/action_fact_projection.zig")
 pub const Redactor = redaction.Redactor;
 pub const RedactionMode = redaction.RedactionMode;
 pub const redactTokenSpans = redaction.redactTokenSpans;
+pub const redactText = redaction.redactText;
 pub const JsonStringLimits = redaction.JsonStringLimits;
 pub const redactJsonString = redaction.redactJsonString;
 pub const RunId = model.RunId;

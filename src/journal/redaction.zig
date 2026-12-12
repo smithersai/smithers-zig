@@ -3,12 +3,39 @@ const canonical = @import("../canonical.zig");
 const model = @import("model.zig");
 const tokens = @import("redaction_tokens.zig");
 const arguments = @import("redaction_arguments.zig");
+const values = @import("redaction_values.zig");
 
 pub const placeholder = tokens.placeholder;
 pub const RedactionMode = tokens.Mode;
 pub const redactTokenSpans = tokens.rewrite;
 const encoded_placeholder = "\"" ++ placeholder ++ "\"";
 pub const max_depth = 256;
+
+/// Redacts credential spans in text. A changed result belongs to the caller.
+pub fn redactText(allocator: std.mem.Allocator, text: []const u8, budget: usize, mode: RedactionMode) tokens.Error!?[]const u8 {
+    var owned: ?[]const u8 = null;
+    errdefer if (owned) |current| allocator.free(current);
+    for (0..8) |_| {
+        var changed = false;
+        inline for (.{ tokens.rewrite, values.rewrite, arguments.rewrite }, 0..) |run, index| {
+            const input = owned orelse text;
+            const result = if (index == 0)
+                try run(allocator, input, budget, mode)
+            else
+                try run(allocator, input, budget, mode, isSensitiveKey);
+            if (result) |next| {
+                if (owned) |previous| allocator.free(previous);
+                owned = next;
+                changed = true;
+            }
+        }
+        if (!changed) return owned;
+    }
+    if (placeholder.len > budget) return error.RedactionLimitExceeded;
+    const fallback = try allocator.dupe(u8, placeholder);
+    if (owned) |previous| allocator.free(previous);
+    return fallback;
+}
 
 /// Reproduces structural credential redaction and serves as the injection port
 /// for deployment-specific text rules. Returned values live in the call arena.
@@ -233,15 +260,7 @@ const Traversal = struct {
 
     fn rewriteText(walk: *Traversal, text: []const u8) model.JournalError!?[]const u8 {
         const budget = text.len +| walk.budget;
-        const contextual = tokens.rewrite(walk.allocator, text, budget, .durable) catch |err| return rewriteError(err);
-        errdefer if (contextual) |edited| walk.allocator.free(edited);
-        const arguments_result = arguments.rewrite(walk.allocator, contextual orelse text, budget, .durable, isSensitiveKey) catch |err|
-            return rewriteError(err);
-        if (arguments_result) |result| {
-            if (contextual) |edited| walk.allocator.free(edited);
-            return result;
-        }
-        return contextual;
+        return redactText(walk.allocator, text, budget, .durable) catch |err| return rewriteError(err);
     }
 
     fn protectKey(walk: *Traversal, key: []const u8) model.JournalError![]const u8 {
@@ -462,4 +481,56 @@ test "journal redaction consumes quoted and attached credential arguments in tex
             try std.testing.expectEqualStrings(fixture.expected, changed);
         }
     }
+}
+
+test "journal redaction matches pinned contextual assignments and headers" {
+    const allocator = std.testing.allocator;
+    const fixtures = [_]struct { mode: RedactionMode, input: []const u8, expected: []const u8 }{
+        .{ .mode = .durable, .input = "export APP_SESSION=synthetic; ls", .expected = "export APP_SESSION=[REDACTED]; ls" },
+        .{ .mode = .durable, .input = "[['Authorization', 'Token synthetic'], ['x-trace', 'keep']]", .expected = "[['Authorization', '[REDACTED]'], ['x-trace', 'keep']]" },
+        .{ .mode = .durable, .input = "[[\"Set-Cookie\", \"SID=synthetic; Path=/\"]]", .expected = "[[\"Set-Cookie\", \"[REDACTED]\"]]" },
+        .{ .mode = .diagnostic, .input = "[['Cookie', \"synthetic credential phrase\"]", .expected = "[['Cookie', \"[REDACTED]\"]" },
+        .{ .mode = .durable, .input = "URLAuthorization: documentation and Set-Cookie: sample=synthetic", .expected = "URLAuthorization: documentation and Set-Cookie: [REDACTED]" },
+        .{ .mode = .durable, .input = "response: password=\"synthetic value\" status=401", .expected = "response: password=\"[REDACTED]\" status=401" },
+        .{ .mode = .durable, .input = "{\"token\": {\"note\": \"} synthetic\"}, \"state\": \"ready\"}", .expected = "{\"token\": [REDACTED], \"state\": \"ready\"}" },
+        .{ .mode = .durable, .input = "credentials: {\n pass: \"synthetic\"\n}", .expected = "credentials: [REDACTED]" },
+        .{ .mode = .durable, .input = "credentials: { pass: \"first\",\n other: \"synthetic\"\n}", .expected = "credentials: [REDACTED]" },
+        .{ .mode = .durable, .input = "password: [\n  'synthetic'\n]('x')", .expected = "password: [REDACTED]" },
+        .{ .mode = .durable, .input = "api_key=lowercase-secret:end annotation", .expected = "api_key=[REDACTED] annotation" },
+        .{ .mode = .durable, .input = "password=[REDACTED]synthetic hint", .expected = "password=[REDACTED] hint" },
+        .{ .mode = .durable, .input = "token: <Buffer 73 65 63> status=401", .expected = "token: [REDACTED] status=401" },
+        .{ .mode = .durable, .input = "apiKey: [Object: null prototype] { value: 'synthetic' }", .expected = "apiKey: [REDACTED]" },
+        .{ .mode = .durable, .input = "privateKey: 'synthetic ' +\n  'suffix' rest", .expected = "privateKey: '[REDACTED]' rest" },
+        .{ .mode = .durable, .input = "api_key=\nnext line", .expected = "api_key=\nnext line" },
+        .{ .mode = .durable, .input = "password: 'unterminated\npreserve this row", .expected = "password: '[REDACTED]\npreserve this row" },
+        .{ .mode = .durable, .input = "max_tokens: 4096 > 4000", .expected = "max_tokens: 4096 > 4000" },
+        .{ .mode = .durable, .input = "{\"keys\":[\"id\",\"name\"],\"sortKeys\":true,\"apiKeys\":[\"synthetic\"]}", .expected = "{\"keys\":[\"id\",\"name\"],\"sortKeys\":true,\"apiKeys\":[REDACTED]}" },
+        .{ .mode = .durable, .input = "sorted(xs, key=lambda m: m[0])", .expected = "sorted(xs, key=lambda m: m[0])" },
+        .{ .mode = .durable, .input = "HTTP Authorization: Digest username=\"sample\", nonce=\"synthetic\"\nstatus=401", .expected = "HTTP Authorization: [REDACTED]\nstatus=401" },
+        .{ .mode = .durable, .input = "{\"Cookie\":[\"sid=synthetic\"],\"status\":401}", .expected = "{\"Cookie\":[REDACTED],\"status\":401}" },
+        .{ .mode = .durable, .input = "OAuth callback failed: Authorization Token synthetic", .expected = "OAuth callback failed: Authorization [REDACTED]" },
+        .{ .mode = .durable, .input = "authorizations differ: authorization prose", .expected = "authorizations differ: authorization prose" },
+        .{ .mode = .durable, .input = "TOKEN: 4096", .expected = "TOKEN: [REDACTED]" },
+        .{ .mode = .durable, .input = "export SESSION='synthetic value'; ls", .expected = "export SESSION=[REDACTED]; ls" },
+        .{ .mode = .durable, .input = "https://x-access-token:synthetic@host.invalid/path", .expected = "https://x-access-token:[REDACTED]@host.invalid/path" },
+        .{ .mode = .diagnostic, .input = "password:\nfirst synthetic second\nstatus=401", .expected = "password:\n[REDACTED]\nstatus=401" },
+        .{ .mode = .diagnostic, .input = "password: 'first synthetic\nsecond", .expected = "password: '[REDACTED]" },
+        .{ .mode = .diagnostic, .input = "note cookie:'session=synthetic' end", .expected = "note cookie:'[REDACTED]" },
+        .{ .mode = .diagnostic, .input = "Proxy-Authorization\nToken synthetic", .expected = "Proxy-Authorization\n[REDACTED]" },
+        .{ .mode = .diagnostic, .input = "first credentials=first second; password=others end", .expected = "first credentials=[REDACTED]; password=[REDACTED]" },
+        .{ .mode = .durable, .input = "\"{\\\"password\\\":\\\"a synthetic b\\\"}\"", .expected = "\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"" },
+        .{ .mode = .durable, .input = "\"\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"synthetic\\\\\\\"}\\\"\"", .expected = "\"\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}\\\"\"" },
+    };
+    for (fixtures) |fixture| {
+        const edited = try redactText(allocator, fixture.input, 2048, fixture.mode);
+        defer if (edited) |text| allocator.free(text);
+        try std.testing.expectEqualStrings(fixture.expected, edited orelse fixture.input);
+        const replay = try redactText(allocator, fixture.expected, 2048, fixture.mode);
+        defer if (replay) |text| allocator.free(text);
+        try std.testing.expectEqualStrings(fixture.expected, replay orelse fixture.expected);
+    }
+    try std.testing.expectError(error.RedactionLimitExceeded, redactText(allocator, "password=x", 12, .durable));
+    const brackets: [257]u8 = @splat('[');
+    const deep = "password=" ++ brackets ++ "synthetic";
+    try std.testing.expectError(error.RedactionLimitExceeded, redactText(allocator, deep, 2048, .durable));
 }
