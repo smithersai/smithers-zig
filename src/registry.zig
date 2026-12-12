@@ -12,6 +12,8 @@ pub const execution_snapshot_publish = @import("registry/execution_snapshot_publ
 pub const execution_snapshot_restore = @import("registry/execution_snapshot_restore.zig");
 pub const snapshot_lease = @import("registry/snapshot_lease.zig");
 pub const lockfiles = @import("registry/lockfiles.zig");
+pub const module_resolver = @import("registry/module_resolver.zig");
+pub const module_resolver_files = @import("registry/module_resolver_files.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
 pub const DiscoveryError = Allocator.Error || std.Io.Cancelable || error{ RootMissing, ReadFailed, InvalidRoot, LimitExceeded, Unknown };
@@ -329,6 +331,7 @@ test {
     _ = execution_snapshot_restore;
     _ = snapshot_lease;
     _ = lockfiles;
+    _ = module_resolver;
     _ = @import("registry/lockfile_scope_conformance.zig");
 }
 
