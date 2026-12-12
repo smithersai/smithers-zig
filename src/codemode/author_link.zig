@@ -60,7 +60,7 @@ pub const Entry = struct {
         return entry.selectAt(arena, io, payload, null);
     }
 
-    fn selectAt(entry: *const Entry, arena: Allocator, io: Io, payload: std.json.Value, slot: ?catalog.CallSlot) runner.ScriptFailure!Selection {
+    pub fn selectAt(entry: *const Entry, arena: Allocator, io: Io, payload: std.json.Value, slot: ?catalog.CallSlot) runner.ScriptFailure!Selection {
         const context = try author.contextOf(arena, payload);
         const answer = try entry.seat.run(arena, io, .{ .prefix = entry.prefix, .context = context, .slot = slot });
         return switch (answer) {

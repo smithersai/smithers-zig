@@ -7,6 +7,7 @@ const runner = @import("runner.zig");
 
 pub const catalog = @import("catalog.zig");
 pub const author = @import("author.zig");
+pub const lineage = @import("chain_lineage.zig");
 pub const ChainError = error{ ReplayDivergence, InvalidJournal, CallUncertain };
 
 pub const AuthorizeError = error{ Denied, ApprovalRequired, AuthorizeUnavailable };
@@ -19,6 +20,19 @@ pub const Authorization = struct {
 pub const Authorize = struct {
     context: ?*anyopaque,
     check: *const fn (?*anyopaque, std.Io, Authorization) AuthorizeError!void,
+};
+
+pub const LinkBudget = struct {
+    per_link: ?u32 = null,
+    remaining_total: ?u64 = null,
+};
+
+/// Counts the committed prefix seen this pass, including replayed slots.
+/// Only the adapter's admission failures populate fuel.
+pub const LinkProgress = struct {
+    calls: u32 = 0,
+    replayed: u32 = 0,
+    fuel: ?enum { link, total } = null,
 };
 
 pub const Chain = struct {
@@ -38,12 +52,27 @@ pub const Chain = struct {
         link: u32,
         script: runner.Script,
     ) runner.ScriptFailure!runner.OwnedOutcome {
+        var progress: LinkProgress = .{};
+        return chain.runLinkMeasured(allocator, io, id, link, script, .{}, &progress);
+    }
+
+    pub fn runLinkMeasured(
+        chain: *const Chain,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        id: []const u8,
+        link: u32,
+        script: runner.Script,
+        budget: LinkBudget,
+        progress: *LinkProgress,
+    ) runner.ScriptFailure!runner.OwnedOutcome {
+        progress.* = .{};
         const expected = try runner.Script.make(chain.digest, script.text);
         if (!same(&script.digest, &expected.digest)) return error.ReplayDivergence;
-        var session: Link = .{ .chain = chain, .id = id, .link = link, .script = &expected.digest };
+        var session: Link = .{ .chain = chain, .id = id, .link = link, .script = &expected.digest, .budget = budget, .progress = progress };
         var outcome = try chain.interpreter.run(allocator, io, script, .{ .context = &session, .call_fn = dispatch });
         errdefer outcome.deinit();
-        const final = try session.slotId(allocator, session.consumed);
+        const final = try session.slotId(allocator, progress.calls);
         if (chain.store.load(allocator, io, &final) catch |err| return storeError(err)) |snapshot| {
             var existing = snapshot;
             existing.deinit(allocator);
@@ -67,7 +96,8 @@ const Link = struct {
     id: []const u8,
     link: u32,
     script: []const u8,
-    consumed: u32 = 0,
+    budget: LinkBudget,
+    progress: *LinkProgress,
 
     fn slotId(run: Link, allocator: std.mem.Allocator, ordinal: u32) runner.ScriptFailure![69]u8 {
         // A position owns one record even when the script, tool declaration or payload changes.
@@ -85,22 +115,33 @@ fn dispatch(
     request: runner.Request,
 ) runner.ScriptFailure!std.json.Value {
     const run: *Link = @ptrCast(@alignCast(context orelse return error.InvalidJournal));
-    if (run.consumed != request.ordinal or request.ordinal == std.math.maxInt(u32)) return error.ReplayDivergence;
-    const entry = run.chain.catalog.lookup(request.name) orelse return error.ToolDenied;
+    if (run.progress.calls != request.ordinal or request.ordinal == std.math.maxInt(u32)) return error.ReplayDivergence;
+    const id = try run.slotId(arena, request.ordinal);
+    var prior = run.chain.store.load(arena, io, &id) catch |err| return storeError(err);
+    defer if (prior) |*snapshot| snapshot.deinit(arena);
+    if (prior == null) {
+        if (run.budget.per_link) |limit| if (request.ordinal >= limit) {
+            run.progress.fuel = .link;
+            return error.ResourceLimit;
+        };
+        if (run.budget.remaining_total) |limit| if (request.ordinal >= limit) {
+            run.progress.fuel = .total;
+            return error.ResourceLimit;
+        };
+    }
+    const entry = run.chain.catalog.lookup(request.name) orelse return if (prior != null) error.ReplayDivergence else error.ToolDenied;
     const payload = try encode(arena, request.payload);
     defer arena.free(payload);
     const digest = run.chain.digest.digest(payload) catch return error.InvalidJournal;
-    const id = try run.slotId(arena, request.ordinal);
     var record: Record = .{
         .key = .{ .link = run.link, .scriptDigest = run.script, .ordinal = request.ordinal, .entryDigest = entry.digest.? },
         .name = entry.name,
         .payloadDigest = &digest,
     };
-    if (run.chain.store.load(arena, io, &id) catch |err| return storeError(err)) |snapshot| {
-        var existing = snapshot;
-        defer existing.deinit(arena);
+    if (prior) |existing| {
         const value = try replay(arena, existing.bytes, record);
-        run.consumed += 1;
+        run.progress.calls += 1;
+        run.progress.replayed += 1;
         return value;
     }
     const slot: catalog.CallSlot = .{ .chain = run.id, .key = record.key };
@@ -113,7 +154,7 @@ fn dispatch(
             record.value = try observation(arena, "permission_denied", .{ .message = "The host denied this call" });
             record.settled = true;
             _ = try commit(run.chain.store, arena, io, &id, null, record);
-            run.consumed += 1;
+            run.progress.calls += 1;
             return record.value;
         },
         else => |other| return other,
@@ -125,7 +166,7 @@ fn dispatch(
     };
     record.settled = true;
     _ = try commit(run.chain.store, arena, io, &id, revision, record);
-    run.consumed += 1;
+    run.progress.calls += 1;
     return record.value;
 }
 
@@ -189,6 +230,7 @@ fn same(a: []const u8, b: []const u8) bool {
 
 test {
     _ = author.testing;
+    _ = lineage.testing;
 }
 
 test "chain replays a settled host call once and reevaluates an unjournaled approval" {

@@ -499,3 +499,20 @@ test "native Code Mode workspace evidence requires confirmed successful process 
     var entries = scratch.iterateAssumeFirstIteration();
     try std.testing.expectEqual(null, try entries.next(io));
 }
+
+test "native Chain lineage persists exact sandbox continuations and replays terminal results" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch = try temporary.dir.openDir(io, "scratch", .{ .iterate = true, .follow_symlinks = false });
+    defer scratch.close(io);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try scratch.realPath(io, &path);
+    var harness: Harness = .{ .allow = true };
+    const sandbox = harness.sandbox(path[0..len]);
+    try smithers.chain.lineage.testing.runSandbox(allocator, io, &sandbox);
+    var entries = scratch.iterateAssumeFirstIteration();
+    try std.testing.expectEqual(null, try entries.next(io));
+}
