@@ -71,21 +71,41 @@ pub const State = struct {
     resumeValue: ?Json = null,
     hasResumeValue: bool = false,
     capabilityCeilings: ?[]const Ceiling.Group = null,
+    retryOf: ?RetryOrigin = null,
+    retryDigest: ?[]const u8 = null,
 
     pub fn jsonStringify(state: State, writer: *std.json.Stringify) std.Io.Writer.Error!void {
         try writer.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |field| {
-            if (comptime std.mem.eql(u8, field, "capabilityCeilings")) {
-                if (state.capabilityCeilings != null) {
+            const value = @field(state, field);
+            if (comptime std.mem.eql(u8, field, "capabilityCeilings") or std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest")) {
+                if (value != null) {
                     try writer.objectField(field);
-                    try writer.write(state.capabilityCeilings.?);
+                    try writer.write(value.?);
                 }
             } else {
                 try writer.objectField(field);
-                try writer.write(@field(state, field));
+                try writer.write(value);
             }
         }
         try writer.endObject();
+    }
+};
+
+pub const RetryOrigin = struct { runId: []const u8, step: []const u8 };
+pub const RetrySeed = struct {
+    origin: RetryOrigin,
+    settled: []const Json,
+
+    pub fn fingerprint(seed: RetrySeed, allocator: Allocator, digest: crypto.Digest) RuntimeError![64]u8 {
+        const bytes = try std.json.Stringify.valueAlloc(allocator, seed, .{});
+        defer allocator.free(bytes);
+        const decoded = std.json.parseFromSlice(Json, allocator, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRunState,
+        };
+        defer decoded.deinit();
+        return canonicalKey(allocator, digest, decoded.value);
     }
 };
 
@@ -159,6 +179,15 @@ pub const Runtime = struct {
     }
 
     pub fn admitDiagnosed(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
+        return runtime.admitSeeded(id, compiled, payload, null, diagnostic);
+    }
+
+    /// The host supplies a verified terminal execution prefix from the same plan.
+    pub fn admitRetry(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json, seed: RetrySeed) RuntimeError!Status {
+        return runtime.admitSeeded(id, compiled, payload, seed, null);
+    }
+
+    fn admitSeeded(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json, seed: ?RetrySeed, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
         if (diagnostic) |detail| detail.deinit();
         var checked = try plan.verify(compiled, runtime.allocator, runtime.digest);
         defer checked.deinit();
@@ -166,13 +195,25 @@ pub const Runtime = struct {
         const plan_digest = checked.digest.text();
         var sealed = if (runtime.authority) |authority| try copyCeiling(runtime.allocator, authority.groups) else null;
         defer if (sealed) |*ceiling| ceiling.deinit();
-        const state: State = .{
+        var state: State = .{
             .flowName = checked.flow,
             .planDigest = &plan_digest,
             .payload = payload,
             .payloadDigest = &payload_digest,
             .capabilityCeilings = if (sealed) |ceiling| ceiling.groups else null,
         };
+        var retry_digest: [64]u8 = undefined;
+        if (seed) |retry_seed| {
+            const origin = retry_seed.origin;
+            if (origin.runId.len == 0 or origin.runId.len > 4096 or same(origin.runId, id) or
+                std.mem.indexOfScalar(u8, origin.runId, 0) != null or !std.unicode.utf8ValidateSlice(origin.runId) or
+                retry_seed.settled.len >= checked.nodes.len or !same(origin.step, checked.nodes[retry_seed.settled.len].id))
+                return error.InvalidRunState;
+            retry_digest = try retry_seed.fingerprint(runtime.allocator, runtime.digest);
+            state.retryOf = origin;
+            state.retryDigest = &retry_digest;
+            state.settled = retry_seed.settled;
+        }
         _ = runtime.persist(id, null, state) catch |err| switch (err) {
             error.RevisionConflict => {
                 var previous = try runtime.poll(id);
@@ -185,6 +226,7 @@ pub const Runtime = struct {
     }
 
     fn sameAdmission(runtime: Runtime, saved: State, requested: State, diagnostic: ?*AdmissionDiagnostic) RuntimeError!Status {
+        if (!same(saved.retryDigest orelse "", requested.retryDigest orelse "")) return error.ExecutionIdentityConflict;
         const relationship: AdmissionDiagnostic.Conflict = if (!same(saved.flowName, requested.flowName))
             .{ .field = .flow, .expected = saved.flowName, .actual = requested.flowName, .status = saved.status }
         else if (!same(saved.payloadDigest, requested.payloadDigest))
@@ -236,6 +278,8 @@ pub const Runtime = struct {
             else => return error.InvalidRunState,
         };
         if (state.version != 1 or state.attempt == 0) return error.InvalidRunState;
+        if ((state.retryOf != null) != (state.retryDigest != null)) return error.InvalidRunState;
+        if (state.retryDigest) |digest| _ = crypto.parseDigest(digest) catch return error.InvalidRunState;
         if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
         if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
         return .{ .arena = arena, .revision = snapshot.revision, .state = state };
@@ -251,6 +295,15 @@ pub const Runtime = struct {
         }
         if (terminal(state.status)) return state.status;
         if (state.settled.len > compiled.nodes.len or runtime.lease_ms <= 0) return error.InvalidRunState;
+        if (state.retryOf) |origin| {
+            const length = for (compiled.nodes, 0..) |node, index| {
+                if (same(node.id, origin.step)) break index;
+            } else return error.InvalidRunState;
+            if (state.settled.len < length or same(origin.runId, id)) return error.InvalidRunState;
+            const seed: RetrySeed = .{ .origin = origin, .settled = state.settled[0..length] };
+            const fingerprint = try seed.fingerprint(runtime.allocator, runtime.digest);
+            if (!same(state.retryDigest orelse return error.InvalidRunState, &fingerprint)) return error.InvalidRunState;
+        }
         const now = try runtime.clock.now(runtime.io);
         if (state.waiting) |waiting| {
             const due = waiting.wakeAt orelse return .suspended;

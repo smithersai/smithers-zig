@@ -35,6 +35,10 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
             _ = try tx.execute("INSERT INTO control_tokens VALUES('Plan','','launch-fixture','launch-fixture',?1,0,NULL,NULL)", &.{
                 .{ .text = seed.request },
             }, null);
+            try failAdmission(null, tx);
+        }
+
+        fn failAdmission(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
             _ = try tx.execute(
                 "CREATE TRIGGER fail_admission BEFORE INSERT ON flows_journal_events WHEN NEW.event_type='control.run.accepted' " ++
                     "BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -62,7 +66,10 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     var compiled = try plan.compile(scratch, .standard, .{
         .flow = "review-native",
         .plan_id = ID,
-        .nodes = &.{.{ .id = "step-fixture", .material = .{ .body = .null } }},
+        .nodes = &.{
+            .{ .id = "first-fixture", .material = .{ .body = .null } },
+            .{ .id = "step-fixture", .material = .{ .body = .null, .inputs = &.{.{ .ref = .{ .from = "first-fixture" } }} } },
+        },
     });
     defer compiled.deinit();
     const graph = try std.json.parseFromSliceLeaky(json.Json, scratch, try compiled.encode(scratch), .{});
@@ -97,6 +104,7 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
         calls: usize = 0,
         transitions: usize = 0,
         approvals: usize = 0,
+        fail_action: bool = false,
         executable: []const u8 = "changed-executable",
 
         fn pin(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, flow: []const u8) resuming.Error!?[]const u8 {
@@ -130,7 +138,12 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
             if (!rights.allows(.{ .action = .@"fs:read", .resource = "fixture/allowed" }) or
                 rights.allows(.{ .action = .@"fs:read", .resource = "fixture/other" }) or
                 rights.allows(.{ .action = .@"fs:read", .resource = "outside" })) return error.CapabilityOutsideGrant;
-            return .{ .success = .{ .integer = 3 } };
+            if (std.mem.eql(u8, action.step.id, "first-fixture")) return .{ .success = .{ .integer = 3 } };
+            if (action.input.len != 1) return error.ActionDispatchFailed;
+            const prior = action.input[0] orelse return error.ActionDispatchFailed;
+            if (prior != .integer or prior.integer != 3) return error.ActionDispatchFailed;
+            if (fixture.fail_action) return .{ .failure = .{ .string = "synthetic failure" } };
+            return .{ .success = .{ .integer = 5 } };
         }
 
         fn observe(context: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {
@@ -159,6 +172,10 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     };
     const port = service.service();
     const principal: protocol.Principal = .{ .actor = .{ .id = "local", .kind = "operator" }, .stamped_at = 0 };
+    const access: protocol.Access = .{ .principal = principal };
+    const retry = service.retryService();
+    var retry_input: launch.RetryInput = .{ .run_id = "run-1", .step = "step-fixture", .key = "retry-once" };
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .RunNotFound);
     const input = try launch.Input.decode(scratch, (try protocol.objectFrom(scratch, .{
         .planId = ID,
         .digest = review_digest,
@@ -201,6 +218,7 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try std.testing.expectEqual(@as(usize, 0), fixture.transitions);
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .InvalidInput);
     try std.testing.expect((try port.launch(port.context, scratch, io, foreign, input)).fail == .Unauthorized);
     try std.testing.expectEqualStrings("Conflict", try json.field((try port.launch(port.context, scratch, io, principal, changed)).receipt.object, "_tag"));
     try std.testing.expectError(error.NotFoundRow, store.get("run-2"));
@@ -271,12 +289,80 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     rewrite.payload = try std.json.Stringify.valueAlloc(scratch, payload, .{});
     try history.writer.write(.{ .context = &rewrite, .run = Rewrite.write });
-    const result = try executor.advance(allocator, scratch, io, "run-1", claim);
-    try std.testing.expectEqual(engine.Status.completed, result.status);
+    try std.testing.expectEqual(engine.Status.pending, (try executor.advance(allocator, scratch, io, "run-1", claim)).status);
     try std.testing.expectEqual(engine.Status.completed, (try executor.advance(allocator, scratch, io, "run-1", claim)).status);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(engine.Status.completed, (try executor.advance(allocator, scratch, io, "run-1", claim)).status);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     try std.testing.expectEqualStrings("AlreadyApplied", try json.field((try port.launch(port.context, scratch, io, principal, input)).receipt.object, "_tag"));
     try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
+
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, .{ .principal = foreign }, retry_input)).fail == .RunNotFound);
+    retry_input.step = null;
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .InvalidInput);
+    retry_input.step = "missing-fixture";
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .InvalidInput);
+    retry_input.step = "step-fixture";
+    retry_input.key = input.key;
+    try std.testing.expectEqualStrings("Conflict", try json.field((try retry.retry(retry.context, scratch, io, access, retry_input)).receipt.object, "_tag"));
+    retry_input.key = "retry-once";
+
+    try history.writer.write(.{ .context = &seed, .run = Seed.failAdmission });
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .PersistenceError);
+    try std.testing.expectError(error.NotFoundRow, store.get("run-2"));
+    try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
+    try history.writer.write(.{ .context = null, .run = Seed.repair });
+
+    const accepted = (try retry.retry(retry.context, scratch, io, access, retry_input)).receipt.object;
+    try std.testing.expectEqualStrings("Accepted", try json.field(accepted, "_tag"));
+    try std.testing.expectEqualStrings("run-2", try json.field(accepted, "runId"));
+    const replay = (try retry.retry(retry.context, scratch, io, access, retry_input)).receipt.object;
+    try std.testing.expectEqualStrings("AlreadyApplied", try json.field(replay, "_tag"));
+    try std.testing.expectEqualStrings("run-2", try json.field(replay, "runId"));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    var inherited = try store.get("run-2");
+    defer inherited.deinit();
+    const state = try std.json.parseFromSliceLeaky(engine.State, scratch, inherited.row().stateJson, .{});
+    try std.testing.expectEqualStrings("run-1", state.retryOf.?.runId);
+    try std.testing.expectEqualStrings("step-fixture", state.retryOf.?.step);
+    try std.testing.expectEqual(@as(usize, 1), state.settled.len);
+    try std.testing.expectEqual(@as(i64, 3), state.settled[0].integer);
+    var retry_events = try log.entries(allocator, .{ .run_id = "run-2", .limit = 10 });
+    defer retry_events.deinit();
+    try std.testing.expectEqual(@as(usize, 1), retry_events.entries.len);
+    const accepted_fact = (try std.json.parseFromSliceLeaky(json.Json, scratch, retry_events.entries[0].payload_json, .{})).object;
+    const origin = accepted_fact.get("retryOf").?.object;
+    try std.testing.expectEqualStrings("run-1", try json.field(origin, "runId"));
+    try std.testing.expectEqualStrings("step-fixture", try json.field(origin, "step"));
+
+    var failed_executor = executor;
+    failed_executor.runtime.policy.max_attempts = 1;
+    fixture.fail_action = true;
+    try std.testing.expectEqual(engine.Status.failed, (try failed_executor.advance(allocator, scratch, io, "run-2", claim)).status);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    retry_input = .{ .run_id = "run-2", .step = "first-fixture", .key = "retry-again" };
+    try std.testing.expect((try retry.retry(retry.context, scratch, io, access, retry_input)).fail == .InvalidInput);
+    retry_input.step = null;
+    const latest = (try retry.retry(retry.context, scratch, io, access, retry_input)).receipt.object;
+    try std.testing.expectEqualStrings("run-3", try json.field(latest, "runId"));
+    fixture.fail_action = false;
+    var archived = try store.get("run-3");
+    defer archived.deinit();
+    const key = try store.key("run-3");
+    var tampered = archived.row().*;
+    var edited = try std.json.parseFromSliceLeaky(engine.State, scratch, tampered.stateJson, .{});
+    edited.settled = &.{.{ .integer = 99 }};
+    tampered.stateJson = try std.json.Stringify.valueAlloc(scratch, edited, .{});
+    const bytes = try std.json.Stringify.valueAlloc(scratch, tampered, .{});
+    _ = try store.backend.commit(scratch, io, &key, archived.revision, bytes);
+    try std.testing.expect((try executor.advance(allocator, scratch, io, "run-3", claim)).fail == .PersistenceError);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    var current = try store.get("run-3");
+    defer current.deinit();
+    var repaired = current.row().*;
+    repaired.stateJson = archived.row().stateJson;
+    _ = try store.backend.commit(scratch, io, &key, current.revision, try std.json.Stringify.valueAlloc(scratch, repaired, .{}));
+    try std.testing.expectEqual(engine.Status.completed, (try executor.advance(allocator, scratch, io, "run-3", claim)).status);
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
 }
 
 fn pauseThenResume(arena: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, runtime: claimed.ClaimedRuntime, compiled: plan.Plan, claim: claimed.Claim, principal: protocol.Principal) !void {

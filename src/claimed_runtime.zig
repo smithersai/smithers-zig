@@ -33,20 +33,28 @@ pub const ClaimedRuntime = struct {
     }
 
     pub fn admitDiagnosed(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
-        return host.admitUsing(id, compiled, payload, null, diagnostic);
+        return host.admitUsing(id, compiled, payload, null, null, diagnostic);
     }
 
     /// The trusted Control host binds the launch attribution to the same
     /// initial record as the executable graph and payload.
     pub fn admitLaunched(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: runs.Launch, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
         if (!launch.valid() or std.mem.startsWith(u8, id, "plan:")) return error.InvalidRun;
-        return host.admitUsing(id, compiled, payload, launch, diagnostic);
+        return host.admitUsing(id, compiled, payload, launch, null, diagnostic);
     }
 
-    fn admitUsing(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: ?runs.Launch, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
+    pub fn admitRetry(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: runs.Launch, seed: engine.RetrySeed) Error!engine.Status {
+        if (!launch.valid() or launch.review == null or std.mem.startsWith(u8, id, "plan:")) return error.InvalidRun;
+        return host.admitUsing(id, compiled, payload, launch, seed, null);
+    }
+
+    fn admitUsing(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value, launch: ?runs.Launch, seed: ?engine.RetrySeed, diagnostic: ?*engine.AdmissionDiagnostic) Error!engine.Status {
         var progress: Progress = .{};
         var operation: Operation = .{ .host = host, .id = id, .progress = &progress, .admit = true, .launch = launch };
-        return operation.runtime().admitDiagnosed(id, compiled, payload, diagnostic) catch |err| return progress.refusal orelse err;
+        const runtime = operation.runtime();
+        if (seed) |retry_seed|
+            return runtime.admitRetry(id, compiled, payload, retry_seed) catch |err| return progress.refusal orelse err;
+        return runtime.admitDiagnosed(id, compiled, payload, diagnostic) catch |err| return progress.refusal orelse err;
     }
 
     pub fn poll(host: ClaimedRuntime, id: []const u8) Error!engine.Execution {
@@ -329,7 +337,7 @@ fn owns(row: runs.RunRow, owner: runs.OwnerId) bool {
     return row.snapshot.status == .running and row.claim == null and recorded.eql(owner);
 }
 
-fn runStatus(status: engine.Status) runs.RunStatus {
+pub fn runStatus(status: engine.Status) runs.RunStatus {
     return switch (status) {
         inline else => |tag| @field(runs.RunStatus, @tagName(tag)),
     };

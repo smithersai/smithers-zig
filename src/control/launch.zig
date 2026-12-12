@@ -48,6 +48,33 @@ pub const Port = struct {
     launch: *const fn (*const anyopaque, Allocator, Io, protocol.Principal, Input) Error!Result,
 };
 
+pub const RetryInput = struct {
+    run_id: []const u8,
+    step: ?[]const u8,
+    key: []const u8,
+
+    pub fn decode(fields: json.Object) error{InvalidPayload}!RetryInput {
+        return .{
+            .run_id = try json.field(fields, "runId"),
+            .step = try json.optional(fields, "step"),
+            .key = try json.field(fields, "idempotencyKey"),
+        };
+    }
+};
+
+pub const RetryPort = struct {
+    context: *const anyopaque,
+    retry: *const fn (*const anyopaque, Allocator, Io, protocol.Access, RetryInput) Error!Result,
+};
+
+const RetryRequest = struct { access: protocol.Access, input: RetryInput };
+const Request = union(enum) { plan: Input, retry: RetryRequest };
+
+pub const Retry = struct {
+    seed: engine.RetrySeed,
+    ceiling: []const capability.CapabilitySet.Group,
+};
+
 pub const Review = struct {
     plan_id: []const u8,
     flow: []const u8,
@@ -57,6 +84,7 @@ pub const Review = struct {
     envelope: json.Json,
     payload: json.Json,
     compiled: ?json.Json,
+    retry: ?Retry = null,
 };
 
 pub const AdmissionError = Error || error{ Unauthorized, LaunchFailed, PersistenceError };
@@ -96,13 +124,19 @@ pub const NativeAdmission = struct {
         defer plan.deinit();
         var scoped = try enforceEnvelope(allocator, review.envelope, runtime.authority);
         defer scoped.deinit();
-        runtime.authority = &scoped;
+        var inherited: ?capability.CapabilitySet = null;
+        defer if (inherited) |*ceiling| ceiling.deinit();
+        if (review.retry) |retry| inherited = scoped.attenuate(allocator, retry.ceiling) catch |err| return admissionError(err);
+        runtime.authority = if (inherited) |*ceiling| ceiling else &scoped;
         const backing: engine_store.TransactionStore = .{ .transaction = tx };
         runtime.run_store.allocator = allocator;
         runtime.run_store.io = io;
         runtime.run_store.backend = backing.service();
         runtime.observer = .{ .context = null, .transition = duringAdmission };
-        const admitted = runtime.admitLaunched(id, plan, review.payload, launch, null) catch |err| return admissionError(err);
+        const admitted = if (review.retry) |retry|
+            runtime.admitRetry(id, plan, review.payload, launch, retry.seed) catch |err| return admissionError(err)
+        else
+            runtime.admitLaunched(id, plan, review.payload, launch, null) catch |err| return admissionError(err);
         if (admitted != .pending) return error.LaunchFailed;
     }
 
@@ -174,17 +208,16 @@ pub const SqliteService = struct {
         return .{ .context = store, .launch = begin };
     }
 
+    pub fn retryService(store: *const SqliteService) RetryPort {
+        return .{ .context = store, .retry = retry };
+    }
+
     fn begin(context: *const anyopaque, arena: Allocator, io: Io, principal: protocol.Principal, input: Input) Error!Result {
         const store: *const SqliteService = @ptrCast(@alignCast(context));
         try io.checkCancel();
         if (!principal.actor.valid()) return .{ .fail = .{ .Unauthorized = {} } };
         if (!identifier(input.plan_id) or !identifier(input.key))
             return .{ .fail = .{ .InvalidInput = "run: expected a bounded plan and idempotency key" } };
-        const writer = store.history.writer;
-        if (writer.client.dialect != .sqlite or writer.client.read_only) return .{ .fail = .{ .Unavailable = "run" } };
-
-        const timestamp = store.clock.now_ms(store.clock.context, io);
-        if (timestamp < 0 or timestamp > protocol.max_safe_integer) return persistence();
         const intent = protocol.objectFrom(arena, .{
             ._tag = "Plan",
             .planId = input.plan_id,
@@ -192,12 +225,37 @@ pub const SqliteService = struct {
             .envelope = input.envelope,
             .idempotencyKey = input.key,
         }) catch |err| return hostError(err);
-        const identity = MutationIdentity.make(arena, store.digest, "run", principal.actor, input.key, intent) catch |err| return hostError(err);
+        return store.start(arena, io, principal, .{ .plan = input }, input.key, intent);
+    }
+
+    fn retry(context: *const anyopaque, arena: Allocator, io: Io, access: protocol.Access, input: RetryInput) Error!Result {
+        const store: *const SqliteService = @ptrCast(@alignCast(context));
+        try io.checkCancel();
+        if (!access.principal.actor.valid()) return .{ .fail = .{ .Unauthorized = {} } };
+        if (!identifier(input.run_id) or !identifier(input.key) or (input.step != null and !identifier(input.step.?)))
+            return .{ .fail = .{ .InvalidInput = "retry: expected a bounded run, step and idempotency key" } };
+        const intent = protocol.objectFrom(arena, .{
+            ._tag = "Retry",
+            .runId = input.run_id,
+            .step = input.step,
+            .idempotencyKey = input.key,
+        }) catch |err| return hostError(err);
+        return store.start(arena, io, access.principal, .{ .retry = .{ .access = access, .input = input } }, input.key, intent);
+    }
+
+    fn start(store: *const SqliteService, arena: Allocator, io: Io, principal: protocol.Principal, request: Request, key: []const u8, intent: json.Json) Error!Result {
+        const writer = store.history.writer;
+        if (writer.client.dialect != .sqlite or writer.client.read_only) return .{ .fail = .{ .Unavailable = "run" } };
+
+        const timestamp = store.clock.now_ms(store.clock.context, io);
+        if (timestamp < 0 or timestamp > protocol.max_safe_integer) return persistence();
+        const identity = MutationIdentity.make(arena, store.digest, "run", principal.actor, key, intent) catch |err| return hostError(err);
         var launch: Operation = .{
             .arena = arena,
             .io = io,
             .store = store,
-            .input = input,
+            .request = request,
+            .key = key,
             .identity = identity,
             .principal = .{ .actor = principal.actor, .stamped_at = timestamp },
         };
@@ -247,7 +305,8 @@ const Operation = struct {
     arena: Allocator,
     io: Io,
     store: *const SqliteService,
-    input: Input,
+    request: Request,
+    key: []const u8,
     identity: MutationIdentity,
     principal: protocol.Principal,
     refusal: ?protocol.ControlError = null,
@@ -261,26 +320,30 @@ const Operation = struct {
         op.wake_id = null;
         const arena = op.arena;
 
+        const input = switch (op.request) {
+            .plan => |value| value,
+            .retry => |requested| (try op.retryPlan(tx, requested)) orelse return,
+        };
         const prior = try sql.readTextRow(2, tx, arena, "SELECT fingerprint, receipt_json FROM control_mutations WHERE mutation_key=?1", op.identity.key);
         if (prior) |row| {
-            try op.replay(tx, row);
+            try op.replay(tx, input, row);
             return;
         }
-        const row = try sql.readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", op.input.plan_id) orelse {
-            op.result = .{ .fail = .{ .PlanNotFound = op.input.plan_id } };
+        const row = try sql.readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", input.plan_id) orelse {
+            op.result = .{ .fail = .{ .PlanNotFound = input.plan_id } };
             return;
         };
-        const card = plans.cardProjection(arena, try sql.decode(arena, row[0]), op.input.plan_id) catch |err| return sql.sqlError(err);
+        const card = plans.cardProjection(arena, try sql.decode(arena, row[0]), input.plan_id) catch |err| return sql.sqlError(err);
         const digest = json.field(card, "digest") catch return error.Schema;
-        if (!std.mem.eql(u8, op.input.digest, digest)) {
-            op.result = .{ .fail = .{ .PlanDigestMismatch = .{ .planId = op.input.plan_id, .expected = digest, .actual = op.input.digest } } };
+        if (!std.mem.eql(u8, input.digest, digest)) {
+            op.result = .{ .fail = .{ .PlanDigestMismatch = .{ .planId = input.plan_id, .expected = digest, .actual = input.digest } } };
             return;
         }
         const expected = json.require(card, "envelope") catch return error.Schema;
         const expected_bytes = canonical.serialize(arena, expected) catch |err| return sql.sqlError(err);
-        const actual_bytes = canonical.serialize(arena, op.input.envelope) catch |err| return sql.sqlError(err);
+        const actual_bytes = canonical.serialize(arena, input.envelope) catch |err| return sql.sqlError(err);
         if (!std.mem.eql(u8, expected_bytes, actual_bytes)) {
-            op.result = .{ .fail = .{ .EnvelopeMismatch = .{ .planId = op.input.plan_id, .expected = expected_bytes, .actual = actual_bytes } } };
+            op.result = .{ .fail = .{ .EnvelopeMismatch = .{ .planId = input.plan_id, .expected = expected_bytes, .actual = actual_bytes } } };
             return;
         }
         const status = std.meta.stringToEnum(enum { pending, approved, denied }, row[2]) orelse return error.Schema;
@@ -288,20 +351,20 @@ const Operation = struct {
             .pending => {
                 op.result = .{ .receipt = try project(arena, .{
                     ._tag = "Parked",
-                    .receiptId = op.input.key,
-                    .planId = op.input.plan_id,
+                    .receiptId = input.key,
+                    .planId = input.plan_id,
                     .status = "waiting-approval",
                 }) };
                 return;
             },
             .denied => {
-                op.result = .{ .fail = .{ .PlanDenied = op.input.plan_id } };
+                op.result = .{ .fail = .{ .PlanDenied = input.plan_id } };
                 return;
             },
             .approved => {},
         }
-        const review: Review = .{
-            .plan_id = op.input.plan_id,
+        var review: Review = .{
+            .plan_id = input.plan_id,
             .flow = json.field(card, "flowId") catch return error.Schema,
             .digest = json.field(card, "digest") catch return error.Schema,
             .deploy_class = (card.get("deployClass") orelse return error.Schema).bool,
@@ -310,9 +373,76 @@ const Operation = struct {
             .payload = try sql.decode(arena, row[1]),
             .compiled = card.get("plan"),
         };
+        if (op.request == .retry) {
+            review.retry = (try op.seedRetry(tx, review)) orelse return;
+        }
         const approval = op.store.approval;
         approval.authorize(approval.context, arena, op.io, op.principal, review) catch |err| return op.reject(err, review.plan_id);
         try op.admit(tx, review);
+    }
+
+    fn retryPlan(op: *Operation, tx: *database.Transaction, requested: RetryRequest) SqlError!?Input {
+        const id = requested.input.run_id;
+        const backing: engine_store.TransactionStore = .{ .transaction = tx };
+        var source = (try sql.scopedRun(tx, op.arena, op.io, op.reader(&backing), requested.access, id)) orelse {
+            op.result = .{ .fail = .{ .RunNotFound = id } };
+            return null;
+        };
+        defer source.deinit();
+        if (!runs.terminal(source.row().snapshot.status)) {
+            op.result = .{ .fail = .{ .InvalidInput = "retry: only a settled run can be retried" } };
+            return null;
+        }
+        const identity = source.row().launch orelse return op.unplanned();
+        const pin = identity.review orelse return op.unplanned();
+        const row = (try sql.readTextRow(2, tx, op.arena, "SELECT card_json, decision FROM control_plans WHERE plan_id=?1", pin.planId)) orelse {
+            op.result = .{ .fail = .{ .PlanNotFound = try op.arena.dupe(u8, pin.planId) } };
+            return null;
+        };
+        if (!std.mem.eql(u8, row[1], "approved")) return error.Schema;
+        const card = plans.cardProjection(op.arena, try sql.decode(op.arena, row[0]), pin.planId) catch |err| return sql.sqlError(err);
+        const digest = json.field(card, "digest") catch return error.Schema;
+        const executable = json.optional(card, "executionDigest") catch return error.Schema;
+        if (!pin.eql(.{ .planId = pin.planId, .planDigest = digest, .executionDigest = executable }))
+            return op.reject(error.LaunchFailed, id);
+        return .{
+            .plan_id = try op.arena.dupe(u8, pin.planId),
+            .digest = digest,
+            .key = requested.input.key,
+            .envelope = json.require(card, "envelope") catch return error.Schema,
+        };
+    }
+
+    fn unplanned(op: *Operation) ?Input {
+        op.result = .{ .fail = .{ .InvalidInput = "retry: run was not started from a plan" } };
+        return null;
+    }
+
+    fn seedRetry(op: *Operation, tx: *database.Transaction, review: Review) SqlError!?Retry {
+        const requested = op.request.retry.input;
+        var source = try op.nativeRun(tx, requested.run_id);
+        defer source.deinit();
+        const state = try op.readState(source.row());
+        var plan = verifiedPlan(op.arena, op.store.digest, review) catch |err| return op.reject(err, requested.run_id);
+        defer plan.deinit();
+        const encoded = canonical.serialize(op.arena, review.payload) catch |err| return sql.sqlError(err);
+        const payload_digest = op.store.digest.digest(encoded) catch |err| return sql.sqlError(err);
+        if (!std.mem.eql(u8, &plan.digest.text(), state.planDigest) or !std.mem.eql(u8, plan.flow, state.flowName) or
+            !std.mem.eql(u8, &payload_digest, state.payloadDigest) or state.settled.len > plan.nodes.len)
+            return op.reject(error.LaunchFailed, requested.run_id);
+        const ceiling = state.capabilityCeilings orelse return op.reject(error.LaunchFailed, requested.run_id);
+        const index = findRetryNode(plan.nodes, state, requested.step) catch |err| {
+            op.result = .{ .fail = .{ .InvalidInput = switch (err) {
+                error.NoFailedStep => "retry: run has no failed step; name the step to retry from",
+                error.UnknownStep => "retry: run has no matching step that ran",
+                error.AmbiguousStep => "retry: name a single node instead of a repeated action",
+            } } };
+            return null;
+        };
+        return .{ .seed = .{
+            .origin = .{ .runId = requested.run_id, .step = try op.arena.dupe(u8, plan.nodes[index].id) },
+            .settled = state.settled[0..index],
+        }, .ceiling = ceiling };
     }
 
     fn admit(op: *Operation, tx: *database.Transaction, review: Review) SqlError!void {
@@ -322,7 +452,7 @@ const Operation = struct {
         const identity: runs.Launch = .{
             .sequence = serial,
             .actor = op.principal.actor,
-            .review = .{ .planId = review.plan_id, .planDigest = op.input.digest, .executionDigest = review.execution_digest },
+            .review = .{ .planId = review.plan_id, .planDigest = review.digest, .executionDigest = review.execution_digest },
         };
         const admission = op.store.admission;
         admission.run(admission.context, tx, arena, op.io, id, identity, review) catch |err| return op.reject(err, id);
@@ -332,8 +462,19 @@ const Operation = struct {
         const launch = row.launch orelse return error.Schema;
         if (!launch.eql(identity) or row.snapshot.status != .pending or row.claim != null or row.cancelRequestedAtMs != null or
             row.createdAtMs < 0 or row.createdAtMs > protocol.max_safe_integer) return error.Schema;
+        if (review.retry) |retry| {
+            const state = try op.readState(row);
+            const origin = state.retryOf orelse return error.Schema;
+            const digest = state.retryDigest orelse return error.Schema;
+            const actual: engine.RetrySeed = .{ .origin = origin, .settled = state.settled };
+            const expected = retry.seed.fingerprint(arena, op.store.digest) catch |err| return sql.sqlError(err);
+            const measured = actual.fingerprint(arena, op.store.digest) catch |err| return sql.sqlError(err);
+            if (!std.mem.eql(u8, digest, &expected) or !std.mem.eql(u8, &measured, &expected)) return error.Schema;
+            const saved = state.capabilityCeilings orelse return error.Schema;
+            if (!(engine.admissionWithin(arena, saved, retry.ceiling) catch |err| return sql.sqlError(err))) return error.Schema;
+        }
         try op.emitAccepted(tx, id, row, review);
-        const receipt = try project(arena, .{ ._tag = "Accepted", .receiptId = op.input.key, .runId = id });
+        const receipt = try project(arena, .{ ._tag = "Accepted", .receiptId = op.key, .runId = id });
         const count = try tx.execute(
             "INSERT INTO control_mutations (mutation_key,fingerprint,receipt_json) VALUES (?1,?2,?3)",
             &.{
@@ -348,7 +489,7 @@ const Operation = struct {
         op.wake_id = id;
     }
 
-    fn replay(op: *Operation, tx: *database.Transaction, prior: [2][]const u8) SqlError!void {
+    fn replay(op: *Operation, tx: *database.Transaction, input: Input, prior: [2][]const u8) SqlError!void {
         const arena = op.arena;
         if (!std.mem.eql(u8, prior[0], op.identity.fingerprint)) {
             const message = try std.fmt.allocPrint(arena, "idempotency key {s} was used for another mutation", .{op.identity.key});
@@ -359,7 +500,7 @@ const Operation = struct {
         const tag = json.field(receipt, "_tag") catch return error.Schema;
         if (!std.mem.eql(u8, tag, "Accepted") and !std.mem.eql(u8, tag, "AlreadyApplied")) return error.Schema;
         const key = json.field(receipt, "receiptId") catch return error.Schema;
-        if (!std.mem.eql(u8, key, op.input.key)) return error.Schema;
+        if (!std.mem.eql(u8, key, op.key)) return error.Schema;
         const id = json.field(receipt, "runId") catch return error.Schema;
         var admitted = try op.nativeRun(tx, id);
         defer admitted.deinit();
@@ -369,20 +510,25 @@ const Operation = struct {
         const expected: runs.Launch = .{
             .sequence = identity.sequence,
             .actor = op.principal.actor,
-            .review = .{ .planId = op.input.plan_id, .planDigest = op.input.digest, .executionDigest = pin.executionDigest },
+            .review = .{ .planId = input.plan_id, .planDigest = input.digest, .executionDigest = pin.executionDigest },
         };
         var buffer: [32]u8 = undefined;
         const address = std.fmt.bufPrint(&buffer, "run-{d}", .{identity.sequence}) catch return error.Schema;
         if (!identity.eql(expected) or !std.mem.eql(u8, address, id)) return error.Schema;
+        if (op.request == .retry) {
+            const retry = (try op.readState(row)).retryOf orelse return error.Schema;
+            if (!std.mem.eql(u8, retry.runId, op.request.retry.input.run_id)) return error.Schema;
+        }
         if (row.snapshot.status == .pending and row.cancelRequestedAtMs == null and op.store.handoff != null) {
-            try op.authorizeReplay(tx, id, pin);
+            try op.authorizeReplay(tx, input, row, pin);
             op.wake_id = id;
         }
         op.result = .{ .receipt = try project(arena, .{ ._tag = "AlreadyApplied", .receiptId = key, .runId = id }) };
     }
 
-    fn authorizeReplay(op: *Operation, tx: *database.Transaction, id: []const u8, pin: runs.LaunchReview) SqlError!void {
+    fn authorizeReplay(op: *Operation, tx: *database.Transaction, input: Input, run_row: *const runs.RunRow, pin: runs.LaunchReview) SqlError!void {
         const arena = op.arena;
+        const id = run_row.runId;
         const row = try sql.readTextRow(3, tx, arena, "SELECT card_json, decoded_input_json, decision FROM control_plans WHERE plan_id=?1", pin.planId) orelse return error.Schema;
         if (!std.mem.eql(u8, row[2], "approved")) return error.Schema;
         const card = plans.cardProjection(arena, try sql.decode(arena, row[0]), pin.planId) catch |err| return sql.sqlError(err);
@@ -394,9 +540,9 @@ const Operation = struct {
         };
         const envelope = json.require(card, "envelope") catch return error.Schema;
         const have = canonical.serialize(arena, envelope) catch |err| return sql.sqlError(err);
-        const need = canonical.serialize(arena, op.input.envelope) catch |err| return sql.sqlError(err);
+        const need = canonical.serialize(arena, input.envelope) catch |err| return sql.sqlError(err);
         if (!pin.eql(reviewed) or !std.mem.eql(u8, have, need)) return op.reject(error.LaunchFailed, id);
-        const review: Review = .{
+        var review: Review = .{
             .plan_id = pin.planId,
             .flow = json.field(card, "flowId") catch return error.Schema,
             .digest = json.field(card, "digest") catch return error.Schema,
@@ -406,20 +552,37 @@ const Operation = struct {
             .payload = try sql.decode(arena, row[1]),
             .compiled = card.get("plan"),
         };
+        if (op.request == .retry) {
+            const retry = (try op.seedRetry(tx, review)) orelse return op.reject(error.LaunchFailed, id);
+            const digest = retry.seed.fingerprint(arena, op.store.digest) catch |err| return sql.sqlError(err);
+            const state = try op.readState(run_row);
+            if (!std.mem.eql(u8, state.retryDigest orelse return error.Schema, &digest)) return error.Schema;
+            review.retry = retry;
+        }
         const approval = op.store.approval;
         approval.authorize(approval.context, arena, op.io, op.principal, review) catch |err| return op.reject(err, id);
     }
 
-    fn nativeRun(op: *Operation, tx: *database.Transaction, id: []const u8) SqlError!runs.Read {
-        const backing: engine_store.TransactionStore = .{ .transaction = tx };
-        const store: runs.RunStore = .{
+    fn reader(op: *Operation, backing: *const engine_store.TransactionStore) runs.RunStore {
+        return .{
             .allocator = op.arena,
             .io = op.io,
             .backend = backing.service(),
             .digest = op.store.digest,
             .clock = op.store.clock,
         };
-        return store.get(id) catch |err| return sql.sqlError(err);
+    }
+
+    fn nativeRun(op: *Operation, tx: *database.Transaction, id: []const u8) SqlError!runs.Read {
+        const backing: engine_store.TransactionStore = .{ .transaction = tx };
+        return op.reader(&backing).get(id) catch |err| return sql.sqlError(err);
+    }
+
+    fn readState(op: *Operation, row: *const runs.RunRow) SqlError!engine.State {
+        const state = std.json.parseFromSliceLeaky(engine.State, op.arena, row.stateJson, .{ .allocate = .alloc_always }) catch |err| return sql.sqlError(err);
+        if (state.version != 1 or state.attempt == 0 or native.runStatus(state.status) != row.snapshot.status or
+            ((state.retryOf != null) != (state.retryDigest != null))) return error.Schema;
+        return state;
     }
 
     fn emitAccepted(op: *Operation, tx: *database.Transaction, id: []const u8, row: *const runs.RunRow, review: Review) SqlError!void {
@@ -433,17 +596,18 @@ const Operation = struct {
         const payload = try project(op.arena, .{
             .runId = id,
             .planId = review.plan_id,
-            .digest = op.input.digest,
+            .digest = review.digest,
             .status = "accepted",
             .trigger = if (trigger != null and trigger.? == .object) trigger else null,
             .factVersion = @as(u8, 1),
             .baseline = "created",
+            .retryOf = if (review.retry) |retry| retry.seed.origin else null,
             .run = .{
                 .runId = id,
                 .flowId = review.flow,
                 .status = "accepted",
                 .planId = review.plan_id,
-                .planDigest = op.input.digest,
+                .planDigest = review.digest,
                 .executionDigest = review.execution_digest,
                 .launchedBy = op.principal.actor,
                 .createdAt = row.createdAtMs,
@@ -470,6 +634,29 @@ const Operation = struct {
         return error.Constraint;
     }
 };
+
+fn findRetryNode(nodes: []const graph.PlanNode, state: engine.State, selector: ?[]const u8) error{ NoFailedStep, UnknownStep, AmbiguousStep }!usize {
+    const failed_step = state.status == .failed and state.failure != null and state.firstAttemptAt != null and
+        state.settled.len < nodes.len and nodes[state.settled.len].kind != .merge;
+    if (selector == null) return if (failed_step) state.settled.len else error.NoFailedStep;
+
+    const first = if (state.retryOf) |origin| found: {
+        for (nodes, 0..) |node, index| if (std.mem.eql(u8, origin.step, node.id)) break :found index;
+        return error.UnknownStep;
+    } else 0;
+    const end = state.settled.len + @intFromBool(failed_step);
+    if (first > end) return error.UnknownStep;
+    const name = selector.?;
+    var matched: ?usize = null;
+    for (nodes[first..end], first..) |node, index| {
+        if (node.kind == .merge) continue;
+        const action = if (node.material.body == .object) json.field(node.material.body.object, "action") catch node.id else node.id;
+        if (!std.mem.eql(u8, name, node.id) and !std.mem.eql(u8, name, action)) continue;
+        if (matched != null) return error.AmbiguousStep;
+        matched = index;
+    }
+    return matched orelse error.UnknownStep;
+}
 
 fn project(arena: Allocator, value: anytype) SqlError!json.Json {
     return protocol.objectFrom(arena, value) catch |err| return sql.sqlError(err);

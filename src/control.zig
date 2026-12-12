@@ -57,6 +57,7 @@ pub const Mount = struct {
     planner: ?plan_write.Port = null,
     plan_decisions: ?plan_approval.Port = null,
     run_admission: ?launch.Port = null,
+    retry_service: ?launch.RetryPort = null,
     max_watch_bytes: usize = 8 * 1024 * 1024,
 
     pub fn mounts(mount: *Mount) gateway.Mounts {
@@ -257,7 +258,14 @@ pub const Mount = struct {
             const tag = rpc_json.field(fields, "_tag") catch return died(arena);
             if (std.mem.eql(u8, tag, "Resume"))
                 return mount.resumeRequest(arena, io, access, request, false);
-            if (std.mem.eql(u8, tag, "Retry")) return failed(arena, .{ .Unavailable = "Retry" });
+            if (std.mem.eql(u8, tag, "Retry")) {
+                const port = mount.retry_service orelse return failed(arena, .{ .Unavailable = "Retry" });
+                const input = launch.RetryInput.decode(fields) catch return died(arena);
+                return switch (try port.retry(port.context, arena, io, access, input)) {
+                    .receipt => |result| .{ .success = if (request.discard) .null else result },
+                    .fail => |fault| failed(arena, fault),
+                };
+            }
             if (!std.mem.eql(u8, tag, "Plan")) return died(arena);
             const port = mount.run_admission orelse return failed(arena, .{ .Unavailable = "Run" });
             const input = launch.Input.decode(arena, fields) catch |err| switch (err) {
