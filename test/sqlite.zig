@@ -324,3 +324,7 @@ test "disaster recovery captures, verifies and fences a real SQLite snapshot and
 test "native parked wake delivery uses committed SQLite state" {
     try smithers.engine_store_upstream.wake_parked.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
+
+test "terminal children repair parked parent wakes from committed SQLite evidence" {
+    try smithers.engine_store_upstream.wake_parent_delivery.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}

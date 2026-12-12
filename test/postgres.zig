@@ -129,3 +129,13 @@ test "native parked wake delivery uses committed PostgreSQL state" {
         options.port,
     );
 }
+
+test "terminal children repair parked parent wakes from committed PostgreSQL evidence" {
+    try smithers.engine_store_upstream.wake_parent_delivery.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}

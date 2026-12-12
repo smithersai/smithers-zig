@@ -25,6 +25,7 @@ const plan_selection = @import("plan_selection_store_conformance.zig");
 const plan_selection_debt = @import("plan_selection_debt_sql_conformance.zig");
 const plan_result = @import("plan_result_executor_conformance.zig");
 const plan_boundary = @import("plan_boundary_executor_conformance.zig");
+const plan_compensation = @import("plan_compensation_executor_conformance.zig");
 const migrations = @import("../migrations.zig");
 
 const Allocator = std.mem.Allocator;
@@ -56,6 +57,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     try action_boundary.verify(&writer);
     try action_compensation.verify(&writer);
     try plan_boundary.verify(&writer);
+    try plan_compensation.verify(&writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
     if (@import("builtin").is_test) {
         var tmp = testing.tmpDir(.{});
@@ -116,6 +118,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try action_boundary.verifyReopen(&writer, &other);
     try action_compensation.verify(&writer);
     try plan_boundary.verify(&writer);
+    try plan_compensation.verify(&writer);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }

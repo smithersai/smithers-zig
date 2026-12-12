@@ -25,6 +25,12 @@ pub const Snapshot = wire.Snapshot;
 pub const max_retry_attempts = 4096;
 pub const max_handle_bytes = 1024 * 1024;
 
+pub const ReplayRequest = struct {
+    invocation: attempt.Invocation,
+    owner: runs.OwnerId,
+    generation: u53,
+};
+
 pub const Request = struct {
     invocation: attempt.Invocation,
     owner: runs.OwnerId,
@@ -71,6 +77,22 @@ pub const Outcome = union(enum) {
     preserved: attempt.Disposition,
 };
 
+/// The caller holds its per-key admission permit. This lookup can converge a
+/// finished attempt or seal a durable crossing without a workspace host.
+/// A null result means executing or adopting the attempt would be necessary.
+pub fn replay(attempts: attempt.Store, allocator: Allocator, request: ReplayRequest) Error!Owned(?Result) {
+    const address = try attemptAddress(attempts, request);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    var op: Operation = .{ .attempts = attempts, .request = request, .address = address };
+    try op.transaction(arena.allocator(), .replay);
+    const result: ?Result = if (op.opened) |opened| switch (opened) {
+        .replayed => |recorded| recorded,
+        .ready => return error.InvalidTransaction,
+    } else null;
+    return .{ .arena = arena, .value = result };
+}
+
 pub const Store = struct {
     attempts: attempt.Store,
     permit: Permit,
@@ -78,16 +100,10 @@ pub const Store = struct {
 
     pub fn drive(store: Store, allocator: Allocator, request: Request, body: Body) Error!Owned(Outcome) {
         const writer = store.attempts.history.store.writer;
-        if (writer.client.read_only) return error.InvalidTransaction;
-        const invocation = request.invocation;
-        if (invocation.tier != .compensable or invocation.cache_key != null or invocation.number == 0 or
-            !run_model.identifier(invocation.run) or journal.isCompanionRunId(invocation.run) or
-            !owner_lock.validAddressPart(invocation.flow, 16 * 1024) or !run_model.validOwner(request.owner) or
-            !owner_lock.validAddressPart(request.action_kind, 1024)) return error.InvalidAttempt;
-        if (invocation.number > max_retry_attempts) return error.SnapshotLimitExceeded;
+        if (!owner_lock.validAddressPart(request.action_kind, 1024)) return error.InvalidAttempt;
         if (request.idempotency_key) |key| if (!owner_lock.validAddressPart(key, 16 * 1024)) return error.InvalidAttempt;
-        const key = invocation.key.encode() catch return error.InvalidAttempt;
-        const address: history.Address = .{ .run = invocation.run, .digest = try store.attempts.history.services.digest.digest(&key), .number = invocation.number };
+        const observed: ReplayRequest = .{ .invocation = request.invocation, .owner = request.owner, .generation = request.generation };
+        const address = try attemptAddress(store.attempts, observed);
         const io = writer.io;
         if (!try store.permit.acquire(store.permit.context, io, request)) return error.AttemptAdmissionRejected;
         defer {
@@ -99,7 +115,12 @@ pub const Store = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const scratch = arena.allocator();
-        var op: Operation = .{ .store = store, .request = request, .address = address };
+        var op: Operation = .{
+            .attempts = store.attempts,
+            .request = observed,
+            .address = address,
+            .execution = if (store.host != null) .{ .permit = store.permit, .request = request } else null,
+        };
         try op.transaction(scratch, .open);
         switch (op.opened orelse return error.InvalidTransaction) {
             .replayed => |recorded| return .{ .arena = arena, .value = .{ .replayed = recorded } },
@@ -160,6 +181,7 @@ const Retained = struct { adopted: bool, earliest_handle: ?Handle = null, previo
 const Opened = union(enum) { replayed: Result, ready: Retained };
 const Phase = union(enum) {
     open,
+    replay,
     check,
     anchor: struct { snapshot: Snapshot, handle: Handle },
     intended,
@@ -170,21 +192,22 @@ const Phase = union(enum) {
 };
 
 const Operation = struct {
-    store: Store,
-    request: Request,
+    attempts: attempt.Store,
+    request: ReplayRequest,
     address: history.Address,
+    execution: ?struct { permit: Permit, request: Request } = null,
     opened: ?Opened = null,
 
     fn transaction(op: *Operation, allocator: Allocator, phase: Phase) Error!void {
         var transaction_body: TransactionBody = .{ .op = op, .allocator = allocator, .phase = phase };
-        op.store.attempts.history.store.writer.write(.{ .context = &transaction_body, .run = TransactionBody.apply }) catch |err| {
+        op.attempts.history.store.writer.write(.{ .context = &transaction_body, .run = TransactionBody.apply }) catch |err| {
             if (err == error.InvalidStatement) if (transaction_body.refusal) |reason| return reason;
             return err;
         };
     }
 
     fn closeCancelled(op: *Operation, allocator: Allocator) Error {
-        const io = op.store.attempts.history.store.writer.io;
+        const io = op.attempts.history.store.writer.io;
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         op.transaction(allocator, .{ .preserve = .released }) catch |reason| return reason;
@@ -193,7 +216,7 @@ const Operation = struct {
 
     fn fence(op: *const Operation, tx: *Tx) Error!void {
         const scope: owner_lock.Scope = .{ .execution = op.address.run, .flow = op.request.invocation.flow, .owner = op.request.owner };
-        const consensus = op.store.attempts.consensus;
+        const consensus = op.attempts.consensus;
         if (!try scope.matches(tx) or !try consensus.vtable.guard(consensus.context, tx, op.address.run, scope.owner)) return error.FenceLost;
         if (tx.writer.client.dialect == .postgres)
             _ = try tx.execute("LOCK TABLE flows_journal_events, flows_journal_checkpoints, flows_journal_generations IN SHARE ROW EXCLUSIVE MODE", &.{}, null);
@@ -203,8 +226,9 @@ const Operation = struct {
     fn apply(op: *Operation, tx: *Tx, allocator: Allocator, phase: Phase, output: Allocator) Error!void {
         try op.fence(tx);
         const held = try rows.get(tx, allocator, op.address, true) orelse {
+            if (phase == .replay) return;
             if (phase != .open) return error.FenceLost;
-            if (op.store.host == null) return error.SnapshotBoundaryRequired;
+            if (op.execution == null) return error.SnapshotBoundaryRequired;
             const meta = try op.declaration(allocator);
             if (!try rows.insert(tx, op.address, try op.now(tx), try wire.encode(allocator, meta))) return error.AttemptAdmissionRejected;
             try op.announce(tx, allocator, .started);
@@ -219,7 +243,7 @@ const Operation = struct {
             std.meta.stringToEnum(wire.Crossing, wire.string(value) orelse return error.DecodeFailed) orelse return error.DecodeFailed
         else
             null;
-        if (phase == .open) return op.resumeAttempt(tx, allocator, output, held, &meta, crossing);
+        if (phase == .open or phase == .replay) return op.resumeAttempt(tx, allocator, output, held, &meta, crossing, phase == .open);
         if (!equal(held.state, "running") or held.finished != null) return error.AttemptConflict;
         const owner = try wire.decodeOwner(meta.object.get("admittedBy") orelse return error.FenceLost);
         if (!owner.eql(op.request.owner)) return error.FenceLost;
@@ -227,7 +251,7 @@ const Operation = struct {
         const saved = try wire.decodeSnapshot(meta);
         const snapshot = if (phase == .anchor) phase.anchor.snapshot else saved orelse return error.SnapshotUnavailable;
         switch (phase) {
-            .open, .check => unreachable,
+            .open, .replay, .check => unreachable,
             .anchor => |anchor| {
                 if (crossing == .succeeded) return error.AttemptConflict;
                 if (saved) |old| {
@@ -244,7 +268,7 @@ const Operation = struct {
                     try wire.setHandle(&meta, allocator, if (handle) |parsed| parsed.value else null);
                     try patch(tx, allocator, op.address, meta);
                 } else if (saved == null) try patch(tx, allocator, op.address, meta);
-                try wire.snapshotEvent(op.store.attempts.history, tx, allocator, op.request.owner, op.address, snapshot);
+                try wire.snapshotEvent(op.attempts.history, tx, allocator, op.request.owner, op.address, snapshot);
             },
             .intended => {
                 if (crossing == .succeeded or held.success != null) return error.AttemptConflict;
@@ -277,7 +301,7 @@ const Operation = struct {
         }
     }
 
-    fn resumeAttempt(op: *Operation, tx: *Tx, allocator: Allocator, output: Allocator, held: rows.Row, meta: *Json, crossing: ?wire.Crossing) Error!void {
+    fn resumeAttempt(op: *Operation, tx: *Tx, allocator: Allocator, output: Allocator, held: rows.Row, meta: *Json, crossing: ?wire.Crossing, execute: bool) Error!void {
         const saved = try wire.decodeSnapshot(meta.*);
         if (held.success) |result| (try attempt.cause.parseJson(allocator, result, false)).deinit();
         if (held.failure) |cause| (try attempt.cause.parseJson(allocator, cause, false)).deinit();
@@ -290,14 +314,15 @@ const Operation = struct {
                 return;
             }
             if (held.success != null or (crossing != null and saved == null)) return error.DecodeFailed;
-            if (op.store.host == null) return error.SnapshotBoundaryRequired;
+            if (!execute) return;
+            const execution = op.execution orelse return error.SnapshotBoundaryRequired;
             const old_owner = try wire.decodeOwner(meta.object.get("admittedBy") orelse return error.AttemptAdmissionRejected);
-            const permit = op.store.permit;
-            if (!try permit.quiescent(permit.context, tx, op.request, old_owner)) return error.AttemptAdmissionRejected;
+            const permit = execution.permit;
+            if (!try permit.quiescent(permit.context, tx, execution.request, old_owner)) return error.AttemptAdmissionRejected;
             const store_runs: runs.Store = .{
                 .writer = tx.writer,
-                .clock = op.store.attempts.clock,
-                .consensus = op.store.attempts.consensus,
+                .clock = op.attempts.clock,
+                .consensus = op.attempts.consensus,
                 .transitions = .none,
             };
             const heartbeat = store_runs.applyInTransaction(tx, op.address.run, .{ .heartbeat = .{ .owner = op.request.owner, .now_ms = try op.now(tx) } }) catch |err| return switch (err) {
@@ -376,11 +401,12 @@ const Operation = struct {
     }
 
     fn announce(op: *const Operation, tx: *Tx, allocator: Allocator, phase: history.Phase) Error!void {
-        try op.store.attempts.history.append(tx, allocator, op.request.owner, op.address, .compensable, null, phase);
+        try op.attempts.history.append(tx, allocator, op.request.owner, op.address, .compensable, null, phase);
     }
 
     fn effect(op: *const Operation, tx: *Tx, allocator: Allocator, snapshot: Snapshot, status: wire.Status, value: ?Json) Error!void {
-        return wire.effectEvent(op.store.attempts.history, tx, allocator, op.request.owner, op.address, snapshot, op.request.action_kind, op.request.idempotency_key, status, value);
+        const request = (op.execution orelse return error.SnapshotBoundaryRequired).request;
+        return wire.effectEvent(op.attempts.history, tx, allocator, op.request.owner, op.address, snapshot, request.action_kind, request.idempotency_key, status, value);
     }
 
     fn finish(op: *const Operation, tx: *Tx, allocator: Allocator, status: history.Final, failure: ?[]const u8, meta: ?[]const u8) Error!void {
@@ -389,7 +415,7 @@ const Operation = struct {
     }
 
     fn now(op: *const Operation, tx: *Tx) Error!i64 {
-        const clock = op.store.attempts.clock;
+        const clock = op.attempts.clock;
         const stamp = clock.now_ms(clock.context, tx.writer.io) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |problem| return problem,
             else => return error.InvalidAttempt,
@@ -408,6 +434,7 @@ const TransactionBody = struct {
     fn apply(context: ?*anyopaque, tx: *Tx) db.DatabaseError!void {
         const body: *TransactionBody = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
         body.refusal = null;
+        if (body.phase == .open or body.phase == .replay) body.op.opened = null;
         var scratch: std.heap.ArenaAllocator = .init(body.allocator);
         defer scratch.deinit();
         body.op.apply(tx, scratch.allocator(), body.phase, body.allocator) catch |err| switch (err) {
@@ -484,6 +511,17 @@ fn patchCrossed(tx: *Tx, address: history.Address, meta: []const u8, value: ?[]c
         .{ .text = address.run },                         .{ .text = &address.digest }, .{ .integer = address.number }, .{ .text = meta },
         if (value) |bytes| .{ .text = bytes } else .null,
     }, null) != 1) return error.FenceLost;
+}
+
+fn attemptAddress(attempts: attempt.Store, request: ReplayRequest) Error!history.Address {
+    if (attempts.history.store.writer.client.read_only) return error.InvalidTransaction;
+    const invocation = request.invocation;
+    if (invocation.tier != .compensable or invocation.cache_key != null or invocation.number == 0 or
+        !run_model.identifier(invocation.run) or journal.isCompanionRunId(invocation.run) or
+        !owner_lock.validAddressPart(invocation.flow, 16 * 1024) or !run_model.validOwner(request.owner)) return error.InvalidAttempt;
+    if (invocation.number > max_retry_attempts) return error.SnapshotLimitExceeded;
+    const key = invocation.key.encode() catch return error.InvalidAttempt;
+    return .{ .run = invocation.run, .digest = try attempts.history.services.digest.digest(&key), .number = invocation.number };
 }
 
 fn copySnapshot(allocator: Allocator, value: Snapshot) Allocator.Error!Snapshot {
