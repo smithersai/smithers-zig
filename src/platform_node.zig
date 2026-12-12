@@ -43,6 +43,8 @@ pub const TrustedProcess = trusted_process.TrustedProcess;
 pub const ProcessProgram = trusted_process.Program;
 pub const ProcessPort = trusted_process.Port;
 pub const ProcessError = trusted_process.Error;
+pub const ProcessActivation = trusted_process.Activation;
+pub const PreparedProcess = trusted_process.Prepared;
 pub const process_ledger = @import("platform_node/process_ledger.zig");
 pub const process_recovery = @import("platform_node/process_recovery.zig");
 

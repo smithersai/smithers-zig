@@ -221,6 +221,7 @@ test "trusted process records timeout and cancellation only after reaping its di
             .ledger = .{ .journal = log, .options = .{ .host_id = "tracked", .owner_pid = 1, .incarnation = "previous" } },
             .claim = .{ .context = &tracked, .birth = Tracked.birth },
             .clock = .{ .now = Tracked.now },
+            .start = .observe_started,
         },
     };
     var request = command(argv);
@@ -321,4 +322,138 @@ test "trusted process rejects Linux pre-exec failure and retains startup resourc
         .stdout = .pipe,
         .stderr = .pipe,
     }));
+}
+
+test "prepared trusted process gates filesystem effects on a committed spawn receipt" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Fixture = struct {
+        dir: Dir,
+        memory: *journal.MemoryStore,
+        mode: enum { commit, refuse, move } = .commit,
+        spawn_writes: usize = 0,
+        next_birth: u8 = 0,
+        marker: []const u8 = "nested/first",
+
+        fn birth(context: ?*anyopaque, _: Allocator, _: Io, child: *const Child) ledger.Error!ledger.Birth {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidProcessRecord));
+            if (child.id == null) return error.ProcessIdentityUnavailable;
+            fixture.next_birth += 1;
+            return @splat(fixture.next_birth);
+        }
+
+        fn append(context: *anyopaque, run_io: Io, event: journal.PreparedAppend, fence: journal.Fence, hash: journal.Fingerprint) journal.JournalError!journal.DurableReceipt {
+            const fixture: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, event.event_type, ledger.spawned_event_type)) {
+                fixture.spawn_writes += 1;
+                // This callback runs before the durable receipt can commit. A
+                // marker at this point proves the target ran while unrecorded.
+                fixture.dir.access(run_io, fixture.marker, .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        if (fixture.mode == .refuse) return error.SinkFailed;
+                        if (fixture.mode == .move) {
+                            fixture.dir.rename("nested", fixture.dir, "parked", run_io) catch return error.ProjectionFailed;
+                            fixture.dir.createDirPath(run_io, "nested") catch return error.ProjectionFailed;
+                        }
+                        const destination = fixture.memory.store();
+                        return destination.vtable.append(destination.context, run_io, event, fence, hash);
+                    },
+                    else => return error.ProjectionFailed,
+                };
+                return error.ProjectionFailed;
+            }
+            const destination = fixture.memory.store();
+            return destination.vtable.append(destination.context, run_io, event, fence, hash);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..length], .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
+    defer ceiling.deinit();
+    var memory: journal.MemoryStore = .init(allocator);
+    defer memory.deinit();
+    var fixture: Fixture = .{ .dir = tmp.dir, .memory = &memory };
+    var hooks = memory.store().vtable.*;
+    hooks.append = Fixture.append;
+    const log: journal.Journal = .{ .io = io, .store = .{ .context = &fixture, .vtable = &hooks }, .redactor = .structural, .digest = .standard };
+    const exe = "/usr/bin/touch";
+    const first = &.{ exe, "first" };
+    var trusted: bun.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = null, .check = allow },
+        .program = .{ .argv = first },
+        .tracker = .{
+            .ledger = .{ .journal = log, .options = .{ .host_id = "prepared", .owner_pid = 1, .incarnation = "before" } },
+            .claim = .{ .context = &fixture, .birth = Fixture.birth },
+        },
+    };
+    if (comptime builtin.os.tag != .linux) {
+        try std.testing.expectError(error.ProcessPreparationUnavailable, trusted.run(allocator, io, command(first)));
+        try std.testing.expectEqual(0, fixture.spawn_writes);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "nested/first", .{}));
+        return;
+    }
+    const spawned = try trusted.run(allocator, io, command(first));
+    defer freeResult(spawned);
+    try std.testing.expect(spawned.term.success());
+    try tmp.dir.access(io, "nested/first", .{});
+
+    fixture.mode = .refuse;
+    fixture.marker = "nested/refused";
+    const refused = &.{ exe, "refused" };
+    trusted.program.argv = refused;
+    try std.testing.expectError(error.ProcessLedgerWriteFailed, trusted.run(allocator, io, command(refused)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "nested/refused", .{}));
+
+    fixture.mode = .move;
+    fixture.marker = "nested/moved";
+    const moved = &.{ exe, "moved" };
+    trusted.program.argv = moved;
+    try std.testing.expectError(error.PermissionDenied, trusted.run(allocator, io, command(moved)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "nested/moved", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "parked/moved", .{}));
+    try std.testing.expectEqual(3, fixture.spawn_writes);
+    try std.testing.expectEqual(3, fixture.next_birth);
+
+    var history = try memory.store().vtable.entries(memory.store().context, io, allocator, .{ .run_id = "flows.host:prepared", .limit = 8 }, null);
+    defer history.deinit();
+    try std.testing.expectEqual(4, history.entries.len);
+    for (history.entries, 0..) |entry, index| {
+        try std.testing.expectEqualStrings(if (index % 2 == 0) ledger.spawned_event_type else ledger.exited_event_type, entry.event_type);
+    }
+}
+
+test "prepared trusted process exits inert when its private control channel closes" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = "/usr/bin/touch";
+    const executable = try Dir.openFileAbsolute(io, exe, .{ .follow_symlinks = false, .allow_directory = false });
+    defer executable.close(io);
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    const native = node.ProcessPort.native;
+    const until: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    var staged = try native.prepare.?(native.context, allocator, io, .{
+        .exe = .{ .file = executable },
+        .cwd = .{ .dir = tmp.dir },
+        .argv = &.{ exe, "marker" },
+        .environ_map = &environment,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }, until);
+    errdefer native.reap(native.context, io, &staged.child) catch |err| std.log.err("reaping prepared fixture: {t}", .{err});
+    staged.activation.close(&staged.activation.state, io);
+    const term = while (until.durationFromNow(io).raw.nanoseconds > 0) {
+        if (try native.poll(native.context, io, &staged.child)) |status| break status;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(term == .exited and term.exited == 126);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
 }

@@ -93,6 +93,9 @@ pub const Tracker = struct {
     ledger: Ledger,
     claim: Claim,
     clock: Clock = .{},
+    /// Observation records an already launched child. Prepared tracking
+    /// requires a platform port that can keep it gated until commit.
+    start: enum { prepared, observe_started } = .prepared,
 
     pub fn startedAt(tracker: Tracker, io: Io) i64 {
         return tracker.clock.now(tracker.clock.context, io);

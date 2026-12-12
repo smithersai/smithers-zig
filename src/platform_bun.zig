@@ -15,6 +15,8 @@ pub const TrustedProcess = node.TrustedProcess;
 pub const ProcessProgram = node.ProcessProgram;
 pub const ProcessPort = node.ProcessPort;
 pub const ProcessError = node.ProcessError;
+pub const ProcessActivation = node.ProcessActivation;
+pub const PreparedProcess = node.PreparedProcess;
 pub const process_ledger = node.process_ledger;
 pub const process_recovery = node.process_recovery;
 

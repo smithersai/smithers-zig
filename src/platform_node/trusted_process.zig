@@ -16,6 +16,8 @@ const File = Io.File;
 const Env = std.process.Environ.Map;
 pub const Error = process_io.Error;
 pub const Port = process_io.Port;
+pub const Activation = process_io.Activation;
+pub const Prepared = process_io.Prepared;
 
 const max_arguments = 128;
 const max_argument_bytes = 64 * 1024;
@@ -23,6 +25,16 @@ const max_environment_entries = 128;
 const max_environment_bytes = 64 * 1024;
 const max_capture_bytes = 4 * 1024 * 1024;
 const max_timeout_ns = 300 * std.time.ns_per_s;
+
+const ActivationCwd = struct {
+    dir: Dir,
+    resource: []const u8,
+
+    fn check(context: *const anyopaque, io: Io) Error!void {
+        const cwd: *const ActivationCwd = @ptrCast(@alignCast(context));
+        publication.verifyDirectory(cwd.dir, io, cwd.resource) catch |err| return publication.ioError(err);
+    }
+};
 
 pub const Program = struct {
     /// Immutable host configuration for the adapter lifetime. On POSIX the
@@ -75,6 +87,7 @@ pub const TrustedProcess = struct {
         var env = try copyEnvironment(allocator, process.program.environment);
         defer env.deinit();
         publication.verifyDirectory(cwd, io, target.resource) catch |err| return publication.ioError(err);
+        const activation_cwd: ActivationCwd = .{ .dir = cwd, .resource = target.resource };
         return process_io.run(allocator, io, process.port, .{
             // Linux can execute the held file. Darwin uses the verified system
             // pathname, whose components are immutable to this process's UID.
@@ -85,7 +98,7 @@ pub const TrustedProcess = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
-        }, command, deadline, process.tracker);
+        }, command, deadline, process.tracker, .{ .context = &activation_cwd, .check = ActivationCwd.check });
     }
 
     fn validate(process: TrustedProcess, command: kernel.Command) Error!void {
@@ -124,6 +137,7 @@ pub const TrustedProcess = struct {
         return process.runResolved(allocator, io, target, command) catch |err| switch (err) {
             error.NotFound, error.SpawnFailed, error.CleanupFailed, error.ProcessIdentityUnavailable, error.ProcessLedgerWriteFailed => error.HostUnavailable,
             error.TimedOut => error.ResourceLimit,
+            error.ProcessPreparationUnavailable => error.ProcessConfinementUnavailable,
             inline else => |host_error| host_error,
         };
     }
