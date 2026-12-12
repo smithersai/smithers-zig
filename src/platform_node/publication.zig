@@ -50,12 +50,22 @@ pub const Staged = struct {
     file: File,
     published: bool = false,
 
+    pub const Validation = struct {
+        context: *const anyopaque,
+        check: *const fn (*const anyopaque, Io) Error!void,
+    };
+
     pub fn create(dir: Dir, io: Io, leaf: []const u8, entropy: Entropy) Error!Staged {
+        return createChecked(dir, io, leaf, entropy, null);
+    }
+
+    pub fn createChecked(dir: Dir, io: Io, leaf: []const u8, entropy: Entropy, validation: ?Validation) Error!Staged {
         for (0..16) |_| {
             var random: [16]u8 = undefined;
             try entropy.fill(entropy.context, io, &random);
             const name = ".smithers-".* ++ std.fmt.bytesToHex(random, .lower) ++ ".tmp".*;
             if (std.ascii.eqlIgnoreCase(leaf, &name)) continue;
+            if (validation) |guard| try guard.check(guard.context, io);
             const file = dir.createFile(io, &name, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
                 else => return ioError(err),
@@ -105,11 +115,15 @@ pub const Staged = struct {
     }
 
     pub fn abort(staged: Staged, dir: Dir, io: Io, observer: ?Observer, cause: Error) Error {
-        if (staged.published) return cause;
+        staged.discard(dir, io) catch |err| return report(observer, .cleanup, err);
+        return cause;
+    }
+
+    pub fn discard(staged: Staged, dir: Dir, io: Io) error{CleanupFailed}!void {
+        if (staged.published) return;
         const shield = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(shield);
-        staged.cleanup(dir, io) catch |err| return report(observer, .cleanup, err);
-        return cause;
+        try staged.cleanup(dir, io);
     }
 
     fn cleanup(staged: Staged, dir: Dir, io: Io) error{CleanupFailed}!void {

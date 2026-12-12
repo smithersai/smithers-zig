@@ -11,6 +11,7 @@ const publication = @import("publication.zig");
 const removal = @import("removal.zig");
 const directory_rename = @import("directory_rename.zig");
 const directory_create = @import("directory_create.zig");
+const file_copy = @import("file_copy.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -64,6 +65,7 @@ pub const GuardedFileSystem = struct {
     remover: removal.Remover = .native,
     directory_creator: DirectoryCreator = .native,
     directory_sync: publication.DirectorySync = .native,
+    copy_entropy: publication.Entropy = .system,
     observer: ?publication.Observer = null,
 
     pub const DirectoryRenameAuthority = directory_rename.Authority;
@@ -74,6 +76,8 @@ pub const GuardedFileSystem = struct {
     pub const DirectoryCreation = directory_create.Report;
     pub const DirectoryCreationError = directory_create.Error;
     pub const DirectoryRecovery = directory_create.Recovery;
+    pub const CopyFileIsolation = file_copy.Isolation;
+    pub const CopyFileOptions = file_copy.Options;
 
     pub fn makeDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, options: MakeDirectoryOptions) DirectoryCreationError!DirectoryCreation {
         return service.creation().make(allocator, io, name, options);
@@ -81,6 +85,105 @@ pub const GuardedFileSystem = struct {
 
     pub fn recoverDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, evidence: *const DirectoryRecovery) DirectoryCreationError!void {
         return service.creation().recover(allocator, io, evidence);
+    }
+
+    /// Copies a bounded regular-file snapshot within the isolated root.
+    /// Replacement uses a fresh inode and ordinary source permission bits.
+    pub fn copyFile(service: GuardedFileSystem, allocator: Allocator, io: Io, isolation: CopyFileIsolation, from: []const u8, to: []const u8, options: CopyFileOptions) Error!void {
+        if (from.len > capability.max_resource_length or to.len > capability.max_resource_length) return error.ResourceLimit;
+        const source_path = try service.absolute(allocator, from);
+        defer allocator.free(source_path);
+        const target_path = try service.absolute(allocator, to);
+        defer allocator.free(target_path);
+        const root_name = service.root.rootPath();
+        if (eql(u8, source_path, root_name) or eql(u8, target_path, root_name)) return error.PermissionDenied;
+        const resolver: file_copy.Resolver = .{ .root = service.root, .probe = service.probe, .pins = service.mutator };
+        const root = try resolver.identity(io);
+        const source = try resolver.open(allocator, io, root, source_path);
+        defer source.deinit(allocator, io);
+        const target = try resolver.open(allocator, io, root, target_path);
+        defer target.deinit(allocator, io);
+        try service.authorize(allocator, io, .@"fs:read", source.resource);
+        try resolver.verify(io, root, source);
+        try service.authorize(allocator, io, .@"fs:write", target.resource);
+        try isolation.check(isolation.context, allocator, io, root_name, service.root.root, root);
+        try resolver.verify(io, root, source);
+        try resolver.verify(io, root, target);
+        const initial = source.initial orelse return error.NotFound;
+
+        if (options.no_clobber and target.initial != null) return error.AlreadyExists;
+        const input = try resolver.access(io, source, .read);
+        defer input.close(io);
+        const prior = if (target.initial) |expected| blk: {
+            if (sameIdentity(initial.identity, expected.identity)) return;
+            break :blk try resolver.access(io, target, .write);
+        } else null;
+        defer if (prior) |file| file.close(io);
+        const bytes = try resolver.contents(allocator, io, input, initial);
+        defer allocator.free(bytes);
+        const check: CopyStage = .{ .resolver = resolver, .root = root, .source = source, .target = target, .input = input, .bytes = bytes };
+        var staged = try publication.Staged.createChecked(target.dir, io, target.leaf, service.copy_entropy, .{
+            .context = &check,
+            .check = CopyStage.beforeCreate,
+        });
+        defer staged.file.close(io);
+        const mode: Io.File.Permissions = .fromMode(initial.mode & 0o777);
+        service.publishCopy(io, check, prior, mode, &staged) catch |err| {
+            staged.discard(target.dir, io) catch |cleanup| return publication.report(service.observer, .cleanup, cleanup);
+            return err;
+        };
+    }
+
+    const CopyStage = struct {
+        resolver: file_copy.Resolver,
+        root: metadata.Identity,
+        source: file_copy.Operand,
+        target: file_copy.Operand,
+        input: Io.File,
+        bytes: []const u8,
+
+        fn beforeCreate(context: *const anyopaque, io: Io) publication.Error!void {
+            const guard: *const CopyStage = @ptrCast(@alignCast(context));
+            try guard.verify(io);
+        }
+
+        fn verify(check: CopyStage, io: Io) publication.Error!void {
+            try check.resolver.verify(io, check.root, check.source);
+            if (!try publication.matches(check.input, io, check.bytes)) return error.FileChanged;
+            try check.resolver.verify(io, check.root, check.source);
+            try check.resolver.verify(io, check.root, check.target);
+        }
+    };
+
+    fn publishCopy(service: GuardedFileSystem, io: Io, check: CopyStage, prior: ?Io.File, mode: Io.File.Permissions, staged: *publication.Staged) Error!void {
+        const target = check.target;
+        const resolver = check.resolver;
+        try staged.prepare(target.dir, io, target.leaf, check.bytes, mode, service.observer);
+        try io.checkCancel();
+        const shield = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(shield);
+        try staged.validate(target.dir, io, check.bytes, mode);
+        try check.verify(io);
+        const prepared = try resolver.describe(io, staged.file);
+        if (prepared.identity.device != check.root.device) return error.PermissionDenied;
+        if (prior) |file| {
+            const expected = target.initial orelse return error.FileChanged;
+            if (!file_copy.sameVersion(expected, try resolver.describe(io, file))) return error.FileChanged;
+            if (prepared.uid != expected.uid or prepared.gid != expected.gid) return error.PermissionDenied;
+        }
+        const basename = std.posix.toPosixPath(&staged.name) catch return error.ResourceLimit;
+        const rename_mode: Rename.Mode = if (prior == null) .exclusive else .replace;
+        try service.renamer.move(service.renamer.context, io, target.dir, std.mem.sliceTo(&basename, 0), target.dir, target.leaf, rename_mode);
+        staged.published = true;
+        service.directory_sync.run(io, target.dir) catch return service.uncertain(.flush);
+        resolver.verify(io, check.root, check.source) catch return service.uncertain(.validate);
+        resolver.verifyParent(io, check.root, target) catch return service.uncertain(.validate);
+        const named = (resolver.measure(io, target.dir, target.leaf) catch return service.uncertain(.validate)) orelse
+            return service.uncertain(.validate);
+        const held = resolver.describe(io, staged.file) catch return service.uncertain(.validate);
+        if (!file_copy.sameFile(prepared, named) or !file_copy.sameFile(prepared, held) or
+            !(publication.matches(staged.file, io, check.bytes) catch return service.uncertain(.validate)))
+            return service.uncertain(.validate);
     }
 
     fn creation(service: GuardedFileSystem) directory_create.Service {
