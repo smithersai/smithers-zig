@@ -59,8 +59,29 @@ pub const Store = struct {
         _ = try store.exec("DELETE FROM main.shared_sqlite_replies WHERE client=?", &.{.{ .text = client }}, null);
     }
 
+    /// The caller owns the next persisted client name.
+    pub fn nextClient(store: Store, after: []const u8) db.DatabaseError!?[]u8 {
+        var next: ClientRead = .{ .allocator = store.allocator };
+        errdefer if (next.value) |value| store.allocator.free(value);
+        _ = try store.exec("SELECT client FROM main.shared_sqlite_commits WHERE client > ? ORDER BY client LIMIT 1", &.{.{ .text = after }}, .{ .context = &next, .row = ClientRead.take });
+        return next.value;
+    }
+
     fn exec(store: Store, statement: []const u8, params: []const db.Value, sink: ?db.RowSink) db.DatabaseError!u64 {
         return store.connection.execute(store.allocator, store.io, statement, params, sink);
+    }
+};
+
+const ClientRead = struct {
+    allocator: Allocator,
+    value: ?[]u8 = null,
+
+    fn take(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
+        const read: *ClientRead = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (read.value != null or fields.len != 1 or fields[0].value != .text) return error.InvalidStatement;
+        const client = fields[0].value.text;
+        if (!wire.validName(client) or std.mem.findScalar(u8, client, '/') != null) return error.InvalidStatement;
+        read.value = try read.allocator.dupe(u8, client);
     }
 };
 

@@ -212,12 +212,20 @@ pub const Subscription = struct {
     }
 
     pub fn take(queue: *Subscription) Error!Message {
+        return queue.takeWithin(.none) catch |err| switch (err) {
+            error.Timeout => unreachable,
+            else => |failure| return failure,
+        };
+    }
+
+    pub fn takeWithin(queue: *Subscription, timeout: std.Io.Timeout) (Error || error{Timeout})!Message {
         const port = queue.port;
         try port.mutex.lock(port.io);
         defer port.mutex.unlock(port.io);
+        const deadline = timeout.toDeadline(port.io);
         while (true) {
             if (try queue.shift()) |message| return message;
-            try queue.changed.wait(port.io, &port.mutex);
+            try queue.changed.waitTimeout(port.io, &port.mutex, deadline);
         }
     }
 

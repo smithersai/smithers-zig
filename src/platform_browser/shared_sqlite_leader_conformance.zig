@@ -60,6 +60,12 @@ pub fn sqliteConformance(allocator: Allocator, host_io: Io, library_path: []cons
         try rowNumber(commit.reply.executed.results.?.array.items[0], 3);
         try std.testing.expect(!commit.reply.executed.open);
         try std.testing.expect(!try first.reap(tab_name));
+        const first_client = (try first.nextReapClient(allocator, null, true)).?;
+        defer allocator.free(first_client.client);
+        try std.testing.expectEqualStrings("single", first_client.client);
+        const next_client = (try first.nextReapClient(allocator, first_client.client, true)).?;
+        defer allocator.free(next_client.client);
+        try std.testing.expectEqualStrings(tab_name, next_client.client);
     }
 
     var connection = try sqlite.Connection.open(&library, host_io, path, .{});

@@ -9,7 +9,7 @@ pub const Statement = wire.Statement;
 pub const filename = "app.db";
 pub const max_recoveries: u8 = 3;
 
-pub const ExchangeError = Allocator.Error || Io.Cancelable || error{ TransportUnavailable, TabChannelOverflow, InvalidSqlProtocol, SqlFrameTooLarge };
+pub const ExchangeError = Allocator.Error || Io.Cancelable || error{ TransportUnavailable, TabChannelOverflow, InvalidSqlProtocol, SqlFrameTooLarge, LeaderTimeout };
 pub const Error = ExchangeError || error{ ClientClosed, RequestIdExhausted, InvalidConfiguration };
 
 pub const Exchange = struct {
@@ -99,6 +99,14 @@ pub const Client = struct {
         client.abandon();
         client.allocator.free(client.id);
         client.* = undefined;
+    }
+
+    /// Release the answerable scope after the transport has stopped and
+    /// callers have joined, while keeping the client value available to deinit.
+    pub fn disconnect(client: *Client) void {
+        client.gate.lockUncancelable(client.io);
+        defer client.gate.unlock(client.io);
+        client.abandon();
     }
 
     /// A reply owns its parsed data. A Failed reply retains the upstream

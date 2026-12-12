@@ -9,6 +9,8 @@ pub const Ticket = struct {
     context: ?*anyopaque,
     /// Resolves when a steal displaces this holder, even if it arrived before this wait.
     await_lost: *const fn (?*anyopaque, std.Io) std.Io.Cancelable!void,
+    /// Optional snapshot of remembered loss for cooperative host loops.
+    poll_lost: ?*const fn (?*anyopaque) bool = null,
     /// Release exactly this acquisition. Releasing a stolen ticket cannot affect its successor.
     release: *const fn (?*anyopaque, std.Io) void,
 };
@@ -26,6 +28,12 @@ pub const Held = struct {
     pub fn lost(held: *const Held) Error!void {
         const ticket = held.ticket orelse return error.LockManagerRefused;
         return ticket.await_lost(ticket.context, held.io);
+    }
+
+    pub fn pollLost(held: *const Held) ?bool {
+        const ticket = held.ticket orelse return true;
+        const poll = ticket.poll_lost orelse return null;
+        return poll(ticket.context);
     }
 
     /// The caller must first join any wait on the same Held value.

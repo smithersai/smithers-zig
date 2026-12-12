@@ -25,6 +25,7 @@ const RunError = Error || error{ TransactionLost, TransactionUndecided, Transact
 pub const Clock = struct { context: ?*anyopaque, now_ms: *const fn (?*anyopaque, Io) i64 };
 pub const Limits = struct { frame_bytes: usize = 1024 * 1024, tabs: usize = 1024 };
 pub const ready = "{\"_tag\":\"Ready\"}";
+pub const ReapCandidate = struct { client: []u8, active: bool };
 
 const Request = struct {
     _tag: []const u8,
@@ -59,22 +60,30 @@ pub const Leader = struct {
     /// The host supplies the exclusive app.db connection and lock manager.
     /// WAL and synchronous FULL settings belong to the connection provider.
     pub fn init(allocator: Allocator, io: Io, sql: guard.Port, manager: locks.Service, clock: Clock, engine: []const u8, name: []const u8, limits: Limits) Error!Leader {
+        var election = (try manager.tryHold(engine)) orelse return error.LeaderBusy;
+        errdefer election.deinit();
+        return initHeld(allocator, io, sql, manager, clock, engine, name, limits, &election);
+    }
+
+    /// The caller acquired the engine lock before opening its database.
+    /// Transfers the election only after the leader is successfully built.
+    pub fn initHeld(allocator: Allocator, io: Io, sql: guard.Port, manager: locks.Service, clock: Clock, engine: []const u8, name: []const u8, limits: Limits, election: *locks.Held) Error!Leader {
         if (!wire.validName(engine) or !wire.validName(name) or limits.frame_bytes < 256 or limits.frame_bytes > begin_limit or
-            limits.tabs == 0 or limits.tabs > 16_384 or sql.connection.dialect != .sqlite or sql.connection.read_only)
+            limits.tabs == 0 or limits.tabs > 16_384 or sql.connection.dialect != .sqlite or sql.connection.read_only or election.ticket == null)
             return error.InvalidConfiguration;
         const owned_engine = try allocator.dupe(u8, engine);
         errdefer allocator.free(owned_engine);
         const owned_name = try allocator.dupe(u8, name);
         errdefer allocator.free(owned_name);
-        var election = (try manager.tryHold(engine)) orelse return error.LeaderBusy;
-        errdefer election.deinit();
         if (!sql.autocommit(sql.context)) return error.InvalidConfiguration;
+        const held = election.*;
+        election.ticket = null;
         return .{
             .allocator = allocator,
             .io = io,
             .sql = sql,
             .lock_service = manager,
-            .election = election,
+            .election = held,
             .engine = owned_engine,
             .name = owned_name,
             .clock = clock,
@@ -191,6 +200,30 @@ pub const Leader = struct {
         }
         if (leader.seen.fetchRemove(client)) |entry| leader.allocator.free(entry.key);
         return true;
+    }
+
+    /// An open owner must be checked first. Otherwise visit live inbox ids
+    /// and persisted receipt ids in name order without materializing either set.
+    pub fn nextReapClient(leader: *Leader, allocator: Allocator, after: ?[]const u8, persisted: bool) Error!?ReapCandidate {
+        try leader.gate.lock(leader.io);
+        defer leader.gate.unlock(leader.io);
+        if (leader.poisoned) return error.LeaderPoisoned;
+        if (leader.holder) |holder| return .{ .client = try allocator.dupe(u8, holder.owner), .active = true };
+        const floor = after orelse "";
+        var first: ?[]const u8 = null;
+        var names = leader.seen.keyIterator();
+        while (names.next()) |key| {
+            if (std.mem.order(u8, key.*, floor) != .gt) continue;
+            if (first == null or std.mem.order(u8, key.*, first.?) == .lt) first = key.*;
+        }
+        if (persisted) {
+            if (try leader.store(allocator).nextClient(floor)) |saved| {
+                if (first == null or std.mem.order(u8, saved, first.?) != .gt) return .{ .client = saved, .active = false };
+                allocator.free(saved);
+            }
+        }
+        if (first) |name| return .{ .client = try allocator.dupe(u8, name), .active = false };
+        return null;
     }
 
     fn tryDeparted(leader: *const Leader, client: []const u8) Error!?locks.Held {
