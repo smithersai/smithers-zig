@@ -9,6 +9,9 @@ const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
 const scoped = @import("scope.zig");
 const wire = @import("plan/wire.zig");
+pub const RetryOrdinals = @import("action_ordinals.zig");
+pub const Retry = @import("action_retry.zig");
+pub const retry = Retry.retry;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -236,6 +239,11 @@ fn literal(_: ?*anyopaque, _: Allocator, _: Io, request: engine.ActionRequest) e
     if (request.input.len != 1 or request.step.material.inputs.len != 1 or request.step.material.inputs[0] != .literal)
         return error.ActionDispatchFailed;
     return request.input[0] orelse error.ActionDispatchFailed;
+}
+
+test {
+    _ = RetryOrdinals;
+    _ = Retry;
 }
 
 test "declared action code is version pinned and codecs surround the registered handler" {
