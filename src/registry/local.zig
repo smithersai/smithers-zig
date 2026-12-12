@@ -1,6 +1,7 @@
 //! Native registry discovery through the guarded workspace filesystem.
 const std = @import("std");
 const cap = @import("../capability.zig");
+const crypto = @import("../crypto.zig");
 const kernel = @import("../kernel.zig");
 const native = @import("../platform_node.zig");
 const registry = @import("../registry.zig");
@@ -14,13 +15,14 @@ pub const LocalDiscovery = struct {
     filesystem: *native.LocalFileSystem,
     ceiling: *const cap.CapabilitySet,
     grants: kernel.GrantStore,
+    lockfile_options: registry.lockfiles.Options = .{},
 
     pub fn service(local: *LocalDiscovery) discovery.FileSystem {
-        return .{ .context = local, .open = open };
+        return .{ .context = local, .open = open, .measure_lockfiles = measureLockfiles };
     }
 
     pub fn bodyReader(local: *LocalDiscovery) registry.BodyReader {
-        return .{ .context = local, .read = body };
+        return .{ .context = local, .read = body, .lockfiles = measureLockfiles };
     }
 
     fn pin(local: *LocalDiscovery, allocator: Allocator, io: Io, path: []const u8) kernel.HostError!kernel.Target {
@@ -32,6 +34,25 @@ pub const LocalDiscovery = struct {
         if (!std.mem.eql(u8, path, target.resource)) return error.PermissionDenied;
         try local.grants.check(local.grants.context, allocator, io, request, .null);
         return target;
+    }
+
+    fn measureLockfiles(context: ?*anyopaque, allocator: Allocator, io: Io, root: []const u8, digest: crypto.Digest) registry.LockfileReadError![64]u8 {
+        const local: *LocalDiscovery = @ptrCast(@alignCast(context orelse return error.LockfileScopeDenied));
+        if (!validPath(root) or !inside(local.filesystem.rootPath(), root)) return error.LockfileScopeDenied;
+        const target = local.pin(allocator, io, root) catch |err| return lockfileError(err);
+        defer target.release(target.context, io);
+        const pinned = native.pinnedDirectory(target) catch |err| return lockfileError(err);
+        for (registry.lockfiles.names) |name| {
+            const leaf = try std.mem.concat(allocator, u8, &.{ root, if (root.len == 1) "" else "/", name });
+            defer allocator.free(leaf);
+            const request = cap.Capability.init(.@"fs:read", leaf) catch return error.LockfileScopeDenied;
+            if (!local.ceiling.allows(request)) return error.LockfileScopeDenied;
+            local.grants.check(local.grants.context, allocator, io, request, .null) catch |err| return lockfileError(err);
+        }
+        const reader: registry.lockfiles.Reader = .{ .root = pinned, .digest = digest, .options = local.lockfile_options };
+        const measured = try reader.measure(allocator, io);
+        _ = local.filesystem.directoryForSync(allocator, io, target) catch |err| return lockfileError(err);
+        return measured;
     }
 
     fn open(context: ?*anyopaque, allocator: Allocator, io: Io, source: registry.Source) Error!discovery.Directory {
@@ -174,6 +195,15 @@ fn classify(err: anyerror) Error {
         error.Canceled => error.Canceled,
         error.ResourceLimit => error.LimitExceeded,
         else => error.ReadFailed,
+    };
+}
+
+fn lockfileError(err: kernel.HostError) registry.LockfileReadError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        error.PermissionDenied, error.InvalidResource => error.LockfileScopeDenied,
+        else => error.LockfileUnreadable,
     };
 }
 

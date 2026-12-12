@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 pub const Json = std.json.Value;
 pub const Error = Allocator.Error || error{ InvalidDescriptor, DigestFailed };
 pub const Kind = enum { Markdown, Module };
+pub const LockfileIdentity = struct { root: []const u8, digest: [64]u8 };
 
 pub const Descriptor = struct {
     value: Json,
@@ -63,10 +64,7 @@ pub const Descriptor = struct {
         }
         _ = try optionValue(field(value, "model") orelse return error.InvalidDescriptor);
         _ = try optionValue(field(value, "placement") orelse return error.InvalidDescriptor);
-        if (field(value, "lockfiles")) |lockfiles| {
-            _ = try requiredString(lockfiles, "root");
-            _ = crypto.parseDigest(try requiredString(lockfiles, "digest")) catch return error.InvalidDescriptor;
-        }
+        _ = try lockfileIdentity(value);
         return .{
             .value = value,
             .name = name,
@@ -187,6 +185,14 @@ fn identityShape(allocator: Allocator, input: Json) Allocator.Error!IdentityShap
 
 pub fn field(value: Json, key: []const u8) ?Json {
     return if (value == .object) value.object.get(key) else null;
+}
+
+pub fn lockfileIdentity(value: Json) Error!?LockfileIdentity {
+    const locks = field(value, "lockfiles") orelse return null;
+    return .{
+        .root = try textField(locks, "root"),
+        .digest = crypto.parseDigest(try requiredString(locks, "digest")) catch return error.InvalidDescriptor,
+    };
 }
 
 pub fn requiredString(value: Json, key: []const u8) Error![]const u8 {

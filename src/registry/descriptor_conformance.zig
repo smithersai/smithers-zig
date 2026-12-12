@@ -7,6 +7,7 @@ const descriptor = @import("descriptor.zig");
 const allocator = std.testing.allocator;
 const io = std.testing.io;
 const old_import_digest = "dfb76a847c8a25d5119f05bbf903dc890a10de8c9cf2dbe3aecb94cd0121660e";
+const colocated_execution = "8031d46e86a5794852c05ee28e015972f313b02efe518695f0857ca689ed75db";
 const module_execution = "5a259edbcf11993195c694468f0c58bb470b12c32c44ac050abe779d4570af9b";
 const module_lockfiles = "af45314a8a7cff86a2eb1073b95f9bc85fad1640809e031318555ce2f4bcf760";
 const native_module =
@@ -95,6 +96,8 @@ test "descriptor identities verify a pinned upstream module through normal Regis
             };
             const entries = try scratch.alloc(std.json.Value, 1);
             entries[0] = manifest.object.get("descriptor").?;
+            // A same-directory locator is empty in native discovery.
+            entries[0].object.getPtr("lockfiles").?.object.getPtr("root").?.* = .{ .string = "" };
             return .{ .entries = entries };
         }
 
@@ -106,25 +109,31 @@ test "descriptor identities verify a pinned upstream module through normal Regis
             return arena.dupe(u8, "source bytes");
         }
 
-        fn measure(_: ?*anyopaque, _: std.Io, root: []const u8, path: []const u8) registry.RegistryError![64]u8 {
-            if (!std.mem.eql(u8, root, "/old/project") or !std.mem.eql(u8, path, ".")) return error.BodyUnavailable;
+        fn measure(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, root: []const u8, _: crypto.Digest) registry.LockfileReadError![64]u8 {
+            if (!std.mem.eql(u8, root, "/old/project")) return error.LockfileScopeDenied;
             return module_lockfiles.*;
         }
     };
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const wire = try parse(arena.allocator(), @embedFile("execution_snapshot_fixture.json"));
+    const decoded = try descriptor.Descriptor.admit(arena.allocator(), wire.object.get("descriptor").?);
+    try std.testing.expectEqualStrings(module_execution, &(try decoded.executionDigest(allocator, .standard)).?);
+
     var fixture: Fixture = .{};
     var authority = try registry.Registry.init(allocator, io, .standard, .{ .context = null, .scan = Fixture.scan }, .{
         .context = &fixture,
         .read = Fixture.open,
         .lockfiles = Fixture.measure,
-    }, &.{.{ .name = "project", .root = "/old/project" }});
+    }, &.{.{ .name = "project", .root = "/old/project", .lockfile_root = "/old/project" }});
     defer authority.deinit();
     var view = try authority.view();
     defer view.deinit();
     const module = (try view.get("task")).*;
-    try std.testing.expectEqualStrings(module_execution, &(try module.executionDigest(allocator, .standard)).?);
+    try std.testing.expectEqualStrings(colocated_execution, &(try module.executionDigest(allocator, .standard)).?);
     try std.testing.expectError(error.ExecutionChanged, authority.loadBody(allocator, module, old_import_digest.*));
     try std.testing.expectEqual(@as(usize, 0), fixture.reads);
-    var body = try authority.loadBody(allocator, module, module_execution.*);
+    var body = try authority.loadBody(allocator, module, colocated_execution.*);
     defer body.deinit(allocator);
     try std.testing.expectEqualStrings("source bytes", body.bytes);
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);

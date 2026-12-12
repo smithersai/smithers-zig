@@ -34,6 +34,7 @@ pub const Directory = struct {
 pub const FileSystem = struct {
     context: ?*anyopaque,
     open: *const fn (?*anyopaque, Allocator, std.Io, registry.Source) Error!Directory,
+    measure_lockfiles: ?registry.MeasureLockfiles = null,
 };
 
 pub const Entry = struct {
@@ -76,6 +77,19 @@ pub const Walker = struct {
         defer root.close(root.context, io);
         if (!validPath(root.path)) return error.InvalidRoot;
         state.root = root.path;
+        if (source.lockfile_root) |directory| {
+            const locator = try lockfileLocator(allocator, source.root, directory);
+            if (!std.mem.eql(u8, source.root, root.path)) return error.InvalidRoot;
+            const measure = walker.files.measure_lockfiles orelse return error.ReadFailed;
+            const digest = measure(walker.files.context, allocator, io, directory, walker.digest) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |host| return host,
+                else => return error.ReadFailed,
+            };
+            var identity: std.json.ObjectMap = .empty;
+            try identity.put(allocator, "root", .{ .string = locator });
+            try identity.put(allocator, "digest", .{ .string = try allocator.dupe(u8, &digest) });
+            state.lockfiles = .{ .object = identity };
+        }
         if (root.identity) |id| try state.visited.put(allocator, id, {});
         defer state.visited.deinit(allocator);
         try state.walk(root, "", 0, true);
@@ -95,6 +109,7 @@ const State = struct {
     walker: *const Walker,
     source: registry.Source,
     root: []const u8 = "",
+    lockfiles: ?std.json.Value = null,
     examined: usize = 0,
     visited: std.AutoHashMapUnmanaged(u128, void) = .empty,
     entries: std.ArrayList(Found) = .empty,
@@ -220,7 +235,12 @@ const State = struct {
             const measured = registry.descriptor.requiredString(body, "contentDigest") catch return error.ReadFailed;
             const located = registry.descriptor.requiredString(body, "path") catch return error.ReadFailed;
             if (!std.mem.eql(u8, measured, &digest) or !std.mem.eql(u8, located, path)) return error.ReadFailed;
-            try state.entries.append(state.allocator, .{ .path = path, .value = value });
+            var entry = value;
+            if (state.lockfiles) |identity| {
+                entry.object = try value.object.clone(state.allocator);
+                try entry.object.put(state.allocator, "lockfiles", identity);
+            }
+            try state.entries.append(state.allocator, .{ .path = path, .value = entry });
         }
     }
 
@@ -242,6 +262,22 @@ fn reservedRoot(name: []const u8) bool {
 fn isEntry(name: []const u8) bool {
     for (entry_precedence) |entry| if (std.mem.eql(u8, name, entry)) return true;
     return false;
+}
+
+/// The locator is a recorded identity field. It is never used to open a path.
+pub fn lockfileLocator(allocator: Allocator, source: []const u8, lockfile_root: []const u8) Error![]u8 {
+    if (!canonicalAbsolute(source) or !canonicalAbsolute(lockfile_root)) return error.InvalidRoot;
+    return std.fs.path.relativeAllocPosix(allocator, "/", source, lockfile_root);
+}
+
+fn canonicalAbsolute(path: []const u8) bool {
+    if (!validPath(path)) return false;
+    if (path.len == 1) return true;
+    var components = std.mem.splitScalar(u8, path[1..], '/');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
 }
 
 fn validPath(path: []const u8) bool {

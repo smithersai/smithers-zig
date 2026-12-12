@@ -8,6 +8,7 @@ const Json = std.json.Value;
 pub const Descriptor = descriptor.Descriptor;
 pub const discovery = @import("registry/discovery.zig");
 pub const execution_snapshot = @import("registry/execution_snapshot.zig");
+pub const lockfiles = @import("registry/lockfiles.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
 pub const DiscoveryError = Allocator.Error || std.Io.Cancelable || error{ RootMissing, ReadFailed, InvalidRoot, LimitExceeded, Unknown };
@@ -92,12 +93,18 @@ pub const Discovery = struct {
     pub const service_id = "flows/registry/Discovery";
 };
 
+pub const LockfileReadError = lockfiles.LockfileError || error{LockfileScopeDenied};
+
+/// The root is an absolute caller-configured path. The host must use its
+/// scoped filesystem authority to open that directory and measure its locks.
+pub const MeasureLockfiles = *const fn (?*anyopaque, Allocator, std.Io, []const u8, crypto.Digest) LockfileReadError![64]u8;
+
 pub const BodyReader = struct {
     context: ?*anyopaque,
     /// Rechecks confinement and reads the bytes from the pinned target. A path
     /// may be the descriptor's file URL or an absolute native path.
     read: *const fn (?*anyopaque, Allocator, std.Io, []const u8, []const u8, usize) RegistryError![]u8,
-    lockfiles: ?*const fn (?*anyopaque, std.Io, []const u8, []const u8) RegistryError![64]u8 = null,
+    lockfiles: ?MeasureLockfiles = null,
 };
 
 pub const Body = struct {
@@ -110,12 +117,16 @@ pub const Body = struct {
     }
 };
 
+const LockfileScope = struct { absolute: []const u8, locator: []const u8, digest: [64]u8 };
+
 const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     refs: std.atomic.Value(usize) = .init(1),
     entries: []Descriptor = &.{},
     warnings: []Warning = &.{},
     by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    lockfile_scopes: std.StringHashMapUnmanaged(LockfileScope) = .empty,
+    has_lockfile_sources: bool = false,
     visible: []Descriptor = &.{},
 
     fn retain(snapshot: *Snapshot) void {
@@ -223,6 +234,11 @@ pub const Registry = struct {
                 .name = if (notice.name) |name| try owned.dupe(u8, name) else null,
                 .message = try owned.dupe(u8, notice.message),
             });
+            const lockfile_scope = if (source.lockfile_root) |root| struct { absolute: []const u8, locator: []const u8 }{
+                .locator = try discovery.lockfileLocator(owned, source.root, root),
+                .absolute = try owned.dupe(u8, root),
+            } else null;
+            if (lockfile_scope != null) snapshot.has_lockfile_sources = true;
             for (batch.entries) |item| {
                 const name = try descriptor.requiredString(item, "name");
                 if (snapshot.by_name.contains(name)) {
@@ -236,6 +252,16 @@ pub const Registry = struct {
                     continue;
                 }
                 const entry = try Descriptor.admit(owned, item);
+                if (lockfile_scope) |scope| {
+                    const recorded = (try descriptor.lockfileIdentity(entry.value)) orelse return error.InvalidDescriptor;
+                    if (!std.mem.eql(u8, entry.root, source.root) or !std.mem.eql(u8, entry.source, source.name) or
+                        !std.mem.eql(u8, recorded.root, scope.locator)) return error.InvalidDescriptor;
+                    try snapshot.lockfile_scopes.put(owned, entry.name, .{
+                        .absolute = scope.absolute,
+                        .locator = scope.locator,
+                        .digest = recorded.digest,
+                    });
+                }
                 try snapshot.by_name.put(owned, entry.name, results.items.len);
                 try results.append(owned, entry);
                 if (entry.model_invocable) try filtered.append(owned, entry);
@@ -253,19 +279,37 @@ pub const Registry = struct {
             const actual = (try entry.executionDigest(allocator, registry.digest)) orelse return error.ExecutionChanged;
             if (!std.mem.eql(u8, &actual, &expected)) return error.ExecutionChanged;
         }
-        if (descriptor.field(entry.value, "lockfiles")) |locks| {
-            const measure = registry.reader.lockfiles orelse return error.BodyUnavailable;
-            const root = try descriptor.requiredString(locks, "root");
-            const digest = try descriptor.requiredString(locks, "digest");
-            const measured = try measure(registry.reader.context, registry.io, entry.root, root);
-            if (!std.mem.eql(u8, &measured, digest)) return error.BodyUnavailable;
-        }
+        try registry.verifyLockfiles(allocator, entry);
         const bytes = try registry.reader.read(registry.reader.context, allocator, registry.io, entry.root, entry.body_path, max_entry_bytes);
         errdefer allocator.free(bytes);
         if (bytes.len > max_entry_bytes) return error.BodyUnavailable;
         const actual = registry.digest.digest(bytes) catch return error.DigestFailed;
         if (!std.mem.eql(u8, &actual, &pinned)) return error.BodyUnavailable;
         return .{ .bytes = bytes, .kind = entry.body_kind };
+    }
+
+    fn verifyLockfiles(registry: *const Registry, allocator: Allocator, entry: Descriptor) RegistryError!void {
+        const recorded = try descriptor.lockfileIdentity(entry.value);
+        var current = try @constCast(registry).view();
+        defer current.deinit();
+        if (current.snapshot.has_lockfile_sources) {
+            // An undiscovered alias cannot bypass a configured lockfile scope.
+            const trusted = current.get(entry.name) catch return error.BodyUnavailable;
+            if (!std.mem.eql(u8, entry.root, trusted.root) or !std.mem.eql(u8, entry.source, trusted.source) or
+                !std.mem.eql(u8, entry.path, trusted.path) or !std.mem.eql(u8, entry.body_path, trusted.body_path)) return error.BodyUnavailable;
+        }
+        const scope = current.snapshot.lockfile_scopes.get(entry.name) orelse {
+            if (recorded != null) return error.BodyUnavailable;
+            return;
+        };
+        const locked = recorded orelse return error.BodyUnavailable;
+        if (!std.mem.eql(u8, locked.root, scope.locator) or !std.mem.eql(u8, &locked.digest, &scope.digest)) return error.BodyUnavailable;
+        const measure = registry.reader.lockfiles orelse return error.BodyUnavailable;
+        const measured = measure(registry.reader.context, allocator, registry.io, scope.absolute, registry.digest) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.DigestFailed => |host| return host,
+            else => return error.BodyUnavailable,
+        };
+        if (!std.mem.eql(u8, &measured, &locked.digest)) return error.BodyUnavailable;
     }
 };
 
@@ -278,6 +322,8 @@ test {
     _ = descriptor;
     _ = discovery;
     _ = execution_snapshot;
+    _ = lockfiles;
+    _ = @import("registry/lockfile_scope_conformance.zig");
 }
 
 test "registry keeps source order, refuses system collisions, and leaves old views usable" {
