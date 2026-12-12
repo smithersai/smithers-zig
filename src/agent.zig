@@ -4,6 +4,7 @@ const session = @import("agent/session.zig");
 pub const markdown_cell = @import("agent/markdown_cell.zig");
 pub const markdown_seat = @import("agent/markdown_seat.zig");
 pub const markdown_action = @import("agent/markdown_action.zig");
+pub const markdown_source = @import("agent/markdown_source.zig");
 pub const memory_snapshot_recorder = @import("agent/memory_snapshot_recorder.zig");
 pub const AgentSession = session.AgentSession;
 pub const AgentSessionError = session.AgentSessionError;
@@ -19,6 +20,7 @@ test {
     _ = @import("agent/conformance.zig");
     _ = @import("agent/markdown_cell_conformance.zig");
     _ = markdown_seat;
+    _ = markdown_source;
     _ = memory_snapshot_recorder;
     _ = @import("agent/markdown_seat_conformance.zig");
 }
