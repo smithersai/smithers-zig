@@ -48,6 +48,8 @@ pub const Outcome = union(enum) {
     stopped: client.Stop,
 };
 
+pub const Receipt = struct { outcome: Outcome, revision: ?u64 = null };
+
 pub const Pause = struct { epoch: u64, owner: *const Watcher };
 
 /// One owner per scoped collection. The host supplies the same Io used by
@@ -85,6 +87,12 @@ pub const Watcher = struct {
     /// Settle one bounded receipt. Restart always catches up first from the
     /// durable frontier, and a progressive catch-up may only stage its receipt.
     pub fn turn(self: *Watcher, request_id: Text) Error!Outcome {
+        return (try self.turnObserved(request_id, null)).outcome;
+    }
+
+    /// Emits per-attempt sync diagnostics. The returned revision identifies
+    /// this turn's own SQL settlement even if some other writer has advanced.
+    pub fn turnObserved(self: *Watcher, request_id: Text, observer: ?client.Observer) Error!Receipt {
         if (request_id.len == 0 or request_id.len > 128 or !http.validText(request_id))
             return error.InvalidConfiguration;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
@@ -96,34 +104,36 @@ pub const Watcher = struct {
             self.gate.unlock(self.io);
         }
         defer run.receipt.clear();
-        if (run.halted) |reason| return .{ .stopped = reason };
+        run.observer = observer;
+        if (run.halted) |reason| return .{ .outcome = .{ .stopped = reason } };
         const driver: client.Driver = .{
             .io = self.io,
             .transport = .{ .context = &run, .request = Run.request },
             .store = .{ .context = &run, .load = Run.load, .commit = Run.commit },
             .clock = self.services.clock,
             .policy = self.settings.policy,
+            .observer = if (observer != null) .{ .context = &run, .publish = Run.observe } else null,
             .body_limit = self.settings.body_bytes,
             .conflict = .status,
             .initial_offset = if (self.settings.shape.log == .changes_only) "now" else "-1",
         };
         const result = driver.turn(self.allocator, run.live) catch |err| {
-            if (run.retired) return .superseded;
+            if (run.retired) return .{ .outcome = .superseded };
             if (run.failure) |failure| return failure;
             if (err == error.Canceled or err == error.OutOfMemory) return err;
-            return if (self.stale(run.epoch)) .superseded else err;
+            return if (self.stale(run.epoch)) .{ .outcome = .superseded } else err;
         };
 
         switch (result) {
             .applied, .reset => return run.committed orelse error.SyncFailed,
-            .superseded => return .superseded,
+            .superseded => return .{ .outcome = .superseded },
             .stopped => |reason| {
                 self.gate.lockUncancelable(self.io);
                 defer self.gate.unlock(self.io);
-                if (self.epoch != run.epoch or self.closed) return .superseded;
+                if (self.epoch != run.epoch or self.closed) return .{ .outcome = .superseded };
                 self.stopped = reason;
                 self.changed.broadcast(self.io);
-                return .{ .stopped = reason };
+                return .{ .outcome = .{ .stopped = reason } };
             },
         }
     }
@@ -163,6 +173,16 @@ pub const Watcher = struct {
         if (self.closed) return error.Closed;
         if (self.paused) return error.Paused;
         try self.retire(true);
+    }
+
+    /// Retire the halted scope while retaining exclusive pause ownership.
+    pub fn reconnectPaused(self: *Watcher, lease: Pause) Error!Pause {
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
+        if (self.closed) return error.Closed;
+        if (!self.paused or lease.owner != self or lease.epoch != self.epoch) return error.InvalidPause;
+        try self.retire(true);
+        return .{ .epoch = self.epoch, .owner = self };
     }
 
     /// Exclusively suppress root fetches while a host-owned subset operation
@@ -330,11 +350,19 @@ const Run = struct {
     memory: Allocator,
     hints: Hints,
     replacement: ?Text = null,
+    observer: ?client.Observer = null,
     receipt: evidence.Window,
     loaded: bool = false,
     retired: bool = false,
     failure: ?Error = null,
-    committed: ?Outcome = null,
+    committed: ?Receipt = null,
+
+    fn observe(context: ?*anyopaque, event: client.Event) void {
+        const run: *Run = @ptrCast(@alignCast(context.?));
+        const observer = run.observer orelse return;
+        if (run.owner.stale(run.epoch)) return;
+        observer.publish(observer.context, event);
+    }
 
     fn request(context: ?*anyopaque, allocator: Allocator, io: Io, poll: client.Poll) http.Error!http.Response {
         const run: *Run = @ptrCast(@alignCast(context.?));
@@ -418,7 +446,7 @@ const Run = struct {
                 owner.ready_revision = null;
                 owner.recent.clear();
                 owner.changed.broadcast(io);
-                run.committed = .reset;
+                run.committed = .{ .outcome = .reset, .revision = revision + 1 };
             },
             .apply => |incoming| {
                 var receipt = incoming;
@@ -445,7 +473,7 @@ const Run = struct {
                     owner.recent.take(&run.receipt);
                     owner.changed.broadcast(io);
                 }
-                run.committed = outcome;
+                run.committed = .{ .outcome = outcome, .revision = revision + 1 };
             },
         }
         return true;

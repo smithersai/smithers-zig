@@ -244,6 +244,7 @@ const WireReply = struct {
     lead: Text = "",
     received: ?*Io.Event = null,
     hold: ?*Io.Event = null,
+    disconnected: ?*Io.Event = null,
 };
 
 fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
@@ -272,6 +273,12 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
         }
         if (reply.received) |event| event.set(runtime);
         if (reply.hold) |event| try event.wait(runtime);
+        if (reply.disconnected) |event| {
+            var meter: [1]u8 = undefined;
+            const count = try input.interface.readSliceShort(&meter);
+            try std.testing.expectEqual(@as(usize, 0), count);
+            event.set(runtime);
+        }
         try output.interface.writeAll(reply.wire);
         try output.interface.flush();
     }
@@ -630,4 +637,192 @@ pub fn watcherFixture(allocator: Allocator, runtime: Io, store: *const sqlite.St
             try peer.await(runtime);
         },
     }
+}
+
+const owner = @import("owner.zig");
+const catchup_later_route = shape_path ++ "?handle=fixture-shape&log=full&offset=10_2&table=public.items";
+const final_route = shape_path ++ "?cursor=resume-c&handle=fixture-shape&live=true&log=full&offset=10_3&table=public.items";
+const late_root = "HTTP/1.0 200 OK\r\nElectric-Handle: fixture-shape\r\nElectric-Offset: 10_3\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: resume-c\r\n\r\n";
+const settled_empty = "HTTP/1.0 204 No Content\r\nElectric-Handle: fixture-shape\r\nElectric-Offset: 10_2\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: resume-b\r\n\r\n";
+const denied = "HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+
+pub fn continuousWatcherFixture(allocator: Allocator, runtime: Io, store: *const sqlite.Store) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var native_client = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4000,
+        .body_idle_ms = 4000,
+    });
+    defer native_client.deinit();
+    var watch = try watcher.Watcher.init(allocator, runtime, .{ .store = store, .transport = native_client.transport() }, .{
+        .shape = .{ .origin = origin, .parameters = &.{.{ .key = "table", .value = "public.items" }} },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+        .policy = .{ .max_retries = 0 },
+    });
+    var scope = try owner.Owner.init(&watch, .{ .request_id = "subset-fixture", .poll_floor_ms = 1 });
+    defer scope.deinit() catch |err| std.log.err("closing Electric owner fixture: {t}", .{err});
+    var sent_live: Io.Event = .unset;
+    var abandoned: Io.Event = .unset;
+    var sent_final: Io.Event = .unset;
+    var closed_socket: Io.Event = .unset;
+    var evicted_live: Io.Event = .unset;
+    var evicted_socket: Io.Event = .unset;
+    const replies = [_]WireReply{
+        .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "," ++ root_ready ++ "]" },
+        .{ .target = live_route, .wire = "", .lead = failed_root ++ "[", .received = &sent_live, .disconnected = &abandoned },
+        .{ .target = first_route, .wire = settled_empty },
+        .{ .target = follow_live_route, .wire = denied },
+        .{ .target = catchup_later_route, .wire = late_root ++ "[" ++ edit_note ++ "," ++ root_ready ++ "]" },
+        .{ .target = final_route, .wire = "", .lead = failed_root ++ "[", .received = &sent_final, .disconnected = &closed_socket },
+        .{ .target = cold_route, .wire = late_root ++ "[" ++ root_ready ++ "]" },
+        .{ .target = final_route, .wire = "", .lead = failed_root ++ "[", .received = &evicted_live, .disconnected = &evicted_socket },
+    };
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &replies) });
+    defer stop(runtime, &peer);
+    var sync = try scope.subscribeSync();
+    var applied = try scope.subscribeApplied();
+    try scope.start();
+    try scope.start();
+    const first = try applied.next(wait_bound);
+    try std.testing.expectEqual(@as(u64, 1), first.revision);
+    try std.testing.expect(first.info.up_to_date);
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .first }, try sync.next(wait_bound));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .succeeded = .first }, try sync.next(wait_bound));
+    try sent_live.waitTimeout(runtime, .{ .duration = wait_bound });
+    try std.testing.expectEqualDeep(first, try scope.currentApplied(immediate));
+    var late_applied = try scope.subscribeApplied();
+    try std.testing.expectError(error.AwaitTimeout, late_applied.next(immediate));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .live }, try sync.next(wait_bound));
+
+    const visibility = try scope.pause("visibility");
+    const snapshot = try scope.pause("snapshot");
+    const duplicate = try scope.pause("visibility");
+    try std.testing.expectEqual(visibility.id, duplicate.id);
+    try std.testing.expect(visibility.owner == duplicate.owner);
+    try abandoned.waitTimeout(runtime, .{ .duration = wait_bound });
+    try scope.releasePause(visibility);
+    try std.testing.expectError(error.InvalidPause, scope.releasePause(visibility));
+    try scope.reconnect();
+    try std.testing.expectError(error.AwaitTimeout, sync.next(immediate));
+    try std.testing.expectError(error.AwaitTimeout, scope.currentApplied(immediate));
+    try scope.releasePause(snapshot);
+
+    const empty = try late_applied.next(wait_bound);
+    try std.testing.expectEqual(@as(u64, 2), empty.revision);
+    try std.testing.expectEqual(@as(usize, 0), empty.info.changes);
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .catch_up }, try sync.next(wait_bound));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .succeeded = .catch_up }, try sync.next(wait_bound));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .live }, try sync.next(wait_bound));
+    const blocked = try sync.next(wait_bound);
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .stopped = .{ .response = .{ .reason = .status, .status = 403 } } }, blocked);
+    var after_stop = try scope.subscribeSync();
+    try std.testing.expectEqualDeep(blocked, try after_stop.next(immediate));
+    try std.testing.expectError(error.AwaitTimeout, scope.currentApplied(immediate));
+
+    try scope.reconnect();
+    const third = try late_applied.next(wait_bound);
+    try std.testing.expectEqual(@as(u64, 3), third.revision);
+    try std.testing.expectEqual(@as(usize, 1), third.info.changes);
+    try watch.awaitTxId(42, immediate);
+    try sent_final.waitTimeout(runtime, .{ .duration = wait_bound });
+    try std.testing.expect(try scope.evict());
+    try closed_socket.waitTimeout(runtime, .{ .duration = wait_bound });
+
+    const restarted = try late_applied.next(wait_bound);
+    try std.testing.expectEqual(@as(u64, 5), restarted.revision);
+    try std.testing.expectEqual(@as(usize, 0), restarted.info.changes);
+    try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(42, immediate));
+    try std.testing.expectEqualDeep(restarted, try scope.currentApplied(immediate));
+    try evicted_live.waitTimeout(runtime, .{ .duration = wait_bound });
+    var joined_subscriber = try runtime.concurrent(owner.AppliedSubscription.next, .{ &late_applied, wait_bound });
+    defer stop(runtime, &joined_subscriber);
+    scope.close();
+    try std.testing.expectError(error.Closed, joined_subscriber.await(runtime));
+    try evicted_socket.waitTimeout(runtime, .{ .duration = wait_bound });
+    try peer.await(runtime);
+    try std.testing.expectEqual(@as(usize, replies.len), authority.calls);
+}
+
+pub fn pausedProgressiveFixture(allocator: Allocator, runtime: Io, store: *const sqlite.Store) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var transport = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4000,
+        .body_idle_ms = 4000,
+    });
+    defer transport.deinit();
+    const Backoff = struct {
+        entered: Io.Event = .unset,
+        blocked: Io.Event = .unset,
+        delay: u32 = 0,
+
+        fn sleep(context: ?*anyopaque, io_: Io, ms: u32) Io.Cancelable!void {
+            const state: *@This() = @ptrCast(@alignCast(context.?));
+            if (ms == 1) return retry.Clock.standard.sleep(null, io_, ms);
+            state.delay = ms;
+            state.entered.set(io_);
+            try state.blocked.wait(io_);
+        }
+    };
+    var backoff: Backoff = .{};
+    var watch = try watcher.Watcher.init(allocator, runtime, .{
+        .store = store,
+        .transport = transport.transport(),
+        .clock = .{ .context = &backoff, .now = Clock.now, .sleep = Backoff.sleep, .random = Clock.random },
+    }, .{
+        .shape = .{ .origin = origin, .parameters = &.{.{ .key = "table", .value = "public.items" }} },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+        .policy = .{ .max_retries = 1 },
+    });
+    var scope = try owner.Owner.init(&watch, .{ .request_id = "subset-fixture", .poll_floor_ms = 1 });
+    defer scope.deinit() catch |err| std.log.err("closing Electric progressive owner fixture: {t}", .{err});
+    var sent_live: Io.Event = .unset;
+    var terminal: Io.Event = .unset;
+    const replies = [_]WireReply{
+        .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "]" },
+        .{ .target = first_route, .wire = "HTTP/1.0 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n" },
+        .{ .target = first_route, .wire = second_root ++ "[" ++ root_ready ++ "]" },
+        .{ .target = follow_live_route, .wire = "", .received = &sent_live, .disconnected = &terminal },
+    };
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &replies) });
+    defer stop(runtime, &peer);
+    var sync = try scope.subscribeSync();
+    var applied = try scope.subscribeApplied();
+    try scope.start();
+    try backoff.entered.waitTimeout(runtime, .{ .duration = wait_bound });
+    try std.testing.expectEqual(@as(u32, 60_000), backoff.delay);
+    try std.testing.expectError(error.AwaitTimeout, scope.currentApplied(immediate));
+    try std.testing.expectError(error.AwaitTimeout, applied.next(immediate));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .first }, try sync.next(immediate));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .succeeded = .first }, try sync.next(immediate));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .sent = .catch_up }, try sync.next(immediate));
+    try std.testing.expectEqualDeep(owner.SyncEvent{ .failed = .{ .status = 429, .retry_after_ms = 60_000 } }, try sync.next(immediate));
+
+    // Reconnect cancels the still-held retry delay and reuses the durably
+    // staged frontier. The first installed evidence includes the earlier row.
+    try scope.reconnect();
+    const result = try applied.next(wait_bound);
+    try std.testing.expectEqual(@as(u64, 2), result.revision);
+    try std.testing.expectEqual(@as(usize, 1), result.info.changes);
+    try watch.awaitTxId(41, immediate);
+    try sent_live.waitTimeout(runtime, .{ .duration = wait_bound });
+    scope.close();
+    try terminal.waitTimeout(runtime, .{ .duration = wait_bound });
+    try peer.await(runtime);
 }

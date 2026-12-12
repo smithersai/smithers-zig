@@ -24,6 +24,8 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try progressiveSubset(allocator, io, library_path);
     try onDemandSnapshots(allocator, io, library_path);
     try liveWatcher(allocator, io, library_path);
+    try continuousWatcher(allocator, io, library_path);
+    try continuousProgressive(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -595,4 +597,46 @@ pub fn liveWatcher(allocator: Allocator, io: Io, library_path: []const u8) !void
     try demand.initialize(io);
     try fixture(allocator, io, &demand, .on_demand);
     try expectState(&demand, allocator, io, 1, initial, &.{});
+}
+
+pub fn continuousWatcher(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    const host = @import("builtin").os.tag;
+    if (host != .linux and host != .macos) return;
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const store = try local.Store.init(&writer, "watch:continuous", 1, schema, .{});
+    try store.initialize(io);
+    try @import("subset_request_conformance.zig").continuousWatcherFixture(allocator, io, &store);
+    try expectState(&store, allocator, io, 5, .{
+        .handle = "fixture-shape",
+        .offset = "10_3",
+        .cursor = "resume-c",
+    }, &.{});
+}
+
+pub fn continuousProgressive(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    const host = @import("builtin").os.tag;
+    if (host != .linux and host != .macos) return;
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const store = try local.Store.init(&writer, "watch:continuous-progressive", 1, schema, .{ .progressive = .{} });
+    try store.initialize(io);
+    try @import("subset_request_conformance.zig").pausedProgressiveFixture(allocator, io, &store);
+    try expectState(&store, allocator, io, 2, later, &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" },
+    });
 }
