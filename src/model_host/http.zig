@@ -1,6 +1,7 @@
 //! Native streaming provider transport with explicit deadlines and redirect refusal.
 const std = @import("std");
 const route = @import("../model/route.zig");
+const wire_trace = @import("../model/wire_trace.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Error = route.RuntimeError;
@@ -121,10 +122,19 @@ const State = struct {
         var result: std.ArrayList(route.Header) = .empty;
         var headers = response.head.iterateHeaders();
         while (headers.next()) |header| {
-            for ([_][]const u8{ "retry-after", "retry-after-ms" }) |name| {
-                if (!std.ascii.eqlIgnoreCase(header.name, name) or header.value.len > 512) continue;
-                try result.append(allocator, .{ .name = name, .value = try allocator.dupe(u8, header.value) });
+            if (header.value.len > 512) continue;
+            const known = [_][]const u8{ "retry-after", "retry-after-ms" } ++ wire_trace.reported_headers;
+            var allowed: ?[]const u8 = null;
+            for (known) |name| {
+                if (std.ascii.eqlIgnoreCase(header.name, name)) {
+                    allowed = name;
+                    break;
+                }
             }
+            if (allowed == null) if (model_request.affinity_header) |name| {
+                if (std.ascii.eqlIgnoreCase(header.name, name)) allowed = name;
+            };
+            if (allowed) |name| try result.append(allocator, .{ .name = try allocator.dupe(u8, name), .value = try allocator.dupe(u8, header.value) });
         }
         state.headers = result.items;
         state.status = status;

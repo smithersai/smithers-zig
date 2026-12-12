@@ -8,6 +8,7 @@ const failure = @import("failure.zig");
 const framing = @import("framing.zig");
 const retry = @import("retry.zig");
 const timing = @import("timing.zig");
+const wire_trace = @import("wire_trace.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
@@ -204,7 +205,7 @@ pub const PublicRequest = struct {
     body: []const u8,
 };
 
-pub const Request = struct { public: PublicRequest, signed: []const Header };
+pub const Request = struct { public: PublicRequest, signed: []const Header, affinity_header: ?[]const u8 = null };
 pub const Response = struct {
     context: ?*anyopaque,
     status: u16,
@@ -234,6 +235,7 @@ pub const Route = struct {
     response_start: std.Io.Duration = .fromSeconds(60),
     retries: retry.Policy = .{},
     affinity_store: ?affinity.Store = null,
+    wire_trace: ?wire_trace.Trace = null,
     headers: []const Header = &.{},
     extra_body: ?std.json.ObjectMap = null,
 
@@ -288,6 +290,18 @@ pub const Route = struct {
         const clock = route.retries.clock;
         var watch = timing.Watch.start(allocator, io, .{ .context = clock.context, .now = clock.now });
         defer watch.deinit();
+        var trace = if (route.wire_trace) |service| wire_trace.Capture{ .trace = service, .arena = .init(allocator) } else null;
+        defer if (trace) |*capture| capture.arena.deinit();
+        const capture = if (trace) |*active| active else null;
+        const result = route.streamRequest(allocator, io, request, sink, liveness, &watch, capture);
+        if (capture) |active| {
+            watch.closed();
+            try active.finish(io, route.id, route.protocol.id, watch.read(), result);
+        }
+        return result;
+    }
+
+    fn streamRequest(route: *const Route, allocator: Allocator, io: std.Io, request: Json, sink: EventSink, liveness: ?Liveness, watch: *timing.Watch, capture: ?*wire_trace.Capture) anyerror!?failure.ModelError {
         var prepared = route.prepare(allocator, request) catch |err| switch (err) {
             error.InvalidRequest => {
                 if (route.protocol.invalid_request_detail) |detail| {
@@ -313,21 +327,37 @@ pub const Route = struct {
             var token: ?[]u8 = null;
             defer if (token) |bytes| affinity.wipe(scratch.allocator(), bytes);
             var delivery = signed;
+            var attached = false;
             if (conversation) |slot| {
                 token = try slot.store.load(slot.store.context, scratch.allocator(), io, slot.key);
                 if (token) |bytes| {
-                    if (affinity.validToken(bytes)) delivery = try std.mem.concat(scratch.allocator(), Header, &.{ signed, &.{.{ .name = slot.name, .value = bytes }} });
+                    if (affinity.validToken(bytes)) {
+                        delivery = try std.mem.concat(scratch.allocator(), Header, &.{ signed, &.{.{ .name = slot.name, .value = bytes }} });
+                        attached = true;
+                    }
                 }
             }
+            if (capture) |trace| try trace.start(io, .{
+                .routeId = prepared.routeId,
+                .protocolId = prepared.protocolId,
+                .body = prepared.body,
+                .session_id = headerValue(prepared.publicHeaders, "session-id"),
+                .affinity = attached,
+            });
 
-            switch (try route.open(allocator, io, .{ .public = prepared.wire(), .signed = delivery }, &watch)) {
+            switch (try route.open(allocator, io, .{
+                .public = prepared.wire(),
+                .signed = delivery,
+                .affinity_header = if (conversation) |slot| slot.name else null,
+            }, watch)) {
                 .response => |response| {
                     defer response.close(response.context, io);
                     watch.headers();
+                    if (capture) |trace| trace.receiveHeaders(io, response);
                     if (conversation) |slot| {
                         if (affinity.returned(response.headers, slot.name)) |bytes| try slot.store.remember(slot.store.context, io, slot.key, bytes);
                     }
-                    return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness, &watch);
+                    return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness, watch, capture);
                 },
                 .failure => |refusal| {
                     if (refusal.code == .authentication and !refreshed) {
@@ -548,6 +578,7 @@ const FrameContext = struct {
 const TimedDelivery = struct {
     watch: *timing.Watch,
     downstream: EventSink,
+    capture: ?*wire_trace.Capture,
 
     fn terminalFrame(pointer: ?*anyopaque) void {
         const delivery: *TimedDelivery = @ptrCast(@alignCast(pointer.?));
@@ -556,6 +587,7 @@ const TimedDelivery = struct {
 
     fn receive(pointer: ?*anyopaque, event: ModelEvent) anyerror!void {
         const delivery: *TimedDelivery = @ptrCast(@alignCast(pointer.?));
+        if (delivery.capture) |capture| capture.event(delivery.watch.io, event);
         switch (event) {
             .@"thinking-start", .@"thinking-delta" => delivery.watch.thinking(),
             .@"text-delta", .@"tool-call-delta" => delivery.watch.output(),
@@ -581,12 +613,13 @@ fn readEvents(
     sink: EventSink,
     liveness: ?Liveness,
     watch: *timing.Watch,
+    capture: ?*wire_trace.Capture,
 ) anyerror!?failure.ModelError {
     var decoder = framing.Decoder.init(allocator, route.format, route.limits, true) catch |err| return frameFailure(err);
     defer decoder.deinit();
     const session = route.protocol.start(route.protocol.context, allocator, request) catch |err| return frameFailure(err);
     defer session.close(session.context, allocator);
-    var timed: TimedDelivery = .{ .watch = watch, .downstream = sink };
+    var timed: TimedDelivery = .{ .watch = watch, .downstream = sink, .capture = capture };
     const timed_sink: EventSink = .{ .context = &timed, .receive = TimedDelivery.receive, .on_terminal_frame = TimedDelivery.terminalFrame };
     var context: FrameContext = .{
         .allocator = allocator,
@@ -642,6 +675,7 @@ test "route preparation is deterministic and signing refresh retries authorizati
         beats: u8 = 0,
         events: u8 = 0,
         reads: u8 = 0,
+        traced: u8 = 0,
 
         fn harness(context: ?*anyopaque) *@This() {
             return @ptrCast(@alignCast(context.?));
@@ -687,7 +721,16 @@ test "route preparation is deterministic and signing refresh retries authorizati
             self.attempts += 1;
             self.reads = 0;
             if (self.attempts == 2 and !std.mem.eql(u8, request.signed[0].value, "Bearer new-fixture")) return error.Transport;
-            return .{ .context = context, .status = if (self.attempts == 1) 401 else 200, .read = read, .close = close };
+            return .{
+                .context = context,
+                .status = if (self.attempts == 1) 401 else 200,
+                .read = read,
+                .close = close,
+                .headers = &.{
+                    .{ .name = "x-request-id", .value = "public-fixture-request" },
+                    .{ .name = "set-cookie", .value = "private-provider-cookie" },
+                },
+            };
         }
 
         fn read(context: ?*anyopaque, _: std.Io, bytes: []u8, _: std.Io.Timeout) RuntimeError!usize {
@@ -748,6 +791,33 @@ test "route preparation is deterministic and signing refresh retries authorizati
         fn beat(context: ?*anyopaque, _: std.Io) std.Io.Cancelable!void {
             harness(context).beats += 1;
         }
+
+        fn traceWrite(context: ?*anyopaque, _: std.Io, record: Json) anyerror!void {
+            const self = harness(context);
+            try std.testing.expectEqual(@as(i64, 1), record.object.get("call").?.integer);
+            const encoded = try canonical.serialize(std.testing.allocator, record);
+            defer std.testing.allocator.free(encoded);
+            try std.testing.expect(std.mem.find(u8, encoded, "private-provider-cookie") == null);
+            try std.testing.expect(std.mem.find(u8, encoded, "Bearer") == null);
+            if (self.traced == 0) {
+                try std.testing.expectEqual(@as(u8, 0), self.attempts);
+                try std.testing.expectEqualStrings("request", record.object.get("kind").?.string);
+                try std.testing.expect(!record.object.contains("headers"));
+            } else {
+                try std.testing.expectEqual(@as(u8, 2), self.closes);
+                try std.testing.expectEqualStrings("response", record.object.get("kind").?.string);
+                try std.testing.expectEqualStrings("settled", record.object.get("outcome").?.string);
+                const reported = record.object.get("headers").?.object;
+                try std.testing.expectEqualStrings("public-fixture-request", reported.get("x-request-id").?.string);
+                try std.testing.expectEqual(@as(usize, 1), reported.count());
+                const observed = record.object.get("timing").?.object;
+                try std.testing.expectEqual(@as(i64, 2), observed.get("attempts").?.integer);
+                const failed = observed.get("failedTries").?.array.items;
+                try std.testing.expectEqual(@as(usize, 1), failed.len);
+                try std.testing.expectEqualStrings("authentication", failed[0].object.get("code").?.string);
+            }
+            self.traced += 1;
+        }
     };
     const allocator = std.testing.allocator;
     const input = try std.json.parseFromSlice(Json, allocator, "{\"modelId\":\"fixture\",\"messages\":[],\"tools\":[],\"system\":[],\"params\":{}}", .{});
@@ -756,6 +826,8 @@ test "route preparation is deterministic and signing refresh retries authorizati
     defer options.deinit();
 
     var captured: Harness = .{};
+    var history = wire_trace.History.init(allocator, std.testing.io);
+    defer history.deinit();
     var route: Route = .{
         .id = "test",
         .provider_name = "fixture",
@@ -764,6 +836,7 @@ test "route preparation is deterministic and signing refresh retries authorizati
         .auth = .{ .context = &captured, .sign = Harness.sign, .refreshRejected = Harness.refresh },
         .permission = .{ .context = &captured, .check = Harness.check },
         .transport = .{ .context = &captured, .send = Harness.send },
+        .wire_trace = .{ .history = &history, .clock = .realtime, .sink = .{ .context = &captured, .write = Harness.traceWrite } },
         .headers = &.{.{ .name = "X-Feature", .value = "1" }},
         .extra_body = options.value.object,
     };
@@ -781,6 +854,7 @@ test "route preparation is deterministic and signing refresh retries authorizati
     try std.testing.expectEqual(@as(u8, 1), captured.refreshes);
     try std.testing.expectEqual(@as(u8, 3), captured.beats);
     try std.testing.expectEqual(@as(u8, 2), captured.events);
+    try std.testing.expectEqual(@as(u8, 2), captured.traced);
 }
 
 test "public headers refuse credentials and model events keep source tag spellings" {

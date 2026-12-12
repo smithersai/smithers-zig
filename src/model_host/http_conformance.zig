@@ -52,6 +52,8 @@ test "provider transport streams an owned response and closes authenticated redi
                 .redirect => try request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/unavailable" }} }),
                 .success => try request.respond("data: message\n\n", .{ .keep_alive = false, .extra_headers = &.{
                     .{ .name = "retry-after-ms", .value = "19" },
+                    .{ .name = "x-request-id", .value = "public-provider-id" },
+                    .{ .name = "x-codex-turn-state", .value = "synthetic-affinity" },
                     .{ .name = "set-cookie", .value = "synthetic-sensitive-response" },
                 } }),
                 .stalled_head => try io.sleep(.fromSeconds(30), .awake),
@@ -90,7 +92,11 @@ test "provider transport streams an owned response and closes authenticated redi
         .body = "null",
         .publicHeaders = &.{.{ .name = "content-type", .value = "application/json" }},
     };
-    const request: route.Request = .{ .public = prepared.wire(), .signed = &.{.{ .name = "X-Api-Key", .value = "synthetic-provider-key" }} };
+    const request: route.Request = .{
+        .public = prepared.wire(),
+        .signed = &.{.{ .name = "X-Api-Key", .value = "synthetic-provider-key" }},
+        .affinity_header = "x-codex-turn-state",
+    };
     const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
     http.allow_loopback_http = false;
     try std.testing.expectError(error.Transport, service.send(service.context, io, request, deadline));
@@ -104,8 +110,10 @@ test "provider transport streams an owned response and closes authenticated redi
         const response = try service.send(service.context, io, request, deadline);
         defer response.close(response.context, io);
         try std.testing.expectEqual(@as(u16, 200), response.status);
-        try std.testing.expectEqual(@as(usize, 1), response.headers.len);
+        try std.testing.expectEqual(@as(usize, 3), response.headers.len);
         try std.testing.expectEqualStrings("19", response.headers[0].value);
+        try std.testing.expectEqualStrings("public-provider-id", response.headers[1].value);
+        try std.testing.expectEqualStrings("synthetic-affinity", response.headers[2].value);
         var buffer: [32]u8 = undefined;
         var length: usize = 0;
         while (length < buffer.len) {

@@ -26,6 +26,7 @@ pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
 pub const settled_message = @import("model/settled_message.zig");
 pub const timing = @import("model/timing.zig");
+pub const wire_trace = @import("model/wire_trace.zig");
 pub const Model = route.Model;
 pub const ModelError = failure.ModelError;
 pub const ModelErrorCode = failure.ModelErrorCode;
@@ -56,4 +57,5 @@ test {
     _ = route;
     _ = settled_message;
     _ = timing;
+    _ = wire_trace;
 }
