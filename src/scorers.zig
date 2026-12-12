@@ -21,6 +21,7 @@ pub const Sampling = @import("scorers/sampling.zig").Sampling;
 pub const ScoreGate = @import("scorers/gate.zig");
 pub const ScoreStore = @import("scorers/score_store.zig");
 pub const Scoring = @import("scorers/scoring.zig");
+pub const Rubric = @import("scorers/rubric.zig");
 pub const diff = @import("scorers/diff.zig");
 pub const Command = builtins.Command;
 pub const DiffOptions = builtins.DiffOptions;
@@ -352,6 +353,7 @@ test "schema and sandbox services receive the subject and deadline and preserve 
 
 test {
     _ = Scoring;
+    _ = Rubric;
 }
 
 test "sampling matches the upstream UTF-16 framed and UTF-8 hashed vectors" {
