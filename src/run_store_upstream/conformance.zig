@@ -9,6 +9,7 @@ const journal_sql = @import("../journal_upstream_sql.zig");
 const journal = @import("../journal.zig");
 const live_journal = @import("../journal_upstream_store.zig");
 const native = @import("../run_store_upstream.zig");
+const maintenance = @import("maintenance_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -157,6 +158,7 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     try testing.expect(scope.observed);
     try testing.expectError(error.NotFoundRow, store.get(allocator, "scoped"));
     try expectFacts(allocator, companion.store, "scoped", &.{});
+    try maintenance.run(allocator, store, companion.store, &clock);
 }
 
 const Scope = struct {

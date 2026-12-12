@@ -9,13 +9,17 @@ const DecodeError = allocator.Error || error{DecodeFailed};
 pub const Lifecycle = struct {
     snapshot: model.Snapshot,
     claim: ?model.Claim,
+    cancel_requested_at_ms: ?i64,
 };
 
-const columns = "r.status,r.owner_host_id,r.owner_pid,r.owner_nonce,r.heartbeat_at_ms,r.claim_host_id,r.claim_pid,r.claim_nonce,r.claimed_at_ms";
-const select_row = "SELECT " ++ columns ++ ",r.run_id,r.created_at_ms,r.started_at_ms,r.finished_at_ms,r.parent_run_id,r.cancel_requested_at_ms,r.lineage_id,r.round_ordinal,";
+const columns = "r.status,r.owner_host_id,r.owner_pid,r.owner_nonce,r.heartbeat_at_ms,r.claim_host_id,r.claim_pid,r.claim_nonce,r.claimed_at_ms,r.cancel_requested_at_ms";
+const select_row = "SELECT " ++ columns ++ ",r.run_id,r.created_at_ms,r.started_at_ms,r.finished_at_ms,r.parent_run_id,r.lineage_id,r.round_ordinal,";
 const from_run = " FROM flows_runs r LEFT JOIN flows_run_changes c ON c.run_id=r.run_id LEFT JOIN flows_run_source s ON s.singleton=1 WHERE r.run_id=";
-const sqlite_row = select_row ++ "CASE WHEN length(CAST(r.state_json AS BLOB)) <= ?2 THEN r.state_json END,s.source,s.revision,c.revision,c.deleted" ++ from_run ++ "?1";
-const postgres_row = select_row ++ "CASE WHEN octet_length(r.state_json) <= $2 THEN r.state_json END,s.source,s.revision,c.revision,c.deleted" ++ from_run ++ "$1";
+const ack = "r.cancel_acknowledgement_json";
+const sqlite_row = select_row ++ "CASE WHEN length(CAST(r.state_json AS BLOB)) <= ?2 THEN r.state_json END,s.source,s.revision,c.revision,c.deleted," ++
+    "CASE WHEN length(CAST(" ++ ack ++ " AS BLOB)) > 32768 THEN '!' ELSE " ++ ack ++ " END" ++ from_run ++ "?1";
+const postgres_row = select_row ++ "CASE WHEN octet_length(r.state_json) <= $2 THEN r.state_json END,s.source,s.revision,c.revision,c.deleted," ++
+    "CASE WHEN octet_length(" ++ ack ++ ") > 32768 THEN '!' ELSE " ++ ack ++ " END" ++ from_run ++ "$1";
 
 pub const WriteError = db.DatabaseError || error{DecodeFailed};
 pub const ReadError = db.DatabaseError || model.Error;
@@ -56,7 +60,7 @@ const Current = struct {
 
     fn capture(context: ?*anyopaque, fields: []const db.Field) DbError!void {
         const output: *Current = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-        if (fields.len != 9 or output.lifecycle != null) return error.InvalidStatement;
+        if (fields.len != 10 or output.lifecycle != null) return error.InvalidStatement;
         output.lifecycle = decodeLifecycle(output.allocator, fields) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DecodeFailed => {
@@ -77,7 +81,7 @@ const Read = struct {
 
     fn capture(context: ?*anyopaque, fields: []const db.Field) DbError!void {
         const output: *Read = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-        if (fields.len != 22 or output.row != null) return error.InvalidStatement;
+        if (fields.len != 23 or output.row != null) return error.InvalidStatement;
         output.row = output.decode(fields) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DecodeFailed => {
@@ -89,7 +93,7 @@ const Read = struct {
 
     fn decode(output: *Read, fields: []const db.Field) DecodeError!model.Row {
         const life = try decodeLifecycle(output.scratch, fields);
-        const id = text(fields[9].value) orelse return error.DecodeFailed;
+        const id = text(fields[10].value) orelse return error.DecodeFailed;
         if (!std.mem.eql(u8, id, output.expected)) return error.DecodeFailed;
         const state = text(fields[17].value) orelse return error.DecodeFailed;
         if (!try model.validState(output.validate_allocator, state, output.max_bytes)) return error.DecodeFailed;
@@ -101,11 +105,12 @@ const Read = struct {
             .run_id = try output.scratch.dupe(u8, id),
             .snapshot = life.snapshot,
             .claim = life.claim,
-            .created_at_ms = try number(fields[10].value),
-            .started_at_ms = try optionalNumber(fields[11].value),
-            .finished_at_ms = try optionalNumber(fields[12].value),
-            .parent_run_id = try optionalId(output.scratch, fields[13].value),
-            .cancel_requested_at_ms = try optionalNumber(fields[14].value),
+            .created_at_ms = try number(fields[11].value),
+            .started_at_ms = try optionalNumber(fields[12].value),
+            .finished_at_ms = try optionalNumber(fields[13].value),
+            .parent_run_id = try optionalId(output.scratch, fields[14].value),
+            .cancel_requested_at_ms = life.cancel_requested_at_ms,
+            .cancel_acknowledgment = try decodeAcknowledgment(output, life.cancel_requested_at_ms, fields[22].value),
             .lineage_id = try optionalId(output.scratch, fields[15].value),
             .round_ordinal = try optionalNumber(fields[16].value),
             .state_json = try output.scratch.dupe(u8, state),
@@ -123,7 +128,29 @@ fn decodeLifecycle(scratch: allocator, fields: []const db.Field) DecodeError!Lif
     const snapshot: model.Snapshot = .{ .status = status, .owner = owner, .heartbeatAtMs = heartbeat };
     if (!model.validSnapshot(snapshot) or (claimant == null) != (grant == null)) return error.DecodeFailed;
     const claim: ?model.Claim = if (claimant) |held| .{ .owner = held, .granted_at_ms = grant orelse return error.DecodeFailed } else null;
-    return .{ .snapshot = snapshot, .claim = claim };
+    return .{ .snapshot = snapshot, .claim = claim, .cancel_requested_at_ms = try optionalNumber(fields[9].value) };
+}
+
+fn decodeAcknowledgment(output: *Read, requested: ?i64, value: db.Value) DecodeError!?model.CancellationAcknowledgment {
+    if (value == .null) return null;
+    if (requested == null) return error.DecodeFailed;
+    const Wire = struct {
+        observedAtMs: i64,
+        owner: struct { hostId: []const u8, pid: u64, nonce: []const u8 },
+    };
+    const raw = text(value) orelse return error.DecodeFailed;
+    const parsed = std.json.parseFromSlice(Wire, output.validate_allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.DecodeFailed,
+    };
+    defer parsed.deinit();
+    const wire = parsed.value;
+    const actor: model.OwnerId = .{ .host_id = wire.owner.hostId, .pid = wire.owner.pid, .nonce = wire.owner.nonce };
+    if (!model.validOwner(actor) or !model.validTime(wire.observedAtMs)) return error.DecodeFailed;
+    return .{
+        .owner = .{ .host_id = try output.scratch.dupe(u8, actor.host_id), .pid = actor.pid, .nonce = try output.scratch.dupe(u8, actor.nonce) },
+        .observed_at_ms = wire.observedAtMs,
+    };
 }
 
 fn decodeOwner(scratch: allocator, fields: []const db.Field) DecodeError!?model.OwnerId {

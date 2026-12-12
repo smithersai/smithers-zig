@@ -43,6 +43,7 @@ pub const Companion = struct {
             .activated => "flows.consensus.activated",
             .released => "flows.consensus.released",
             .stolen => "flows.consensus.stolen",
+            .expired => "flows.consensus.expired",
         };
         _ = self.store.appendInTransaction(tx, scratch, .{
             .run_id = stream,

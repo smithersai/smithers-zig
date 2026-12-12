@@ -18,12 +18,16 @@ pub const TakeoverOutcome = union(enum) { claimed: i64, not_found, already_claim
 pub const ClaimAndOwnOutcome = enum { activated, not_found, already_claimed, heartbeat_fresh, snapshot_changed, evidence_required };
 pub const ActivateOutcome = enum { activated, claim_lost, snapshot_changed };
 pub const AbandonOutcome = enum { abandoned, claim_lost };
+pub const RecoverClaimOutcome = enum { recovered, not_found, claim_fresh, claim_changed, liveness_unconfirmed };
 pub const HeartbeatOutcome = run_store.HeartbeatOutcome;
+pub const RequestCancelOutcome = run_store.RequestCancelOutcome;
+pub const TransitionOutcome = run_store.TransitionOutcome;
 pub const ReleaseOutcome = enum { transitioned, fence_lost, not_found };
 pub const ReleaseStatus = enum { suspended, completed, failed, cancelled };
-pub const Fact = enum { claimed, activated, released, stolen };
+pub const Fact = enum { claimed, activated, released, stolen, expired };
 
 pub const Claim = struct { owner: OwnerId, granted_at_ms: i64 };
+pub const CancellationAcknowledgment = struct { owner: OwnerId, observed_at_ms: i64 };
 pub const Position = struct { source: [32]u8, revision: i64, high_water: i64 };
 
 pub const Row = struct {
@@ -35,6 +39,7 @@ pub const Row = struct {
     finished_at_ms: ?i64,
     parent_run_id: ?[]const u8,
     cancel_requested_at_ms: ?i64,
+    cancel_acknowledgment: ?CancellationAcknowledgment = null,
     lineage_id: ?[]const u8,
     round_ordinal: ?i64,
     state_json: []const u8,
@@ -53,6 +58,10 @@ pub const Read = struct {
 
 pub fn validTime(ms: i64) bool {
     return ms >= 0 and ms <= max_safe;
+}
+
+pub fn terminal(status: RunStatus) bool {
+    return run_store.terminal(status);
 }
 
 pub fn identifier(value: []const u8) bool {

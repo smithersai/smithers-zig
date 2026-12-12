@@ -8,6 +8,7 @@ const model = @import("run_store_upstream/model.zig");
 const rows = @import("run_store_upstream/rows.zig");
 const lease = @import("run_store_upstream/lease.zig");
 const transitions = @import("run_store_upstream/transitions.zig");
+const cancellation = @import("run_store_upstream/cancellation.zig");
 
 const Tx = db.Transaction;
 const DbError = db.DatabaseError;
@@ -26,6 +27,8 @@ pub const Consensus = lease.Consensus;
 pub const TransitionSink = transitions.Sink;
 pub const Companion = transitions.Companion;
 pub const ReleaseStatus = model.ReleaseStatus;
+pub const RunStatus = model.RunStatus;
+pub const CancellationAcknowledgment = model.CancellationAcknowledgment;
 pub const Evidence = model.ownership.LivenessEvidence;
 
 pub const Clock = struct {
@@ -47,6 +50,17 @@ pub const ClaimToken = struct { claimant: OwnerId, claimed_at_ms: i64 };
 pub const ActivateRequest = struct { claim: ClaimToken, expected: Snapshot };
 pub const Renewal = struct { owner: OwnerId, now_ms: i64 };
 pub const ReleaseRequest = struct { owner: OwnerId, to: ReleaseStatus };
+pub const RecoverRequest = struct { claim: ClaimToken, observer: OwnerId, now_ms: i64, evidence: Evidence };
+pub const TransitionGuard = struct {
+    cancel_requested: ?enum { absent, present } = null,
+    restore_pending: bool = false,
+};
+pub const TransitionRequest = struct {
+    owner: OwnerId,
+    to: RunStatus,
+    state_json: ?[]const u8 = null,
+    guard: TransitionGuard = .{},
+};
 
 pub const Command = union(enum) {
     create: []const u8,
@@ -55,8 +69,13 @@ pub const Command = union(enum) {
     claim_and_own: OwnRequest,
     activate: ActivateRequest,
     abandon: ClaimToken,
+    recover_claim: RecoverRequest,
     heartbeat: Renewal,
     reconfirm: Renewal,
+    request_cancel: i64,
+    request_cancel_lineage: i64,
+    acknowledge_cancel: Renewal,
+    transition_owned: TransitionRequest,
     release: ReleaseRequest,
 };
 
@@ -67,8 +86,13 @@ pub const Outcome = union(enum) {
     claim_and_own: model.ClaimAndOwnOutcome,
     activate: model.ActivateOutcome,
     abandon: model.AbandonOutcome,
+    recover_claim: model.RecoverClaimOutcome,
     heartbeat: model.HeartbeatOutcome,
     reconfirm: model.HeartbeatOutcome,
+    request_cancel: model.RequestCancelOutcome,
+    request_cancel_lineage: model.RequestCancelOutcome,
+    acknowledge_cancel: bool,
+    transition_owned: model.TransitionOutcome,
     release: model.ReleaseOutcome,
 };
 
@@ -121,6 +145,12 @@ pub const Store = struct {
             const expected = input.claim.expected.owner orelse return .{ .steal = .liveness_unconfirmed };
             if (!input.evidence.matches(expected, input.claim.claimant, millis)) return .{ .steal = .liveness_unconfirmed };
         }
+        if (command == .recover_claim) {
+            const input = command.recover_claim;
+            if (!input.evidence.matches(input.claim.claimant, input.observer, millis)) {
+                return .{ .recover_claim = .liveness_unconfirmed };
+            }
+        }
         var request: Operation = .{ .store = store, .run_id = id, .command = command, .now = millis };
         const body: db.Body = .{ .context = &request, .run = Operation.apply };
         const outcome = if (tx) |scope| scope.savepoint(body) else store.writer.write(body);
@@ -150,9 +180,32 @@ pub const Store = struct {
                 try validateToken(token);
                 return 0;
             },
+            .recover_claim => |input| {
+                try validateToken(input.claim);
+                if (!model.validOwner(input.observer) or !model.validOwner(input.evidence.expected_owner) or
+                    !model.validTime(input.evidence.checked_at_ms)) return error.InvalidRun;
+                return store.admitLeaseTime(input.now_ms);
+            },
             .heartbeat, .reconfirm => |input| {
                 if (!model.validOwner(input.owner)) return error.InvalidRun;
                 return store.admitLeaseTime(input.now_ms);
+            },
+            .request_cancel, .request_cancel_lineage => |at| {
+                if (!model.validTime(at)) return error.InvalidRun;
+                return at;
+            },
+            .acknowledge_cancel => |input| {
+                if (!model.validOwner(input.owner) or !model.validTime(input.now_ms)) return error.InvalidRun;
+                return input.now_ms;
+            },
+            .transition_owned => |input| {
+                if (!model.validOwner(input.owner) or (input.to == .pending and
+                    (!input.guard.restore_pending or input.state_json == null))) return error.InvalidRun;
+                if (input.state_json) |state| {
+                    try store.validateRead(id);
+                    if (!try model.validState(store.writer.allocator, state, store.max_state_bytes)) return error.InvalidRun;
+                }
+                return store.currentTime();
             },
             .release => |input| {
                 if (!model.validOwner(input.owner)) return error.InvalidRun;
@@ -205,22 +258,30 @@ const Operation = struct {
 
     fn applyCommand(op: *const Operation, tx: *Tx) rows.WriteError!Outcome {
         const sql = if (tx.writer.client.dialect == .postgres) postgres else sqlite;
-        if (op.command == .create) {
-            try change(tx, sql.create, &.{ .{ .text = op.run_id }, .{ .integer = op.now }, .{ .text = op.command.create } });
-            return .created;
+        switch (op.command) {
+            .create => |state| {
+                try change(tx, sql.create, &.{ .{ .text = op.run_id }, .{ .integer = op.now }, .{ .text = state } });
+                return .created;
+            },
+            .request_cancel => return .{ .request_cancel = try cancellation.request(tx, op.run_id, op.now, false) },
+            .request_cancel_lineage => return .{ .request_cancel_lineage = try cancellation.request(tx, op.run_id, op.now, true) },
+            else => {},
         }
         var arena: std.heap.ArenaAllocator = .init(tx.writer.allocator);
         defer arena.deinit();
         const current = try rows.lifecycle(tx, arena.allocator(), op.run_id);
         return switch (op.command) {
-            .create => error.InvalidStatement,
+            .create, .request_cancel, .request_cancel_lineage => error.InvalidStatement,
             .claim => |input| .{ .claim = try op.claim(tx, sql, current, input) },
             .steal => |input| .{ .steal = try op.steal(tx, sql, current, input) },
             .claim_and_own => |input| .{ .claim_and_own = try op.claimAndOwn(tx, sql, current, input) },
             .activate => |input| .{ .activate = try op.activate(tx, sql, current, input) },
             .abandon => |token| .{ .abandon = try op.abandon(tx, sql, current, token) },
+            .recover_claim => |input| .{ .recover_claim = try op.recoverClaim(tx, sql, current, input) },
             .heartbeat => |input| .{ .heartbeat = try op.renew(tx, sql, current, input, false) },
             .reconfirm => |input| .{ .reconfirm = try op.renew(tx, sql, current, input, true) },
+            .acknowledge_cancel => |input| .{ .acknowledge_cancel = try op.acknowledge(tx, arena.allocator(), current, input.owner) },
+            .transition_owned => |input| .{ .transition_owned = try op.transition(tx, sql, current, input) },
             .release => |input| .{ .release = try op.release(tx, sql, current, input) },
         };
     }
@@ -328,6 +389,25 @@ const Operation = struct {
         return .abandoned;
     }
 
+    fn recoverClaim(op: *const Operation, tx: *Tx, sql: Queries, row: ?rows.Lifecycle, input: RecoverRequest) DbError!model.RecoverClaimOutcome {
+        const current = row orelse return .not_found;
+        if (!matchesClaim(current.claim, input.claim)) return .claim_changed;
+        if (model.ownership.leaseFresh(input.claim.claimed_at_ms, op.now)) return .claim_fresh;
+        const strategy = op.store.consensus;
+        const recover = strategy.vtable.recover orelse return error.UnsupportedBackend;
+        const outcome = try recover(strategy.context, tx, op.run_id, .{
+            .claimant = input.claim.claimant,
+            .stamp = input.claim.claimed_at_ms,
+            .observer = input.observer,
+            .now = op.now,
+            .evidence = input.evidence,
+        });
+        if (outcome != .recovered) return .claim_changed;
+        try op.clearClaim(tx, sql, input.claim);
+        try op.record(tx, .expired, input.claim.claimant, input.claim.claimed_at_ms);
+        return .recovered;
+    }
+
     fn renew(op: *const Operation, tx: *Tx, sql: Queries, row: ?rows.Lifecycle, input: Renewal, exclusive: bool) DbError!model.HeartbeatOutcome {
         const current = row orelse return .not_found;
         if (!owns(current, input.owner)) return .fence_lost;
@@ -340,12 +420,42 @@ const Operation = struct {
     }
 
     fn release(op: *const Operation, tx: *Tx, sql: Queries, row: ?rows.Lifecycle, input: ReleaseRequest) DbError!model.ReleaseOutcome {
+        const to = switch (input.to) {
+            inline else => |tag| @field(RunStatus, @tagName(tag)),
+        };
+        return switch (try op.transition(tx, sql, row, .{ .owner = input.owner, .to = to })) {
+            .transitioned => .transitioned,
+            .fence_lost => .fence_lost,
+            .not_found => .not_found,
+            .guard_failed => error.InvalidTransaction,
+        };
+    }
+
+    fn acknowledge(op: *const Operation, tx: *Tx, scratch: Allocator, row: ?rows.Lifecycle, owner: OwnerId) DbError!bool {
+        const current = row orelse return false;
+        if (current.cancel_requested_at_ms == null or !owns(current, owner)) return false;
+        const strategy = op.store.consensus;
+        if (!try strategy.vtable.guard(strategy.context, tx, op.run_id, owner)) return false;
+        return cancellation.acknowledge(tx, scratch, op.run_id, owner, op.now);
+    }
+
+    fn transition(op: *const Operation, tx: *Tx, sql: Queries, row: ?rows.Lifecycle, input: TransitionRequest) DbError!model.TransitionOutcome {
         const current = row orelse return .not_found;
         const strategy = op.store.consensus;
         if (!owns(current, input.owner) or !try strategy.vtable.guard(strategy.context, tx, op.run_id, input.owner)) return .fence_lost;
+        if (input.guard.cancel_requested) |guard| {
+            if ((guard == .present) != (current.cancel_requested_at_ms != null)) return .guard_failed;
+        }
         const values = lease.ownerValues(op.run_id, input.owner);
-        const finished: Value = if (input.to == .suspended) .null else .{ .integer = op.now };
-        try change(tx, sql.release, &(values ++ [_]Value{ .{ .text = @tagName(input.to) }, finished }));
+        const state: Value = if (input.state_json) |json| .{ .text = json } else .null;
+        if (input.to == .running) {
+            try change(tx, sql.update_running, &(values ++ [_]Value{state}));
+            return .transitioned;
+        }
+        const finished: Value = if (model.terminal(input.to)) .{ .integer = op.now } else .null;
+        const changed = try lease.integer(tx, sql.leave_running, &(values ++ [_]Value{ .{ .text = @tagName(input.to) }, finished, state }));
+        if (changed == null and input.to == .pending) return .guard_failed;
+        if (changed != 1) return error.InvalidTransaction;
         try strategy.vtable.release(strategy.context, tx, op.run_id, input.owner, null);
         try op.record(tx, .released, input.owner, null);
         if (current.claim) |pending| {
@@ -430,7 +540,15 @@ fn change(tx: *Tx, query: []const u8, args: []const Value) DbError!void {
     if (try lease.integer(tx, query, args) != 1) return error.InvalidTransaction;
 }
 
-const Queries = struct { create: []const u8, claim: []const u8, clear_claim: []const u8, activate: []const u8, heartbeat: []const u8, release: []const u8 };
+const Queries = struct {
+    create: []const u8,
+    claim: []const u8,
+    clear_claim: []const u8,
+    activate: []const u8,
+    heartbeat: []const u8,
+    update_running: []const u8,
+    leave_running: []const u8,
+};
 const sqlite = queries("?", "MAX");
 const postgres = queries("$", "GREATEST");
 
@@ -439,6 +557,7 @@ fn queries(comptime p: []const u8, comptime greatest: []const u8) Queries {
     const claim = " AND claim_host_id=" ++ p ++ "2 AND claim_pid=" ++ p ++ "3 AND claim_nonce=" ++ p ++ "4 AND claimed_at_ms=" ++ p ++ "5";
     const owner = " AND status='running' AND owner_host_id=" ++ p ++ "2 AND owner_pid=" ++ p ++ "3 AND owner_nonce=" ++ p ++ "4";
     const clear_claim = "claim_host_id=NULL,claim_pid=NULL,claim_nonce=NULL,claimed_at_ms=NULL";
+    const unchanged_state = if (p[0] == '$') "pg_catalog.convert_to(state_json,'UTF8')=pg_catalog.convert_to($7,'UTF8')" else "state_json COLLATE BINARY=?7";
     return .{
         .create = "INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (" ++ p ++ "1,'pending'," ++ p ++ "2," ++ p ++ "3) RETURNING 1",
         .claim = "UPDATE flows_runs SET claim_host_id=" ++ p ++ "2,claim_pid=" ++ p ++ "3,claim_nonce=" ++ p ++ "4,claimed_at_ms=" ++ p ++ "5" ++ run ++ " RETURNING 1",
@@ -446,7 +565,9 @@ fn queries(comptime p: []const u8, comptime greatest: []const u8) Queries {
         .activate = "UPDATE flows_runs SET status='running',started_at_ms=COALESCE(started_at_ms," ++ p ++ "5),finished_at_ms=NULL," ++
             "owner_host_id=" ++ p ++ "2,owner_pid=" ++ p ++ "3,owner_nonce=" ++ p ++ "4,heartbeat_at_ms=" ++ p ++ "5," ++ clear_claim ++ run ++ " RETURNING 1",
         .heartbeat = "UPDATE flows_runs SET heartbeat_at_ms=" ++ greatest ++ "(heartbeat_at_ms," ++ p ++ "5)" ++ run ++ owner ++ " RETURNING 1",
-        .release = "UPDATE flows_runs SET status=" ++ p ++ "5,finished_at_ms=" ++ p ++ "6,owner_host_id=NULL,owner_pid=NULL," ++
-            "owner_nonce=NULL,heartbeat_at_ms=NULL," ++ clear_claim ++ run ++ owner ++ " RETURNING 1",
+        .update_running = "UPDATE flows_runs SET finished_at_ms=NULL,state_json=COALESCE(" ++ p ++ "5,state_json)" ++ run ++ owner ++ " RETURNING 1",
+        .leave_running = "UPDATE flows_runs SET status=" ++ p ++ "5,finished_at_ms=" ++ p ++ "6,owner_host_id=NULL,owner_pid=NULL," ++
+            "owner_nonce=NULL,heartbeat_at_ms=NULL,state_json=COALESCE(" ++ p ++ "7,state_json)," ++ clear_claim ++ run ++ owner ++
+            " AND (" ++ p ++ "5<>'pending' OR " ++ unchanged_state ++ ") RETURNING 1",
     };
 }

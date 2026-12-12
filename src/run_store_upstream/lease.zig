@@ -11,6 +11,8 @@ const Evidence = model.ownership.LivenessEvidence;
 
 pub const Rejection = enum { already_claimed, owner_held, owner_live, evidence_invalid, unavailable };
 pub const Grant = union(enum) { claimed: i64, rejected: Rejection };
+pub const RecoveryOutcome = enum { recovered, claim_fresh, claim_changed, evidence_invalid };
+pub const Recovery = struct { claimant: Owner, stamp: i64, observer: Owner, now: i64, evidence: Evidence };
 
 /// All calls join the run store's transaction and must serialize with other
 /// users of this strategy. The SQL strategy shares the journal's lease table.
@@ -25,9 +27,10 @@ pub const Consensus = struct {
         renew: *const fn (?*anyopaque, *Tx, []const u8, Owner, i64, bool) Error!?i64,
         release: *const fn (?*anyopaque, *Tx, []const u8, Owner, ?i64) Error!void,
         guard: *const fn (?*anyopaque, *Tx, []const u8, Owner) Error!bool,
+        recover: ?*const fn (?*anyopaque, *Tx, []const u8, Recovery) Error!RecoveryOutcome = null,
     };
 
-    pub const sql: Consensus = .{ .context = null, .vtable = &.{ .claim = claim, .steal = steal, .activate = activate, .renew = renew, .release = release, .guard = guard } };
+    pub const sql: Consensus = .{ .context = null, .vtable = &.{ .claim = claim, .steal = steal, .activate = activate, .renew = renew, .release = release, .guard = guard, .recover = recover } };
 };
 
 fn claim(_: ?*anyopaque, tx: *Tx, run: []const u8, owner: Owner, now: i64) Error!Grant {
@@ -84,6 +87,20 @@ fn guard(_: ?*anyopaque, tx: *Tx, run: []const u8, owner: Owner) Error!bool {
     return try integer(tx, queriesFor(tx).guard, &ownerValues(run, owner)) != null;
 }
 
+fn recover(_: ?*anyopaque, tx: *Tx, run: []const u8, request: Recovery) Error!RecoveryOutcome {
+    if (!model.validOwner(request.claimant) or !model.validOwner(request.observer) or
+        !model.validTime(request.stamp) or !model.validTime(request.now)) return error.InvalidStatement;
+    if (!request.evidence.matches(request.claimant, request.observer, request.now)) return .evidence_invalid;
+    const query = queriesFor(tx);
+    const values = ownerValues(run, request.claimant) ++ [_]Value{.{ .integer = request.stamp }};
+    const cutoff: Value = .{ .integer = request.now - model.ownership.heartbeat_stale_after_ms };
+    if (try integer(tx, query.recover, &(values ++ [_]Value{cutoff})) == 1) {
+        _ = try tx.execute(query.prune, &.{values[0]}, null);
+        return .recovered;
+    }
+    return if (try integer(tx, query.exact_claim, &values) == 1) .claim_fresh else .claim_changed;
+}
+
 pub fn ownerValues(run: []const u8, owner: Owner) [4]Value {
     return .{ .{ .text = run }, .{ .text = owner.host_id }, .{ .integer = @intCast(owner.pid) }, .{ .text = owner.nonce } };
 }
@@ -112,6 +129,8 @@ const Queries = struct {
     prune: []const u8,
     has_claim: []const u8,
     guard: []const u8,
+    recover: []const u8,
+    exact_claim: []const u8,
 };
 const sqlite = queries("?", "MAX");
 const postgres = queries("$", "GREATEST");
@@ -144,5 +163,7 @@ fn queries(comptime p: []const u8, comptime greatest: []const u8) Queries {
         .prune = "DELETE FROM flows_consensus_leases" ++ by_run ++ " AND owner_host_id IS NULL AND claim_host_id IS NULL",
         .has_claim = "SELECT CASE WHEN claim_host_id IS NULL THEN 0 ELSE 1 END FROM flows_consensus_leases" ++ by_run,
         .guard = "SELECT 1 FROM flows_consensus_leases" ++ current_owner,
+        .recover = release_claim ++ " AND claimed_at_ms=" ++ p ++ "5 AND claimed_at_ms < " ++ p ++ "6 RETURNING 1",
+        .exact_claim = "SELECT 1 FROM flows_consensus_leases" ++ current_claim ++ " AND claimed_at_ms=" ++ p ++ "5",
     };
 }
