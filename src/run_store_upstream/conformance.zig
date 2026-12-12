@@ -10,6 +10,7 @@ const journal = @import("../journal.zig");
 const live_journal = @import("../journal_upstream_store.zig");
 const native = @import("../run_store_upstream.zig");
 const maintenance = @import("maintenance_conformance.zig");
+const lineage = @import("lineage_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -50,6 +51,13 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     var connection = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer connection.close();
     try contract(allocator, io, connection.service());
+    options.writer_lock_timeout_ms = 10_000;
+    var peer = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
+    defer peer.close();
+    options.read_only = true;
+    var inspector = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
+    defer inspector.close();
+    try lineage.competing(allocator, io, connection.service(), peer.service(), inspector.service());
 }
 
 fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
@@ -159,6 +167,7 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     try testing.expectError(error.NotFoundRow, store.get(allocator, "scoped"));
     try expectFacts(allocator, companion.store, "scoped", &.{});
     try maintenance.run(allocator, store, companion.store, &clock);
+    try lineage.run(allocator, store);
 }
 
 const Scope = struct {

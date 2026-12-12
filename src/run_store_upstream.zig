@@ -9,6 +9,7 @@ const rows = @import("run_store_upstream/rows.zig");
 const lease = @import("run_store_upstream/lease.zig");
 const transitions = @import("run_store_upstream/transitions.zig");
 const cancellation = @import("run_store_upstream/cancellation.zig");
+const lineage_sql = @import("run_store_upstream/lineage.zig");
 
 const Tx = db.Transaction;
 const DbError = db.DatabaseError;
@@ -29,6 +30,10 @@ pub const Companion = transitions.Companion;
 pub const ReleaseStatus = model.ReleaseStatus;
 pub const RunStatus = model.RunStatus;
 pub const CancellationAcknowledgment = model.CancellationAcknowledgment;
+pub const CreateOptions = model.CreateOptions;
+pub const CreateRequest = model.CreateRequest;
+pub const LineageRead = model.LineageRead;
+pub const LineageRow = model.LineageRow;
 pub const Evidence = model.ownership.LivenessEvidence;
 
 pub const Clock = struct {
@@ -64,6 +69,7 @@ pub const TransitionRequest = struct {
 
 pub const Command = union(enum) {
     create: []const u8,
+    create_with_options: CreateRequest,
     claim: ClaimRequest,
     steal: StealRequest,
     claim_and_own: OwnRequest,
@@ -78,6 +84,8 @@ pub const Command = union(enum) {
     transition_owned: TransitionRequest,
     release: ReleaseRequest,
 };
+
+pub const LineageReadOptions = struct { include_state: bool = true };
 
 pub const Outcome = union(enum) {
     created,
@@ -102,11 +110,15 @@ pub const Store = struct {
     consensus: Consensus,
     transitions: TransitionSink,
     max_state_bytes: usize = model.default_state_bytes,
+    /// A lineage snapshot above either bound fails with DecodeFailed.
+    /// The state budget applies only when a read requests state.
+    max_lineage_rows: usize = 4096,
+    max_lineage_state_bytes: usize = 64 * 1024 * 1024,
 
     /// One statement observes the row, payload, revision and source high water.
     pub fn get(store: Store, allocator: Allocator, id: []const u8) RunStoreError!Read {
         try store.validateRead(id);
-        return rows.get(store.writer, null, allocator, id, store.max_state_bytes) catch |err| return publicError(err);
+        return rows.get(store.writer, null, allocator, id, store.max_state_bytes, .single) catch |err| return publicError(err);
     }
 
     /// Flushes queued revision triggers before observing writes in this scope.
@@ -114,7 +126,42 @@ pub const Store = struct {
         try store.validateRead(id);
         try store.validateScope(tx);
         try dialect.flushDeferredTriggers(tx, &schema.revision_triggers);
-        return rows.get(store.writer, tx, allocator, id, store.max_state_bytes);
+        return rows.get(store.writer, tx, allocator, id, store.max_state_bytes, .single);
+    }
+
+    /// Returns every persisted round in ordinal order from any member ID.
+    /// A metadata-only read does not select or decode executable state.
+    pub fn lineage(store: Store, allocator: Allocator, id: []const u8, options: LineageReadOptions) RunStoreError!LineageRead {
+        return store.readLineage(null, allocator, id, options) catch |err| return publicError(err);
+    }
+
+    /// Reads tentative round changes for a caller's atomic lifecycle decision.
+    pub fn lineageInTransaction(store: Store, tx: *Tx, allocator: Allocator, id: []const u8, options: LineageReadOptions) TransactionError!LineageRead {
+        return store.readLineage(tx, allocator, id, options);
+    }
+
+    fn readLineage(store: Store, tx: ?*Tx, allocator: Allocator, id: []const u8, options: LineageReadOptions) TransactionError!LineageRead {
+        try store.validateRead(id);
+        if (store.max_lineage_rows == 0 or store.max_lineage_rows >= std.math.maxInt(i32) or
+            store.max_lineage_state_bytes == 0 or store.max_lineage_state_bytes > std.math.maxInt(i32)) return error.InvalidRun;
+        if (tx) |scope| {
+            try store.validateScope(scope);
+            try dialect.flushDeferredTriggers(scope, &schema.revision_triggers);
+        }
+        const mode: rows.Mode = if (options.include_state) .full_lineage else .metadata_lineage;
+        return rows.list(store.writer, tx, allocator, id, mode, store.max_state_bytes, store.max_lineage_state_bytes, store.max_lineage_rows);
+    }
+
+    pub fn latestRound(store: Store, allocator: Allocator, id: []const u8) RunStoreError!Read {
+        try store.validateRead(id);
+        return rows.get(store.writer, null, allocator, id, store.max_state_bytes, .latest) catch |err| return publicError(err);
+    }
+
+    pub fn latestRoundInTransaction(store: Store, tx: *Tx, allocator: Allocator, id: []const u8) TransactionError!Read {
+        try store.validateRead(id);
+        try store.validateScope(tx);
+        try dialect.flushDeferredTriggers(tx, &schema.revision_triggers);
+        return rows.get(store.writer, tx, allocator, id, store.max_state_bytes, .latest);
     }
 
     pub fn apply(store: Store, id: []const u8, command: Command) RunStoreError!Outcome {
@@ -155,7 +202,7 @@ pub const Store = struct {
         const body: db.Body = .{ .context = &request, .run = Operation.apply };
         const outcome = if (tx) |scope| scope.savepoint(body) else store.writer.write(body);
         outcome catch |err| {
-            if (err == error.InvalidStatement and request.decode_failed) return error.DecodeFailed;
+            if (err == error.InvalidStatement) if (request.refusal) |cause| return cause;
             return err;
         };
         return request.result orelse error.InvalidTransaction;
@@ -163,11 +210,8 @@ pub const Store = struct {
 
     fn admit(store: Store, id: []const u8, command: Command) RunStoreError!i64 {
         switch (command) {
-            .create => |state| {
-                try store.validateRead(id);
-                if (journal.isCompanionRunId(id) or !try model.validState(store.writer.allocator, state, store.max_state_bytes)) return error.InvalidRun;
-                return store.currentTime();
-            },
+            .create => |state| return store.admitCreate(id, .{ .state_json = state }),
+            .create_with_options => |input| return store.admitCreate(id, input),
             .claim => |input| return store.admitClaim(input, null),
             .claim_and_own => |input| return store.admitClaim(input.claim, input.evidence),
             .steal => |input| return store.admitClaim(input.claim, input.evidence),
@@ -214,6 +258,13 @@ pub const Store = struct {
         }
     }
 
+    fn admitCreate(store: Store, id: []const u8, input: CreateRequest) RunStoreError!i64 {
+        try store.validateRead(id);
+        if (journal.isCompanionRunId(id) or !lineage_sql.validOptions(id, input) or
+            !try model.validState(store.writer.allocator, input.state_json, store.max_state_bytes)) return error.InvalidRun;
+        return store.currentTime();
+    }
+
     fn admitClaim(store: Store, input: ClaimRequest, proof: ?Evidence) RunStoreError!i64 {
         if (!model.validOwner(input.claimant) or !model.validSnapshot(input.expected)) return error.InvalidRun;
         if (proof) |evidence| {
@@ -241,26 +292,30 @@ const Operation = struct {
     command: Command,
     now: i64,
     result: ?Outcome = null,
-    decode_failed: bool = false,
+    refusal: ?error{ DecodeFailed, InvalidRun } = null,
 
     fn apply(context: ?*anyopaque, tx: *Tx) DbError!void {
         const op: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
         op.result = null;
-        op.decode_failed = false;
+        op.refusal = null;
         op.result = op.applyCommand(tx) catch |err| switch (err) {
-            error.DecodeFailed => {
-                op.decode_failed = true;
+            error.DecodeFailed, error.InvalidRun => |cause| {
+                op.refusal = cause;
                 return error.InvalidStatement;
             },
             else => |cause| return cause,
         };
     }
 
-    fn applyCommand(op: *const Operation, tx: *Tx) rows.WriteError!Outcome {
+    fn applyCommand(op: *const Operation, tx: *Tx) (rows.WriteError || error{InvalidRun})!Outcome {
         const sql = if (tx.writer.client.dialect == .postgres) postgres else sqlite;
         switch (op.command) {
             .create => |state| {
-                try change(tx, sql.create, &.{ .{ .text = op.run_id }, .{ .integer = op.now }, .{ .text = state } });
+                try lineage_sql.create(tx, op.run_id, op.now, .{ .state_json = state }, op.store.max_state_bytes);
+                return .created;
+            },
+            .create_with_options => |input| {
+                try lineage_sql.create(tx, op.run_id, op.now, input, op.store.max_state_bytes);
                 return .created;
             },
             .request_cancel => return .{ .request_cancel = try cancellation.request(tx, op.run_id, op.now, false) },
@@ -271,7 +326,7 @@ const Operation = struct {
         defer arena.deinit();
         const current = try rows.lifecycle(tx, arena.allocator(), op.run_id);
         return switch (op.command) {
-            .create, .request_cancel, .request_cancel_lineage => error.InvalidStatement,
+            .create, .create_with_options, .request_cancel, .request_cancel_lineage => error.InvalidStatement,
             .claim => |input| .{ .claim = try op.claim(tx, sql, current, input) },
             .steal => |input| .{ .steal = try op.steal(tx, sql, current, input) },
             .claim_and_own => |input| .{ .claim_and_own = try op.claimAndOwn(tx, sql, current, input) },
@@ -541,7 +596,6 @@ fn change(tx: *Tx, query: []const u8, args: []const Value) DbError!void {
 }
 
 const Queries = struct {
-    create: []const u8,
     claim: []const u8,
     clear_claim: []const u8,
     activate: []const u8,
@@ -559,7 +613,6 @@ fn queries(comptime p: []const u8, comptime greatest: []const u8) Queries {
     const clear_claim = "claim_host_id=NULL,claim_pid=NULL,claim_nonce=NULL,claimed_at_ms=NULL";
     const unchanged_state = if (p[0] == '$') "pg_catalog.convert_to(state_json,'UTF8')=pg_catalog.convert_to($7,'UTF8')" else "state_json COLLATE BINARY=?7";
     return .{
-        .create = "INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (" ++ p ++ "1,'pending'," ++ p ++ "2," ++ p ++ "3) RETURNING 1",
         .claim = "UPDATE flows_runs SET claim_host_id=" ++ p ++ "2,claim_pid=" ++ p ++ "3,claim_nonce=" ++ p ++ "4,claimed_at_ms=" ++ p ++ "5" ++ run ++ " RETURNING 1",
         .clear_claim = "UPDATE flows_runs SET " ++ clear_claim ++ run ++ claim ++ " RETURNING 1",
         .activate = "UPDATE flows_runs SET status='running',started_at_ms=COALESCE(started_at_ms," ++ p ++ "5),finished_at_ms=NULL," ++

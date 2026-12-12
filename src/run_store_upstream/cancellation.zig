@@ -4,6 +4,7 @@ const db = @import("../database.zig");
 const lease = @import("lease.zig");
 const model = @import("model.zig");
 const rows = @import("rows.zig");
+const lineage_sql = @import("lineage.zig");
 
 const Tx = db.Transaction;
 const Value = db.Value;
@@ -66,8 +67,7 @@ fn queriesFor(tx: *const Tx) Queries {
 }
 
 fn queries(comptime p: []const u8) Queries {
-    const root = "(SELECT COALESCE(lineage_id,run_id) FROM flows_runs WHERE run_id=" ++ p ++ "1)";
-    const member = "(lineage_id=" ++ root ++ " OR (run_id=" ++ root ++ " AND (lineage_id IS NULL OR lineage_id=" ++ root ++ ")))";
+    const member = comptime lineage_sql.member("", p ++ "1");
     const select = "SELECT status,cancel_requested_at_ms FROM flows_runs WHERE ";
     const update = "UPDATE flows_runs SET cancel_requested_at_ms=" ++ p ++ "2 WHERE ";
     const open = "status NOT IN ('completed','failed','cancelled')";

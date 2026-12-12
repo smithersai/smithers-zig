@@ -30,6 +30,20 @@ pub const Claim = struct { owner: OwnerId, granted_at_ms: i64 };
 pub const CancellationAcknowledgment = struct { owner: OwnerId, observed_at_ms: i64 };
 pub const Position = struct { source: [32]u8, revision: i64, high_water: i64 };
 
+pub const CreateOptions = struct {
+    parent_run_id: ?[]const u8 = null,
+    lineage_id: ?[]const u8 = null,
+    round_ordinal: ?i64 = null,
+};
+
+pub const CreateRequest = struct {
+    state_json: []const u8,
+    options: CreateOptions = .{},
+    /// A later engine round must carry the opening round's RunState.maxRounds.
+    /// Opaque RunStore payloads use the default.
+    inherit_round_limit: bool = false,
+};
+
 pub const Row = struct {
     run_id: []const u8,
     snapshot: Snapshot,
@@ -51,6 +65,32 @@ pub const Read = struct {
     row: Row,
 
     pub fn deinit(read: *Read) void {
+        read.arena.deinit();
+        read.* = undefined;
+    }
+};
+
+pub const LineageRow = struct {
+    run_id: []const u8,
+    snapshot: Snapshot,
+    claim: ?Claim,
+    created_at_ms: i64,
+    started_at_ms: ?i64,
+    finished_at_ms: ?i64,
+    parent_run_id: ?[]const u8,
+    cancel_requested_at_ms: ?i64,
+    cancel_acknowledgment: ?CancellationAcknowledgment,
+    lineage_id: ?[]const u8,
+    round_ordinal: ?i64,
+    state_json: ?[]const u8,
+    position: Position,
+};
+
+pub const LineageRead = struct {
+    arena: std.heap.ArenaAllocator,
+    rows: []const LineageRow,
+
+    pub fn deinit(read: *LineageRead) void {
         read.arena.deinit();
         read.* = undefined;
     }
