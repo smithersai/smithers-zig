@@ -17,8 +17,8 @@ const probe = "\n'probe'";
 
 pub const Policy = struct {
     context: ?*anyopaque = null,
-    /// Additional session-specific rules receive the diagnostic projection.
-    /// A changed result must be owned by the supplied allocator.
+    /// Additional session-specific rules may see the source and the native
+    /// diagnostic projection. Return owned bytes only when text changes.
     redact: ?*const fn (?*anyopaque, Allocator, []const u8, usize) Error!?[]const u8 = null,
 };
 
@@ -173,7 +173,7 @@ pub const LineRedactor = struct {
         const before = reader.held.items.len;
         try reader.held.appendSlice(reader.allocator, probe);
         defer reader.held.items.len = before;
-        const rendered = reader.protect(reader.held.items) catch |err| switch (err) {
+        const rendered = reader.protect(reader.held.items, true) catch |err| switch (err) {
             error.RedactionLimitExceeded => return true,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -194,7 +194,7 @@ pub const LineRedactor = struct {
     }
 
     fn render(reader: *const LineRedactor, input: []const u8) Error![]const u8 {
-        const result = reader.protect(input) catch |err| switch (err) {
+        const result = reader.protect(input, false) catch |err| switch (err) {
             error.RedactionLimitExceeded => return reader.allocator.dupe(u8, tokens.placeholder),
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -206,20 +206,26 @@ pub const LineRedactor = struct {
         return reader.allocator.dupe(u8, input);
     }
 
-    fn protect(reader: *const LineRedactor, input: []const u8) Error!?[]const u8 {
-        const native = try redaction.redactText(reader.allocator, input, output_limit, .diagnostic);
-        errdefer if (native) |text| reader.allocator.free(text);
-        const usePolicy = reader.policy.redact orelse return native;
-        const changed = try usePolicy(reader.policy.context, reader.allocator, native orelse input, output_limit) orelse return native;
-        errdefer reader.allocator.free(changed);
-        if (changed.len > output_limit) return error.RedactionLimitExceeded;
-        const checked = try redaction.redactText(reader.allocator, changed, output_limit, .diagnostic);
-        if (native) |text| reader.allocator.free(text);
-        if (checked) |text| {
-            reader.allocator.free(changed);
-            return text;
-        }
-        return changed;
+    fn protect(reader: *const LineRedactor, input: []const u8, probing: bool) Error!?[]const u8 {
+        const apply = reader.policy.redact orelse return redaction.redactText(reader.allocator, input, output_limit, .diagnostic);
+        var scratch: std.heap.ArenaAllocator = .init(reader.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const native = try redaction.redactText(arena, input, output_limit, .diagnostic);
+        const custom = try apply(reader.policy.context, arena, input, output_limit);
+        const before = if (custom) |text| blk: {
+            if (text.len > output_limit) return error.RedactionLimitExceeded;
+            break :blk (try redaction.redactText(arena, text, output_limit, .diagnostic)) orelse text;
+        } else native orelse return null;
+        if (native == null or custom == null) return try reader.allocator.dupe(u8, before);
+        const other = (try apply(reader.policy.context, arena, native.?, output_limit)) orelse native.?;
+        if (other.len > output_limit) return error.RedactionLimitExceeded;
+        const after = (try redaction.redactText(arena, other, output_limit, .diagnostic)) orelse other;
+        if (std.mem.eql(u8, before, after)) return try reader.allocator.dupe(u8, before);
+        // Either ordering can hide a credential while obscuring its context
+        // from the other policy. Disagreement withholds the whole block.
+        const closed = probing and std.mem.endsWith(u8, before, probe) and std.mem.endsWith(u8, after, probe);
+        return try reader.allocator.dupe(u8, if (closed) tokens.placeholder ++ probe else tokens.placeholder);
     }
 
     fn resetHeld(reader: *LineRedactor) void {

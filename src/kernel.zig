@@ -52,6 +52,17 @@ pub const Command = struct {
     stdout_limit: usize,
     stderr_limit: usize,
     timeout: std.Io.Timeout,
+    output: ?CommandOutput = null,
+};
+
+/// Optional progress receiver for a single invocation. Captured bytes are
+/// independent of the progress sink. Callbacks borrow the supplied fragment.
+pub const CommandOutput = struct {
+    pub const Stream = enum { stdout, stderr };
+
+    context: ?*anyopaque,
+    chunk: *const fn (?*anyopaque, std.Io, Stream, []const u8) void,
+    close: *const fn (?*anyopaque, std.Io) void,
 };
 
 pub const ChildProcessSpawner = struct {

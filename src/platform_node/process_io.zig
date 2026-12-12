@@ -119,16 +119,29 @@ fn capture(allocator: Allocator, io: Io, port: Port, child: *Child, command: ker
     var reader: Io.File.MultiReader = undefined;
     reader.init(allocator, io, storage.toStreams(), &.{ stdout, stderr });
     defer reader.deinit();
+    const progress = command.output;
+    defer if (progress) |observer| observer.close(observer.context, io);
+    var reported = [2]usize{ 0, 0 };
     while (true) {
         try checkDeadline(io, deadline);
-        reader.fill(4096, .{ .deadline = deadline }) catch |err| switch (err) {
-            error.EndOfStream => break,
+        const filled = reader.fill(4096, .{ .deadline = deadline });
+        const eof = if (filled) |_| false else |err| switch (err) {
+            error.EndOfStream => true,
             error.Canceled => return error.Canceled,
             error.Timeout => return error.TimedOut,
             error.ConcurrencyUnavailable => return error.HostUnavailable,
         };
         if (reader.reader(0).bufferedLen() > command.stdout_limit or reader.reader(1).bufferedLen() > command.stderr_limit)
             return error.ResourceLimit;
+        if (progress) |observer| {
+            for ([_]kernel.CommandOutput.Stream{ .stdout, .stderr }, &reported, 0..) |stream, *previous, index| {
+                const available = reader.reader(index).buffered();
+                if (available.len <= previous.*) continue;
+                observer.chunk(observer.context, io, stream, available[previous.*..]);
+                previous.* = available.len;
+            }
+        }
+        if (eof) break;
     }
     reader.checkAnyError() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

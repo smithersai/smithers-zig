@@ -457,3 +457,60 @@ test "prepared trusted process exits inert when its private control channel clos
     try std.testing.expect(term == .exited and term.exited == 126);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
 }
+
+test "trusted process live output redacts before display while captured bytes stay intact" {
+    if (comptime !supported) return error.SkipZigTest;
+    const output_stream = @import("../build/output_stream.zig");
+    const Live = struct {
+        text: std.ArrayList(u8) = .empty,
+
+        fn write(context: ?*anyopaque, _: Io, stream: output_stream.Stream, text: []const u8) !void {
+            const live: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            if (stream != .stdout) return error.UnexpectedStderr;
+            try live.text.appendSlice(allocator, text);
+        }
+
+        fn fail(_: ?*anyopaque, _: Io, _: output_stream.Stream, _: []const u8) !void {
+            return error.SinkRefused;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..len], .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
+    defer ceiling.deinit();
+    const raw = "password: 'synthetic first\nsynthetic second'\nfinished\n";
+    const argv = &.{ "/usr/bin/printf", "%s", raw };
+    const direct: node.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = null, .check = allow },
+        .program = .{ .argv = argv },
+    };
+    var live: Live = .{};
+    defer live.text.deinit(allocator);
+    var observer = try output_stream.Observer.init(allocator, .{ .sink = .{ .context = &live, .write = Live.write } });
+    defer observer.deinit();
+    var request = command(argv);
+    request.output = observer.port();
+    const result = try direct.run(allocator, io, request);
+    defer freeResult(result);
+    try std.testing.expect(result.term.success());
+    try std.testing.expectEqualStrings(raw, result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqualStrings("password: '[REDACTED]'\nfinished\n", live.text.items);
+    try std.testing.expect(observer.closed and observer.failure == null);
+
+    var broken = try output_stream.Observer.init(allocator, .{ .sink = .{ .context = null, .write = Live.fail } });
+    defer broken.deinit();
+    request.output = broken.port();
+    const fallback = try direct.run(allocator, io, request);
+    defer freeResult(fallback);
+    try std.testing.expect(fallback.term.success());
+    try std.testing.expectEqualStrings(raw, fallback.stdout);
+    try std.testing.expectEqual(error.SinkRefused, broken.failure.?);
+}
