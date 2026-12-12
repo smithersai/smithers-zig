@@ -2,7 +2,7 @@
 const std = @import("std");
 const db = @import("../database.zig");
 const journal = @import("../journal.zig");
-const bounded = @import("../bounded_json.zig");
+const scrub = @import("score_observation.zig");
 const canonical = @import("../canonical.zig");
 const common = @import("common.zig");
 const model = @import("score_store.zig");
@@ -17,7 +17,6 @@ const Column = db.Value;
 
 const columns = "id, kind, target_step_key, scorer_key, value, reason, failure_code, metadata_json, at_ms";
 const target_filter = " WHERE target_step_key = ?1 AND scorer_key = COALESCE(?2, scorer_key)";
-const marker = "[REDACTED]";
 
 pub const SqlScoreStore = struct {
     writer: *db.DurableWriter,
@@ -57,54 +56,15 @@ pub const SqlScoreStore = struct {
         var operation: Insert = .{
             .identity = identity,
             .observation = observation,
-            .reason = if (original) |reason| try store.redactReason(arena, reason) else null,
+            .reason = if (original) |reason| try scrub.redactReason(store.redactor, arena, reason) else null,
             .meta = switch (observation.value) {
                 .inconclusive => null,
-                .score => |scored| if (scored.meta) |meta| try store.encodeMeta(arena, meta) else null,
+                .score => |scored| if (scored.meta) |meta| try scrub.encodeMeta(store.redactor, arena, meta) else null,
             },
         };
         try io.checkCancel();
         store.writer.write(.{ .context = &operation, .run = Insert.run }) catch |err| return sqlError(err);
         return operation.created;
-    }
-
-    fn redactReason(store: SqlScoreStore, arena: Allocator, reason: []const u8) Error![]const u8 {
-        var result = reason;
-        for (0..2) |_| {
-            const scrubbed = store.redactor.apply(arena, .{ .string = result }, model.max_metadata_bytes) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => |cause| return cause,
-                else => return marker,
-            };
-            if (scrubbed != .string or !model.validText(scrubbed.string)) return marker;
-            var end = @min(scrubbed.string.len, model.max_reason_bytes);
-            while (end < scrubbed.string.len and scrubbed.string[end] & 0xc0 == 0x80) end -= 1;
-            result = scrubbed.string[0..end];
-        }
-        if (reason.len != 0 and result.len == 0) return marker;
-        return result;
-    }
-
-    fn encodeMeta(store: SqlScoreStore, arena: Allocator, value: Json) Error![]const u8 {
-        var admitted = try bounded.admit(arena, value, .{
-            .max_depth = 1000,
-            .max_members = std.math.maxInt(usize),
-            .max_nodes = std.math.maxInt(usize),
-        }, .{});
-        defer admitted.deinit();
-        if (admitted == .refused) return error.InvalidObservation;
-        const encoded = canonical.serialize(arena, admitted.ok.value) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidObservation,
-        };
-        defer arena.free(encoded);
-        return journal.redactJsonString(arena, store.redactor, encoded, .{
-            .input_bytes = encoded.len,
-            .output_bytes = model.max_metadata_bytes,
-            .walk_budget = encoded.len,
-        }) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => |cause| return cause,
-            error.RedactionLimitExceeded => error.InvalidObservation,
-        };
     }
 
     fn observations(context: ?*const anyopaque, allocator: Allocator, io: Io, selection: model.Selection, page: model.Page, detail: ?*?model.DecodeFailure) Error!model.Rows {

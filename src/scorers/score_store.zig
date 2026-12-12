@@ -51,7 +51,7 @@ pub const Observation = struct {
 };
 
 pub fn validText(text: []const u8) bool {
-    return std.unicode.utf8ValidateSlice(text) and std.mem.findScalar(u8, text, 0) == null;
+    return std.unicode.utf8ValidateSlice(text);
 }
 
 pub const Selection = struct { target_step_key: []const u8, scorer_key: ?[]const u8 = null };

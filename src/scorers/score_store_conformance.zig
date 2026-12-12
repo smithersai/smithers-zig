@@ -6,6 +6,8 @@ const sqlite = @import("../database_sqlite.zig");
 const postgres = @import("../database_postgres.zig");
 const model = @import("score_store.zig");
 const migrations = @import("score_migrations.zig");
+const scoring = @import("scoring.zig");
+const common = @import("common.zig");
 const testing = std.testing;
 
 const Allocator = std.mem.Allocator;
@@ -141,6 +143,28 @@ fn verify(writer: *db.DurableWriter, peer: *db.DurableWriter) !void {
     try testing.expectEqual(model.Pruned{ .observations = 5, .jobs = 3 }, try other.prune(io, 21));
     first.at = 30;
     try testing.expect(try store.recordOnce(io, "persisted", first));
+
+    const jobs: []const scoring.Job = &.{.{
+        .identity = "flow-owned-evaluation",
+        .observation = .{ .target_step_key = "evaluated", .scorer_key = "judge" },
+        .at = 40,
+        .evaluate = .{ .context = null, .score = evaluate },
+    }};
+    var scored = try scoring.runBatchCorrelated(allocator, io, .{ .store = store, .redactor = .structural }, jobs, .{});
+    defer scored.deinit();
+    try testing.expectEqual(.persisted, scored.items[0].recorded);
+    var replay = try scoring.runBatchCorrelated(allocator, io, .{ .store = other, .redactor = .structural }, jobs, .{});
+    defer replay.deinit();
+    try testing.expectEqual(.duplicate, replay.items[0].recorded);
+    var projected = try scoring.runBatch(allocator, io, .{ .store = other, .redactor = .structural }, jobs, .{});
+    defer projected.deinit();
+    try testing.expectEqual(@as(f64, 0.25), projected.items[0].value.score.score);
+    const recorded = (try other.aggregate(io, .{ .target_step_key = "evaluated" })).?;
+    try testing.expectEqual(@as(u64, 1), recorded.count);
+}
+
+fn evaluate(_: ?*anyopaque, _: Allocator, _: Io) common.EvalError!common.Outcome {
+    return .{ .scored = .{ .score = 0.25, .reason = "partial" } };
 }
 
 fn changedTarget(observation: model.Observation, target: []const u8) model.Observation {
