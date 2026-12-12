@@ -46,6 +46,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, lib_path: []c
         try redaction(allocator, a, queue_a.service());
         try rollback(allocator, &a, queue_b.service(), null);
         try cachedTail(allocator, io, &writer_a, &writer_b);
+        try @import("alert_conformance.zig").verify(allocator, io, &writer_a, &writer_b, queue_a.service());
     }
     var reopened = try sqlite.Connection.open(&library, io, filename, .{});
     defer reopened.close() catch |err| std.log.err("closing reopened notification connection: {t}", .{err});

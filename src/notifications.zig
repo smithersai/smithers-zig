@@ -22,6 +22,10 @@ pub const Diagnostic = model.Diagnostic;
 pub const default_capacity = model.default_capacity;
 pub const inbox = @import("notifications/inbox.zig");
 pub const fold_cache = @import("notifications/fold_cache.zig");
+pub const alert_policy = @import("notifications/alert_policy.zig");
+pub const alert_probe = @import("notifications/alert_probe.zig");
+pub const alert_runtime = @import("notifications/alert_runtime.zig");
+pub const alert_sink = @import("notifications/alert_sink.zig");
 pub const SteerPayload = @import("notifications/steer_payload.zig").SteerPayload;
 pub const Thinking = @import("notifications/steer_payload.zig").Thinking;
 
@@ -38,5 +42,8 @@ pub const testing = @import("notifications/sqlite_conformance.zig");
 test {
     _ = inbox;
     _ = fold_cache;
+    _ = alert_policy;
+    _ = alert_probe;
+    _ = alert_runtime;
     _ = @import("notifications/conformance.zig");
 }
