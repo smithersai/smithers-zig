@@ -188,7 +188,12 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
     const result = fixture.run(compiled, run, environment, ceiling, false);
     switch (scenario) {
         .missing_grant, .denied_grant, .unavailable_placement, .wrong_profile, .extra_seed => |bad| {
-            try testing.expectError(if (bad == .denied_grant) error.CapabilityOutsideGrant else error.BoundaryUnavailable, result);
+            testing.expectError(if (bad == .denied_grant) error.CapabilityOutsideGrant else error.BoundaryUnavailable, result) catch |err| {
+                std.log.err("placed Code Mode refusal scenario {t}, measurements {d}, placement resolutions {d}, seed opens {d}", .{
+                    bad, fixture.measurements, fixture.resolutions, fixture.seeds,
+                });
+                return err;
+            };
             try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
             if (bad == .missing_grant or bad == .denied_grant or bad == .unavailable_placement) {
                 try testing.expectEqual(@as(usize, 0), fixture.measurements);

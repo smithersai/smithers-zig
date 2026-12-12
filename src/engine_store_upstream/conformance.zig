@@ -157,7 +157,7 @@ pub fn runSandboxSqlite(allocator: Allocator, io: Io, library: []const u8, priva
     defer memory.close() catch |err| std.log.err("sandbox fixture SQLite close: {t}", .{err});
     var writer: db.DurableWriter = .{ .client = memory.service(), .allocator = allocator, .io = io, .observer = observer };
     _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
-    var migrated = try native.migrations.run(allocator, &writer, .{});
+    var migrated = try native.migrations.run(allocator, &writer, .{ .additional_sets = &.{native.step_cache_fold.migrations} });
     defer migrated.deinit();
     try native.step_boundary_codemode.verify(&writer, private, sandbox);
     try native.plan_codemode_executor.verify(&writer, private, sandbox);
