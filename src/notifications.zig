@@ -26,6 +26,10 @@ pub const alert_policy = @import("notifications/alert_policy.zig");
 pub const alert_probe = @import("notifications/alert_probe.zig");
 pub const alert_runtime = @import("notifications/alert_runtime.zig");
 pub const alert_sink = @import("notifications/alert_sink.zig");
+pub const channel_http = @import("notifications/channel_http.zig");
+pub const channels = @import("notifications/channels.zig");
+pub const alert_channels = @import("notifications/alert_channels.zig");
+pub const alert_webhook = @import("notifications/alert_webhook.zig");
 pub const SteerPayload = @import("notifications/steer_payload.zig").SteerPayload;
 pub const Thinking = @import("notifications/steer_payload.zig").Thinking;
 
@@ -47,5 +51,6 @@ test {
     _ = alert_policy;
     _ = alert_probe;
     _ = alert_runtime;
+    _ = @import("notifications/channels_conformance.zig");
     _ = @import("notifications/conformance.zig");
 }
