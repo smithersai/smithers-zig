@@ -7,18 +7,8 @@ pub const Error = std.mem.Allocator.Error || error{InvalidText};
 /// The allocator owns the normalized bytes. Isolated UTF-16 surrogates are
 /// carried through as WTF-8 and do not take part in contextual casing.
 pub fn trimLower(allocator: std.mem.Allocator, text: []const u8) Error![]u8 {
-    if (!std.unicode.wtf8ValidateSlice(text)) return error.InvalidText;
-    var iterator: std.unicode.Wtf8Iterator = .{ .bytes = text, .i = 0 };
-    var start: ?usize = null;
-    var end: usize = 0;
-    while (true) {
-        const offset = iterator.i;
-        const point = iterator.nextCodepoint() orelse break;
-        if (whitespace(point)) continue;
-        if (start == null) start = offset;
-        end = iterator.i;
-    }
-    iterator = .{ .bytes = text[(start orelse end)..end], .i = 0 };
+    const trimmed = try trim(text);
+    var iterator: std.unicode.Wtf8Iterator = .{ .bytes = trimmed, .i = 0 };
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(allocator);
     try output.ensureTotalCapacity(allocator, iterator.bytes.len);
@@ -38,6 +28,21 @@ pub fn trimLower(allocator: std.mem.Allocator, text: []const u8) Error![]u8 {
         if (!contains(&data.ignorable, point)) after_cased = contains(&data.cased, point);
     }
     return output.toOwnedSlice(allocator);
+}
+
+pub fn trim(text: []const u8) error{InvalidText}![]const u8 {
+    if (!std.unicode.wtf8ValidateSlice(text)) return error.InvalidText;
+    var iterator: std.unicode.Wtf8Iterator = .{ .bytes = text, .i = 0 };
+    var start: ?usize = null;
+    var end: usize = 0;
+    while (true) {
+        const offset = iterator.i;
+        const point = iterator.nextCodepoint() orelse break;
+        if (whitespace(point)) continue;
+        if (start == null) start = offset;
+        end = iterator.i;
+    }
+    return text[(start orelse end)..end];
 }
 
 fn whitespace(point: u21) bool {

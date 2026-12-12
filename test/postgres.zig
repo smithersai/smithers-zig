@@ -22,6 +22,10 @@ test "native Chain steering recovers exact authorized queue promotions on Postgr
     try smithers.chain.steering.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "native Harness compaction replays authorized summaries and settlement on PostgreSQL" {
+    try smithers.harness.compaction_driver.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "native PostgreSQL notification queue serializes capacity and reopens committed decisions" {
     try smithers.notifications.postgres_testing.verify(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
     try smithers.notifications.postgres_testing.verifyReopened(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);

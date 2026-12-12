@@ -124,6 +124,10 @@ test "native Chain steering recovers exact authorized queue promotions on SQLite
     try smithers.chain.steering.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native Harness compaction replays authorized summaries and settlement on SQLite" {
+    try smithers.harness.compaction_driver.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
