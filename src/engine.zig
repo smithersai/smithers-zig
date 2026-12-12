@@ -7,6 +7,7 @@ const keys = @import("keys.zig");
 const ownership = @import("ownership.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
+pub const action_retry = @import("engine_retry.zig");
 const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -14,6 +15,10 @@ const Json = std.json.Value;
 const Ceiling = capability.CapabilitySet;
 pub const proxy = @import("flow_proxy.zig");
 pub const plan_dispatch = @import("engine_plan_dispatch.zig");
+
+test {
+    _ = action_retry;
+}
 
 pub const RuntimeError = storage.StoreError || plan.Error || plan_dispatch.SchedulerError || error{
     ActionDispatchFailed,
@@ -26,7 +31,7 @@ pub const RuntimeError = storage.StoreError || plan.Error || plan_dispatch.Sched
     InvalidRunState,
     InvalidWaitingAnnotation,
     StaleWait,
-};
+} || action_retry.Error;
 
 pub const Status = enum { pending, running, suspended, completed, failed, cancelled };
 pub const AdmissionDiagnostic = struct {
@@ -195,6 +200,7 @@ pub const Runtime = struct {
     lease_ms: i64 = 30_000,
     authority: ?*const Ceiling = null,
     dispatch_policy: ?plan_dispatch.Policy = null,
+    transient_retries: ?action_retry.Defaults = null,
 
     /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
     pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
@@ -432,6 +438,10 @@ pub const Runtime = struct {
             }, .{ .context = &prior, .find = PriorResults.find }, null)
         else
             null;
+        const retries = if (runtime.transient_retries) |defaults|
+            try defaults.select(arena, runtime.io, node)
+        else
+            action_retry.Choice{ .configured = runtime.policy };
         const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
         state.firstAttemptAt = state.firstAttemptAt orelse now;
         state.status = .running;
@@ -449,12 +459,12 @@ pub const Runtime = struct {
             .authority = authority,
             .dispatch = dispatch_identity,
         });
-        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len);
+        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, retries);
         _ = try runtime.persist(id, revision, state.*);
         return state.status;
     }
 
-    fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize) RuntimeError!void {
+    fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize, retries: action_retry.Choice) RuntimeError!void {
         state.leaseUntil = null;
         state.resumeValue = null;
         state.hasResumeValue = false;
@@ -474,7 +484,7 @@ pub const Runtime = struct {
                 try validateJson(runtime.allocator, failure);
                 const now = try runtime.clock.now(runtime.io);
                 const elapsed = now -| (state.firstAttemptAt orelse now);
-                switch (runtime.policy.decideWithRandom(state.attempt, retry.Failure.fromJson(failure), @floatFromInt(@max(elapsed, 0)), runtime.random)) {
+                switch (try retries.decide(state.attempt, failure, @floatFromInt(@max(elapsed, 0)), runtime.random)) {
                     .give_up => {
                         state.status = .failed;
                         state.failure = failure;

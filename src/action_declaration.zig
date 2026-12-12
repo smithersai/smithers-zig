@@ -5,6 +5,7 @@ const effects = @import("action_implementations.zig");
 const action_plan = @import("action_plan.zig");
 const action_payload = @import("action_payload.zig");
 const engine = @import("engine.zig");
+const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
 const scoped = @import("scope.zig");
 const wire = @import("plan/wire.zig");
@@ -32,6 +33,7 @@ pub const Declaration = struct {
     failure: Codec,
     capabilities: []const []const u8 = &.{},
     effects: plan.NodeEffects = .{},
+    has_effect_envelope: bool = false,
     placement: ?Json = null,
 
     /// The caller's plan arena owns the compiled declaration and its inputs.
@@ -105,14 +107,36 @@ pub const Catalog = struct {
         return .{ .context = catalog, .declaration = read };
     }
 
+    pub fn transientRetries(catalog: *Catalog, faults: *fault.Registry) engine.action_retry.Defaults {
+        return .{ .faults = faults, .context = catalog, .declaration = retryDeclaration };
+    }
+
     fn read(context: ?*anyopaque, allocator: Allocator, io: Io, node: *const plan.PlanNode) action_plan.Error!?action_plan.Declaration {
+        const selected = (try find(context, allocator, io, node)) orelse return null;
+        return .{
+            .action = selected.name,
+            .implementation_version = selected.implementation_version,
+            .has_idempotency_key = selected.has_idempotency_key,
+        };
+    }
+
+    fn retryDeclaration(context: ?*anyopaque, allocator: Allocator, io: Io, node: *const plan.PlanNode) engine.action_retry.Error!?engine.action_retry.Declaration {
+        const selected = (find(context, allocator, io, node) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |cause| return cause,
+            else => return error.InvalidRetryDeclaration,
+        }) orelse return null;
+        const writes = selected.effects.writes.len +| if (selected.effects.removes) |paths| paths.len else 0;
+        return .{ .idempotency_key = selected.has_idempotency_key, .writes = if (selected.has_effect_envelope) writes else null };
+    }
+
+    fn find(context: ?*anyopaque, allocator: Allocator, io: Io, node: *const plan.PlanNode) action_plan.Error!?Declaration {
         const catalog: *const Catalog = @ptrCast(@alignCast(context orelse return error.IncompleteGraph));
         try io.checkCancel();
         const body = node.material.body;
         if (body != .object or !fieldEquals(body.object, "_tag", "ActionCall")) return null;
         const name = body.object.get("action") orelse return error.IncompleteGraph;
         if (name != .string) return error.IncompleteGraph;
-        var match: ?action_plan.Declaration = null;
+        var match: ?Declaration = null;
         for (catalog.items) |candidate| {
             if (!std.mem.eql(u8, candidate.name, name.string)) continue;
             if (!(matches(allocator, candidate, node) catch |err| switch (err) {
@@ -120,11 +144,7 @@ pub const Catalog = struct {
                 else => return error.IncompleteGraph,
             })) continue;
             if (match != null) return error.IncompleteGraph;
-            match = .{
-                .action = candidate.name,
-                .implementation_version = candidate.implementation_version,
-                .has_idempotency_key = candidate.has_idempotency_key,
-            };
+            match = candidate;
         }
         return match orelse error.IncompleteGraph;
     }

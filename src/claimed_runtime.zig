@@ -35,6 +35,7 @@ pub const ClaimedRuntime = struct {
     lease_ms: i64 = 30_000,
     authority: ?*const capability.CapabilitySet = null,
     dispatch_policy: ?engine.plan_dispatch.Policy = null,
+    transient_retries: ?engine.action_retry.Defaults = null,
 
     pub fn admit(host: ClaimedRuntime, id: []const u8, compiled: plan.Plan, payload: std.json.Value) Error!engine.Status {
         return host.admitDiagnosed(id, compiled, payload, null);
@@ -180,6 +181,7 @@ const Operation = struct {
             .lease_ms = operation.host.lease_ms,
             .authority = operation.host.authority,
             .dispatch_policy = operation.host.dispatch_policy,
+            .transient_retries = operation.host.transient_retries,
         };
     }
 
