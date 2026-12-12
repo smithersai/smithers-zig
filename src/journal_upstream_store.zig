@@ -1,4 +1,4 @@
-//! Scoped append and entry cursors over the pinned SQL journal schema.
+//! Scoped append, cursors, and checkpoint maintenance over the pinned SQL journal schema.
 const std = @import("std");
 const database = @import("database.zig");
 const crypto = @import("crypto.zig");
@@ -7,12 +7,16 @@ const encoding = @import("journal/encoding.zig");
 const redaction = @import("journal/redaction.zig");
 const write = @import("journal_upstream_store/append.zig");
 const page = @import("journal_upstream_store/page.zig");
+const maintenance = @import("journal_upstream_store/maintenance.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
 
 pub const testing = @import("journal_upstream_store/conformance.zig");
 pub const Consensus = write.Consensus;
+pub const StagedReceipt = write.StagedReceipt;
+pub const ReaderGuard = maintenance.ReaderGuard;
+pub const TransactionError = Error || database.DatabaseError;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -34,41 +38,71 @@ pub const AppendServices = struct {
     digest: crypto.Digest,
 };
 
+pub const CompactServices = struct {
+    clock: Clock,
+    readers: ReaderGuard,
+    digest: crypto.Digest,
+    max_events: usize = 65_536,
+};
+
 pub const Store = struct {
     writer: *database.DurableWriter,
     consensus: Consensus,
     max_entry_bytes: usize = model.default_max_entry_bytes,
     max_page_bytes: usize = 64 * 1024 * 1024,
+    max_checkpoint_bytes: usize = 16 * 1024 * 1024,
 
     pub fn append(store: Store, allocator: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.DurableReceipt {
-        try store.validateLimits();
-        try validateIdentity(input.run_id, input.source_id, input.event_type, input.source_seq, fence);
-        const now = try services.clock.now(services.clock.context, store.writer.io);
-        if (now > model.max_timestamp) return error.InvalidEvent;
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
+        return write.append(store.writer, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+    }
+
+    /// Admits an event in a savepoint. Settle its receipt only after outer COMMIT.
+    pub fn appendInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) TransactionError!StagedReceipt {
+        try store.validateScope(tx);
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+    }
+
+    fn prepare(store: Store, scratch: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.PreparedAppend {
+        try store.validateLimits();
+        try validateIdentity(input.run_id, input.source_id, input.event_type, input.source_seq, fence);
         const event: model.PreparedAppend = .{
             .run_id = input.run_id,
             .source_id = input.source_id,
             .source_seq = input.source_seq,
             .dedupe = input.dedupe,
-            .emitted_at_ms = now,
+            .emitted_at_ms = try store.timestamp(services.clock),
             .event_type = input.event_type,
             .payload_json = try encode(scratch, services.redactor, input.payload, store.max_entry_bytes),
             .meta_json = try encode(scratch, services.redactor, input.meta, store.max_entry_bytes),
         };
         if (event.payload_json.len +| event.meta_json.len > store.max_entry_bytes) return error.InvalidEvent;
-        return write.append(store.writer, scratch, event, fence, store.consensus, services.digest);
+        return event;
     }
 
     /// Consumes trusted, already-redacted JSON in its persisted byte representation.
     pub fn appendPrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) Error!model.DurableReceipt {
+        try store.validatePrepared(allocator, event, fence);
+        return write.append(store.writer, allocator, event, fence, store.consensus, digest);
+    }
+
+    /// Consumes trusted, already-redacted JSON and admits it in the caller's savepoint.
+    pub fn appendPreparedInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) TransactionError!StagedReceipt {
+        try store.validateScope(tx);
+        try store.validatePrepared(allocator, event, fence);
+        return write.inTransaction(tx, allocator, event, fence, store.consensus, digest);
+    }
+
+    fn validatePrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence) Error!void {
         try store.validateLimits();
         try validateIdentity(event.run_id, event.source_id, event.event_type, event.source_seq, fence);
         if (event.emitted_at_ms > model.max_timestamp or event.payload_json.len +| event.meta_json.len > store.max_entry_bytes) return error.InvalidEvent;
         if (!try std.json.validate(allocator, event.payload_json) or !try std.json.validate(allocator, event.meta_json)) return error.InvalidEvent;
-        return write.append(store.writer, allocator, event, fence, store.consensus, digest);
     }
 
     /// Returns a run-scoped page with the compaction floor from the same statement snapshot.
@@ -78,6 +112,64 @@ pub const Store = struct {
         try store.validateLimits();
         try options.validate();
         return page.read(store.writer, allocator, options, store.max_entry_bytes, store.max_page_bytes, detail);
+    }
+
+    /// Checkpoint JSON is replay state. Its encoded bytes are preserved verbatim.
+    pub fn checkpoint(store: Store, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, clock: Clock, detail: ?*model.ErrorDetail) Error!model.Checkpoint {
+        return store.saveCheckpoint(null, allocator, options, owner, clock, detail) catch |err| return maintenance.mapWriteError(err);
+    }
+
+    /// Checkpoints may reference an event staged in this transaction.
+    pub fn checkpointInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, clock: Clock, detail: ?*model.ErrorDetail) TransactionError!model.Checkpoint {
+        if (detail) |out| out.* = .{};
+        try store.validateScope(tx);
+        return store.saveCheckpoint(tx, allocator, options, owner, clock, detail);
+    }
+
+    fn saveCheckpoint(store: Store, tx: ?*database.Transaction, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, clock: Clock, detail: ?*model.ErrorDetail) TransactionError!model.Checkpoint {
+        if (detail) |out| out.* = .{};
+        try store.validateCheckpointLimit();
+        try validateMaintenance(options.run_id, options.seq, owner);
+        if (options.state_json.len > store.max_checkpoint_bytes or !try std.json.validate(allocator, options.state_json)) return error.InvalidEvent;
+        return maintenance.checkpoint(store.writer, tx, allocator, options, owner, store.consensus, try store.timestamp(clock), detail);
+    }
+
+    pub fn latestCheckpoint(store: Store, allocator: Allocator, run: model.RunId) Error!?model.Checkpoint {
+        _ = try model.identifierLength(run);
+        try store.validateCheckpointLimit();
+        return maintenance.latest(store.writer, allocator, run, store.max_checkpoint_bytes);
+    }
+
+    /// Retires a bounded event range and advances the floor in one transaction.
+    /// The caller owns the reader-registration exclusion described by ReaderGuard.
+    pub fn compact(store: Store, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) Error!model.Compacted {
+        if (detail) |out| out.* = .{};
+        try store.validateLimits();
+        try validateMaintenance(options.run_id, options.up_to, owner);
+        if (services.max_events >= std.math.maxInt(i32)) return error.InvalidEvent;
+        const row_bytes = @min(store.max_page_bytes, store.max_entry_bytes +| 4 * model.max_identifier_length * 3);
+        return maintenance.compact(store.writer, options, owner, store.consensus, try store.timestamp(services.clock), .{
+            .allocator = allocator,
+            .readers = services.readers,
+            .digest = services.digest,
+            .max_events = services.max_events,
+            .max_row_bytes = row_bytes,
+            .page_rows = @min(16, store.max_page_bytes / row_bytes),
+        }, detail);
+    }
+
+    fn validateScope(store: Store, tx: *const database.Transaction) database.DatabaseError!void {
+        if (tx.writer != store.writer or store.writer.client.read_only or tx.poisoned) return error.InvalidTransaction;
+    }
+
+    fn timestamp(store: Store, clock: Clock) Error!model.TimestampMs {
+        const millis = try clock.now(clock.context, store.writer.io);
+        if (millis > model.max_timestamp) return error.InvalidEvent;
+        return millis;
+    }
+
+    fn validateCheckpointLimit(store: Store) Error!void {
+        if (store.max_checkpoint_bytes == 0 or store.max_checkpoint_bytes > std.math.maxInt(i32)) return error.InvalidEvent;
     }
 
     fn validateLimits(store: Store) Error!void {
@@ -91,11 +183,19 @@ fn validateIdentity(run: model.RunId, source: model.SourceId, event_type: []cons
     _ = try model.identifierLength(source);
     _ = try model.identifierLength(event_type);
     if (sequence) |seq| if (seq > model.max_sequence) return error.InvalidEvent;
-    if (fence == .owned) {
-        _ = model.identifierLength(fence.owned.host_id) catch return error.FenceLost;
-        _ = model.identifierLength(fence.owned.nonce) catch return error.FenceLost;
-        if (fence.owned.pid > model.max_timestamp) return error.FenceLost;
-    }
+    if (fence == .owned) try validateOwner(fence.owned);
+}
+
+fn validateMaintenance(run: model.RunId, sequence: ?model.Seq, owner: model.OwnerId) Error!void {
+    _ = try model.identifierLength(run);
+    if (sequence) |seq| if (seq > model.max_sequence) return error.InvalidEvent;
+    try validateOwner(owner);
+}
+
+fn validateOwner(owner: model.OwnerId) Error!void {
+    _ = model.identifierLength(owner.host_id) catch return error.FenceLost;
+    _ = model.identifierLength(owner.nonce) catch return error.FenceLost;
+    if (owner.pid > model.max_timestamp) return error.FenceLost;
 }
 
 fn encode(allocator: Allocator, redactor: redaction.Redactor, value: std.json.Value, limit: usize) Error![]const u8 {

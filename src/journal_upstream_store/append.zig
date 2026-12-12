@@ -9,6 +9,9 @@ const DbError = database.DatabaseError;
 const Value = database.Value;
 const Transaction = database.Transaction;
 
+/// The outer transaction owns settlement. Receipt identities can still roll back.
+pub const StagedReceipt = union(enum) { accepted: model.Accepted, duplicate: model.Accepted };
+
 /// A consensus guard joins the append's transaction and must serialize with its lease mutations.
 pub const Consensus = struct {
     context: ?*anyopaque,
@@ -34,6 +37,21 @@ pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: mode
         };
     };
     return request.receipt orelse error.SinkFailed;
+}
+
+pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest) (DbError || Error)!StagedReceipt {
+    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest };
+    tx.savepoint(.{ .context = &request, .run = Request.apply }) catch |err| {
+        if (err == error.InvalidStatement) {
+            if (request.refusal) |cause| return cause;
+        }
+        return err;
+    };
+    const receipt = request.receipt orelse return error.InvalidTransaction;
+    return switch (receipt) {
+        .accepted => |saved| .{ .accepted = saved },
+        .duplicate => |saved| .{ .duplicate = .{ .seq = saved.seq, .source_seq = saved.source_seq } },
+    };
 }
 
 const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed };
@@ -105,16 +123,20 @@ const Request = struct {
         if (seq > model.max_sequence or !found.same_identity or found.ambiguous) return error.IdempotencyConflict;
         if (input.dedupe == .content) {
             if (found.has_hash) {
-                var output: std.Io.Writer.Allocating = .init(scratch);
-                defer output.deinit();
-                std.json.Stringify.value([_]([]const u8){ input.event_type, input.payload_json, input.meta_json }, .{}, &output.writer) catch return error.OutOfMemory;
-                const digest = request.digest.hash(output.written()) catch return error.SinkFailed;
-                if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &found.hash)) return error.IdempotencyConflict;
+                const digest = try contentFingerprint(scratch, request.digest, input.event_type, input.payload_json, input.meta_json);
+                if (!std.mem.eql(u8, &digest, &found.hash)) return error.IdempotencyConflict;
             } else if (!found.same_content) return error.IdempotencyConflict;
         }
         return .{ .duplicate = .{ .seq = seq, .source_seq = source_seq } };
     }
 };
+
+pub fn contentFingerprint(allocator: Allocator, digest: crypto.Digest, event_type: []const u8, payload: []const u8, meta: []const u8) (Allocator.Error || error{SinkFailed})![64]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    std.json.Stringify.value([_]([]const u8){ event_type, payload, meta }, .{}, &output.writer) catch return error.OutOfMemory;
+    return digest.digest(output.written()) catch return error.SinkFailed;
+}
 
 const Statements = struct { guard: []const u8, source_tail: []const u8, run_tail: []const u8, existing: []const u8, insert: []const u8 };
 const sqlite = statements("?");

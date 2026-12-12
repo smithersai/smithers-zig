@@ -6,6 +6,7 @@ const postgres = @import("../database_postgres.zig");
 const journal = @import("../journal_upstream_sql.zig");
 const native = @import("../journal_upstream_store.zig");
 const model = @import("../journal/model.zig");
+const maintenance = @import("maintenance_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -149,6 +150,7 @@ fn contract(allocator: Allocator, io: Io, client: database.SqlClient) !void {
 
     prepared.source_seq = null;
     try testing.expectEqualDeep(model.DurableReceipt{ .accepted = .{ .seq = 4, .source_seq = 43 } }, try store.appendPrepared(allocator, prepared, owner, .standard));
+    try maintenance.run(allocator, &writer);
 }
 
 fn seed(_: ?*anyopaque, tx: *database.Transaction) Error!void {
