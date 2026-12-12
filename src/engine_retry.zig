@@ -1,6 +1,7 @@
 //! Durable retry policy selection for the pinned FlowEngine dispatcher.
 const std = @import("std");
 const action_key = @import("action_key.zig");
+const replay = @import("action_replay.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
@@ -33,6 +34,7 @@ pub const Declaration = struct {
     idempotency_key: bool = false,
     configured_policy: ?retry.RetryPolicy = null,
     invocation: ?action_key.ActionIdentity = null,
+    outcome_codec: ?replay.Codec = null,
     /// Null means the action did not declare an effect envelope.
     writes: ?usize = null,
 
@@ -56,7 +58,11 @@ pub const Defaults = struct {
     pub fn resolve(defaults: Defaults, allocator: Allocator, io: Io, node: *const plan.PlanNode) Error!Selection {
         const declared = try defaults.declaration(defaults.context, allocator, io, node) orelse return .{ .choice = .disabled };
         if (declared.configured_policy) |policy| policy.validate() catch return error.InvalidRetryDeclaration;
-        return .{ .choice = defaults.policyFor(declared, node), .invocation = declared.invocation };
+        return .{
+            .choice = defaults.policyFor(declared, node),
+            .invocation = declared.invocation,
+            .outcome_codec = declared.outcome_codec,
+        };
     }
 
     fn policyFor(defaults: Defaults, declared: Declaration, node: *const plan.PlanNode) Choice {
@@ -75,6 +81,7 @@ pub const Defaults = struct {
 pub const Selection = struct {
     choice: Choice,
     invocation: ?action_key.ActionIdentity = null,
+    outcome_codec: ?replay.Codec = null,
 };
 
 pub const Choice = union(enum) {

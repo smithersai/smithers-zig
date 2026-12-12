@@ -8,6 +8,7 @@ const ownership = @import("ownership.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
 pub const action_retry = @import("engine_retry.zig");
+pub const action_replay = @import("action_replay.zig");
 const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -83,6 +84,7 @@ pub const State = struct {
     retryDigest: ?[]const u8 = null,
     environmentDigest: ?[]const u8 = null,
     actionInvocationKey: ?[]const u8 = null,
+    actionResults: []const action_replay.Result = &.{},
 
     /// Checks inherited outputs before they feed a dispatch or another retry.
     pub fn verifyRetryPrefix(state: State, allocator: Allocator, digest: crypto.Digest, id: []const u8, compiled: plan.Plan) RuntimeError!void {
@@ -103,7 +105,12 @@ pub const State = struct {
         try writer.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |field| {
             const value = @field(state, field);
-            if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
+            if (comptime std.mem.eql(u8, field, "actionResults")) {
+                if (value.len != 0) {
+                    try writer.objectField(field);
+                    try writer.write(value);
+                }
+            } else if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
                 std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest") or
                 std.mem.eql(u8, field, "environmentDigest") or std.mem.eql(u8, field, "defect") or
                 std.mem.eql(u8, field, "actionInvocationKey"))
@@ -205,6 +212,7 @@ pub const Runtime = struct {
     authority: ?*const Ceiling = null,
     dispatch_policy: ?plan_dispatch.Policy = null,
     transient_retries: ?action_retry.Defaults = null,
+    replay_diagnostics: action_replay.Diagnostics = .{},
 
     /// Admit a pinned plan. Repeated admission with identical inputs returns the current status.
     pub fn admit(runtime: Runtime, id: []const u8, compiled: plan.Plan, payload: Json) RuntimeError!Status {
@@ -323,6 +331,7 @@ pub const Runtime = struct {
         if (state.retryDigest) |digest| _ = crypto.parseDigest(digest) catch return error.InvalidRunState;
         if (state.environmentDigest) |digest| _ = keys.StoredKey.parse(digest) catch return error.InvalidRunState;
         if (state.actionInvocationKey) |key| _ = keys.StoredKey.parse(key) catch return error.InvalidRunState;
+        if (!action_replay.valid(state.actionResults, state.settled.len)) return error.InvalidRunState;
         if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
         if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
         if (state.defect != null and (state.status != .failed or state.failure != null)) return error.InvalidRunState;
@@ -454,6 +463,21 @@ pub const Runtime = struct {
             }, .{ .context = &prior, .find = PriorResults.find }, null)
         else
             null;
+        const reusable = if (node.material.kind == .sealed and declaration.invocation != null and
+            declaration.invocation.?.idempotency_key != null) invocation_key else null;
+        if (reusable) |key| {
+            if (action_replay.find(state.actionResults, key)) |index| {
+                const codec = declaration.outcome_codec orelse return runtime.refuseReplay(arena, id, execution, declaration.invocation.?.name);
+                const recorded = state.settled[index];
+                codec.validate(codec.context, arena, runtime.io, recorded) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |cause| return cause,
+                    else => return runtime.refuseReplay(arena, id, execution, declaration.invocation.?.name),
+                };
+                try runtime.recordOutcome(arena, state, .{ .success = recorded }, compiled.nodes.len, declaration.choice, null);
+                _ = try runtime.persist(id, execution.revision, state.*);
+                return state.status;
+            }
+        }
         const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
         state.firstAttemptAt = state.firstAttemptAt orelse now;
         state.status = .running;
@@ -472,7 +496,7 @@ pub const Runtime = struct {
             .dispatch = dispatch_identity,
             .invocation_key = invocation_key,
         });
-        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, declaration.choice);
+        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, declaration.choice, reusable);
         _ = try runtime.persist(id, revision, state.*);
         return state.status;
     }
@@ -496,8 +520,17 @@ pub const Runtime = struct {
         return key;
     }
 
-    fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize, retries: action_retry.Choice) RuntimeError!void {
+    fn refuseReplay(runtime: Runtime, arena: Allocator, id: []const u8, execution: *Execution, action: []const u8) RuntimeError!Status {
+        const failure = runtime.replay_diagnostics.failure(action);
+        const state = &execution.state;
+        applyActionDefect(state, try failure.wire(arena));
+        _ = try runtime.persist(id, execution.revision, state.*);
+        return state.status;
+    }
+
+    fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize, retries: action_retry.Choice, reusable: ?keys.StoredKey) RuntimeError!void {
         state.leaseUntil = null;
+        state.waiting = null;
         state.resumeValue = null;
         state.hasResumeValue = false;
         switch (outcome) {
@@ -506,6 +539,7 @@ pub const Runtime = struct {
                 const settled = try arena.alloc(Json, state.settled.len + 1);
                 @memcpy(settled[0..state.settled.len], state.settled);
                 settled[settled.len - 1] = value;
+                if (reusable) |key| state.actionResults = try action_replay.append(arena, state.actionResults, key, state.settled.len);
                 state.settled = settled;
                 state.attempt = 1;
                 state.firstAttemptAt = null;
@@ -558,7 +592,11 @@ fn actionIdentityError(err: @import("action_key.zig").Error) RuntimeError {
 }
 
 fn recordRetryRefusal(arena: Allocator, state: *State, refusal: action_retry.IrreversibleRetryRequiresIdempotencyKey) RuntimeError!void {
-    state.defect = try refusal.wire(arena);
+    applyActionDefect(state, try refusal.wire(arena));
+}
+
+fn applyActionDefect(state: *State, defect: Json) void {
+    state.defect = defect;
     state.status = .failed;
     state.leaseUntil = null;
     state.waiting = null;

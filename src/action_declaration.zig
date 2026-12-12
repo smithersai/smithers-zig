@@ -26,6 +26,8 @@ pub const Codec = struct {
     identity: Json,
     context: ?*anyopaque,
     apply: *const fn (?*anyopaque, Allocator, Io, Json) engine.RuntimeError!Json,
+    /// The success codec revalidates persisted values against its decoder.
+    validate_recorded: ?*const fn (?*anyopaque, Allocator, Io, Json) engine.RuntimeError!void = null,
 };
 
 pub const Declaration = struct {
@@ -155,6 +157,7 @@ pub const Catalog = struct {
             .idempotency_key = selected.keyed(),
             .configured_policy = selected.retry_policy,
             .invocation = if (selected.idempotency_key != null or !selected.has_idempotency_key) selected.identity() else null,
+            .outcome_codec = if (selected.success.validate_recorded) |validate| .{ .context = selected.success.context, .validate = validate } else null,
             .writes = if (selected.has_effect_envelope) writes else null,
         };
     }

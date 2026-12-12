@@ -85,6 +85,8 @@ pub const Services = struct {
     actions: engine.Actions,
     authority: ?*const capability.CapabilitySet = null,
     dispatch_policy: ?engine.plan_dispatch.Policy = null,
+    transient_retries: ?engine.action_retry.Defaults = null,
+    replay_diagnostics: engine.action_replay.Diagnostics = .{},
     execution_ids: flow.ExecutionIdSource,
     random: std.Random,
     transitions: engine.Observer,
@@ -168,6 +170,8 @@ pub const Runtime = struct {
             .lease_ms = options.lease_ms,
             .authority = services.authority,
             .dispatch_policy = services.dispatch_policy,
+            .transient_retries = services.transient_retries,
+            .replay_diagnostics = services.replay_diagnostics,
         };
         runtime.stores = stores;
         runtime.owner = .{

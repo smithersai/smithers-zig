@@ -1,4 +1,6 @@
 const std = @import("std");
+const action = @import("../action_declaration.zig");
+const fault = @import("../flow_fault.zig");
 const claimed = @import("../claimed_runtime.zig");
 const engine = @import("../engine.zig");
 const storage = @import("../engine_store.zig");
@@ -198,6 +200,14 @@ test "claimed engine fences takeover both before dispatch and before outcome com
 pub fn sqliteClaimedRuntimeConformance(allocator: std.mem.Allocator, io: std.Io, lib_path: []const u8) !void {
     const Support = struct {
         fn observe(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
+
+        fn encode(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, value: std.json.Value) engine.RuntimeError!std.json.Value {
+            return value;
+        }
+
+        fn validate(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, value: std.json.Value) engine.RuntimeError!void {
+            if (value != .integer or value.integer != 5) return error.ActionDispatchFailed;
+        }
     };
     var library = try sqlite.Library.open(lib_path);
     defer library.close();
@@ -228,4 +238,35 @@ pub fn sqliteClaimedRuntimeConformance(allocator: std.mem.Allocator, io: std.Io,
     try host.wake("run", "approval-token", .{ .integer = 11 }, second);
     try std.testing.expectEqual(engine.Status.completed, try host.advance("run", compiled, first));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+
+    const codec: action.Codec = .{ .identity = .null, .context = null, .apply = Support.encode, .validate_recorded = Support.validate };
+    const declaration: action.Declaration = .{
+        .name = "Claimed/settled",
+        .implementation_version = "1",
+        .idempotency_key = .{ .string = "same-work" },
+        .payload = codec,
+        .success = codec,
+        .failure = codec,
+    };
+    var catalog: action.Catalog = .{ .items = &.{declaration} };
+    var faults = try fault.Registry.initFlow(allocator, io);
+    defer faults.deinit();
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const original = try declaration.call(arena, "original", .null);
+    const replay = try declaration.callWithInputs(arena, "repeated", &.{ .{ .literal = .null }, .{ .ref = .{ .from = "original" } } });
+    var keyed = try plan.compile(allocator, .standard, .{ .plan_id = "keyed", .flow = "Claimed/host", .nodes = &.{ original, replay } });
+    defer keyed.deinit();
+    var catalog_host = host;
+    catalog_host.transient_retries = catalog.transientRetries(&faults);
+    try std.testing.expectEqual(engine.Status.pending, try catalog_host.admit("claimed-memo", keyed, .null));
+    try std.testing.expectEqual(engine.Status.pending, try catalog_host.advance("claimed-memo", keyed, first));
+    try std.testing.expectEqual(engine.Status.completed, try catalog_host.advance("claimed-memo", keyed, second));
+    try std.testing.expectEqual(3, fixture.calls);
+    var settled = try catalog_host.poll("claimed-memo");
+    defer settled.deinit();
+    try std.testing.expectEqual(2, settled.state.settled.len);
+    try std.testing.expectEqual(1, settled.state.actionResults.len);
+    try std.testing.expectEqual(5, settled.state.result.?.integer);
 }
