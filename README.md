@@ -86,6 +86,8 @@ Set `SMITHERS_MARKDOWN_SEAT` to the seat named in the flow and `SMITHERS_MARKDOW
 
 With a migrated signal inbox, an authenticated `Signal` named `cell-event` can wake a guest parked with `Client.park(.event, ...)`. The signal can arrive before the guest parks. The worker binds it to the exact wait and commits delivery with the wake. The next model request receives the JSON payload as resume data, up to 16 KiB.
 
+Add `--allow-node-decisions` to delegate one-time confirmations for `Client.park(.approval, ...)` to the gateway bearer. The run journal publishes a `control.approval.requested` event with the complete decision payload. Submit that payload to `Approve` or `Deny`. The exact waiting cell receives `true` or `false` as its next model request’s resume data.
+
 When the database has a migrated trigger store, `List` also accepts `triggers` and `fires`. Pass `--zoneinfo /absolute/path/to/zoneinfo` to evaluate IANA schedules from a pinned directory.
 
 `List` with `_tag` set to `executions` returns observations within an authorized run tree. For a separate migrated engine database, pass `--execution-store /path/to/engine.sqlite`. The gateway opens it read-only and pins the source revision for the whole observation and ancestry check.

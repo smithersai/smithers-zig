@@ -88,6 +88,54 @@ pub const SqliteService = struct {
 
     pub const Registration = union(enum) { pending, resolved: json.Json, fail: protocol.ControlError };
 
+    /// Publishes a submit-ready approval fact in the same transaction as its
+    /// token. The request's identity is derived from the exact parked attempt.
+    pub fn registerNodeRequest(store: *const SqliteService, tx: *database.Transaction, arena: Allocator, io: Io, target: authority.NodeTarget, question: []const u8) SqlError!Registration {
+        if (!identifier(question, 64 * 1024)) return error.InvalidStatement;
+        const result = try store.registerNode(tx, arena, io, target);
+        if (result != .pending) return result;
+        const identity = try std.json.Stringify.valueAlloc(arena, .{ target.run_id, target.request_id, target.digest }, .{});
+        const key = store.digest.digest(identity) catch |err| return sqlError(err);
+        const envelope = plans.envelope(arena, target.envelope) catch |err| return sqlError(err);
+        const payload = try project(arena, .{
+            .factVersion = @as(u8, 1),
+            .runId = target.run_id,
+            .requestId = target.request_id,
+            .question = question,
+            .payload = .{
+                .target = .{ ._tag = "Node", .runId = target.run_id, .requestId = target.request_id, .digest = target.digest, .envelope = @as(json.Json, .{ .object = envelope }) },
+                .scope = "once",
+                .idempotencyKey = &key,
+            },
+        });
+        const history: journal.Journal = .{
+            .io = io,
+            .store = store.history.service(),
+            .digest = store.digest,
+            .redactor = store.redactor,
+        };
+        const prepared = history.prepare(arena, .{
+            .run_id = target.run_id,
+            .source_id = "control",
+            .event_type = "control.approval.requested",
+            .payload = payload,
+        }) catch |err| return sqlError(err);
+        _ = store.history.appendInTransaction(tx, prepared, .unfenced, history.fingerprint()) catch |err| return sqlError(err);
+        return .pending;
+    }
+
+    pub fn nodeDecision(store: *const SqliteService, tx: *database.Transaction, arena: Allocator, target: authority.NodeTarget) SqlError!?authority.Decision {
+        if (tx.writer != store.history.writer or store.node == null) return error.InvalidTransaction;
+        const requested: authority.Target = .{ .Node = target };
+        const address = Address.of(requested);
+        const token = try Token.load(arena, tx, address);
+        if (token.target == null) return null;
+        if (try token.mismatch(arena, address, requested) != null) return error.Constraint;
+        const answer = (try token.answer(arena)) orelse return null;
+        const tag = json.field(answer.object, "_tag") catch return error.Schema;
+        return if (std.mem.eql(u8, tag, "Approved")) .approved else .denied;
+    }
+
     /// Registers an approval from a trusted executor after its parked wait is
     /// visible in this transaction. Retries preserve the stored decision.
     pub fn registerNode(store: *const SqliteService, tx: *database.Transaction, arena: Allocator, io: Io, submitted: authority.NodeTarget) SqlError!Registration {

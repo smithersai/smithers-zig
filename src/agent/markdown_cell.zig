@@ -101,7 +101,10 @@ pub const Executor = struct {
                 const wakes = executor.wake orelse return park(output, request, current.revision, wait.code);
                 if (!try wakes.authorize(wakes.context, arena, io, request, current.revision, wait.code))
                     return park(output, request, current.revision, wait.code);
-                const wake_input: ?cell.WakeInput = if (wait.code == .event) .{ .value = request.resume_value.? } else null;
+                const wake_input: ?cell.WakeInput = switch (wait.code) {
+                    .event, .approval => .{ .value = request.resume_value.? },
+                    else => null,
+                };
                 _ = session.wakeWithInput(&identity, current.revision, wait.code, wake_input) catch |err| return handle(err);
             }
         } else {

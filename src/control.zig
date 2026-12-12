@@ -23,6 +23,7 @@ pub const execution_list = @import("control/execution_list.zig");
 pub const plan_list = @import("control/plan_list.zig");
 pub const plan_write = @import("control/plan_write.zig");
 pub const markdown_registry = @import("control/markdown_registry.zig");
+pub const markdown_approval = @import("control/markdown_approval.zig");
 pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");

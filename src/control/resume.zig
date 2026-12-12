@@ -273,6 +273,16 @@ pub const Inbox = struct {
         return op.cleared;
     }
 
+    pub fn clearInTransaction(tx: *database.Transaction, id: []const u8, sequence: u64) SqlError!bool {
+        if (sequence == 0 or sequence > protocol.max_safe_integer or !identifier(id)) return error.InvalidStatement;
+        const count = try tx.execute("DELETE FROM control_run_resumes WHERE run_id=?1 AND requested_seq=?2", &.{
+            .{ .text = id },
+            .{ .integer = @intCast(sequence) },
+        }, null);
+        if (count > 1) return error.Schema;
+        return count == 1;
+    }
+
     /// A hosting executor may re-enter the writer. Run it after admission and
     /// preserve any newer delegation that arrives during uptake.
     pub fn offer(inbox: Inbox, arena: Allocator, io: Io, executor: Executor, id: []const u8, sequence: u64) (Error || error{PersistenceError})!Uptake {
@@ -318,12 +328,7 @@ const Clear = struct {
 
     fn run(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const op: *Clear = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-        const count = try tx.execute("DELETE FROM control_run_resumes WHERE run_id=?1 AND requested_seq=?2", &.{
-            .{ .text = op.id },
-            .{ .integer = @intCast(op.sequence) },
-        }, null);
-        if (count > 1) return error.Schema;
-        op.cleared = count == 1;
+        op.cleared = try Inbox.clearInTransaction(tx, op.id, op.sequence);
     }
 };
 

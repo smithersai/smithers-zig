@@ -65,6 +65,7 @@ pub const Worker = struct {
     driver: drive.Driver,
     claim: claimed.Claim,
     observer: Observer,
+    approvals: ?@import("markdown_approval.zig").Driver = null,
     page_size: usize = 16,
     sweep_interval_ms: u32 = 250,
 
@@ -139,6 +140,16 @@ pub const Worker = struct {
             if (row.controlPaused) return;
             if (row.snapshot.status == .suspended) {
                 const wait = row.waiting orelse return;
+                if (worker.approvals) |*driver| if (std.mem.eql(u8, wait.reason, "approval")) {
+                    _ = driver.maintain(allocator, io, id, null) catch |err| switch (err) {
+                        error.OutOfMemory, error.Canceled => |host| return host,
+                        else => {
+                            worker.observer.outcome(worker.observer.context, .{ .run = .{ .id = id, .result = .{ .refused = .PersistenceError } } });
+                            return;
+                        },
+                    };
+                    return;
+                };
                 const when = wait.wakeAt orelse return;
                 if (now < when) return;
             }

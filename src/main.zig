@@ -11,7 +11,7 @@ const help =
     \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
     \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
     \\       smithers-zig --mcp --packages <manifest.json>
-    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--allow-plan-decisions] [--flow-root <dir>] [--run-markdown] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>] [--otlp-ip <address>] [--otlp-ca <pem>]
+    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--allow-plan-decisions] [--flow-root <dir>] [--run-markdown] [--allow-node-decisions] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>] [--otlp-ip <address>] [--otlp-ca <pem>]
     \\       smithers-zig serve-cache --cache-root <directory> --sqlite-library <library> --namespace <name> [--host <loopback>] [--port <port>]
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]

@@ -22,6 +22,7 @@ pub const Services = struct {
     backend: smithers.engine_store.Store,
     actor: control.protocol.Actor,
     signal_inbox: bool,
+    approvals: ?*control.plan_approval.SqliteService,
 };
 
 pub const Host = struct {
@@ -53,6 +54,7 @@ pub const Host = struct {
     worker: control.worker.Worker,
     signals: ?control.signal.SqliteService,
     delivery: control.signal_delivery.Binding,
+    node_driver: ?control.markdown_approval.Driver,
 
     pub fn init(host: *Host, process: std.process.Init, services: Services) !void {
         if (comptime builtin.os.tag != .linux) return error.NativeMarkdownUnavailable;
@@ -182,7 +184,7 @@ pub const Host = struct {
             .digest = digest,
             .seats = host.one.service(),
             .limits = .{ .max_frames = 3, .total_ms = 120_000 },
-            .wake = if (services.signal_inbox) .{ .context = host, .authorize = eventWake } else null,
+            .wake = if (services.signal_inbox or services.approvals != null) .{ .context = host, .authorize = cellWake } else null,
         };
         host.action = .{
             .store = store,
@@ -240,6 +242,22 @@ pub const Host = struct {
             .redactor = .structural,
             .delivery = host.delivery.service(),
         } else null;
+        host.node_driver = if (services.approvals) |approvals| .{
+            .approvals = approvals,
+            .targeting = .{ .digest = digest },
+            .runtime = runtime,
+            .claim = host.worker.claim,
+        } else null;
+        if (host.node_driver) |*driver| {
+            services.approvals.?.node = .{
+                .store = store,
+                .pins = host.pins,
+                .context = &driver.targeting,
+                .matches = control.markdown_approval.Targeting.matches,
+                .executor = driver.executor(),
+            };
+            host.worker.approvals = driver.*;
+        }
     }
 
     fn releaseHeader(host: *Host) void {
@@ -416,7 +434,7 @@ fn signalFailure(err: anyerror) control.signal_delivery.Error {
     };
 }
 
-fn eventWake(
+fn cellWake(
     context: ?*anyopaque,
     arena: Allocator,
     io: Io,
@@ -424,10 +442,19 @@ fn eventWake(
     revision: u64,
     code: smithers.harness.session.ParkCode,
 ) smithers.engine.RuntimeError!bool {
-    if (code != .event) return false;
     const host: *const Host = @ptrCast(@alignCast(context orelse return error.ActionDispatchFailed));
     const payload = request.resume_value orelse return false;
+    if (code != .event and code != .approval) return false;
     const token = try smithers.agent.markdown_cell.waitToken(arena, request.flow, request.execution_id, revision, code);
+    if (code == .approval) {
+        const driver = host.node_driver orelse return false;
+        if (payload != .bool) return false;
+        return control.markdown_approval.verifiesDecision(driver.approvals, driver.targeting, arena, io, request.execution_id, token, payload.bool) catch |err| switch (err) {
+            error.Canceled => error.Canceled,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ActionDispatchFailed,
+        };
+    }
     return control.signal_delivery.verifiesDelivery(host.launch.history.writer, arena, io, request.execution_id, token, .{
         .name = "cell-event",
         .payload = payload,

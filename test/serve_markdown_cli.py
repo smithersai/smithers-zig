@@ -17,6 +17,7 @@ GATEWAY_BEARER = "synthetic-native-gateway"
 MODEL_BEARER = "synthetic-native-provider"
 FLOW_ID = "fixture-markdown"
 EVENT_FLOW = "fixture-event"
+APPROVAL_FLOW = "fixture-approval"
 
 SOURCE = """```zig
 const std = @import("std");
@@ -30,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
 ```
 """
 PARK_SOURCE = SOURCE.replace('try client.done(.{ .value = 17 });', 'try client.park(.event, "Synthetic wait");')
+APPROVAL_SOURCE = PARK_SOURCE.replace('.event, "Synthetic wait"', '.approval, "Synthetic confirmation"')
 
 SCHEMA = """
 CREATE TABLE smithers_native_state(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload BLOB NOT NULL);
@@ -81,6 +83,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                     if not self.server.release_event.wait(10):
                         self.send_error(504)
                         return
+        if "synthetic Markdown approval" in prompt:
+            if 'Resume input (JSON data)\ntrue' in prompt:
+                source = SOURCE.replace("value = 17", "value = 42")
+            elif 'Resume input (JSON data)\nfalse' in prompt:
+                source = SOURCE.replace("value = 17", "value = 13")
+            else:
+                source = APPROVAL_SOURCE
         self.server.calls += 1
         events = [
             {"choices": [{"index": 0, "delta": {"content": source}}]},
@@ -129,6 +138,21 @@ def settled(workspace, run, expected):
     raise RuntimeError(f"run {run} failed to settle")
 
 
+def approval_request(workspace, run):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with sqlite3.connect(workspace) as sql:
+            rows = sql.execute(
+                "SELECT payload_json FROM flows_journal_events WHERE run_id=? AND event_type='control.approval.requested'",
+                (run,),
+            ).fetchall()
+        if rows:
+            assert len(rows) == 1
+            return json.loads(rows[0][0])["payload"]
+        time.sleep(0.1)
+    raise RuntimeError(f"run {run} did not publish a confirmation request")
+
+
 @contextlib.contextmanager
 def gateway(command, environment):
     with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
@@ -174,6 +198,9 @@ def exercise(args, server):
         event = flows / EVENT_FLOW
         event.mkdir()
         (event / "flow.mdx").write_text(source.read_text().replace("synthetic Markdown fixture", "synthetic Markdown event fixture"))
+        approval = flows / APPROVAL_FLOW
+        approval.mkdir()
+        (approval / "flow.mdx").write_text(source.read_text().replace("synthetic Markdown fixture", "synthetic Markdown approval fixture"))
         environment = {
             "PATH": "/usr/bin:/bin",
             "SMITHERS_TOKEN": GATEWAY_BEARER,
@@ -189,6 +216,7 @@ def exercise(args, server):
             args.binary, "serve", "--state", str(workspace), "--sqlite-library", args.sqlite,
             "--port", "0", "--flow-root", str(flows), "--write-control",
             "--allow-plan-decisions", "--run-markdown",
+            "--allow-node-decisions",
         ]
         bad = subprocess.run(command + ["--listen"], capture_output=True, text=True, env=environment, timeout=5)
         assert bad.returncode != 0 and "InvalidArguments" in bad.stderr
@@ -277,6 +305,38 @@ def exercise(args, server):
             assert call(port, "Run", retry)["_tag"] == "AlreadyApplied"
             assert call(port, "Signal", signal)["_tag"] == "AlreadyApplied"
             assert server.calls == 6
+
+            card = call(port, "Plan", {"flowId": APPROVAL_FLOW, "idempotencyKey": "approval-plan", "input": {"args": "confirmation"}})
+            assert call(port, "Approve", card["approval"])["_tag"] == "Accepted"
+            for verdict, result in [("Approve", 42), ("Deny", 13)]:
+                confirmation = call(port, "Run", {
+                    "_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"],
+                    "idempotencyKey": f"native-{verdict}",
+                })["runId"]
+                held = settled(workspace, confirmation, "suspended")
+                assert held["waiting"]["reason"] == "approval"
+                decision = approval_request(workspace, confirmation)
+                assert decision["target"]["runId"] == confirmation
+                stale = {**decision, "target": {**decision["target"], "digest": "stale"}}
+                refused = rpc(port, verdict, stale)
+                assert refused["_tag"] == "Failure" and "PlanDigestMismatch" in json.dumps(refused), refused
+                if verdict == "Approve":
+                    with sqlite3.connect(workspace) as sql:
+                        sql.execute("CREATE TRIGGER blocked_confirmation BEFORE DELETE ON control_run_resumes "
+                                    "BEGIN SELECT RAISE(ABORT, 'synthetic acknowledgment failure'); END")
+                    blocked = rpc(port, verdict, decision)
+                    assert blocked["_tag"] == "Failure" and "PersistenceError" in json.dumps(blocked), blocked
+                    assert settled(workspace, confirmation, "suspended")["waiting"]["token"] == held["waiting"]["token"]
+                    with sqlite3.connect(workspace) as sql:
+                        assert sql.execute("SELECT COUNT(*) FROM control_run_resumes WHERE run_id=?", (confirmation,)).fetchone() == (1,)
+                        sql.execute("DROP TRIGGER blocked_confirmation")
+                    assert call(port, verdict, decision)["_tag"] == "AlreadyApplied"
+                else:
+                    assert call(port, verdict, decision)["_tag"] == "Accepted"
+                assert settled(workspace, confirmation, "completed")["result"] == {"value": result}
+                with sqlite3.connect(workspace) as sql:
+                    assert sql.execute("SELECT COUNT(*) FROM control_run_resumes WHERE run_id=?", (confirmation,)).fetchone() == (0,)
+            assert server.calls == 10
         assert not list(scratch.iterdir())
 
 
@@ -299,7 +359,7 @@ def main():
         finally:
             server.shutdown()
             thread.join()
-    print("Installed gateway compiled Zig for approved Markdown runs, retry and durable signals")
+    print("Installed gateway compiled Zig for Markdown runs, retry, signals and confirmations")
 
 
 if __name__ == "__main__":

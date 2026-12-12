@@ -14,6 +14,7 @@ const Arguments = struct {
     options: smithers.gateway.Options,
     writable: bool,
     allow_plan_decisions: bool,
+    allow_node_decisions: bool,
     run_markdown: bool,
     flow_root: ?[]const u8,
     zoneinfo: ?[]const u8,
@@ -36,6 +37,7 @@ const Arguments = struct {
         var network = false;
         var writable = false;
         var allow_plan_decisions = false;
+        var allow_node_decisions = false;
         var run_markdown = false;
         var index: usize = 0;
         while (index < args.len) {
@@ -61,6 +63,11 @@ const Arguments = struct {
                 run_markdown = true;
                 continue;
             }
+            if (std.mem.eql(u8, option, "--allow-node-decisions")) {
+                if (allow_node_decisions) return error.InvalidArguments;
+                allow_node_decisions = true;
+                continue;
+            }
             const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store", "--plan-store", "--otlp-ip", "--otlp-ca" };
             const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store, &plan_store, &otlp_ip, &otlp_ca };
             const field = selected: {
@@ -74,12 +81,14 @@ const Arguments = struct {
             index += 1;
         }
         if (allow_plan_decisions and !writable) return error.InvalidArguments;
+        if (allow_node_decisions and !run_markdown) return error.InvalidArguments;
         if (run_markdown and (!writable or flow_root == null or network)) return error.InvalidArguments;
         return .{
             .state = state orelse return error.MissingStatePath,
             .sqlite_library = library orelse return error.MissingSqliteLibrary,
             .writable = writable,
             .allow_plan_decisions = allow_plan_decisions,
+            .allow_node_decisions = allow_node_decisions,
             .run_markdown = run_markdown,
             .flow_root = flow_root,
             .zoneinfo = zoneinfo,
@@ -145,17 +154,20 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .redactor = .structural,
         };
     } else null;
-    if (arguments.allow_plan_decisions and !plan_ledger) return error.ControlPlanLedgerRequired;
-    var approval_policy = if (arguments.allow_plan_decisions)
-        try smithers.control.approval_authority.Policy.init(allocator, &.{.{
-            .principal = gateway_actor,
-            .scopes = &.{ .once, .run, .remembered },
-            .targets = &.{.Plan},
-        }}, null)
-    else
-        null;
+    var delegations: [2]smithers.control.approval_authority.Delegation = undefined;
+    var count: usize = 0;
+    if (arguments.allow_plan_decisions) {
+        delegations[count] = .{ .principal = gateway_actor, .scopes = &.{ .once, .run, .remembered }, .targets = &.{.Plan} };
+        count += 1;
+    }
+    if (arguments.allow_node_decisions) {
+        delegations[count] = .{ .principal = gateway_actor, .scopes = &.{.once}, .targets = &.{.Node} };
+        count += 1;
+    }
+    if (count != 0 and !plan_ledger) return error.ControlPlanLedgerRequired;
+    var approval_policy = if (count != 0) try smithers.control.approval_authority.Policy.init(allocator, delegations[0..count], null) else null;
     defer if (approval_policy) |*policy| policy.deinit();
-    const decisions: ?smithers.control.plan_approval.SqliteService = if (approval_policy) |*policy| .{
+    var decisions: ?smithers.control.plan_approval.SqliteService = if (approval_policy) |*policy| .{
         .history = &history,
         .policy = policy.service(),
         .clock = clock,
@@ -218,6 +230,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .backend = native.snapshots.service(),
             .actor = gateway_actor,
             .signal_inbox = signal != null,
+            .approvals = if (arguments.allow_node_decisions) &decisions.? else null,
         });
         markdown.mount(&control);
     }
