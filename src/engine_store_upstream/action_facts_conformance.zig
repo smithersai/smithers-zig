@@ -436,6 +436,15 @@ test "action facts detach guarded step and call projections from Control bridge 
     })).?;
     var projected_step = normalized_step;
     defer projected_step.deinit();
+    // The final detached id can require a fresh arena allocation.
+    const long_run: [8192]u8 = @splat('r');
+    var projected_long = (try projection.normalize(allocator, .{
+        .kind = projection.bridge_event,
+        .run_id = &long_run,
+        .payload = envelope,
+    })).?;
+    defer projected_long.deinit();
+    try strings(&long_run, projected_long.value.run_id.?);
     for ([_]struct { []const u8, Json }{
         .{ "executionId", wire.text("another-execution") }, .{ "sourceSequence", wire.natural(43) },
         .{ "sourceId", wire.text("foreign") },              .{ "generation", wire.natural(-1) },

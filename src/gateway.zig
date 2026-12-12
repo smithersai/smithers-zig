@@ -6,6 +6,7 @@ const model = @import("gateway/model.zig");
 const authority = @import("gateway/authority.zig");
 const trace = @import("observability/trace.zig");
 pub const route = @import("gateway/route.zig");
+pub const action_fact_events = @import("gateway/action_fact_events.zig");
 pub const tickets = @import("gateway/tickets.zig");
 pub const http = @import("gateway/http.zig");
 
@@ -364,6 +365,7 @@ fn sendJson(
 }
 
 test {
+    _ = action_fact_events.testing;
     _ = authority;
     _ = route;
     _ = model;

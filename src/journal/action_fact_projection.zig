@@ -78,9 +78,11 @@ pub fn normalize(allocator: Allocator, event: Event) Allocator.Error!?Owned {
             return null;
         },
     };
+    const kind = try owned.dupe(u8, decoded.kind);
+    const run_id = if (event.run_id) |id| try owned.dupe(u8, id) else null;
     return .{ .arena = arena, .value = .{
-        .kind = try owned.dupe(u8, decoded.kind),
-        .run_id = if (event.run_id) |id| try owned.dupe(u8, id) else null,
+        .kind = kind,
+        .run_id = run_id,
         .sequence = event.sequence,
         .payload = detached,
     } };
