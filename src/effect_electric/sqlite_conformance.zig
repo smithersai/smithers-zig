@@ -18,6 +18,7 @@ const later = driver.Position{ .handle = "fixture-shape", .offset = "10_2", .cur
 pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void {
     try durable(allocator, io, library_path);
     try limitsAndOrdering(allocator, io, library_path);
+    try taggedMembership(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -261,4 +262,92 @@ fn execute(writer: *database.DurableWriter, sql: []const u8) database.DatabaseEr
     };
     var query: Body = .{ .sql = sql };
     return writer.write(.{ .context = &query, .run = Body.run });
+}
+
+/// Source tag-index fixtures from @tanstack/electric-db-collection 0.6.2.
+pub fn taggedMembership(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+
+    const tagged: local.Limits = .{ .tagged = .{} };
+    const first = "[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\",\"tags\":[\"a/b/\",\"//c\"],\"active_conditions\":[true,true,true]}," ++
+        "\"value\":{\"id\":\"a\",\"n\":1}}]";
+    const row_a: local.Row = .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" };
+    const out_b = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":1,\"value\":\"b\"}]}}]";
+    const in_b = "[{\"headers\":{\"event\":\"move-in\",\"patterns\":[{\"pos\":1,\"value\":\"b\"}]}}]";
+    const out_c = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":2,\"value\":\"c\"}]}}]";
+    const out_a = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":0,\"value\":\"a\"}]}}]";
+    const three: driver.Position = .{ .handle = "fixture-shape", .offset = "10_3" };
+    const four: driver.Position = .{ .handle = "fixture-shape", .offset = "10_4" };
+    const five: driver.Position = .{ .handle = "fixture-shape", .offset = "10_5" };
+
+    {
+        var connection = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&connection);
+        var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+        const shape = try local.Store.init(&writer, "dnf", 1, schema, tagged);
+        const distinct = try local.Store.init(&writer, "neighbor", 1, schema, tagged);
+        const simple = try local.Store.init(&writer, "simple", 1, schema, tagged);
+        try shape.initialize(io);
+        try distinct.initialize(io);
+        try simple.initialize(io);
+        try apply(&shape, allocator, io, 0, initial, true, first);
+        try apply(&distinct, allocator, io, 0, initial, true, first);
+        try apply(&shape, allocator, io, 1, later, false, out_b);
+        try expectState(&shape, allocator, io, 2, later, &.{row_a});
+        try expectState(&distinct, allocator, io, 1, initial, &.{row_a});
+        const eager = try local.Store.init(&writer, "dnf", 1, schema, .{});
+        try std.testing.expectError(error.UnsupportedShape, eager.loadRows(allocator, io));
+
+        const shared = "[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\",\"tags\":[\"x/red\",\"x/blue\"]},\"value\":{\"id\":\"a\",\"n\":1}}]";
+        const forget = "[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"removed_tags\":[\"x/red\"]},\"value\":{\"id\":\"a\"}}]";
+        try apply(&simple, allocator, io, 0, initial, true, shared);
+        try apply(&simple, allocator, io, 1, later, false, forget);
+        try expectState(&simple, allocator, io, 2, later, &.{row_a});
+    }
+
+    var reopened = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer close(&reopened);
+    var writer: database.DurableWriter = .{ .client = reopened.service(), .io = io, .allocator = allocator, .observer = observer };
+    const shape = try local.Store.init(&writer, "dnf", 1, schema, tagged);
+    const distinct = try local.Store.init(&writer, "neighbor", 1, schema, tagged);
+    const simple = try local.Store.init(&writer, "simple", 1, schema, tagged);
+    try shape.initialize(io);
+    try expectState(&shape, allocator, io, 2, later, &.{row_a});
+
+    // With B inactive after restart, removing C would delete the row. A
+    // failed cursor write must roll back both its data and indexed membership.
+    try execute(&writer, "CREATE TRIGGER fixture_tags BEFORE UPDATE ON smithers_electric_shape " ++
+        "WHEN NEW.id='dnf' AND NEW.offset='10_3' BEGIN SELECT RAISE(ABORT,'synthetic tag cursor failure'); END");
+    try std.testing.expectError(error.Constraint, apply(&shape, allocator, io, 2, three, false, out_c));
+    try expectState(&shape, allocator, io, 2, later, &.{row_a});
+    try execute(&writer, "DROP TRIGGER fixture_tags");
+    try apply(&shape, allocator, io, 2, three, false, in_b);
+    try apply(&shape, allocator, io, 3, four, false, out_c);
+    try expectState(&shape, allocator, io, 4, four, &.{row_a});
+    try apply(&shape, allocator, io, 4, five, false, out_a);
+    try expectState(&shape, allocator, io, 5, five, &.{});
+    try expectState(&distinct, allocator, io, 1, initial, &.{row_a});
+    try std.testing.expect(!try shape.commit(io, 4, .reset));
+    try std.testing.expect(try shape.commit(io, 5, .reset));
+    const eager = try local.Store.init(&writer, "dnf", 1, schema, .{});
+    try expectState(&eager, allocator, io, 6, null, &.{});
+
+    // The locked upstream index is a set per position/value. Removing x/red
+    // also removes the shared x position, while x/blue remains on the row.
+    const out_x = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":0,\"value\":\"x\"}]}}]";
+    const out_blue = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":1,\"value\":\"blue\"}]}}]";
+    try apply(&simple, allocator, io, 2, three, false, out_x);
+    try expectState(&simple, allocator, io, 3, three, &.{row_a});
+    try apply(&simple, allocator, io, 3, four, false, out_blue);
+    try expectState(&simple, allocator, io, 4, four, &.{});
+
+    const bounded_shape = try local.Store.init(&writer, "bounded", 1, schema, .{ .tagged = .{ .state_bytes = 64 } });
+    try bounded_shape.initialize(io);
+    try std.testing.expectError(error.MembershipLimit, apply(&bounded_shape, allocator, io, 0, initial, true, first));
+    try expectState(&bounded_shape, allocator, io, 0, null, &.{});
 }

@@ -7,13 +7,15 @@ const wire = @import("../effect_tanstack_db/sqlite_wire.zig");
 const driver = @import("client.zig");
 const batch = @import("batch.zig");
 const http = @import("http.zig");
+const tags = @import("membership.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Json = batch.Json;
 pub const Key = @import("../effect_tanstack_db/schema.zig").Key;
+pub const TagLimits = tags.Limits;
 pub const SchemaError = Allocator.Error || Io.Cancelable || error{InvalidRow};
-pub const Error = db.DatabaseError || error{
+pub const Error = db.DatabaseError || tags.Error || error{
     InvalidConfiguration,
     SchemaVersionMismatch,
     RevisionExhausted,
@@ -43,6 +45,8 @@ pub const Limits = struct {
     row_bytes: usize = 1024 * 1024,
     collection_rows: usize = 100_000,
     collection_bytes: usize = 256 * 1024 * 1024,
+    /// Explicitly admit the eager log’s tagged membership protocol.
+    tagged: ?TagLimits = null,
 };
 
 pub const Row = struct {
@@ -74,6 +78,7 @@ pub const Store = struct {
 
     pub fn init(writer: *db.DurableWriter, id: []const u8, schema_version: u32, schema: Schema, limits: Limits) Error!Store {
         if (writer.client.dialect != .sqlite or writer.client.read_only) return error.UnsupportedBackend;
+        if (limits.tagged) |tagged| if (!tagged.valid()) return error.InvalidConfiguration;
         if (id.len == 0 or id.len > wire.max_id_bytes or !http.validText(id) or schema_version == 0 or
             limits.messages == 0 or limits.messages > batch.max_messages or
             limits.batch_bytes == 0 or limits.batch_bytes > 64 * 1024 * 1024 or
@@ -187,6 +192,8 @@ const Work = struct {
             error.MissingRow,
             error.ReceiptTooLarge,
             error.UnsupportedShape,
+            error.InvalidMembership,
+            error.MembershipLimit,
             => {
                 work.failure = err;
                 return error.InvalidStatement;
@@ -203,6 +210,7 @@ const Work = struct {
                 read.rows = .empty;
                 read.state = (try session.current(read.arena.allocator())) orelse return error.Schema;
                 if (read.state.version != session.shape.schema_version) return error.SchemaVersionMismatch;
+                if (read.state.tagged and session.shape.limits.tagged == null) return error.UnsupportedShape;
                 if (read.include_rows) try session.readRows(read);
             },
             .commit => |*attempt| {
@@ -246,7 +254,11 @@ const row_table =
     \\) WITHOUT ROWID
 ;
 
+const tag_table =
+    "CREATE TABLE IF NOT EXISTS smithers_electric_membership (shape_id TEXT PRIMARY KEY NOT NULL,state BLOB NOT NULL) WITHOUT ROWID";
+
 const State = struct {
+    tagged: bool,
     version: u32,
     revision: i64,
     rows: usize,
@@ -259,10 +271,12 @@ const State = struct {
 
         fn accept(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
             const result: *ReadRow = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-            if (result.found != null or fields.len != 7 or fields[0].value != .integer or fields[1].value != .integer or
-                fields[2].value != .integer or fields[3].value != .integer or fields[1].value.integer < 0)
+            if (result.found != null or fields.len != 8 or fields[0].value != .integer or fields[1].value != .integer or
+                fields[2].value != .integer or fields[3].value != .integer or fields[1].value.integer < 0 or
+                fields[7].value != .integer or (fields[7].value.integer != 0 and fields[7].value.integer != 1))
                 return error.Schema;
             var state: State = .{
+                .tagged = fields[7].value.integer == 1,
                 .version = std.math.cast(u32, fields[0].value.integer) orelse return error.Schema,
                 .revision = fields[1].value.integer,
                 .rows = std.math.cast(usize, fields[2].value.integer) orelse return error.Schema,
@@ -283,7 +297,7 @@ const State = struct {
                 };
                 if (!validPosition(state.position.?)) return error.Schema;
                 state.position = try copyPosition(result.allocator, state.position);
-            } else if (fields[5].value != .null or fields[6].value != .null or state.rows != 0 or state.bytes != 0) {
+            } else if (fields[5].value != .null or fields[6].value != .null or state.rows != 0 or state.bytes != 0 or state.tagged) {
                 return error.Schema;
             }
             result.found = state;
@@ -299,6 +313,7 @@ const Session = struct {
     fn initialize(session: Session) Error!void {
         _ = try session.tx.execute(state_table, &.{}, null);
         _ = try session.tx.execute(row_table, &.{}, null);
+        _ = try session.tx.execute(tag_table, &.{}, null);
         var state = (try session.current(session.allocator)) orelse {
             _ = try session.tx.execute(
                 "INSERT INTO smithers_electric_shape(id,schema_version,revision,row_count,row_bytes) VALUES(?,?,0,0,0)",
@@ -317,7 +332,8 @@ const Session = struct {
     fn current(session: Session, allocator: Allocator) Error!?State {
         var result: State.ReadRow = .{ .allocator = allocator };
         _ = try session.tx.execute(
-            "SELECT schema_version,revision,row_count,row_bytes,handle,offset,cursor FROM smithers_electric_shape WHERE id=?",
+            "SELECT schema_version,revision,row_count,row_bytes,handle,offset,cursor, " ++
+                "EXISTS(SELECT 1 FROM smithers_electric_membership WHERE shape_id=s.id) FROM smithers_electric_shape s WHERE id=?",
             &.{session.id()},
             .{ .context = &result, .row = State.ReadRow.accept },
         );
@@ -327,6 +343,11 @@ const Session = struct {
     fn reset(session: Session, state: *State) Error!void {
         const rows = try session.tx.execute("DELETE FROM smithers_electric_row WHERE shape_id=?", &.{session.id()}, null);
         if (rows != state.rows) return error.Schema;
+        if (state.tagged) {
+            const removed = try session.tx.execute("DELETE FROM smithers_electric_membership WHERE shape_id=?", &.{session.id()}, null);
+            if (removed != 1) return error.Schema;
+        }
+        state.tagged = false;
         state.rows = 0;
         state.bytes = 0;
         state.position = null;
@@ -361,6 +382,7 @@ const Session = struct {
         if (!validPosition(receipt.position) or receipt.info.must_refetch or receipt.first != (state.position == null))
             return error.InvalidBatch;
 
+        var membership = try session.loadMembership(state.*);
         var observed: batch.Info = .{};
         var bytes = limits.batch_bytes;
         var key_bytes = limits.batch_key_bytes;
@@ -380,10 +402,28 @@ const Session = struct {
             const before = observed.changes;
             batch.inspect(&observed, value) catch return error.InvalidBatch;
             const headers = batch.field(value, "headers").?;
-            if (observed.must_refetch or observed.subset_end or batch.field(headers, "event") != null) return error.UnsupportedShape;
+            if (observed.must_refetch or observed.subset_end) return error.UnsupportedShape;
+            if (batch.field(headers, "event") != null) {
+                if (observed.changes != before or batch.field(headers, "control") != null) return error.InvalidBatch;
+                const model = if (membership) |*state_| state_ else return error.UnsupportedShape;
+                const removed = try model.move(memory, headers);
+                for (removed) |key| {
+                    var size: RowSize = .{};
+                    _ = try session.tx.execute(
+                        "SELECT length(CAST(wire_key AS BLOB))+length(CAST(row_json AS BLOB)) FROM smithers_electric_row WHERE shape_id=? AND row_key=?",
+                        &.{ session.id(), .{ .text = key } },
+                        .{ .context = &size, .row = RowSize.accept },
+                    );
+                    const row_bytes = std.math.add(usize, size.bytes orelse return error.Schema, key.len) catch return error.Schema;
+                    try session.deleteRow(state, key, row_bytes);
+                }
+                continue;
+            }
             if (observed.changes == before) continue;
-            for ([_][]const u8{ "tags", "removed_tags", "active_conditions" }) |name| {
-                if (batch.field(headers, name)) |items| if (items.array.items.len != 0) return error.UnsupportedShape;
+            if (membership == null) {
+                for ([_][]const u8{ "tags", "removed_tags", "active_conditions" }) |name| {
+                    if (batch.field(headers, name)) |items| if (items.array.items.len != 0) return error.UnsupportedShape;
+                }
             }
             const payload = batch.field(value, "value").?;
             const wire_key = batch.string(value, "key").?;
@@ -396,10 +436,47 @@ const Session = struct {
             if (key.len > key_bytes) return error.ReceiptTooLarge;
             key_bytes -= key.len;
             try session.mutate(memory, state, key, wire_key, operation, payload);
+            if (membership) |*model| {
+                if (operation == .delete) {
+                    model.remove(key);
+                } else {
+                    try model.change(key, headers);
+                }
+            }
         }
         if (receipt.messages.len == 0) observed.up_to_date = receipt.info.up_to_date;
         if (!std.meta.eql(observed, receipt.info)) return error.InvalidBatch;
+        if (membership) |*model| {
+            if (model.dirty) try session.publishMembership(model);
+        }
         state.position = receipt.position;
+    }
+
+    fn loadMembership(session: Session, current_: State) Error!?tags.State {
+        const options = session.shape.limits.tagged orelse {
+            if (current_.tagged) return error.UnsupportedShape;
+            return null;
+        };
+        if (!current_.tagged) return tags.State.empty(session.allocator, options);
+        var row: TagRow = .{ .allocator = session.allocator, .limit = options.state_bytes };
+        _ = try session.tx.execute(
+            "SELECT state FROM smithers_electric_membership WHERE shape_id=?",
+            &.{session.id()},
+            .{ .context = &row, .row = TagRow.accept },
+        );
+        if (row.exceeded) return error.MembershipLimit;
+        return try tags.State.decode(session.allocator, options, row.bytes orelse return error.Schema, session.shape.limits.key_bytes);
+    }
+
+    fn publishMembership(session: Session, model: *const tags.State) Error!void {
+        const bytes = try model.encode();
+        defer session.allocator.free(bytes);
+        const changed = try session.tx.execute(
+            "INSERT INTO smithers_electric_membership(shape_id,state) VALUES(?,?) ON CONFLICT(shape_id) DO UPDATE SET state=excluded.state",
+            &.{ session.id(), .{ .blob = bytes } },
+            null,
+        );
+        if (changed != 1) return error.Schema;
     }
 
     fn encodeKey(session: Session, memory: Allocator, value: Json) Error![]const u8 {
@@ -415,33 +492,20 @@ const Session = struct {
 
     fn mutate(session: Session, memory: Allocator, state: *State, key_: []const u8, wire_key: []const u8, operation: Operation, payload: Json) Error!void {
         const limits = session.shape.limits;
-        var prior: Prior = .{ .allocator = memory, .limits = limits };
-        _ = try session.tx.execute(
-            "SELECT wire_key,row_json FROM smithers_electric_row WHERE shape_id=? AND row_key=?",
-            &.{ session.id(), .{ .text = key_ } },
-            .{ .context = &prior, .row = Prior.accept },
-        );
-        const old_bytes = if (prior.row) |old| old.wire_key.len + old.json.len + key_.len else 0;
+        const prior = try session.readPrior(memory, key_);
+        const old_bytes = if (prior) |old| old.size(key_) else 0;
         if (old_bytes > state.bytes) return error.Schema;
-        if (prior.row) |old| if (!http.equal(old.wire_key, wire_key)) return error.InvalidKey;
+        if (prior) |old| if (!http.equal(old.wire_key, wire_key)) return error.InvalidKey;
         if (operation == .delete) {
-            if (prior.row == null) return;
-            const changed = try session.tx.execute(
-                "DELETE FROM smithers_electric_row WHERE shape_id=? AND row_key=?",
-                &.{ session.id(), .{ .text = key_ } },
-                null,
-            );
-            if (changed != 1 or state.rows == 0) return error.Schema;
-            state.rows -= 1;
-            state.bytes -= old_bytes;
+            if (prior != null) try session.deleteRow(state, key_, old_bytes);
             return;
         }
-        if (operation == .update and prior.row == null) return error.MissingRow;
+        if (operation == .update and prior == null) return error.MissingRow;
 
         var result = payload;
         var prior_document: ?std.json.Parsed(Json) = null;
         defer if (prior_document) |*document| document.deinit();
-        if (prior.row) |old| {
+        if (prior) |old| {
             const document = json.parse(memory, old.json, .{ .max_frame = limits.row_bytes, .max_depth = 64 }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Schema,
@@ -461,7 +525,7 @@ const Session = struct {
         const bytes = try std.json.Stringify.valueAlloc(memory, ready.ok.value, .{});
         const added = bytes.len + key_.len + wire_key.len;
         if (bytes.len > limits.row_bytes or added > limits.collection_bytes - (state.bytes - old_bytes) or
-            (prior.row == null and state.rows == limits.collection_rows)) return error.ReceiptTooLarge;
+            (prior == null and state.rows == limits.collection_rows)) return error.ReceiptTooLarge;
         const changed = try session.tx.execute(
             "INSERT INTO smithers_electric_row(shape_id,row_key,wire_key,row_json) VALUES(?,?,?,?) " ++
                 "ON CONFLICT(shape_id,row_key) DO UPDATE SET row_json=excluded.row_json",
@@ -470,7 +534,29 @@ const Session = struct {
         );
         if (changed != 1) return error.Schema;
         state.bytes = state.bytes - old_bytes + added;
-        if (prior.row == null) state.rows += 1;
+        if (prior == null) state.rows += 1;
+    }
+
+    fn readPrior(session: Session, memory: Allocator, key_: []const u8) Error!?StoredRow {
+        var prior: Prior = .{ .allocator = memory, .limits = session.shape.limits };
+        _ = try session.tx.execute(
+            "SELECT wire_key,row_json FROM smithers_electric_row WHERE shape_id=? AND row_key=?",
+            &.{ session.id(), .{ .text = key_ } },
+            .{ .context = &prior, .row = Prior.accept },
+        );
+        return prior.row;
+    }
+
+    fn deleteRow(session: Session, state: *State, key_: []const u8, bytes: usize) Error!void {
+        if (state.rows == 0 or bytes > state.bytes) return error.Schema;
+        const changed = try session.tx.execute(
+            "DELETE FROM smithers_electric_row WHERE shape_id=? AND row_key=?",
+            &.{ session.id(), .{ .text = key_ } },
+            null,
+        );
+        if (changed != 1) return error.Schema;
+        state.rows -= 1;
+        state.bytes -= bytes;
     }
 
     fn readRows(session: Session, result: *Read) Error!void {
@@ -490,12 +576,48 @@ const Session = struct {
     }
 };
 
+const RowSize = struct {
+    bytes: ?usize = null,
+
+    fn accept(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
+        const size: *RowSize = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (size.bytes != null or fields.len != 1 or fields[0].value != .integer) return error.Schema;
+        size.bytes = std.math.cast(usize, fields[0].value.integer) orelse return error.Schema;
+    }
+};
+
+const TagRow = struct {
+    allocator: Allocator,
+    limit: usize,
+    exceeded: bool = false,
+    bytes: ?[]const u8 = null,
+
+    fn accept(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
+        const row: *TagRow = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (row.bytes != null or row.exceeded or fields.len != 1 or fields[0].value != .blob) return error.Schema;
+        if (fields[0].value.blob.len > row.limit) {
+            row.exceeded = true;
+            return;
+        }
+        row.bytes = try row.allocator.dupe(u8, fields[0].value.blob);
+    }
+};
+
+const StoredRow = struct {
+    wire_key: []const u8,
+    json: []const u8,
+
+    fn size(row: StoredRow, key_: []const u8) usize {
+        return row.wire_key.len + row.json.len + key_.len;
+    }
+};
+
 const Operation = enum { insert, update, delete };
 
 const Prior = struct {
     allocator: Allocator,
     limits: Limits,
-    row: ?struct { wire_key: []const u8, json: []const u8 } = null,
+    row: ?StoredRow = null,
 
     fn accept(context: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
         const result: *Prior = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
