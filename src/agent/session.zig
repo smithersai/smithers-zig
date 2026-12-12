@@ -1,18 +1,26 @@
 //! Binds an approved flow and seat to one revision-fenced durable agent run.
 const std = @import("std");
+const artifact = @import("../artifacts/store.zig");
 const canonical = @import("../canonical.zig");
+const capability = @import("../capability.zig");
 const catalog = @import("../codemode/catalog.zig");
 const runner = @import("../codemode/runner.zig");
 const crypto = @import("../crypto.zig");
 const harness = @import("../harness/session.zig");
 const registry = @import("../registry.zig");
+const historical = @import("../registry/historical_source.zig");
+const restore = @import("../registry/execution_snapshot_restore.zig");
 const runs = @import("../run_store.zig");
 const storage = @import("../engine_store.zig");
+const frontmatter = @import("../core/skill.zig");
+const markdown_source = @import("markdown_source.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
-pub const AgentSessionError = harness.HarnessError || registry.RegistryError || runs.RunStoreError || error{
+const Ceiling = capability.CapabilitySet;
+const max_claims = 256;
+pub const AgentSessionError = harness.HarnessError || markdown_source.Error || runs.RunStoreError || error{
     EnvelopeMismatch,
     InvalidLaunch,
     LaunchFailed,
@@ -82,6 +90,55 @@ pub const SeatResolver = struct {
     pub const service_id = "@smthrs/agent/SeatResolver";
 };
 
+pub const MarkdownIdentity = struct {
+    run_id: []const u8,
+    plan_id: []const u8,
+    flow: []const u8,
+    execution: [64]u8,
+    launch: [64]u8,
+};
+
+pub const PrivateArchive = struct {
+    context: ?*anyopaque,
+    /// Certify a private manifest already bound to this exact live admission.
+    /// The callback may return null when there is no retained source and must
+    /// return the same receipt when that admission is retried.
+    bind: *const fn (?*anyopaque, Allocator, Io, MarkdownIdentity, registry.Descriptor, []const u8) AgentSessionError!?artifact.Digest,
+    /// Reauthorizes this run's exact receipt and returns its borrowed scope.
+    open: *const fn (?*anyopaque, Allocator, Io, MarkdownIdentity, artifact.Digest) historical.Error!?restore.Restorer,
+};
+
+pub const ScopedSeat = struct { seat: Seat, model_resource: []const u8 };
+pub const ScopedSeatRequest = struct {
+    identity: MarkdownIdentity,
+    name: []const u8,
+    descriptor: registry.Descriptor,
+    host_authority: *const Ceiling,
+    tool_authority: *const Ceiling,
+};
+
+pub const ScopedSeatResolver = struct {
+    context: ?*anyopaque,
+    /// Bind the model and evaluator to these authorities. Provider calls and
+    /// executable tools still need current grants when invoked.
+    resolve: *const fn (?*anyopaque, Allocator, Io, ScopedSeatRequest) AgentSessionError!ScopedSeat,
+};
+
+pub const MarkdownPolicy = struct {
+    context: ?*anyopaque,
+    /// Return owned, current authority for this exact approved run.
+    authority: *const fn (?*anyopaque, Allocator, Io, MarkdownIdentity) AgentSessionError!Ceiling,
+    seats: ScopedSeatResolver,
+    archive: ?PrivateArchive = null,
+};
+
+const MarkdownRecord = struct {
+    prompt_digest: [64]u8,
+    authority: []const Ceiling.Group,
+    model_resource: []const u8,
+    receipt: ?[64]u8 = null,
+};
+
 const Record = struct {
     version: u8 = 1,
     plan_id: []const u8,
@@ -96,6 +153,23 @@ const Record = struct {
     limits: harness.Limits,
     cell_revision: u64 = 0,
     cell: ?harness.State = null,
+    markdown: ?MarkdownRecord = null,
+
+    pub fn jsonStringify(record: Record, writer: *std.json.Stringify) Io.Writer.Error!void {
+        try writer.beginObject();
+        inline for (@typeInfo(Record).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "markdown")) {
+                if (record.markdown) |evidence| {
+                    try writer.objectField(field);
+                    try writer.write(evidence);
+                }
+            } else {
+                try writer.objectField(field);
+                try writer.write(@field(record, field));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const Progress = struct {
@@ -110,6 +184,7 @@ pub const AgentSession = struct {
     registry: *registry.Registry,
     renderer: Renderer,
     seats: SeatResolver,
+    markdown: ?MarkdownPolicy = null,
 
     /// Admits the same approved launch idempotently, including after a restart.
     pub fn launch(agent: AgentSession, request: Launch) AgentSessionError!Acceptance {
@@ -129,6 +204,7 @@ pub const AgentSession = struct {
             else => return err,
         }).*;
         if (descriptor.body_kind != .Markdown) return .pending;
+        if (agent.markdown) |policy| return agent.launchMarkdown(policy, request, approval);
         var body = try agent.registry.loadBody(store.allocator, descriptor, request.execution_digest);
         defer body.deinit(store.allocator);
         var arena: std.heap.ArenaAllocator = .init(store.allocator);
@@ -137,8 +213,40 @@ pub const AgentSession = struct {
         const seat = try agent.resolve(scratch, request.run_id, request.seat, descriptor);
         defer seat.close(store.io);
         const task = try agent.renderer.render(agent.renderer.context, scratch, store.io, descriptor, body.bytes, request.payload);
+        return agent.createLaunch(scratch, request, approval, seat, task, null);
+    }
+
+    fn launchMarkdown(agent: AgentSession, policy: MarkdownPolicy, request: Launch, digest: [64]u8) AgentSessionError!Acceptance {
+        const store = agent.run_store;
+        var arena: std.heap.ArenaAllocator = .init(store.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const id: MarkdownIdentity = .{ .run_id = request.run_id, .plan_id = request.plan_id, .flow = request.flow, .execution = request.execution_digest, .launch = digest };
+        var authority = try policy.authority(policy.context, allocator, store.io, id);
+        defer authority.deinit();
+        try validateAuthority(authority.groups);
+        const reader: markdown_source.Reader = .{ .sources = .{ .registry = agent.registry }, .digest = store.digest };
+        var selected = try reader.load(allocator, store.io, .{ .flow = id.flow, .execution = id.execution, .phase = .current_admission, .authority = &authority });
+        defer selected.deinit();
+        const scoped = try scopedSeat(policy.seats, allocator, store.io, id, request.seat, &selected);
+        defer scoped.seat.close(store.io);
+        const task = try agent.renderer.render(agent.renderer.context, allocator, store.io, selected.descriptor().*, selected.bytes(), request.payload);
+        if (!validText(task, markdown_source.max_prompt_bytes)) return error.LaunchFailed;
+        const prompt = store.digest.digest(frontmatter.splitFrontmatter(selected.bytes()).body) catch return error.DigestFailed;
+        const receipt = if (policy.archive) |archive| try archive.bind(archive.context, allocator, store.io, id, selected.descriptor().*, selected.bytes()) else null;
+        return agent.createLaunch(allocator, request, digest, scoped.seat, task, .{
+            .prompt_digest = prompt,
+            .authority = authority.groups,
+            .model_resource = scoped.model_resource,
+            .receipt = if (receipt) |manifest| manifest.text() else null,
+        });
+    }
+
+    fn createLaunch(agent: AgentSession, scratch: Allocator, request: Launch, approval: [64]u8, seat: Seat, task: []const u8, proof: ?MarkdownRecord) AgentSessionError!Acceptance {
+        const store = agent.run_store;
         if (!validText(task, 64 * 1024)) return error.LaunchFailed;
         const document = try std.json.Stringify.valueAlloc(scratch, Record{
+            .version = if (proof == null) 1 else 2,
             .plan_id = request.plan_id,
             .flowId = request.flow,
             .execution_digest = request.execution_digest,
@@ -149,6 +257,7 @@ pub const AgentSession = struct {
             .tools_digest = try toolsDigest(scratch, store.digest, seat.tools),
             .task = task,
             .limits = request.limits,
+            .markdown = proof,
         }, .{});
         store.create(request.run_id, document) catch |err| switch (err) {
             error.Constraint => if (!try agent.knownLaunch(request.run_id, approval)) return error.Busy,
@@ -219,20 +328,40 @@ pub const AgentSession = struct {
             };
         }
 
-        var view = try agent.registry.view();
-        defer view.deinit();
-        const descriptor = (try view.get(recorded.flowId)).*;
-        var body = try agent.registry.loadBody(store.allocator, descriptor, recorded.execution_digest);
-        body.deinit(store.allocator);
         var arena: std.heap.ArenaAllocator = .init(store.allocator);
         defer arena.deinit();
-        const seat = try agent.resolve(arena.allocator(), id, recorded.seat, descriptor);
+        const scratch = arena.allocator();
+        var scoped: ?*PreparedMarkdown = null;
+        defer if (scoped) |prepared| {
+            prepared.source.deinit();
+            scratch.destroy(prepared);
+        };
+        var live: ?registry.View = null;
+        defer if (live) |*view| view.deinit();
+        const seat = if (recorded.markdown) |evidence| blk: {
+            const policy = agent.markdown orelse return error.EnvelopeMismatch;
+            scoped = try agent.reopenMarkdown(scratch, id, recorded, evidence, policy);
+            break :blk scoped.?.seat;
+        } else blk: {
+            live = try agent.registry.view();
+            const descriptor = (try live.?.get(recorded.flowId)).*;
+            var body = try agent.registry.loadBody(store.allocator, descriptor, recorded.execution_digest);
+            body.deinit(store.allocator);
+            break :blk try agent.resolve(scratch, id, recorded.seat, descriptor);
+        };
         defer seat.close(store.io);
-        const tools = try toolsDigest(arena.allocator(), store.digest, seat.tools);
+        const tools = try toolsDigest(scratch, store.digest, seat.tools);
         if (!equal(seat.model_id, recorded.model) or seat.context_window_tokens != recorded.context_window_tokens or
             !equal(&tools, &recorded.tools_digest)) return error.EnvelopeMismatch;
 
-        try agent.claimRun(row.row().*, claim);
+        if (scoped != null) {
+            var fresh = try store.get(id);
+            defer fresh.deinit();
+            if (fresh.row().cancelRequestedAtMs != null) return error.Canceled;
+            if (fresh.row().rewindAuditId != null or fresh.row().controlPaused) return error.Quarantined;
+            if (fresh.revision != row.revision) return error.FenceLost;
+            try agent.claimRun(fresh.row().*, claim);
+        } else try agent.claimRun(row.row().*, claim);
         const address = "harness:".* ++ (store.digest.digest(id) catch return error.InvalidLaunch);
         var operation: Operation = .{
             .store = store,
@@ -261,6 +390,39 @@ pub const AgentSession = struct {
             _ = try native.advance(id);
         }
         return agent.inspect(id);
+    }
+
+    fn reopenMarkdown(agent: AgentSession, allocator: Allocator, run_id: []const u8, recorded: Record, evidence: MarkdownRecord, policy: MarkdownPolicy) AgentSessionError!*PreparedMarkdown {
+        const store = agent.run_store;
+        const id: MarkdownIdentity = .{ .run_id = run_id, .plan_id = recorded.plan_id, .flow = recorded.flowId, .execution = recorded.execution_digest, .launch = recorded.launch_digest };
+        var current = try policy.authority(policy.context, allocator, store.io, id);
+        defer current.deinit();
+        try validateAuthority(current.groups);
+        try validateAuthority(evidence.authority);
+        var admitted = current.attenuate(allocator, evidence.authority) catch |err| return authorityError(err);
+        defer admitted.deinit();
+        const receipt = if (evidence.receipt) |text| artifact.Digest.parse(&text) catch return error.EnvelopeMismatch else null;
+        var archive: ?ArchiveLookup = if (receipt) |manifest|
+            if (policy.archive) |service| .{ .identity = id, .manifest = manifest, .service = service } else null
+        else
+            null;
+        const reader: markdown_source.Reader = .{
+            .sources = .{ .registry = agent.registry, .archive = if (archive) |*lookup| .{ .context = lookup, .authorize = ArchiveLookup.authorize } else null },
+            .digest = store.digest,
+        };
+        const prepared = try allocator.create(PreparedMarkdown);
+        errdefer allocator.destroy(prepared);
+        prepared.source = try reader.load(allocator, store.io, .{ .flow = id.flow, .execution = id.execution, .prompt = evidence.prompt_digest, .phase = .approved_execution, .authority = &admitted });
+        errdefer prepared.source.deinit();
+        if (prepared.source.source.closure()) |closure| {
+            const manifest = receipt orelse return error.ExecutionChanged;
+            if (!closure.manifest.eql(manifest)) return error.ExecutionChanged;
+        }
+        const scoped = try scopedSeat(policy.seats, allocator, store.io, id, recorded.seat, &prepared.source);
+        errdefer scoped.seat.close(store.io);
+        if (!equal(scoped.model_resource, evidence.model_resource)) return error.EnvelopeMismatch;
+        prepared.seat = scoped.seat;
+        return prepared;
     }
 
     fn claimRun(agent: AgentSession, row: runs.RunRow, claim: Claim) AgentSessionError!void {
@@ -296,6 +458,61 @@ pub const AgentSession = struct {
         return true;
     }
 };
+
+const PreparedMarkdown = struct { source: markdown_source.Selection, seat: Seat };
+
+const ArchiveLookup = struct {
+    identity: MarkdownIdentity,
+    manifest: artifact.Digest,
+    service: PrivateArchive,
+
+    fn authorize(context: ?*anyopaque, allocator: Allocator, io: Io, name: []const u8, expected: [64]u8) historical.Error!?restore.Restorer {
+        const lookup: *const ArchiveLookup = @ptrCast(@alignCast(context orelse return null));
+        if (!equal(name, lookup.identity.flow) or !equal(&expected, &lookup.identity.execution)) return null;
+        const service = lookup.service;
+        return service.open(service.context, allocator, io, lookup.identity, lookup.manifest);
+    }
+};
+
+fn scopedSeat(service: ScopedSeatResolver, allocator: Allocator, io: Io, id: MarkdownIdentity, name: []const u8, selected: *const markdown_source.Selection) AgentSessionError!ScopedSeat {
+    const tools = selected.executableAuthority();
+    const scoped = try service.resolve(service.context, allocator, io, .{
+        .identity = id,
+        .name = name,
+        .descriptor = selected.descriptor().*,
+        .host_authority = &selected.host,
+        .tool_authority = tools,
+    });
+    errdefer scoped.seat.close(io);
+    if (!validText(scoped.seat.model_id, 4096) or scoped.seat.context_window_tokens == 0) return error.SeatUnresolved;
+    try selected.requireHostModel(scoped.model_resource);
+    if (scoped.seat.tools.entries.len > 1024) return error.CapabilityOutsideGrant;
+    for (scoped.seat.tools.entries) |entry| {
+        const declarations = entry.capabilities orelse return error.CapabilityOutsideGrant;
+        if (declarations.len > max_claims) return error.CapabilityOutsideGrant;
+        for (declarations) |declaration| {
+            const pattern = capability.parsePattern(declaration) catch return error.CapabilityOutsideGrant;
+            if (!tools.allowsPattern(pattern)) return error.CapabilityOutsideGrant;
+        }
+    }
+    return scoped;
+}
+
+fn validateAuthority(groups: []const Ceiling.Group) AgentSessionError!void {
+    var remaining: usize = max_claims;
+    if (groups.len > remaining) return error.CapabilityOutsideGrant;
+    for (groups) |group| {
+        if (group.len > remaining) return error.CapabilityOutsideGrant;
+        remaining -= group.len;
+    }
+}
+
+fn authorityError(err: Ceiling.Error) AgentSessionError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CapabilityOutsideGrant,
+    };
+}
 
 const Wake = struct { revision: u64, code: harness.ParkCode };
 
@@ -412,7 +629,8 @@ fn decode(allocator: Allocator, bytes: []const u8) AgentSessionError!std.json.Pa
     };
     errdefer document.deinit();
     const record = document.value;
-    if (record.version != 1 or ((record.cell_revision == 0) != (record.cell == null))) return error.DecodeFailed;
+    const version: u8 = if (record.markdown == null) 1 else 2;
+    if (record.version != version or ((record.cell_revision == 0) != (record.cell == null))) return error.DecodeFailed;
     return document;
 }
 
@@ -471,4 +689,8 @@ fn validText(text: []const u8, limit: usize) bool {
 
 fn equal(left: []const u8, right: []const u8) bool {
     return std.mem.eql(u8, left, right);
+}
+
+test {
+    _ = @import("session_source_conformance.zig");
 }
