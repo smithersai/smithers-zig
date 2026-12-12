@@ -14,6 +14,7 @@ const help =
     \\       smithers-zig --mcp --packages <manifest.json>
     \\       smithers-zig init-state --state <absolute database> --sqlite-library <absolute library>
     \\       smithers-zig flows-backup backup|verify|restore
+    \\       smithers-zig gc --dry-run|--yes --sqlite-library <library> [--older-than <duration>]
     \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--allow-plan-decisions] [--flow-root <dir>] [--run-markdown] [--allow-node-decisions] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>] [--otlp-ip <address>] [--otlp-ca <pem>]
     \\       smithers-zig serve-cache --cache-root <directory> --sqlite-library <library> --namespace <name> [--host <loopback>] [--port <port>]
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
@@ -70,6 +71,7 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     if (std.mem.eql(u8, args[0], "serve")) return serve_command.run(init, output, build_info.version, args[1..]);
     if (std.mem.eql(u8, args[0], "init-state")) return init_state.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "flows-backup")) return smithers.disaster_recovery_cli.run(init, output, args[1..]);
+    if (std.mem.eql(u8, args[0], "gc")) return smithers.project_gc_cli.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "serve-cache")) return serve_cache_command.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "ps")) return runs_command.run(init, output, .list, args[1..]);
     if (std.mem.eql(u8, args[0], "runs") and args.len > 1) {

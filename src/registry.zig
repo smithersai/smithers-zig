@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const Descriptor = descriptor.Descriptor;
 pub const discovery = @import("registry/discovery.zig");
+pub const execution_snapshot = @import("registry/execution_snapshot.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
 pub const DiscoveryError = Allocator.Error || std.Io.Cancelable || error{ RootMissing, ReadFailed, InvalidRoot, LimitExceeded, Unknown };
@@ -276,6 +277,7 @@ test {
 test {
     _ = descriptor;
     _ = discovery;
+    _ = execution_snapshot;
 }
 
 test "registry keeps source order, refuses system collisions, and leaves old views usable" {

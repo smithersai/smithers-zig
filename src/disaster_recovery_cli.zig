@@ -8,6 +8,7 @@ const sqlite = @import("database_sqlite.zig");
 const artifacts = @import("artifacts.zig");
 const crypto = @import("crypto.zig");
 const calendar = @import("triggers/calendar.zig");
+const scope = @import("sqlite_file_scope.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -132,8 +133,12 @@ fn execute(host: Host, allocator: Allocator, io: Io, output: *Io.Writer, argumen
     switch (arguments.command) {
         .backup => |configuration| {
             _ = try paths.start(configuration.target);
-            var source = try DatabasePath.open(paths, allocator, io, configuration.database);
-            defer source.deinit(allocator, io);
+            const filename = configuration.database;
+            if (std.mem.endsWith(u8, filename, "/")) return error.InvalidOptions;
+            const parent = try paths.open(io, std.fs.path.dirname(filename) orelse ".", false);
+            defer parent.close(io);
+            var source = try scope.Database.inspect(allocator, io, parent, std.fs.path.basename(filename));
+            defer source.deinit(allocator);
             const objects = if (configuration.objects) |name| try paths.open(io, name, false) else null;
             defer if (objects) |dir| dir.close(io);
             var library = sqlite.Library.open(arguments.sqlite_library.?) catch |err| return databaseError(err);
@@ -209,54 +214,6 @@ fn execute(host: Host, allocator: Allocator, io: Io, output: *Io.Writer, argumen
         },
     }
 }
-
-const DatabasePath = struct {
-    directory: Dir,
-    name: []const u8,
-    path: [:0]u8,
-    inode: Io.File.INode,
-
-    fn open(paths: Paths, allocator: Allocator, io: Io, name: []const u8) Error!DatabasePath {
-        _ = try paths.start(name);
-        if (std.mem.endsWith(u8, name, "/")) return error.InvalidOptions;
-        const leaf = std.fs.path.basename(name);
-        if (leaf.len == 0 or same(leaf, ".")) return error.InvalidOptions;
-        const parent = try paths.open(io, std.fs.path.dirname(name) orelse ".", false);
-        errdefer parent.close(io);
-        const info = parent.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| return ioError(err);
-        if (info.kind != .file) return error.Io;
-        const physical = parent.realPathFileAlloc(io, ".", allocator) catch |err| return ioError(err);
-        defer allocator.free(physical);
-        const path = try std.fs.path.joinZ(allocator, &.{ physical, leaf });
-        errdefer allocator.free(path);
-        const result: DatabasePath = .{ .directory = parent, .path = path, .name = leaf, .inode = info.inode };
-        try result.check(io);
-        return result;
-    }
-
-    fn check(source: DatabasePath, io: Io) Error!void {
-        const options: Dir.StatFileOptions = .{ .follow_symlinks = false };
-        const pinned = source.directory.statFile(io, source.name, options) catch |err| return ioError(err);
-        const named = Dir.cwd().statFile(io, source.path, options) catch |err| return ioError(err);
-        if (pinned.kind != .file or named.kind != .file or pinned.inode != source.inode or named.inode != source.inode)
-            return error.Io;
-        var buffer: [Dir.max_path_bytes]u8 = undefined;
-        for ([_][]const u8{ "-journal", "-wal", "-shm" }) |suffix| {
-            const name = std.fmt.bufPrint(&buffer, "{s}{s}", .{ source.name, suffix }) catch return error.Io;
-            const ancillary = source.directory.statFile(io, name, options) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return ioError(err),
-            };
-            if (ancillary.kind != .file) return error.Io;
-        }
-    }
-
-    fn deinit(source: *DatabasePath, allocator: Allocator, io: Io) void {
-        source.directory.close(io);
-        allocator.free(source.path);
-        source.* = undefined;
-    }
-};
 
 fn descend(io: Io, parent: Dir, name: []const u8, create: bool) Error!Dir {
     const options: Dir.OpenOptions = .{ .follow_symlinks = false, .iterate = true };

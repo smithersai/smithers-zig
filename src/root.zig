@@ -20,6 +20,8 @@ pub const database_dialect = @import("database_dialect.zig");
 pub const debugger = @import("debugger.zig");
 pub const deprecation = @import("deprecation.zig");
 pub const disaster_recovery_cli = @import("disaster_recovery_cli.zig");
+pub const project_gc = @import("project_gc.zig");
+pub const project_gc_cli = @import("project_gc_cli.zig");
 pub const sqlite = @import("database_sqlite.zig");
 pub const sqlite_state = @import("sqlite_state.zig");
 pub const postgres = @import("database_postgres.zig");
@@ -131,6 +133,7 @@ test {
     _ = postgres;
     _ = debugger;
     _ = deprecation;
+    _ = project_gc;
     _ = durable_deferred;
     _ = effect_code_storage;
     _ = effect_electric;
