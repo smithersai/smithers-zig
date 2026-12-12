@@ -82,3 +82,8 @@ test "pinned journal migrations preserve receipts, checkpoints and owner fences 
     const sqlite = options.sqlite_library orelse return error.SkipZigTest;
     try smithers.journal_upstream_sql.testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
+
+test "upstream journal validates fenced appends and checkpoint-aware cursor pages on both databases" {
+    const sqlite = options.sqlite_library orelse return error.SkipZigTest;
+    try smithers.journal_upstream_store.testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
+}

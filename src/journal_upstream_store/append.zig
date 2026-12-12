@@ -1,0 +1,190 @@
+const std = @import("std");
+const database = @import("../database.zig");
+const model = @import("../journal/model.zig");
+const crypto = @import("../crypto.zig");
+
+const Allocator = std.mem.Allocator;
+const Error = model.JournalError;
+const DbError = database.DatabaseError;
+const Value = database.Value;
+const Transaction = database.Transaction;
+
+/// A consensus guard joins the append's transaction and must serialize with its lease mutations.
+pub const Consensus = struct {
+    context: ?*anyopaque,
+    guard: *const fn (?*anyopaque, *Transaction, model.RunId, model.OwnerId) DbError!bool,
+
+    pub const sql: Consensus = .{ .context = null, .guard = sqlGuard };
+
+    fn sqlGuard(_: ?*anyopaque, tx: *Transaction, id: model.RunId, owner: model.OwnerId) DbError!bool {
+        if (owner.pid > model.max_timestamp) return false;
+        const query = if (tx.writer.client.dialect == .postgres) postgres.guard else sqlite.guard;
+        const held = try number(tx, query, &.{ .{ .text = id }, .{ .text = owner.host_id }, .{ .integer = @intCast(owner.pid) }, .{ .text = owner.nonce } });
+        return held == 1;
+    }
+};
+
+pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest) Error!model.DurableReceipt {
+    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest };
+    writer.write(.{ .context = &request, .run = Request.apply }) catch |err| {
+        return switch (err) {
+            error.OutOfMemory, error.Canceled => |cause| cause,
+            error.InvalidStatement => request.refusal orelse error.SinkFailed,
+            else => error.SinkFailed,
+        };
+    };
+    return request.receipt orelse error.SinkFailed;
+}
+
+const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed };
+const Request = struct {
+    allocator: Allocator,
+    input: model.PreparedAppend,
+    fence: model.Fence,
+    consensus: Consensus,
+    digest: crypto.Digest,
+    receipt: ?model.DurableReceipt = null,
+    refusal: ?Refusal = null,
+
+    fn apply(context: ?*anyopaque, tx: *Transaction) DbError!void {
+        const request: *Request = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        request.refusal = null;
+        request.receipt = null;
+        request.receipt = request.write(tx) catch |err| switch (err) {
+            error.FenceLost, error.InvalidEvent, error.IdempotencyConflict, error.SinkFailed => |cause| {
+                request.refusal = cause;
+                return error.InvalidStatement;
+            },
+            else => |cause| return cause,
+        };
+    }
+
+    fn write(request: *const Request, tx: *Transaction) (DbError || Refusal)!model.DurableReceipt {
+        const query = if (tx.writer.client.dialect == .postgres) postgres else sqlite;
+        const event = request.input;
+        const run: Value = .{ .text = event.run_id };
+        const source: Value = .{ .text = event.source_id };
+        if (request.fence == .owned and !try request.consensus.guard(request.consensus.context, tx, event.run_id, request.fence.owned)) return error.FenceLost;
+        const source_seq = event.source_seq orelse blk: {
+            const last = try number(tx, query.source_tail, &.{ run, source });
+            break :blk if (last) |seq| seq + 1 else 0;
+        };
+        if (source_seq > model.max_sequence) return error.InvalidEvent;
+        var arena: std.heap.ArenaAllocator = .init(request.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const event_id = model.makeEventId(scratch, event.run_id, event.source_id, source_seq) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |cause| return cause,
+            else => return error.InvalidEvent,
+        };
+        const identity: [4]Value = .{ .{ .text = event_id }, run, source, .{ .integer = @intCast(source_seq) } };
+        if (try request.duplicate(tx, scratch, query.existing, identity, source_seq)) |receipt| return receipt;
+
+        const prior = try number(tx, query.run_tail, &.{run});
+        const seq = if (prior) |last| last + 1 else 0;
+        if (seq > model.max_sequence) return error.InvalidEvent;
+        const inserted = try number(tx, query.insert, &.{
+            run,                           .{ .integer = @intCast(seq) },   identity[0],
+            source,                        identity[3],                     .{ .integer = @intCast(event.emitted_at_ms) },
+            .{ .text = event.event_type }, .{ .text = event.payload_json }, .{ .text = event.meta_json },
+        });
+        if (inserted) |value| {
+            if (value != seq) return error.InvalidStatement;
+            return .{ .accepted = .{ .seq = seq, .source_seq = source_seq } };
+        }
+        return (try request.duplicate(tx, scratch, query.existing, identity, source_seq)) orelse error.InvalidEvent;
+    }
+
+    fn duplicate(request: *const Request, tx: *Transaction, scratch: Allocator, sql: []const u8, identity: [4]Value, source_seq: model.SourceSeq) (DbError || Refusal)!?model.DurableReceipt {
+        var found: Existing = .{};
+        const input = request.input;
+        _ = try tx.execute(sql, &(identity ++ [_]Value{
+            .{ .text = input.event_type }, .{ .text = input.payload_json }, .{ .text = input.meta_json },
+        }), .{ .context = &found, .row = Existing.read });
+        const seq = found.seq orelse return null;
+        if (seq > model.max_sequence or !found.same_identity or found.ambiguous) return error.IdempotencyConflict;
+        if (input.dedupe == .content) {
+            if (found.has_hash) {
+                var output: std.Io.Writer.Allocating = .init(scratch);
+                defer output.deinit();
+                std.json.Stringify.value([_]([]const u8){ input.event_type, input.payload_json, input.meta_json }, .{}, &output.writer) catch return error.OutOfMemory;
+                const digest = request.digest.hash(output.written()) catch return error.SinkFailed;
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &found.hash)) return error.IdempotencyConflict;
+            } else if (!found.same_content) return error.IdempotencyConflict;
+        }
+        return .{ .duplicate = .{ .seq = seq, .source_seq = source_seq } };
+    }
+};
+
+const Statements = struct { guard: []const u8, source_tail: []const u8, run_tail: []const u8, existing: []const u8, insert: []const u8 };
+const sqlite = statements("?");
+const postgres = statements("$");
+
+fn statements(comptime p: []const u8) Statements {
+    const sql_run = "run_id = " ++ p ++ "1";
+    const sql_source = sql_run ++ " AND source_id = " ++ p ++ "2";
+    const sql_identity = "run_id = " ++ p ++ "2 AND source_id = " ++ p ++ "3 AND source_seq = " ++ p ++ "4";
+    const matches = " WHERE event_id = " ++ p ++ "1 OR (" ++ sql_identity ++ ")";
+    return .{
+        .guard = "SELECT 1 FROM flows_consensus_leases WHERE " ++ sql_run ++
+            " AND owner_host_id = " ++ p ++ "2 AND owner_pid = " ++ p ++ "3 AND owner_nonce = " ++ p ++ "4",
+        .source_tail = "SELECT MAX(tail) FROM (SELECT MAX(source_seq) AS tail FROM flows_journal_events WHERE " ++ sql_source ++
+            " UNION ALL SELECT MAX(source_seq) AS tail FROM flows_journal_dedup WHERE " ++ sql_source ++ ") AS sequences",
+        .run_tail = "SELECT MAX(tail) FROM (SELECT MAX(seq) AS tail FROM flows_journal_events WHERE " ++ sql_run ++
+            " UNION ALL SELECT MAX(seq) AS tail FROM flows_journal_checkpoints WHERE " ++ sql_run ++ " AND compacted_at_ms IS NOT NULL) AS sequences",
+        .existing = "SELECT seq, CASE WHEN " ++ sql_identity ++ " THEN 1 ELSE 0 END, CASE WHEN event_type = " ++ p ++ "5 AND payload_json = " ++ p ++ "6 AND meta_json = " ++ p ++ "7 THEN 1 ELSE 0 END, NULL FROM flows_journal_events" ++ matches ++
+            " UNION ALL SELECT seq, CASE WHEN " ++ sql_identity ++ " THEN 1 ELSE 0 END, 0, CASE WHEN length(content_hash) = 64 THEN content_hash ELSE 'invalid' END FROM flows_journal_dedup" ++ matches ++
+            " ORDER BY 1 ASC LIMIT 2",
+        .insert = "INSERT INTO flows_journal_events (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json) VALUES (" ++
+            p ++ "1," ++ p ++ "2," ++ p ++ "3," ++ p ++ "4," ++ p ++ "5," ++ p ++ "6," ++ p ++ "7," ++ p ++ "8," ++ p ++ "9) ON CONFLICT DO NOTHING RETURNING seq",
+    };
+}
+
+const Existing = struct {
+    seq: ?u64 = null,
+    same_identity: bool = false,
+    same_content: bool = false,
+    ambiguous: bool = false,
+    has_hash: bool = false,
+    hash: [64]u8 = undefined,
+
+    fn read(context: ?*anyopaque, fields: []const database.Field) DbError!void {
+        const found: *Existing = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (found.seq != null) {
+            found.ambiguous = true;
+            return;
+        }
+        if (fields.len != 4) return error.InvalidStatement;
+        found.seq = try safeNumber(fields[0].value);
+        found.same_identity = (try safeNumber(fields[1].value)) == 1;
+        found.same_content = (try safeNumber(fields[2].value)) == 1;
+        const hash = fields[3].value;
+        found.has_hash = hash != .null;
+        if (!found.has_hash) return;
+        if (hash != .text or hash.text.len != found.hash.len) return error.InvalidStatement;
+        @memcpy(&found.hash, hash.text);
+    }
+};
+
+const Number = struct {
+    value: ?u64 = null,
+    seen: bool = false,
+
+    fn read(context: ?*anyopaque, fields: []const database.Field) DbError!void {
+        const result: *Number = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (fields.len != 1 or result.seen) return error.InvalidStatement;
+        result.seen = true;
+        if (fields[0].value != .null) result.value = try safeNumber(fields[0].value);
+    }
+};
+
+fn number(tx: *Transaction, query: []const u8, args: []const Value) DbError!?u64 {
+    var result: Number = .{};
+    _ = try tx.execute(query, args, .{ .context = &result, .row = Number.read });
+    return result.value;
+}
+
+fn safeNumber(value: Value) DbError!u64 {
+    if (value != .integer or value.integer < 0 or value.integer > model.max_timestamp) return error.InvalidStatement;
+    return @intCast(value.integer);
+}

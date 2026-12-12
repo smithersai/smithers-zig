@@ -50,6 +50,7 @@ pub const kernel = @import("kernel.zig");
 pub const codemode = @import("codemode/runner.zig");
 pub const chain = @import("codemode/chain.zig");
 pub const journal = @import("journal.zig");
+pub const journal_upstream_store = @import("journal_upstream_store.zig");
 pub const journal_upstream_sql = @import("journal_upstream_sql.zig");
 pub const jj = @import("jj.zig");
 pub const jj_wasm = @import("jj_wasm.zig");
