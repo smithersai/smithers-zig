@@ -53,6 +53,7 @@ pub const Executor = struct {
         try io.checkCancel();
         if (executor.limits.max_frames == 0 or executor.limits.max_frames > 1024 or executor.limits.total_ms == 0 or
             executor.limits.total_ms > std.math.maxInt(i64)) return error.ActionDispatchFailed;
+        const tool_authority = try request.toolAuthority();
         var owned: std.heap.ArenaAllocator = .init(output);
         defer owned.deinit();
         const arena = owned.allocator();
@@ -65,7 +66,7 @@ pub const Executor = struct {
         for (catalog.entries) |entry| {
             const declared = entry.capabilities orelse return error.CapabilityOutsideGrant;
             if (declared.len > 256) return error.CapabilityOutsideGrant;
-            for (declared) |pattern| try require(request.authority, pattern);
+            for (declared) |pattern| try require(tool_authority, pattern);
         }
 
         const input = try std.json.Stringify.valueAlloc(arena, .{ request.execution_id, request.step.text() }, .{});
@@ -77,7 +78,7 @@ pub const Executor = struct {
             .deadline = request.lease_until_ms,
             .clock = executor.clock,
             .chain = selected.chain,
-            .authority = request.authority,
+            .authority = tool_authority,
             .policy = selected.chain.authorize,
             .seat_author = selected.author,
         };

@@ -99,8 +99,12 @@ test "reviewed cell preserves settled source, refuses seat drift, and checks eac
         .seats = .{ .context = &scope, .resolve = Fixture.resolve },
         .wake = .{ .context = null, .authorize = Fixture.wake },
     };
-    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{});
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.parsePattern("model:call:synthetic-model")});
     defer ceiling.deinit();
+    var tool_ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{});
+    defer tool_ceiling.deinit();
+    var overbroad = try capability.CapabilitySet.fromGroups(allocator, &.{});
+    defer overbroad.deinit();
     const key = try keys.deriveKey(arena, .standard, .{ .string = "synthetic-step" });
     var request: action.Request = .{
         .execution_id = "fixture-completion",
@@ -117,6 +121,9 @@ test "reviewed cell preserves settled source, refuses seat drift, and checks eac
     const callable = cells.service();
     try std.testing.expectEqual(@as(i64, 42), (try callable.run(callable.context, arena, io, request)).success.integer);
     request.fence.revision += 1;
+    request.executable_authority = &overbroad;
+    try std.testing.expectError(error.CapabilityOutsideGrant, callable.run(callable.context, arena, io, request));
+    request.executable_authority = &tool_ceiling;
     try std.testing.expectEqual(@as(i64, 42), (try callable.run(callable.context, arena, io, request)).success.integer);
     try std.testing.expectEqual(@as(usize, 1), scope.proposals);
     try std.testing.expectEqual(@as(usize, 1), scope.evaluated);

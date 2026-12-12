@@ -6,8 +6,10 @@ const crypto = @import("../crypto.zig");
 const engine = @import("../engine.zig");
 const keys = @import("../keys.zig");
 const registry = @import("../registry.zig");
+const historical = @import("../registry/historical_source.zig");
 const runs = @import("../run_store.zig");
 const json = @import("../rpc/json.zig");
+const markdown_source = @import("markdown_source.zig");
 const session = @import("session.zig");
 
 const Allocator = std.mem.Allocator;
@@ -23,13 +25,22 @@ pub const Request = struct {
     seats: []const []const u8,
     prompt: []const u8,
     resume_value: ?json.Json,
+    /// Authority for the approved run and for admitting the host model.
     authority: *const capability.CapabilitySet,
+    /// Additional declaration ceiling for the tools invoked by this source.
+    executable_authority: ?*const capability.CapabilitySet = null,
+
+    pub fn toolAuthority(request: Request) engine.RuntimeError!*const capability.CapabilitySet {
+        const tools = request.executable_authority orelse return request.authority;
+        if (!tools.within(request.authority)) return error.CapabilityOutsideGrant;
+        return tools;
+    }
 };
 
 pub const Executor = struct {
     context: ?*anyopaque,
     /// The host owns model selection and durable idempotency for this step key.
-    /// Any model or tool work must remain inside the passed authority.
+    /// Models use the host authority and tool work uses `toolAuthority`.
     run: *const fn (?*anyopaque, Allocator, Io, Request) engine.RuntimeError!engine.ActionOutcome,
 };
 
@@ -38,6 +49,7 @@ pub const Action = struct {
     store: runs.RunStore,
     renderer: session.Renderer,
     executor: Executor,
+    archive: ?historical.Archive = null,
 
     pub fn service(action: *Action) engine.Actions {
         return .{ .context = action, .run = dispatch };
@@ -70,14 +82,10 @@ pub const Action = struct {
         const review = launch.review orelse return error.ActionDispatchFailed;
         const execution = crypto.parseDigest(review.executionDigest orelse return error.ActionDispatchFailed) catch return error.ActionDispatchFailed;
 
-        var view = action.registry.view() catch |err| return actionError(err);
-        defer view.deinit();
-        const selected = (view.get(name) catch |err| return actionError(err)).*;
-        var body = action.registry.loadBody(arena, selected, execution) catch |err| return actionError(err);
-        defer body.deinit(arena);
-        const measured = try store.digest.digest(frontmatter.splitFrontmatter(body.bytes).body);
-        if (!std.mem.eql(u8, &measured, &digest)) return error.ExecutionIdentityConflict;
-        const prompt = action.renderer.render(action.renderer.context, arena, io, selected, body.bytes, request.payload) catch |err| return actionError(err);
+        var selected = try action.selectSource(arena, io, name, execution, digest, allowed);
+        defer selected.deinit();
+        const source = selected.source();
+        const prompt = action.renderer.render(action.renderer.context, arena, io, source.descriptor().*, source.bytes(), request.payload) catch |err| return actionError(err);
         if (prompt.len == 0 or prompt.len > 64 * 1024 or !std.unicode.utf8ValidateSlice(prompt)) return error.ActionDispatchFailed;
         const seats = try seatNames(arena, fields.get("model") orelse return error.ActionDispatchFailed);
         try io.checkCancel();
@@ -96,7 +104,57 @@ pub const Action = struct {
             .prompt = prompt,
             .resume_value = request.resume_value,
             .authority = allowed,
+            .executable_authority = selected.executableAuthority(),
         });
+    }
+
+    fn selectSource(action: *const Action, arena: Allocator, io: Io, name: []const u8, execution: [64]u8, prompt: [64]u8, allowed: *const capability.CapabilitySet) engine.RuntimeError!Selected {
+        if (action.archive) |archive| {
+            const reader: markdown_source.Reader = .{ .sources = .{ .registry = action.registry, .archive = archive }, .digest = action.store.digest };
+            const selected = reader.load(arena, io, .{
+                .flow = name,
+                .execution = execution,
+                .prompt = prompt,
+                .phase = .approved_execution,
+                .authority = allowed,
+            }) catch |err| return actionError(err);
+            return .{ .scoped = selected };
+        }
+
+        var view = action.registry.view() catch |err| return actionError(err);
+        errdefer view.deinit();
+        const entry = view.get(name) catch |err| return actionError(err);
+        var body = action.registry.loadBody(arena, entry.*, execution) catch |err| return actionError(err);
+        errdefer body.deinit(arena);
+        const measured = try action.store.digest.digest(frontmatter.splitFrontmatter(body.bytes).body);
+        if (!std.mem.eql(u8, &measured, &prompt)) return error.ExecutionIdentityConflict;
+        return .{ .live = .{ .live = .{ .allocator = arena, .view = view, .selected = entry, .body = body } } };
+    }
+};
+
+const Selected = union(enum) {
+    live: historical.Source,
+    scoped: markdown_source.Selection,
+
+    fn source(selection: *const Selected) *const historical.Source {
+        return switch (selection.*) {
+            .live => |*live| live,
+            .scoped => |*scoped| &scoped.source,
+        };
+    }
+
+    fn executableAuthority(selection: *const Selected) ?*const capability.CapabilitySet {
+        return switch (selection.*) {
+            .live => null,
+            .scoped => |*scoped| scoped.executableAuthority(),
+        };
+    }
+
+    fn deinit(selection: *Selected) void {
+        switch (selection.*) {
+            .live => |*live| live.deinit(),
+            .scoped => |*scoped| scoped.deinit(),
+        }
     }
 };
 
@@ -130,7 +188,12 @@ fn actionError(err: anyerror) engine.RuntimeError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
-        error.ExecutionChanged, error.BodyUnavailable => error.ExecutionIdentityConflict,
+        error.ExecutionChanged, error.BodyUnavailable, error.ExecutionIdentityConflict => error.ExecutionIdentityConflict,
+        error.CapabilityOutsideGrant => error.CapabilityOutsideGrant,
         else => error.ActionDispatchFailed,
     };
+}
+
+test {
+    _ = @import("markdown_action_archive_conformance.zig");
 }
