@@ -17,6 +17,8 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
         token: []const u8 = "",
         reason: []const u8 = "event",
         calls: usize = 0,
+        observed_malformed: usize = 0,
+        observed_pending: usize = 0,
 
         fn action(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, step: engine.ActionRequest) engine.RuntimeError!engine.ActionOutcome {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.ActionDispatchFailed));
@@ -35,6 +37,23 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
 
         fn repair(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
             _ = try tx.execute("DROP TRIGGER fail_wake", &.{}, null);
+        }
+
+        fn malformed(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute(
+                "INSERT INTO control_signal_commands(command_id,run_id,payload_json) VALUES ('bad-fixture','concrete-human','{}')",
+                &.{},
+                null,
+            );
+        }
+
+        fn record(context: ?*anyopaque, _: u64, observation: delivery.Observation) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            if (observation == .outcome) switch (observation.outcome) {
+                .malformed => fixture.observed_malformed += 1,
+                .pending => fixture.observed_pending += 1,
+                else => {},
+            };
         }
     };
     const run = "concrete-event";
@@ -125,4 +144,16 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     const permission = (try port.submit(port.context, scratch, io, access, answer)).receipt.object;
     try std.testing.expectEqualStrings("Accepted", try json.field(permission, "_tag"));
     try std.testing.expectEqual(.completed, try runtime.advance(human, graph, claim));
+
+    const old = try inbox.pendingKeys(scratch, 0, 100);
+    try std.testing.expectEqual(@as(usize, 1), old.len);
+    try history.writer.write(.{ .context = null, .run = Fixture.malformed });
+    const observer: delivery.Observer = .{ .context = &fixture, .record = Fixture.record };
+    const first_page = try binding.driver.sweep(allocator, io, claim, old[0].sequence, 1, observer);
+    try std.testing.expectEqual(@as(usize, 1), first_page.observed);
+    try std.testing.expectEqual(@as(usize, 1), fixture.observed_malformed);
+    const wrap = try binding.driver.sweep(allocator, io, claim, first_page.after, 1, observer);
+    try std.testing.expectEqual(old[0].sequence, wrap.after);
+    try std.testing.expectEqual(@as(usize, 1), fixture.observed_pending);
+    try std.testing.expectEqual(@as(usize, 0), (try inbox.pendingKeys(scratch, wrap.after, 100)).len);
 }

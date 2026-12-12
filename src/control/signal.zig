@@ -17,7 +17,7 @@ const SqlError = database.DatabaseError;
 pub const Error = Allocator.Error || Io.Cancelable;
 pub const Result = union(enum) { receipt: json.Json, fail: protocol.ControlError };
 
-pub const DeliveryOutcome = enum { pending, delivered, no_match, unauthorized, terminal, missing };
+pub const DeliveryOutcome = enum { pending, delivered, no_match, unauthorized, terminal, missing, malformed };
 pub const DeliveryError = Error || error{SignalDeliveryFailed};
 pub const Delivery = struct {
     context: *const anyopaque,
@@ -103,7 +103,7 @@ pub const SqliteService = struct {
             switch (outcome) {
                 .unauthorized => return .{ .fail = .{ .Unauthorized = {} } },
                 .no_match => return .{ .fail = .{ .NoMatchingWait = .{ .runId = input.run_id, .waitName = input.signal.name } } },
-                .missing => return persistence(),
+                .missing, .malformed => return persistence(),
                 .terminal, .delivered, .pending => {},
             }
         };
@@ -134,6 +134,19 @@ pub const Inbox = struct {
 
     pub const Settlement = union(enum) { delivered: []const u8, no_match, unauthorized, terminal };
     pub const Page = struct { commands: []const Command, next: ?u64 };
+    pub const PendingKey = struct { sequence: u64, id: []const u8 };
+
+    /// Scans identities without decoding command bodies. A malformed body
+    /// cannot prevent the driver from observing subsequent commands.
+    pub fn pendingKeys(inbox: Inbox, arena: Allocator, after: u64, limit: usize) SqlError![]const PendingKey {
+        if (after > protocol.max_safe_integer or limit == 0 or limit > 100) return error.InvalidStatement;
+        var rows: Keys = .{ .arena = arena, .last = after, .limit = limit };
+        try inbox.writer.query("SELECT seq,command_id FROM control_signal_commands WHERE state='pending' AND seq>?1 ORDER BY seq LIMIT ?2", &.{
+            .{ .integer = @intCast(after) },
+            .{ .integer = @intCast(limit) },
+        }, .{ .context = &rows, .row = Keys.read });
+        return rows.items.items;
+    }
 
     pub fn read(inbox: Inbox, arena: Allocator, id: []const u8) SqlError!?Command {
         var rows: Single = .{ .arena = arena };
@@ -236,14 +249,38 @@ pub fn settleWait(tx: *database.Transaction, id: []const u8, change: Inbox.Settl
     return count == 1;
 }
 
+const Keys = struct {
+    arena: Allocator,
+    last: u64,
+    limit: usize,
+    items: std.ArrayList(Inbox.PendingKey) = .empty,
+
+    fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
+        const rows: *Keys = @ptrCast(@alignCast(context orelse return error.Schema));
+        if (fields.len != 2 or fields[0].value != .integer or rows.items.items.len == rows.limit) return error.Schema;
+        const number = fields[0].value.integer;
+        if (number < 1 or number > protocol.max_safe_integer or number <= rows.last) return error.Schema;
+        const id = try text(fields[1].value);
+        if (!identifier(id, 4096)) return error.Schema;
+        rows.last = @intCast(number);
+        try rows.items.append(rows.arena, .{ .sequence = rows.last, .id = try rows.arena.dupe(u8, id) });
+    }
+};
+
 const Single = struct {
     arena: Allocator,
     command: ?Command = null,
+    capture_malformed: bool = false,
+    malformed: bool = false,
 
     fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
         const rows: *Single = @ptrCast(@alignCast(context orelse return error.Schema));
-        if (rows.command != null) return error.Schema;
-        rows.command = try parseCommand(rows.arena, fields);
+        if (rows.command != null or rows.malformed) return error.Schema;
+        rows.command = parseCommand(rows.arena, fields) catch |err| {
+            if (err != error.Schema or !rows.capture_malformed) return err;
+            rows.malformed = true;
+            return;
+        };
     }
 };
 
@@ -272,6 +309,15 @@ pub fn readCommand(tx: *database.Transaction, arena: Allocator, id: []const u8) 
     var rows: Single = .{ .arena = arena };
     _ = try tx.execute(selection ++ "WHERE command_id=?1", &.{.{ .text = id }}, .{ .context = &rows, .row = Single.read });
     return rows.command;
+}
+
+pub const Pick = union(enum) { command: Command, malformed, missing };
+
+pub fn pickCommand(tx: *database.Transaction, arena: Allocator, id: []const u8) SqlError!Pick {
+    var rows: Single = .{ .arena = arena, .capture_malformed = true };
+    _ = try tx.execute(selection ++ "WHERE command_id=?1", &.{.{ .text = id }}, .{ .context = &rows, .row = Single.read });
+    if (rows.malformed) return .malformed;
+    return if (rows.command) |value| .{ .command = value } else .missing;
 }
 
 fn parseCommand(arena: Allocator, fields: []const database.Field) SqlError!Command {

@@ -20,10 +20,41 @@ const SqlError = database.DatabaseError;
 pub const Outcome = signal.DeliveryOutcome;
 pub const Error = signal.DeliveryError;
 
+pub const Observation = union(enum) { outcome: Outcome, failed };
+pub const Observer = struct {
+    context: ?*anyopaque,
+    record: *const fn (?*anyopaque, u64, Observation) void,
+};
+pub const Sweep = struct { after: u64 = 0, observed: usize = 0 };
+
 pub const Driver = struct {
     writer: *database.DurableWriter,
     runtime: claimed.ClaimedRuntime,
     approval: ?authority.Service = null,
+
+    /// Visits a bounded page and wraps when it reaches the end. Retrying the
+    /// next page gives newer commands a chance even while an older wait is open.
+    pub fn sweep(driver: Driver, allocator: Allocator, io: Io, claim: claimed.Claim, after: u64, limit: usize, observer: Observer) Error!Sweep {
+        try io.checkCancel();
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const inbox: signal.Inbox = .{ .writer = driver.writer };
+        var page = inbox.pendingKeys(arena, after, limit) catch |err| return driverError(err);
+        if (page.len == 0 and after != 0)
+            page = inbox.pendingKeys(arena, 0, limit) catch |err| return driverError(err);
+        for (page) |key| {
+            const outcome = driver.deliver(allocator, io, key.id, claim) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |host| return host,
+                error.SignalDeliveryFailed => {
+                    observer.record(observer.context, key.sequence, .failed);
+                    continue;
+                },
+            };
+            observer.record(observer.context, key.sequence, .{ .outcome = outcome });
+        }
+        return if (page.len == 0) .{} else .{ .after = page[page.len - 1].sequence, .observed = page.len };
+    }
 
     /// The driving host supplies its current claim identity and evidence.
     /// No action body runs inside the transaction.
@@ -70,9 +101,17 @@ const Operation = struct {
         const op: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         op.retry = false;
         op.outcome = null;
-        const command = try signal.readCommand(tx, op.arena, op.id) orelse {
-            op.outcome = .missing;
-            return;
+        const command = switch (try signal.pickCommand(tx, op.arena, op.id)) {
+            .missing => {
+                op.outcome = .missing;
+                return;
+            },
+            .malformed => {
+                const changed = try signal.settleWait(tx, op.id, .no_match);
+                op.outcome = if (changed) .malformed else .missing;
+                return;
+            },
+            .command => |value| value,
         };
         switch (command.state) {
             .pending => {},
@@ -226,3 +265,11 @@ fn namesWait(name: []const u8, target: []const u8) bool {
 }
 
 fn duringDelivery(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
+
+fn driverError(err: SqlError) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => error.SignalDeliveryFailed,
+    };
+}
