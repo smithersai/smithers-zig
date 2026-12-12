@@ -1,0 +1,275 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const node = @import("../platform_node.zig");
+const bun = @import("../platform_bun.zig");
+const capability = @import("../capability.zig");
+const kernel = @import("../kernel.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const Child = std.process.Child;
+const allocator = std.testing.allocator;
+const io = std.testing.io;
+const supported = builtin.os.tag == .linux or builtin.os.tag == .macos;
+const sleep_exe = if (builtin.os.tag == .macos) "/bin/sleep" else "/usr/bin/sleep";
+const ls_exe = if (builtin.os.tag == .macos) "/bin/ls" else "/usr/bin/ls";
+const pwd_exe = if (builtin.os.tag == .macos) "/bin/pwd" else "/usr/bin/pwd";
+
+fn command(argv: []const []const u8) kernel.Command {
+    return .{
+        .argv = argv,
+        .cwd = "nested",
+        .stdout_limit = 1024,
+        .stderr_limit = 1024,
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } },
+    };
+}
+
+fn allow(_: ?*anyopaque, _: Allocator, _: Io, _: capability.Capability, _: std.json.Value) kernel.HostError!void {}
+
+fn freeResult(result: std.process.RunResult) void {
+    allocator.free(result.stdout);
+    allocator.free(result.stderr);
+}
+
+test "trusted process executes literal approved argv in a pinned cwd and a replaced environment" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Grants = struct {
+        executable: []const u8,
+        cwd: []const u8,
+        checks: usize = 0,
+
+        fn check(context: ?*anyopaque, _: Allocator, _: Io, claim: capability.Capability, _: std.json.Value) kernel.HostError!void {
+            const grant: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            const spawn = grant.checks % 2 == 0;
+            if (claim.action != (if (spawn) capability.Action.@"proc:spawn" else .@"fs:read") or
+                !std.mem.eql(u8, claim.resource, if (spawn) grant.executable else grant.cwd)) return error.PermissionDenied;
+            grant.checks += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..length], .{});
+    defer root.deinit();
+    const cwd = try std.fs.path.join(allocator, &.{ root.rootPath(), "nested" });
+    defer allocator.free(cwd);
+    const env_exe = "/usr/bin/env";
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{
+        try capability.CapabilityPattern.init(.@"proc:spawn", env_exe),
+        try capability.CapabilityPattern.init(.@"proc:spawn", pwd_exe),
+        try capability.CapabilityPattern.init(.@"fs:read", cwd),
+    });
+    defer ceiling.deinit();
+    var explicit: std.process.Environ.Map = .init(allocator);
+    defer explicit.deinit();
+    try explicit.put("SMITHERS_FIXTURE", "provided");
+    var grants: Grants = .{ .executable = env_exe, .cwd = cwd };
+    var direct: bun.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = &grants, .check = Grants.check },
+        .program = .{ .argv = &.{env_exe}, .environment = &explicit },
+    };
+    try std.testing.expect(!direct.service().contained);
+    var override = command(&.{env_exe});
+    override.environment = &explicit;
+    try std.testing.expectError(error.InvalidResource, direct.run(allocator, io, override));
+    try std.testing.expectError(error.PermissionDenied, direct.run(allocator, io, command(&.{ env_exe, "unauthorized" })));
+    try std.testing.expectEqual(@as(usize, 0), grants.checks);
+    const environment = try direct.run(allocator, io, command(&.{env_exe}));
+    defer freeResult(environment);
+    try std.testing.expect(environment.term.success());
+    try std.testing.expectEqualStrings("SMITHERS_FIXTURE=provided\n", environment.stdout);
+    try std.testing.expectEqualStrings("", environment.stderr);
+    direct.program = .{ .argv = &.{pwd_exe} };
+    grants.executable = pwd_exe;
+    const directory = try direct.run(allocator, io, command(&.{pwd_exe}));
+    defer freeResult(directory);
+    try std.testing.expect(directory.term.success());
+    try std.testing.expectEqualStrings(cwd, std.mem.trimEnd(u8, directory.stdout, "\n"));
+    try std.testing.expectEqual(@as(usize, 4), grants.checks);
+}
+
+test "trusted process separately bounds stdout and stderr and retains a nonzero exit status" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..length], .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
+    defer ceiling.deinit();
+    const output = &.{ "/usr/bin/printf", "%s", "literal space ; $" };
+    var direct: node.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = null, .check = allow },
+        .program = .{ .argv = output },
+    };
+    var request = command(output);
+    request.stdout_limit = 1;
+    try std.testing.expectError(error.ResourceLimit, direct.run(allocator, io, request));
+    request.stdout_limit = "literal space ; $".len;
+    const printed = try direct.run(allocator, io, request);
+    defer freeResult(printed);
+    try std.testing.expect(printed.term.success());
+    try std.testing.expectEqualStrings("literal space ; $", printed.stdout);
+    try std.testing.expectEqualStrings("", printed.stderr);
+
+    const unavailable = &.{ ls_exe, "smithers-fixture-missing" };
+    direct.program = .{ .argv = unavailable };
+    request = command(unavailable);
+    request.stderr_limit = 0;
+    try std.testing.expectError(error.ResourceLimit, direct.run(allocator, io, request));
+    request.stderr_limit = 1024;
+    const failed = try direct.run(allocator, io, request);
+    defer freeResult(failed);
+    try std.testing.expect(failed.term == .exited and failed.term.exited != 0);
+    try std.testing.expectEqualStrings("", failed.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, failed.stderr, "smithers-fixture-missing") != null);
+}
+
+test "trusted process carries a deadline past output EOF and reaps its direct child after cancellation" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Tracked = struct {
+        fixture: Dir,
+        ended_pipes: bool = false,
+        started: Io.Event = .unset,
+        polls: usize = 0,
+        reaped: bool = false,
+
+        fn spawn(context: ?*anyopaque, run_allocator: Allocator, run_io: Io, options: std.process.SpawnOptions) node.ProcessError!Child {
+            const tracked: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            const native = node.ProcessPort.native;
+            if (!tracked.ended_pipes) {
+                const child = try native.spawn(native.context, run_allocator, run_io, options);
+                tracked.started.set(run_io);
+                return child;
+            }
+            const stdout = tracked.fixture.openFile(run_io, "empty", .{}) catch return error.HostUnavailable;
+            errdefer stdout.close(run_io);
+            const stderr = tracked.fixture.openFile(run_io, "empty", .{}) catch return error.HostUnavailable;
+            errdefer stderr.close(run_io);
+            var child = try native.spawn(native.context, run_allocator, run_io, options);
+            child.stdout.?.close(run_io);
+            child.stderr.?.close(run_io);
+            child.stdout = stdout;
+            child.stderr = stderr;
+            return child;
+        }
+
+        fn poll(context: ?*anyopaque, run_io: Io, child: *Child) node.ProcessError!?Child.Term {
+            const tracked: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            tracked.polls += 1;
+            const native = node.ProcessPort.native;
+            return native.poll(native.context, run_io, child);
+        }
+
+        fn reap(context: ?*anyopaque, run_io: Io, child: *Child) node.ProcessError!void {
+            const tracked: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            const native = node.ProcessPort.native;
+            try native.reap(native.context, run_io, child);
+            tracked.reaped = child.id == null and child.stdout == null and child.stderr == null;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty", .data = "" });
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..length], .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
+    defer ceiling.deinit();
+    var tracked: Tracked = .{ .fixture = tmp.dir, .ended_pipes = true };
+    const argv = &.{ sleep_exe, "30" };
+    const direct: node.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = null, .check = allow },
+        .program = .{ .argv = argv },
+        .port = .{ .context = &tracked, .spawn = Tracked.spawn, .poll = Tracked.poll, .reap = Tracked.reap },
+    };
+    var request = command(argv);
+    request.timeout.duration.raw = .fromMilliseconds(500);
+    try std.testing.expectError(error.TimedOut, direct.run(allocator, io, request));
+    try std.testing.expect(tracked.polls > 0 and tracked.reaped);
+
+    tracked.ended_pipes = false;
+    tracked.reaped = false;
+    request.timeout.duration.raw = .fromSeconds(10);
+    var task = try io.concurrent(node.TrustedProcess.run, .{ direct, allocator, io, request });
+    defer if (task.cancel(io)) |result| freeResult(result) else |_| {};
+    try tracked.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(tracked.reaped);
+}
+
+test "trusted process refuses a cwd substituted while its canonical grant was checked" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Swap = struct {
+        dir: Dir,
+        started: bool = false,
+
+        fn check(context: ?*anyopaque, _: Allocator, run_io: Io, claim: capability.Capability, _: std.json.Value) kernel.HostError!void {
+            if (claim.action != .@"fs:read") return;
+            const swap: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            swap.dir.rename("nested", swap.dir, "parked", run_io) catch return error.HostUnavailable;
+            swap.dir.createDirPath(run_io, "nested") catch return error.HostUnavailable;
+        }
+
+        fn spawn(context: ?*anyopaque, _: Allocator, _: Io, _: std.process.SpawnOptions) node.ProcessError!Child {
+            const swap: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            swap.started = true;
+            return error.SpawnFailed;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    var path: [Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path);
+    var root = try node.LocalFileSystem.init(allocator, io, path[0..length], .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
+    defer ceiling.deinit();
+    var swap: Swap = .{ .dir = tmp.dir };
+    var direct: node.TrustedProcess = .{
+        .root = &root,
+        .ceiling = &ceiling,
+        .grants = .{ .context = &swap, .check = Swap.check },
+        .program = .{ .argv = &.{pwd_exe} },
+    };
+    direct.port.context = &swap;
+    direct.port.spawn = Swap.spawn;
+    try std.testing.expectError(error.PermissionDenied, direct.run(allocator, io, command(&.{pwd_exe})));
+    try std.testing.expect(!swap.started);
+}
+
+test "trusted process rejects Linux pre-exec failure and retains startup resource custody" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain-data", .data = "synthetic data\n" });
+    const data = try tmp.dir.openFile(io, "plain-data", .{});
+    defer data.close(io);
+    var explicit: std.process.Environ.Map = .init(allocator);
+    defer explicit.deinit();
+    const native = node.ProcessPort.native;
+    try std.testing.expectError(error.PermissionDenied, native.spawn(native.context, allocator, io, .{
+        .exe = .{ .file = data },
+        .argv = &.{"plain-data"},
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &explicit,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }));
+}

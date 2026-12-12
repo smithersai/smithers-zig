@@ -1,4 +1,4 @@
-//! Native replacements for filesystem services used by the Bun host.
+//! Native adapters for the Smithers platform-bun contracts.
 const replacement = @import("platform_bun/replacement.zig");
 const node = @import("platform_node.zig");
 pub const FileChanged = error{FileChanged};
@@ -11,6 +11,10 @@ pub const RemoveOptions = node.RemoveOptions;
 pub const ReadDirectoryOptions = node.ReadDirectoryOptions;
 pub const DirectoryListing = node.DirectoryListing;
 pub const DirectoryEntries = node.DirectoryEntries;
+pub const TrustedProcess = node.TrustedProcess;
+pub const ProcessProgram = node.ProcessProgram;
+pub const ProcessPort = node.ProcessPort;
+pub const ProcessError = node.ProcessError;
 
 test {
     _ = @import("platform_bun/conformance.zig");

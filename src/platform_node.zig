@@ -8,6 +8,7 @@ const metadata = @import("platform_node/metadata.zig");
 const metadata_mutation = @import("platform_node/metadata_mutation.zig");
 const removal = @import("platform_node/removal.zig");
 const directory_read = @import("platform_node/directory_read.zig");
+const trusted_process = @import("platform_node/trusted_process.zig");
 
 pub const LocalFileSystem = local.LocalFileSystem;
 pub const FileSystemOptions = local.Options;
@@ -38,6 +39,10 @@ pub const Remover = removal.Remover;
 pub const ReadDirectoryOptions = directory_read.Options;
 pub const DirectoryListing = directory_read.Listing;
 pub const DirectoryEntries = directory_read.Entries;
+pub const TrustedProcess = trusted_process.TrustedProcess;
+pub const ProcessProgram = trusted_process.Program;
+pub const ProcessPort = trusted_process.Port;
+pub const ProcessError = trusted_process.Error;
 
 test {
     _ = @import("platform_node/conformance.zig");
@@ -47,4 +52,5 @@ test {
     _ = @import("platform_node/metadata_mutation_conformance.zig");
     _ = @import("platform_node/removal_conformance.zig");
     _ = @import("platform_node/directory_read_conformance.zig");
+    _ = @import("platform_node/trusted_process_conformance.zig");
 }
