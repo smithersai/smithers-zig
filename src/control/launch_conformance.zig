@@ -10,6 +10,8 @@ const json = @import("../rpc/json.zig");
 const approval = @import("plan_approval.zig");
 const launch = @import("launch.zig");
 const driver = @import("drive.zig");
+const worker = @import("worker.zig");
+const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
 const capability = @import("../capability.zig");
 const cards = @import("plan_card.zig");
 const pause = @import("pause.zig");
@@ -361,8 +363,73 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     var repaired = current.row().*;
     repaired.stateJson = archived.row().stateJson;
     _ = try store.backend.commit(scratch, io, &key, current.revision, try std.json.Stringify.valueAlloc(scratch, repaired, .{}));
-    try std.testing.expectEqual(engine.Status.completed, (try executor.advance(allocator, scratch, io, "run-3", claim)).status);
+    const old: runs.OwnerId = .{ .host_id = "fixture", .pid = 39, .nonce = "old-fixture" };
+    const now = store.clock.now_ms(store.clock.context, io);
+    try std.testing.expectEqual(.activated, try store.claimAndOwn("run-3", repaired.snapshot, old, now, null));
+
+    const Orders = struct {
+        refusals: usize = 0,
+        completed: usize = 0,
+        probes: usize = 0,
+        fault: ?std.meta.Tag(protocol.ControlError) = null,
+
+        fn record(context: ?*anyopaque, event: worker.Observer.Event) void {
+            const orders: *@This() = @ptrCast(@alignCast(context.?));
+            if (event != .run or !std.mem.eql(u8, event.run.id, "run-3")) return;
+            switch (event.run.result) {
+                .observed => |status| if (status == .completed) {
+                    orders.completed += 1;
+                },
+                .refused => |fault| {
+                    orders.refusals += 1;
+                    orders.fault = fault;
+                },
+                .read_failed => {},
+            }
+        }
+
+        fn probe(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, id: []const u8, incumbent: runs.OwnerId, evidence: runs.ownership.LivenessContext) claimed.Error!?runs.ownership.LivenessEvidence {
+            const orders: *@This() = @ptrCast(@alignCast(context.?));
+            if (!std.mem.eql(u8, id, "run-3") or !std.mem.eql(u8, incumbent.nonce, "old-fixture") or evidence.claimant.pid != 7)
+                return error.EvidenceRequired;
+            orders.probes += 1;
+            return .{ .expected_owner = incumbent, .checked_at_ms = evidence.now_ms, .kind = .@"same-host-pid-dead" };
+        }
+    };
+    var orders: Orders = .{};
+    const catalog: SqlCatalog = .{ .writer = history.writer, .digest = store.digest };
+    var recovery: worker.Worker = .{
+        .catalog = catalog.service(),
+        .driver = executor,
+        .claim = claim,
+        .observer = .{ .context = &orders, .outcome = Orders.record },
+        .page_size = 1,
+        .sweep_interval_ms = 0,
+    };
+    try std.testing.expectError(error.InvalidOptions, recovery.run(allocator, io));
+    fixture.executable = "changed-again";
+    var cursor: worker.Cursor = .{};
+    try std.testing.expect(try recovery.tick(allocator, io, &cursor));
+    try std.testing.expect(try recovery.tick(allocator, io, &cursor));
+    try std.testing.expect(try recovery.tick(allocator, io, &cursor));
+    try std.testing.expectEqual(.CodeDrift, orders.fault.?);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture.executable = "execution-fixture";
+
+    recovery.page_size = protocol.max_limit;
+    cursor = .{};
+    try std.testing.expect(!(try recovery.tick(allocator, io, &cursor)));
+    try std.testing.expectEqual(.ClaimLost, orders.fault.?);
+    try std.testing.expectEqual(@as(usize, 2), orders.refusals);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    recovery.claim.evidence_source = .{ .context = &orders, .probe = Orders.probe };
+    try std.testing.expect(!(try recovery.tick(allocator, io, &cursor)));
+    try std.testing.expectEqual(@as(usize, 1), orders.probes);
+    try std.testing.expectEqual(@as(usize, 1), orders.completed);
     try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    var recovered = try store.get("run-3");
+    defer recovered.deinit();
+    try std.testing.expectEqual(.completed, recovered.row().snapshot.status);
 }
 
 fn pauseThenResume(arena: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, runtime: claimed.ClaimedRuntime, compiled: plan.Plan, claim: claimed.Claim, principal: protocol.Principal) !void {

@@ -17,6 +17,13 @@ pub const Claim = struct {
     owner: runs.OwnerId,
     /// A takeover is subject to RunStore's exact-owner and observation-time checks.
     evidence: ?runs.ownership.LivenessEvidence = null,
+    evidence_source: ?EvidenceSource = null,
+};
+
+pub const EvidenceSource = struct {
+    context: ?*anyopaque,
+    /// The evidence must describe the observed owner and the supplied clock sample.
+    probe: *const fn (?*anyopaque, Allocator, std.Io, []const u8, runs.OwnerId, runs.ownership.LivenessContext) Error!?runs.ownership.LivenessEvidence,
 };
 
 pub const ClaimedRuntime = struct {
@@ -119,7 +126,17 @@ pub const ClaimedRuntime = struct {
         if (owns(row.*, claim.owner)) return operation;
 
         const now = host.run_store.clock.now_ms(host.run_store.clock.context, host.run_store.io);
-        switch (try host.run_store.claimAndOwn(id, snapshot, claim.owner, now, claim.evidence)) {
+        var evidence = claim.evidence;
+        if (evidence == null and row.claim == null) {
+            if (snapshot.owner) |previous| if (claim.evidence_source) |source| {
+                evidence = try source.probe(source.context, host.run_store.allocator, host.run_store.io, id, previous, .{
+                    .claimant = claim.owner,
+                    .heartbeat_at_ms = snapshot.heartbeatAtMs,
+                    .now_ms = now,
+                });
+            };
+        }
+        switch (try host.run_store.claimAndOwn(id, snapshot, claim.owner, now, evidence)) {
             .activated => {},
             .not_found => return error.FlowExecutionNotFound,
             .quarantined => return error.Quarantined,

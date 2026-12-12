@@ -27,6 +27,7 @@ pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
 pub const drive = @import("control/drive.zig");
+pub const worker = @import("control/worker.zig");
 pub const credential_cipher = @import("control/credential_cipher.zig");
 pub const credential = @import("control/credential.zig");
 pub const credential_store = @import("control/credential_store.zig");
