@@ -100,7 +100,12 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const service = native.service();
     const cancel: smithers.control.cancel.Service = .{ .history = &history, .redactor = .structural, .store = service.store };
     if (arguments.writable) try cancel.initialize();
-    const steer: ?smithers.control.steer.SqliteService = if (arguments.writable and try native.hasTable("control_mutations"))
+    const mutations = arguments.writable and try native.hasTable("control_mutations");
+    const steer: ?smithers.control.steer.SqliteService = if (mutations)
+        .{ .history = &history, .redactor = .structural, .store = service.store }
+    else
+        null;
+    const signal: ?smithers.control.signal.SqliteService = if (mutations and try native.hasTable("control_signal_commands"))
         .{ .history = &history, .redactor = .structural, .store = service.store }
     else
         null;
@@ -144,6 +149,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         },
         .cancel_service = if (arguments.writable) cancel.port() else null,
         .steer_service = if (steer) |*admission| admission.service() else null,
+        .signal_service = if (signal) |*admission| admission.service() else null,
         .flow_source = if (arguments.flow_root != null) discovery.source() else null,
         .trigger_store = trigger_store,
         .execution_source = if (executions) |*engine| engine.service() else null,

@@ -269,7 +269,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
         fn add(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
             _ = try tx.execute("INSERT INTO control_runs (run_id,created_seq) VALUES ('legacy-archive',9)", &.{}, null);
             _ = try tx.execute("INSERT INTO control_tokens VALUES('Plan','','legacy','legacy','{}',1,NULL)", &.{}, null);
-            _ = try tx.execute("INSERT INTO control_signal_commands(command_id,run_id,payload_json) VALUES('signal-legacy','legacy-archive','null')", &.{}, null);
+            _ = try tx.execute("INSERT INTO control_signal_commands(command_id,run_id,payload_json) VALUES('signal-legacy','legacy-archive','{\"name\":\"legacy\",\"payload\":null}')", &.{}, null);
         }
 
         fn observe(context: ?*anyopaque, fields: []const database.Field) database.DatabaseError!void {
@@ -454,6 +454,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqualStrings("plan:a-second", (try global.next(.none)).event.runId);
     try std.testing.expectEqualStrings("plan:plan-1", (try global.next(.none)).event.runId);
     try @import("steer_conformance.zig").verify(allocator, io, store, &decision_history);
+    try @import("signal_conformance.zig").verify(allocator, io, store, &decision_history);
     const launched = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-1" } })).ok.items[0];
     try std.testing.expectEqualStrings("launch-fixture", launched.planId.?);
     _ = try @import("../crypto.zig").parseDigest(launched.planDigest.?);

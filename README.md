@@ -74,7 +74,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
   --sqlite-library /path/to/libsqlite3.so --otlp-ip 127.0.0.1
 ```
 
-With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution. An existing migrated Control ledger also enables Steer. Steering notifications commit with their journal events and receipts, and are delivered by the driving host at turn boundaries.
+With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution. An existing migrated Control ledger also enables Steer. Steering notifications commit with their journal events and receipts, and are delivered by the driving host at turn boundaries. Signal uses the migrated inbox. The gateway admits commands under the authenticated principal, and the injected driver binds and settles them.
 
 `--flow-root /absolute/path/to/flows` enables `List` with `_tag` set to `flows`. The native scanner reads metadata from Markdown flows with JSON frontmatter and includes discovery warnings in the response.
 
