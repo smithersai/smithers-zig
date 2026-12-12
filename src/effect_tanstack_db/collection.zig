@@ -43,6 +43,7 @@ pub const Transaction = struct {
     }
 };
 pub const Settlement = union(enum) { persisted, failed: TransactionFailed };
+pub const SourceSettlement = union(enum) { persisted, failed: TransactionFailed, refused: MutationRefused };
 pub const Mutation = union(Operation) {
     insert: []const u8,
     update: struct { key: Key, value: []const u8 },
@@ -57,9 +58,11 @@ pub fn Collection(comptime Row: type) type {
         const Owned = struct { arena: Arena, value: Row, key: Key, encoded: []const u8, bytes: usize };
         pub const Change = struct { type: Operation, key: Key, value: Row, previousValue: ?Row = null };
         const Edit = struct { type: Operation, key: Key, old: ?*Owned, fresh: ?*Owned };
+        const Publication = enum { optimistic, committed };
         const Batch = struct {
             arena: Arena,
             tx: Transaction,
+            publication: Publication,
             edits: []Edit,
             wires: []StoredChange,
             changes: []Change,
@@ -171,7 +174,9 @@ pub fn Collection(comptime Row: type) type {
         fn rowForView(self: *const Self, key: Key, view: View) ?*Owned {
             if (view == .optimistic) {
                 if (self.pending) |pending| {
-                    if (pending.index.get(key)) |index| return pending.edits[index].fresh;
+                    if (pending.publication == .optimistic) {
+                        if (pending.index.get(key)) |index| return pending.edits[index].fresh;
+                    }
                 }
             }
             return self.rows.get(key);
@@ -183,7 +188,7 @@ pub fn Collection(comptime Row: type) type {
 
         pub fn pendingWrites(self: *const Self, key: Key) ?Transaction {
             const pending = self.pending orelse return null;
-            return if (pending.index.contains(key)) pending.tx else null;
+            return if (pending.publication == .optimistic and pending.index.contains(key)) pending.tx else null;
         }
 
         /// The returned slice is caller-owned. The rows borrow the collection
@@ -202,8 +207,10 @@ pub fn Collection(comptime Row: type) type {
             }
             if (view == .optimistic) {
                 if (self.pending) |pending| {
-                    for (pending.edits) |edit| {
-                        if (edit.type == .insert) try rows.append(allocator, edit.fresh.?.value);
+                    if (pending.publication == .optimistic) {
+                        for (pending.edits) |edit| {
+                            if (edit.type == .insert) try rows.append(allocator, edit.fresh.?.value);
+                        }
                     }
                 }
             }
@@ -315,9 +322,31 @@ pub fn Collection(comptime Row: type) type {
             return self.prepare(&.{.{ .update = .{ .key = key, .value = encoded } }});
         }
 
+        /// A source receipt cannot displace a pending local mutation.
+        pub fn acceptsBatch(self: *const Self) bool {
+            return !self.busy and self.pending == null;
+        }
+
         /// Publishes an optimistic batch after every row has been validated.
         /// Settle the active batch before preparing another one.
         pub fn prepare(self: *Self, mutations: []const Mutation) Allocator.Error!PrepareResult {
+            return self.prepareBatch(mutations, .optimistic);
+        }
+
+        /// Installs a complete provider receipt. Source rows publish only
+        /// after persistence and never participate in the local overlay.
+        pub fn commitSource(self: *Self, io: std.Io, mutations: []const Mutation) (HostError || error{ UnknownTransaction, Busy })!SourceSettlement {
+            const tx = switch (try self.prepareBatch(mutations, .committed)) {
+                .ok => |saved| saved,
+                .fail => |refused| return .{ .refused = refused },
+            };
+            return switch (try self.persist(io, tx)) {
+                .persisted => .persisted,
+                .failed => |failure| .{ .failed = failure },
+            };
+        }
+
+        fn prepareBatch(self: *Self, mutations: []const Mutation, publication: Publication) Allocator.Error!PrepareResult {
             const operation: Operation = if (mutations.len == 0) .insert else mutations[0];
             if (self.busy or self.pending != null) return refuse(operation, .busy);
             if (mutations.len == 0 or mutations.len > self.limits.batch or self.next_id == std.math.maxInt(u64)) return refuse(operation, .limit);
@@ -332,6 +361,7 @@ pub fn Collection(comptime Row: type) type {
             var batch: Batch = .{
                 .arena = arena,
                 .tx = .{ .id = self.next_id, .collection = self.definition.id.ptr },
+                .publication = publication,
                 .edits = edits,
                 .wires = wires,
                 .changes = changes,
@@ -400,7 +430,7 @@ pub fn Collection(comptime Row: type) type {
             self.pending = batch;
             self.next_id += 1;
             transferred = true;
-            self.publish(batch.changes);
+            if (publication == .optimistic) self.publish(batch.changes);
             return .{ .ok = batch.tx };
         }
 
@@ -424,7 +454,6 @@ pub fn Collection(comptime Row: type) type {
                 };
             }
             self.accept();
-            self.committed_version = tx.id;
             for (self.listeners.items) |registration| {
                 if (registration.listener == .committed) {
                     const listener = registration.listener.committed;
@@ -456,15 +485,21 @@ pub fn Collection(comptime Row: type) type {
                 } else {
                     _ = self.rows.orderedRemove(edit.key);
                 }
-                if (edit.old) |old| self.destroy(old);
             }
             self.committed_bytes = batch.final_bytes;
+            self.committed_version = batch.tx.id;
+            if (batch.publication == .committed) self.publish(batch.changes);
+            for (batch.edits) |edit| if (edit.old) |old| self.destroy(old);
             self.release(&batch);
         }
 
         fn reject(self: *Self) void {
             var batch = self.pending.?;
             self.pending = null;
+            if (batch.publication == .committed) {
+                self.release(&batch);
+                return;
+            }
             for (batch.edits, batch.changes) |edit, *change| {
                 change.* = switch (edit.type) {
                     .insert => .{ .type = .delete, .key = edit.key, .value = edit.fresh.?.value },

@@ -10,6 +10,25 @@ pub const ReadError = Io.Cancelable || error{ Closed, Timeout, ObservationLimit,
 pub const Options = struct {
     view: collection.View = .committed,
     result_bytes: usize = 64 * 1024 * 1024,
+    loader: ?Loader = null,
+};
+
+/// Authoritative data for a finite prefix of the filtered source order.
+/// The source uses this prefix to settle the requested window locally.
+pub const Demand = struct {
+    prefix: usize,
+    window: query.Window,
+    where: ?*const query.Expr,
+    order: query.Order,
+};
+
+pub const Loader = struct {
+    context: ?*anyopaque,
+    /// Return the whole ordered prefix or the available rows when it is
+    /// exhausted. The returned wire rows use the supplied allocator. This
+    /// callback reads from the provider and leaves collection writes to the
+    /// query owner. It may return a complete superset for local filtering.
+    load: *const fn (?*anyopaque, Allocator, Io, Demand) anyerror![]const []const u8,
 };
 
 /// An existing Collection remains the serialized owner of mutations and
@@ -83,7 +102,7 @@ pub fn LiveQuery(comptime Row: type) type {
                 defer owner.readers -= 1;
                 while (true) {
                     if (owner.closed) return error.Closed;
-                    if (self.seen != owner.generation) {
+                    if (self.seen != owner.generation and (owner.latest != null or owner.failure != null)) {
                         const result: Result = if (owner.failure) |failure|
                             .{ .fail = failure }
                         else
@@ -105,6 +124,8 @@ pub fn LiveQuery(comptime Row: type) type {
         plan: Plan,
         options: Options,
         registration: ?u64 = null,
+        loading_window: bool = false,
+        window_dirty: bool = false,
         gate: Io.Mutex = .init,
         changed: Io.Condition = .init,
         latest: ?*Buffer = null,
@@ -119,11 +140,22 @@ pub fn LiveQuery(comptime Row: type) type {
             try io.checkCancel();
             if (options.result_bytes == 0) return .{ .fail = .{ .cause = error.ResultLimit } };
             plan.validate() catch |err| return .{ .fail = .{ .cause = err } };
+            if (options.loader != null) {
+                if (plan.window == null or plan.order == null) return .{ .fail = .{ .cause = error.WindowNeedsOrder } };
+                if (options.view != .committed) return .{ .fail = .{ .cause = error.InvalidLazyView } };
+            }
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
-            self.* = .{ .allocator = allocator, .io = io, .source = source, .plan = plan, .options = options };
+            self.* = .{
+                .allocator = allocator,
+                .io = io,
+                .source = source,
+                .plan = plan,
+                .options = options,
+                .window_dirty = options.loader != null,
+            };
             const id = switch (options.view) {
-                .committed => source.subscribeCommitted(.{ .context = self, .publish = settled }, true),
+                .committed => source.subscribeCommitted(.{ .context = self, .publish = settled }, options.loader == null),
                 .optimistic => source.subscribe(.{ .context = self, .publish = visible }, true),
             };
             self.registration = id catch |err| switch (err) {
@@ -147,7 +179,7 @@ pub fn LiveQuery(comptime Row: type) type {
 
         fn currentLocked(self: *Self) ReadError!Result {
             if (self.latest) |latest| return .{ .ok = try latest.retain() };
-            return .{ .fail = self.failure orelse .{ .cause = error.LoadFailed } };
+            return .{ .fail = self.failure orelse .{ .cause = error.AwaitingSubset } };
         }
 
         pub fn subscribeRows(self: *Self) ReadError!Rows {
@@ -157,18 +189,106 @@ pub fn LiveQuery(comptime Row: type) type {
             return .{ .owner = self };
         }
 
+        /// The serialized owner loads the first lazy window before readers
+        /// can receive a result. A later source commit invalidates coverage.
+        pub fn preload(self: *Self) Io.Cancelable!WindowResult {
+            try self.io.checkCancel();
+            if (self.registration == null) return .{ .fail = .{ .cause = error.Closed } };
+            if (self.options.loader != null) return self.setWindow(null, null);
+            if (self.failure) |failure| return .{ .fail = failure };
+            return .ok;
+        }
+
         /// Serialized with source writes. Installs the new window only after
-        /// this local refill succeeds.
+        /// the full local projection and any required durable refill succeed.
         pub fn setWindow(self: *Self, offset: ?usize, limit: ?usize) Io.Cancelable!WindowResult {
             try self.io.checkCancel();
             if (self.registration == null) return .{ .fail = .{ .cause = error.Closed } };
+            if (self.loading_window) return .{ .fail = .{ .cause = error.SetWindowReentrancy } };
             var candidate = self.plan;
             candidate.setWindow(offset, limit) catch |err| return .{ .fail = .{ .cause = err } };
-            const result = self.project(candidate, self.source.committedVersion()) catch |err|
-                return .{ .fail = .{ .cause = err } };
+            const result = if (self.options.loader) |loader| settled: {
+                if (!self.window_dirty and std.meta.eql(candidate.window, self.plan.window)) return .ok;
+                self.loading_window = true;
+                defer self.loading_window = false;
+                break :settled self.refill(candidate, loader) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => return self.windowFailure(err),
+                };
+            } else self.project(self.source, candidate, self.options.view, self.source.committedVersion()) catch |err|
+                return self.windowFailure(err);
             self.plan = candidate;
+            self.window_dirty = false;
             self.install(result);
             return .ok;
+        }
+
+        fn windowFailure(self: *Self, cause: anyerror) WindowResult {
+            const failure: collection.LoadFailed = .{ .cause = cause };
+            self.gate.lockUncancelable(self.io);
+            defer self.gate.unlock(self.io);
+            // Report an initial failure to waiting readers. A failed move
+            // leaves the prior result as the current settled publication.
+            if (self.latest == null) {
+                self.failure = failure;
+                self.generation +%= 1;
+                self.changed.broadcast(self.io);
+            }
+            return .{ .fail = failure };
+        }
+
+        fn refill(self: *Self, plan: Plan, loader: Loader) !*Buffer {
+            const window = plan.window orelse return error.QueryHasNoWindow;
+            const order = plan.order orelse return error.WindowNeedsOrder;
+            const prefix = if (window.limit == 0) 0 else std.math.add(usize, window.offset, window.limit) catch return error.ResultLimit;
+            if (prefix > self.source.limits.rows) return error.ResultLimit;
+            if (prefix != 0 and !self.source.acceptsBatch()) return error.Busy;
+            const version = self.source.committedVersion();
+            var scratch: Arena = .init(self.allocator);
+            defer scratch.deinit();
+            const temporary = scratch.allocator();
+            const raw = if (prefix == 0) &.{} else try loader.load(loader.context, temporary, self.io, .{
+                .prefix = prefix,
+                .window = window,
+                .where = plan.where,
+                .order = order,
+            });
+            try self.io.checkCancel();
+            if (self.source.committedVersion() != version) return error.SourceChanged;
+            var loaded = switch (try Source.local(self.allocator, self.source.definition, self.source.codec, self.source.limits, raw)) {
+                .ok => |source| source,
+                .fail => |failed| return failed.cause,
+            };
+            defer loaded.deinit();
+            // Build the complete result from the authoritative prefix before
+            // staging writes. Cached rows outside the prefix remain available
+            // to other queries and do not enter this result.
+            const result = try self.project(&loaded, plan, .committed, version);
+            errdefer result.release();
+            const rows = try loaded.toArray(temporary);
+            var mutations: std.ArrayList(collection.Mutation) = .empty;
+            for (rows) |row| {
+                const key = self.source.codec.get_key(self.source.codec.context, row);
+                const encoded = loaded.rowBytes(key, .committed) orelse return error.InvalidRow;
+                if (self.source.rowBytes(key, .committed)) |prior| {
+                    if (std.mem.eql(u8, encoded, prior)) continue;
+                    try mutations.append(temporary, .{ .update = .{ .key = key, .value = encoded } });
+                } else try mutations.append(temporary, .{ .insert = encoded });
+            }
+            try self.io.checkCancel();
+            if (mutations.items.len != 0) {
+                switch (try self.source.commitSource(self.io, mutations.items)) {
+                    .persisted => {},
+                    .failed => |failure| return failure.cause,
+                    .refused => |refused| return switch (refused.cause) {
+                        .busy => error.Busy,
+                        .limit => error.ResultLimit,
+                        else => error.MutationRefused,
+                    },
+                }
+            }
+            result.source_version = self.source.committedVersion();
+            return result;
         }
 
         /// Serialized with source writes and query window changes.
@@ -176,7 +296,14 @@ pub fn LiveQuery(comptime Row: type) type {
             return self.plan.window;
         }
 
+        /// An external settlement invalidates lazy coverage. The serialized
+        /// owner can refill it with preload while readers keep the last result.
+        pub fn needsRefill(self: *const Self) bool {
+            return self.options.loader != null and self.window_dirty;
+        }
+
         pub fn close(self: *Self) error{Busy}!void {
+            if (self.loading_window) return error.Busy;
             if (self.registration) |id| {
                 _ = try self.source.unsubscribe(id);
                 self.registration = null;
@@ -211,7 +338,11 @@ pub fn LiveQuery(comptime Row: type) type {
         }
 
         fn refresh(self: *Self, version: u64) void {
-            const result = self.project(self.plan, version) catch |err| {
+            if (self.options.loader != null) {
+                self.window_dirty = true;
+                return;
+            }
+            const result = self.project(self.source, self.plan, self.options.view, version) catch |err| {
                 self.gate.lockUncancelable(self.io);
                 defer self.gate.unlock(self.io);
                 self.failure = .{ .cause = err };
@@ -222,22 +353,22 @@ pub fn LiveQuery(comptime Row: type) type {
             self.install(result);
         }
 
-        fn project(self: *Self, plan: Plan, version: u64) !*Buffer {
+        fn project(self: *Self, source: *const Source, plan: Plan, view: collection.View, version: u64) !*Buffer {
             var scratch: Arena = .init(self.allocator);
             defer scratch.deinit();
             const temporary = scratch.allocator();
-            const input = try self.source.rowsForView(temporary, self.options.view);
+            const input = try source.rowsForView(temporary, view);
             const output = try plan.runRows(temporary, input);
             var storage: Arena = .init(self.allocator);
             errdefer storage.deinit();
             const memory = storage.allocator();
             const values = try memory.alloc(Row, output.len);
             const encoded = try memory.alloc([]const u8, output.len);
-            const codec = self.source.codec;
+            const codec = source.codec;
             var remaining = self.options.result_bytes;
             for (output, values, encoded) |row, *value, *wire| {
                 const key = codec.get_key(codec.context, row);
-                const stored = self.source.rowBytes(key, self.options.view) orelse return error.InvalidRow;
+                const stored = source.rowBytes(key, view) orelse return error.InvalidRow;
                 if (stored.len > remaining) return error.ResultLimit;
                 remaining -= stored.len;
                 wire.* = try memory.dupe(u8, stored);

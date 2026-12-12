@@ -386,3 +386,46 @@ test "TanStack live query releases projections and subscriptions across allocati
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
+
+test "TanStack lazy window reports initial loader failure and retries the ordered prefix" {
+    const allocator = std.testing.allocator;
+    const runtime = std.testing.io;
+    const Provider = struct {
+        allowing: bool = false,
+        calls: usize = 0,
+
+        fn fetch(context: ?*anyopaque, memory: std.mem.Allocator, _: std.Io, demand: db.WindowDemand) ![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidProvider));
+            self.calls += 1;
+            if (demand.prefix != 2 or demand.window.offset != 1 or demand.order.direction != .desc) return error.InvalidDemand;
+            if (!self.allowing) return error.ProviderRefused;
+            const values = try memory.alloc([]const u8, 2);
+            values[0] = try memory.dupe(u8, c);
+            values[1] = try memory.dupe(u8, b);
+            return values;
+        }
+    };
+    var provider: Provider = .{};
+    var source = (try Items.local(allocator, definition, codec, .{}, &.{a})).ok;
+    defer source.deinit();
+    const rank: db.query.Expr = .{ .field = "n" };
+    const live = (try db.LiveQuery(Item).open(allocator, runtime, &source, .{
+        .fields = .{ .get = field },
+        .order = .{ .by = &rank, .direction = .desc },
+        .window = .{ .offset = 1, .limit = 1 },
+    }, .{ .loader = .{ .context = &provider, .load = Provider.fetch } })).ok;
+    defer live.deinit() catch |err| std.log.err("closing local lazy query: {t}", .{err});
+    var rows = try live.subscribeRows();
+    const immediate: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+    try equal(@as(usize, 0), provider.calls);
+    try equal(error.ProviderRefused, (try live.preload()).fail.cause);
+    try equal(error.ProviderRefused, (try rows.next(immediate)).fail.cause);
+    provider.allowing = true;
+    try equal(.ok, try live.preload());
+    var ready = (try rows.next(immediate)).ok;
+    defer ready.deinit();
+    try equal(@as(usize, 1), ready.rows().len);
+    try string("b", ready.rows()[0].id);
+    try equal(.ok, try live.preload());
+    try equal(@as(usize, 2), provider.calls);
+}

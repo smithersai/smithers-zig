@@ -127,6 +127,7 @@ pub fn conformance(allocator: Allocator, io: std.Io, library_path: []const u8) !
     const query = try std.fmt.allocPrint(initial.allocator(), "SELECT count(*) FROM {s} WHERE key = 'n:-0'", .{table});
     try expectInt(&writer_a, query, 1);
     try liveQuery(allocator, io, library_path);
+    try lazyWindow(allocator, io, library_path);
 }
 
 fn pinnedFixture(writer: *db.DurableWriter) !void {
@@ -347,4 +348,185 @@ pub fn liveQuery(allocator: Allocator, io: std.Io, library_path: []const u8) !vo
     try std.testing.expectEqual(@as(u64, 0), newest.sourceVersion());
     try std.testing.expectEqualStrings("a", newest.rows()[0].id);
     try std.testing.expectEqual(@as(u32, 10), newest.rows()[0].rank);
+}
+
+const OrderedProvider = struct {
+    mode: enum { complete, reject, hold } = .complete,
+    changed_first: bool = false,
+    calls: usize = 0,
+    prefixes: [8]usize = @splat(0),
+    entered: std.Io.Event = .unset,
+    resume_load: std.Io.Event = .unset,
+
+    fn load(context: ?*anyopaque, allocator: Allocator, io: std.Io, demand: reactive.Demand) ![]const []const u8 {
+        const self: *OrderedProvider = @ptrCast(@alignCast(context orelse return error.InvalidProvider));
+        if (self.calls >= self.prefixes.len) return error.UnexpectedLoad;
+        self.prefixes[self.calls] = demand.prefix;
+        self.calls += 1;
+        if (demand.order.direction != .desc or demand.where == null or demand.prefix != demand.window.offset + demand.window.limit)
+            return error.InvalidDemand;
+        switch (self.mode) {
+            .reject => return error.ProviderRefused,
+            .hold => {
+                self.entered.set(io);
+                try self.resume_load.wait(io);
+            },
+            .complete => {},
+        }
+        const rows: []const []const u8 = &.{
+            if (self.changed_first) "{\"id\":\"c\",\"rank\":4}" else "{\"id\":\"c\",\"rank\":3}",
+            "{\"id\":\"b\",\"rank\":2}",
+            "{\"id\":\"a\",\"rank\":1}",
+        };
+        const chosen = rows[0..@min(demand.prefix, rows.len)];
+        const output = try allocator.alloc([]const u8, chosen.len);
+        for (chosen, output) |row, *slot| slot.* = try allocator.dupe(u8, row);
+        return output;
+    }
+};
+
+const AppliedSource = struct {
+    source: *const Ranked,
+    batches: usize = 0,
+    count: usize = 0,
+    visible_pending: bool = false,
+    previous_rank: ?u32 = null,
+
+    fn publish(context: ?*anyopaque, changes: []const Ranked.Change) void {
+        const self: *@This() = @ptrCast(@alignCast(context orelse return));
+        self.batches += 1;
+        self.count = changes.len;
+        for (changes) |change| {
+            self.visible_pending = self.visible_pending or self.source.pendingWrites(change.key) != null;
+            if (change.type == .update) self.previous_rank = change.previousValue.?.rank;
+        }
+    }
+};
+
+pub fn lazyWindow(allocator: Allocator, io: std.Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try temp.dir.realPath(io, &path_buffer);
+    const filename = try std.fmt.allocPrintSentinel(allocator, "{s}/lazy-window.sqlite", .{path_buffer[0..len]}, 0);
+    defer allocator.free(filename);
+    const definition: collection.Definition = .{ .id = "queries:lazy-window", .schemaVersion = 1 };
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer connection.close() catch |err| std.log.err("closing SQL lazy window source: {t}", .{err});
+    var writer: db.DurableWriter = .{ .client = connection.service(), .allocator = allocator, .io = io, .observer = observer };
+    const store: local.Store = .{ .writer = &writer, .clock = clock };
+    var source = (try Ranked.open(allocator, io, definition, rank_codec, .{}, store.storage())).ok;
+    defer source.deinit();
+    const other = (try source.insert(&.{"{\"id\":\"stale-cache\",\"rank\":100}"})).ok;
+    try std.testing.expectEqual(.persisted, try source.persist(io, other));
+
+    var provider: OrderedProvider = .{};
+    const rank: planner.Expr = .{ .field = "rank" };
+    const zero: planner.Expr = .{ .literal = .{ .number = 0 } };
+    const admitted: planner.Expr = .{ .gt = .{ .left = &rank, .right = &zero } };
+    const plan: planner.Plan(Rank) = .{
+        .fields = .{ .get = rankField },
+        .where = &admitted,
+        .order = .{ .by = &rank, .direction = .desc },
+        .window = .{ .limit = 1 },
+    };
+    const scope = (try RankQuery.open(allocator, io, &source, plan, .{
+        .loader = .{ .context = &provider, .load = OrderedProvider.load },
+    })).ok;
+    defer scope.deinit() catch |err| std.log.err("closing ordered lazy query: {t}", .{err});
+    var rows = try scope.subscribeRows();
+    const now_: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+    const bound: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(4000) };
+    try std.testing.expectEqual(error.AwaitingSubset, (try scope.current()).fail.cause);
+    try std.testing.expectEqual(@as(usize, 0), provider.calls);
+    try std.testing.expectError(error.Timeout, rows.next(now_));
+    try std.testing.expectEqual(.ok, try scope.preload());
+    var starting = (try rows.next(now_)).ok;
+    defer starting.deinit();
+    try std.testing.expectEqual(@as(usize, 1), starting.rows().len);
+    try std.testing.expectEqualStrings("c", starting.rows()[0].id);
+    try std.testing.expectEqual(.ok, try scope.preload());
+    try std.testing.expectEqual(@as(usize, 1), provider.calls);
+    try std.testing.expect(source.isSynced(.{ .string = "c" }));
+    // Existing retained rows can rank above this provider's authoritative prefix.
+    try std.testing.expect(source.isSynced(.{ .string = "stale-cache" }));
+    var publication: AppliedSource = .{ .source = &source };
+    const subscription = try source.subscribe(.{ .context = &publication, .publish = AppliedSource.publish }, false);
+    defer _ = source.unsubscribe(subscription) catch |err| std.log.err("closing lazy source subscription: {t}", .{err});
+
+    provider.mode = .hold;
+    var widening = try io.concurrent(RankQuery.setWindow, .{ scope, null, @as(?usize, 2) });
+    defer if (widening.any_future != null) {
+        if (widening.cancel(io)) |_| {} else |err| std.log.err("canceling SQL lazy query refill: {t}", .{err});
+    };
+    try provider.entered.waitTimeout(io, .{ .duration = bound });
+    var held_result = (try scope.current()).ok;
+    defer held_result.deinit();
+    try std.testing.expectEqualStrings("c", held_result.rows()[0].id);
+    try std.testing.expectError(error.Timeout, rows.next(now_));
+    try std.testing.expectError(error.Canceled, widening.cancel(io));
+    try std.testing.expect(source.get(.{ .string = "b" }) == null);
+    try std.testing.expectEqual(@as(usize, 1), scope.getWindow().?.limit);
+
+    provider.mode = .reject;
+    try std.testing.expectEqual(error.ProviderRefused, (try scope.setWindow(null, 2)).fail.cause);
+    try std.testing.expectError(error.Timeout, rows.next(now_));
+
+    provider.mode = .complete;
+    provider.changed_first = true;
+    const table = try wire.tableName(allocator, definition.id, false);
+    defer allocator.free(table);
+    const forced = try std.fmt.allocPrint(allocator, "CREATE TRIGGER fail_lazy BEFORE INSERT ON {s} " ++
+        "WHEN NEW.key='s:b' BEGIN SELECT RAISE(ABORT,'synthetic lazy receipt failure'); END", .{table});
+    defer allocator.free(forced);
+    try execute(&writer, forced, &.{});
+    try std.testing.expectEqual(error.Constraint, (try scope.setWindow(null, 2)).fail.cause);
+    try std.testing.expectEqual(@as(usize, 1), scope.getWindow().?.limit);
+    try std.testing.expect(source.get(.{ .string = "b" }) == null);
+    try std.testing.expectEqual(@as(u32, 3), source.get(.{ .string = "c" }).?.rank);
+    const previous = try std.fmt.allocPrint(allocator, "SELECT row_version FROM {s} WHERE key = 's:c'", .{table});
+    defer allocator.free(previous);
+    try expectInt(&writer, previous, 2);
+    try std.testing.expectEqual(@as(usize, 0), publication.batches);
+    try std.testing.expectError(error.Timeout, rows.next(now_));
+    try execute(&writer, "DROP TRIGGER fail_lazy", &.{});
+
+    try std.testing.expectEqual(.ok, try scope.setWindow(null, 2));
+    var wide = (try rows.next(now_)).ok;
+    defer wide.deinit();
+    try std.testing.expectEqual(@as(usize, 2), wide.rows().len);
+    try std.testing.expectEqualStrings("c", wide.rows()[0].id);
+    try std.testing.expectEqual(@as(u32, 4), wide.rows()[0].rank);
+    try std.testing.expectEqualStrings("b", wide.rows()[1].id);
+    try std.testing.expect(source.isSynced(.{ .string = "b" }));
+    try std.testing.expectEqual(source.committedVersion(), wide.sourceVersion());
+    try std.testing.expectEqual(@as(usize, 1), publication.batches);
+    try std.testing.expectEqual(@as(usize, 2), publication.count);
+    try std.testing.expectEqual(@as(?u32, 3), publication.previous_rank);
+    try std.testing.expect(!publication.visible_pending);
+
+    try std.testing.expectEqual(.ok, try scope.setWindow(1, 1));
+    var page = (try rows.next(now_)).ok;
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.rows().len);
+    try std.testing.expectEqualStrings("b", page.rows()[0].id);
+    const unrelated = (try source.insert(&.{"{\"id\":\"other-cache\",\"rank\":1000}"})).ok;
+    try std.testing.expectEqual(.persisted, try source.persist(io, unrelated));
+    try std.testing.expect(scope.needsRefill());
+    try std.testing.expectError(error.Timeout, rows.next(now_));
+    try std.testing.expectEqual(.ok, try scope.preload());
+    try std.testing.expect(!scope.needsRefill());
+    var refreshed = (try scope.current()).ok;
+    defer refreshed.deinit();
+    try std.testing.expectEqualStrings("b", refreshed.rows()[0].id);
+    try std.testing.expectEqual(unrelated.id, refreshed.sourceVersion());
+    try std.testing.expectEqual(error.ResultLimit, (try scope.setWindow(std.math.maxInt(usize), 1)).fail.cause);
+    try std.testing.expectEqual(.ok, try scope.setWindow(null, 0));
+    var empty = (try rows.next(now_)).ok;
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.rows().len);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 2, 2, 2, 2, 2 }, provider.prefixes[0..provider.calls]);
+    try std.testing.expectEqualStrings("c", held_result.rows()[0].id);
 }

@@ -14,6 +14,7 @@ pub const Operation = store.Operation;
 pub const View = store.View;
 pub const Transaction = store.Transaction;
 pub const Settlement = store.Settlement;
+pub const SourceSettlement = store.SourceSettlement;
 pub const TransactionFailed = store.TransactionFailed;
 pub const MutationRefused = store.MutationRefused;
 pub const LoadFailed = store.LoadFailed;
@@ -21,7 +22,10 @@ pub const Limits = store.Limits;
 pub const sqlite = @import("effect_tanstack_db/sqlite.zig");
 pub const sqlite_testing = @import("effect_tanstack_db/sqlite_conformance.zig");
 pub const query = @import("effect_tanstack_db/query.zig");
-pub const LiveQuery = @import("effect_tanstack_db/live_query.zig").LiveQuery;
+const live = @import("effect_tanstack_db/live_query.zig");
+pub const LiveQuery = live.LiveQuery;
+pub const WindowLoader = live.Loader;
+pub const WindowDemand = live.Demand;
 
 test {
     _ = @import("effect_tanstack_db/conformance.zig");
