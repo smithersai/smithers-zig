@@ -64,6 +64,7 @@ pub const Services = struct {
     proposer: Proposer,
     scoring: scorers.Scoring.Services,
     scorer: ?runner.ScoreRunner = null,
+    tracing: ?runner.Tracing = null,
 };
 
 pub const Owned = struct {
@@ -112,6 +113,7 @@ pub fn run(allocator: Allocator, io: Io, services: Services, options: Options) E
             .executor = executor,
             .scorer = services.scorer,
             .scoring = services.scoring,
+            .tracing = services.tracing,
         }, options.suite, .{ .run_id = run_id, .at = options.at });
         owned.runs.append(arena, evaluation) catch |err| {
             evaluation.deinit();

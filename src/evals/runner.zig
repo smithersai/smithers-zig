@@ -9,6 +9,8 @@ const model = @import("model.zig");
 const suites = @import("suite.zig");
 const assembly = @import("results.zig");
 const scoring = @import("score_runner.zig");
+const observation_trace = @import("observation_trace.zig");
+const trace = @import("../observability/trace.zig");
 
 const Allocator = common.Allocator;
 const Io = std.Io;
@@ -17,6 +19,7 @@ const Suites = suites.Module(scorers);
 
 pub const Error = common.Error || Io.ConcurrentError || error{EvalDeadlineFailed};
 pub const ScoreRunner = scoring.ScoreRunner;
+pub const Tracing = observation_trace.Tracing;
 pub const Options = struct {
     run_id: []const u8,
     at: []const u8,
@@ -31,6 +34,7 @@ pub const Services = struct {
     executor: model.CaseExecutor,
     scorer: ?ScoreRunner = null,
     scoring: scorers.Scoring.Services,
+    tracing: ?Tracing = null,
 };
 
 const Attempt = struct {
@@ -54,6 +58,35 @@ const Attempt = struct {
 
 /// Injected services and allocator backing must support the suite's concurrency.
 pub fn run(allocator: Allocator, io: Io, services: Services, suite: Suites.Suite, options: Options) Error!common.Owned(model.RunResult) {
+    const tracing = services.tracing orelse return runSuite(allocator, io, services, suite, options);
+    const started = tracing.begin(.{ .name = "Eval.run", .attributes = &.{
+        .{ .key = "suite", .value = .{ .string = suite.name } },
+        .{ .key = "runId", .value = .{ .string = options.run_id } },
+    } });
+    var span = started orelse return runSuite(allocator, io, services, suite, options);
+    var exception: [1]trace.Exception = undefined;
+    var exit: trace.Exit = .success;
+    defer tracing.end(&span, exit);
+    var scoped = services;
+    scoped.tracing.?.parent = span.current();
+    const evaluated = runSuite(allocator, io, scoped, suite, options) catch |err| {
+        exit = if (err == error.Canceled) .interrupted else blk: {
+            const name = @errorName(err);
+            exception[0] = .{ .name = name, .message = name };
+            break :blk .{ .failure = &exception };
+        };
+        return err;
+    };
+    if (evaluated.result == .refused) {
+        const code = @tagName(evaluated.result.refused.code);
+        // The code is stable and excludes user payloads present in the error.
+        exception[0] = .{ .name = common.EvalError.tag, .message = code };
+        exit = .{ .failure = &exception };
+    }
+    return evaluated;
+}
+
+fn runSuite(allocator: Allocator, io: Io, services: Services, suite: Suites.Suite, options: Options) Error!common.Owned(model.RunResult) {
     var owned = try common.Owned(model.RunResult).init(allocator);
     errdefer owned.deinit();
     const arena = owned.arena.allocator();
@@ -148,7 +181,7 @@ fn runTrial(allocator: Allocator, arena: Allocator, io: Io, services: Services, 
     const width = @min(suite.concurrency, suite.cases.len);
     if (width <= 1) {
         for (suite.cases, attempt.trial, attempt.arenas) |entry, *case_result, *storage| {
-            try execute(services.executor, storage, io, entry, context.timeout_ms, case_result);
+            try execute(services, storage, io, entry, context.timeout_ms, case_result);
         }
     } else {
         const Completion = union(enum) { case: Error!void };
@@ -157,13 +190,13 @@ fn runTrial(allocator: Allocator, arena: Allocator, io: Io, services: Services, 
         var running: Io.Select(Completion) = .init(io, events);
         defer running.cancelDiscard();
         for (0..width) |index| {
-            try running.concurrent(.case, execute, .{ services.executor, &attempt.arenas[index], io, suite.cases[index], context.timeout_ms, &attempt.trial[index] });
+            try running.concurrent(.case, execute, .{ services, &attempt.arenas[index], io, suite.cases[index], context.timeout_ms, &attempt.trial[index] });
         }
         for (0..suite.cases.len) |complete| {
             try (try running.await()).case;
             if (complete < suite.cases.len - width) {
                 const index = width + complete;
-                try running.concurrent(.case, execute, .{ services.executor, &attempt.arenas[index], io, suite.cases[index], context.timeout_ms, &attempt.trial[index] });
+                try running.concurrent(.case, execute, .{ services, &attempt.arenas[index], io, suite.cases[index], context.timeout_ms, &attempt.trial[index] });
             }
         }
     }
@@ -199,7 +232,29 @@ fn runTrial(allocator: Allocator, arena: Allocator, io: Io, services: Services, 
     return .{ .ok = copied };
 }
 
-fn execute(executor: model.CaseExecutor, storage: *std.heap.ArenaAllocator, io: Io, item: model.Case, timeout: ?u64, result: *model.CaseResult) Error!void {
+fn execute(services: Services, storage: *std.heap.ArenaAllocator, io: Io, item: model.Case, timeout: ?u64, result: *model.CaseResult) Error!void {
+    const tracing = services.tracing orelse return executeCase(services.executor, storage, io, item, timeout, result);
+    const started = tracing.begin(.{
+        .name = "Eval.case",
+        .attributes = &.{.{ .key = "case", .value = .{ .string = item.name } }},
+    });
+    var span = started orelse return executeCase(services.executor, storage, io, item, timeout, result);
+    var scoped = item;
+    scoped.trace_context = span.current();
+    executeCase(services.executor, storage, io, scoped, timeout, result) catch |err| {
+        // The source case span encloses the recovery into an ordinary case
+        // result. Only errors that escape that recovery fail this span.
+        const name = @errorName(err);
+        const exit: trace.Exit = if (err == error.Canceled) .interrupted else .{
+            .failure = &.{.{ .name = name, .message = name }},
+        };
+        tracing.end(&span, exit);
+        return err;
+    };
+    tracing.end(&span, .success);
+}
+
+fn executeCase(executor: model.CaseExecutor, storage: *std.heap.ArenaAllocator, io: Io, item: model.Case, timeout: ?u64, result: *model.CaseResult) Error!void {
     try io.checkCancel();
     const arena = storage.allocator();
     result.* = .{ .case_name = item.name };
@@ -258,6 +313,7 @@ fn copyCase(arena: Allocator, scratch: Allocator, item: model.Case) clone.Error!
         .name = try arena.dupe(u8, item.name),
         .input = try clone.copy(arena, scratch, item.input),
         .expected = if (item.expected) |value| try clone.copy(arena, scratch, value) else null,
+        .trace_context = item.trace_context,
     };
 }
 
@@ -487,4 +543,121 @@ test "eval runner attributes reordered scorer batches and rejects ambiguous orde
     defer failed.deinit();
     try std.testing.expectEqual(.scorer_unavailable, failed.result.refused.code);
     try std.testing.expectEqualStrings("runBatchCorrelated[1]", failed.result.refused.path.?);
+}
+
+test "eval runner spans inherit context and distinguish case recovery from interruption" {
+    const Fixture = struct {
+        rows: [8]Json = undefined,
+        count: usize = 0,
+        contexts: [3]?trace.Context = @splat(null),
+        entered: usize = 0,
+        next: u8 = 10,
+        failed: usize = 0,
+        refuse_export: bool = false,
+        arena: Allocator,
+        target: model.Target,
+
+        fn ids(context: ?*anyopaque, _: Io, output: []u8) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            @memset(output, fixture.next);
+            fixture.next += 1;
+        }
+
+        fn offer(context: *anyopaque, _: Io, value: Json) (Allocator.Error || Io.Cancelable)!@import("../observability/otlp_scope.zig").Offer {
+            const fixture: *@This() = @ptrCast(@alignCast(context));
+            if (fixture.refuse_export or fixture.count == fixture.rows.len) return error.OutOfMemory;
+            fixture.rows[fixture.count] = clone.copy(fixture.arena, fixture.arena, value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidData => return .dropped,
+            };
+            fixture.count += 1;
+            return .queued;
+        }
+
+        fn diagnostic(context: ?*anyopaque, _: Io, stage: Tracing.Stage, err: anyerror) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            if (stage == .end_span and err == error.OutOfMemory) fixture.failed += 1;
+        }
+
+        fn executeCase(context: ?*anyopaque, _: Allocator, _: Io, entry: model.Case) common.Error!common.Result(model.Execution) {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            if (fixture.entered < fixture.contexts.len) fixture.contexts[fixture.entered] = entry.trace_context;
+            fixture.entered += 1;
+            if (std.mem.eql(u8, entry.name, "cancel")) return error.Canceled;
+            if (std.mem.eql(u8, entry.name, "refuse")) return .{ .refused = common.errorAt(.executor, "sensitive fixture", null) };
+            return .{ .ok = .{ .output = .null, .step_key = "one", .latency_ms = 2, .target = fixture.target } };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var token: u8 = 0;
+    var fixture: Fixture = .{ .arena = arena.allocator(), .target = .{ .name = "target", .identity = &token } };
+    const parent = try trace.Context.external("10000000000000000000000000000000", "0100000000000000", true);
+    const services: Services = .{
+        .executor = .{ .context = &fixture, .run = Fixture.executeCase },
+        .scoring = .{ .store = .noop, .redactor = .structural },
+        .tracing = .{
+            .tracer = .{
+                .allocator = allocator,
+                .io = io,
+                .clock = .standard,
+                .ids = .{ .context = &fixture, .fill = Fixture.ids },
+                .sink = .{ .context = &fixture, .offer = Fixture.offer },
+                .options = .{ .timing = false },
+            },
+            .parent = parent,
+            .diagnostic = .{ .context = &fixture, .report = Fixture.diagnostic },
+        },
+    };
+    var suite: Suites.Suite = .{
+        .name = "suite",
+        .concurrency = 1,
+        .trials = 1,
+        .bindings = &.{},
+        .cases = &.{ .{ .name = "ok", .input = .null }, .{ .name = "refuse", .input = .null } },
+    };
+    const options: Options = .{ .run_id = "fixture-run", .at = "2026-01-01T00:00:00.000Z" };
+    var result = try run(allocator, io, services, suite, options);
+    defer result.deinit();
+    try std.testing.expectEqual(.executor, result.result.ok.cases[1].failure.?.code);
+    try std.testing.expectEqual(@as(usize, 3), fixture.count);
+    const terminal = fixture.rows[2].object;
+    try std.testing.expectEqualStrings("Eval.run", terminal.get("name").?.string);
+    try std.testing.expectEqualStrings("0100000000000000", terminal.get("parentSpanId").?.string);
+    try std.testing.expectEqualStrings("10000000000000000000000000000000", terminal.get("traceId").?.string);
+    try std.testing.expectEqualStrings("suite", terminal.get("attributes").?.array.items[0].object.get("key").?.string);
+    try std.testing.expectEqualStrings("fixture-run", terminal.get("attributes").?.array.items[1].object.get("value").?.object.get("stringValue").?.string);
+    for (fixture.rows[0..2], fixture.contexts[0..2], [_][]const u8{ "ok", "refuse" }) |row, context, label| {
+        try std.testing.expectEqualStrings("Eval.case", row.object.get("name").?.string);
+        try std.testing.expectEqualStrings(terminal.get("spanId").?.string, row.object.get("parentSpanId").?.string);
+        try std.testing.expectEqualStrings(terminal.get("traceId").?.string, row.object.get("traceId").?.string);
+        const id = std.fmt.bytesToHex(context.?.ids.span_id, .lower);
+        try std.testing.expectEqualStrings(&id, row.object.get("spanId").?.string);
+        try std.testing.expectEqualStrings(label, row.object.get("attributes").?.array.items[0].object.get("value").?.object.get("stringValue").?.string);
+        try std.testing.expectEqual(@as(i64, 1), row.object.get("status").?.object.get("code").?.integer);
+    }
+
+    var invalid = try run(allocator, io, services, suite, .{ .run_id = " ", .at = options.at });
+    defer invalid.deinit();
+    try std.testing.expectEqual(.invalid_run_options, invalid.result.refused.code);
+    try std.testing.expectEqual(@as(usize, 4), fixture.count);
+    try std.testing.expectEqualStrings("invalid_run_options", fixture.rows[3].object.get("status").?.object.get("message").?.string);
+
+    suite.cases = &.{.{ .name = "cancel", .input = .null }};
+    try std.testing.expectError(error.Canceled, run(allocator, io, services, suite, options));
+    try std.testing.expectEqual(@as(usize, 6), fixture.count);
+    for (fixture.rows[4..6]) |row| {
+        try std.testing.expectEqual(@as(i64, 0), row.object.get("status").?.object.get("code").?.integer);
+        const attrs = row.object.get("attributes").?.array.items;
+        try std.testing.expectEqualStrings("effect.fiber.interrupted", attrs[attrs.len - 1].object.get("key").?.string);
+    }
+
+    fixture.refuse_export = true;
+    suite.cases = &.{.{ .name = "ok", .input = .null }};
+    var failed_export = try run(allocator, io, services, suite, options);
+    defer failed_export.deinit();
+    try std.testing.expectEqual(@as(usize, 1), failed_export.result.ok.cases.len);
+    try std.testing.expectEqual(@as(usize, 2), fixture.failed);
 }

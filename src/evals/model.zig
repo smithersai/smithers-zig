@@ -3,7 +3,13 @@ const std = @import("std");
 const common = @import("common.zig");
 const trials = @import("trials.zig");
 
-pub const Case = struct { name: []const u8, input: common.Json, expected: ?common.Json = null };
+pub const Case = struct {
+    name: []const u8,
+    input: common.Json,
+    expected: ?common.Json = null,
+    /// The runner supplies this parent only on an executor-bound case copy.
+    trace_context: ?@import("../observability/trace.zig").Context = null,
+};
 
 /// The declaration owner supplies the reference identity matched by scorer bindings.
 pub const Target = struct {
