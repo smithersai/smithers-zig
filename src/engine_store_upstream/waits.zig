@@ -19,6 +19,7 @@ pub const DeferredAddress = model.DeferredAddress;
 pub const DeferredRow = model.DeferredRow;
 pub const DeferredInput = model.DeferredInput;
 pub const DeferredDigest = model.DeferredDigest;
+pub const Completion = model.Completion;
 pub const CompleteDeferredOutcome = model.CompleteDeferredOutcome;
 pub const ClockAddress = model.ClockAddress;
 pub const ClockRow = model.ClockRow;

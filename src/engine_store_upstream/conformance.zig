@@ -8,6 +8,7 @@ const native = @import("../engine_store_upstream.zig");
 const native_journal = @import("../journal_upstream_store.zig");
 const events = @import("provenance.zig");
 const journal = @import("../journal.zig");
+const approval = @import("approval_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,6 +34,13 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
     try contract(allocator, &writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
+    if (@import("builtin").is_test) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/approval-race.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+        defer allocator.free(path);
+        try approval.runSqliteContention(allocator, io, &dynamic, path);
+    }
 }
 
 pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir: []const u8, port: u16) !void {
@@ -59,6 +67,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try compete(allocator, &writer, &other, inspector.service(), .duplicate);
     try compete(allocator, &writer, &other, inspector.service(), .opposite);
     try competeDeferred(allocator, &writer, &other, inspector.service());
+    try approval.runPostgresContention(&writer, &other, inspector.service());
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }
@@ -68,6 +77,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     defer migrated.deinit();
     try native.migrations.testing.checkFresh(writer, migrated.entries);
     try native.waits.testing.run(writer);
+    try approval.run(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
