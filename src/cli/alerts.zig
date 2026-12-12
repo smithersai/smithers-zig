@@ -1,5 +1,6 @@
 //! Local probe reports, standing alerts, and acknowledgment over the control journal.
 const std = @import("std");
+const project_root = @import("project_root.zig");
 const builtin = @import("builtin");
 const smithers = @import("smithers");
 const config_model = @import("alerts_config.zig");
@@ -166,7 +167,7 @@ fn execute(services: Services, options: Arguments) !u8 {
     var scope: std.heap.ArenaAllocator = .init(allocator);
     defer scope.deinit();
     const arena = scope.allocator();
-    const path = try projectRoot(arena, io, options.root);
+    const path = try project_root.find(arena, io, options.root);
     const root = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer root.close(io);
     var field: []const u8 = "configuration";
@@ -322,31 +323,6 @@ fn username(arena: Allocator) (Allocator.Error || error{UnknownAccount})![]const
     return arena.dupe(u8, name);
 }
 
-fn projectRoot(allocator: Allocator, io: Io, explicit: ?[]const u8) ![]const u8 {
-    const current = try Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
-    if (explicit) |root| return std.fs.path.resolve(allocator, &.{ current, root });
-    var path: []const u8 = current;
-    while (true) {
-        const candidate = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-        defer candidate.close(io);
-        if (try exists(candidate, io, state_directory)) return path;
-        const repository = try exists(candidate, io, ".jj") or try exists(candidate, io, ".git");
-        if (repository or try exists(candidate, io, "package.json")) {
-            if (try exists(candidate, io, ".smithers/flows")) return path;
-        }
-        if (repository) return current;
-        path = std.fs.path.dirname(path) orelse return current;
-    }
-}
-
-fn exists(directory: Io.Dir, io: Io, name: []const u8) !bool {
-    _ = directory.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return err,
-    };
-    return true;
-}
-
 fn readConfig(allocator: Allocator, io: Io, root: Io.Dir, field: *[]const u8) !Config {
     const config = root.openDir(io, ".smithers", .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -400,7 +376,7 @@ const LocalState = struct {
         state.directory = try root.openDir(io, state_directory, .{ .follow_symlinks = false });
         errdefer state.directory.close(io);
         if ((try state.directory.stat(io)).permissions.toMode() & 0o022 != 0) return error.UnsafeStateDirectory;
-        if (!try exists(state.directory, io, database_leaf)) {
+        if (!try project_root.exists(state.directory, io, database_leaf)) {
             const fresh = state.directory.createFile(io, database_leaf, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
                 error.PathAlreadyExists => null,
                 else => return err,

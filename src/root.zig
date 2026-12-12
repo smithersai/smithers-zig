@@ -43,6 +43,7 @@ pub const eval_swebench = @import("eval_swebench.zig");
 pub const evals = @import("evals.zig");
 pub const evaluation_artifact = @import("evaluation_artifact.zig");
 pub const evaluation_files = @import("evaluation_files.zig");
+pub const evaluation_discovery = @import("evaluation_discovery.zig");
 pub const flow = @import("flow.zig");
 pub const flow_runtime = @import("flow_runtime.zig");
 pub const flow_proxy = @import("flow_proxy.zig");

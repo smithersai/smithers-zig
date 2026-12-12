@@ -7,6 +7,7 @@ const serve_command = @import("cli/serve.zig");
 const serve_cache_command = @import("cli/serve_cache.zig");
 const runs_command = @import("cli/runs.zig");
 const alerts_command = @import("cli/alerts.zig");
+const eval_command = @import("cli/evaluation.zig");
 
 const help =
     \\Usage: smithers-zig canonical | key | codemode <source.zig>
@@ -21,6 +22,7 @@ const help =
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig alerts report|list|ack --run <id> --sqlite-library <library> [--root <dir>] [--json]
+    \\       smithers-zig eval list|baseline|compare|scores
     \\       smithers-zig --version
     \\       smithers-zig --migration-notice
     \\canonical and key accept JSON on stdin.
@@ -76,6 +78,7 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     if (std.mem.eql(u8, args[0], "gc")) return smithers.project_gc_cli.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "serve-cache")) return serve_cache_command.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "ps")) return runs_command.run(init, output, .list, args[1..]);
+    if (std.mem.eql(u8, args[0], "eval")) return eval_command.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "alerts")) return alerts_command.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "runs") and args.len > 1) {
         if (std.meta.stringToEnum(runs_command.Action, args[1])) |action| return runs_command.run(init, output, action, args[2..]);

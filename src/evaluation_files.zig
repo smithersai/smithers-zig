@@ -58,13 +58,46 @@ fn filename(allocator: Allocator, id: []const u8) Allocator.Error![]u8 {
 /// supplies publication and cleanup operations on the owned temporary name.
 pub fn publishJson(allocator: Allocator, io: Io, files: anytype, id: []const u8, source: []const u8, overwrite: bool) !void {
     if (!validId(id)) return error.InvalidRunId;
+    const leaf = try filename(allocator, id);
+    defer allocator.free(leaf);
+    try publish(allocator, io, files, leaf, source, overwrite);
+}
+
+/// Output paths are chosen by the operator. Stage the file in its destination directory.
+pub fn publishPath(allocator: Allocator, io: Io, root: Dir, path: []const u8, source: []const u8, overwrite: bool) !void {
+    const leaf = std.fs.path.basename(path);
+    if (!validLeaf(leaf) or std.fs.path.isSep(path[path.len - 1])) return error.InvalidOutputPath;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const files: ExplicitFiles = .{ .root = root, .parent = parent };
+    try publish(allocator, io, files, leaf, source, overwrite);
+}
+
+fn validLeaf(leaf: []const u8) bool {
+    return leaf.len > 0 and !std.mem.eql(u8, leaf, ".") and !std.mem.eql(u8, leaf, "..") and
+        std.mem.indexOfScalar(u8, leaf, 0) == null;
+}
+
+const ExplicitFiles = struct {
+    root: Dir,
+    parent: []const u8,
+
+    fn prepare(files: ExplicitFiles, io: Io) !Directory {
+        const dir = try files.root.createDirPathOpen(io, files.parent, .{
+            .permissions = .fromMode(0o700),
+            .open_options = .{ .follow_symlinks = false, .iterate = true },
+        });
+        errdefer dir.close(io);
+        if ((try dir.stat(io)).permissions.toMode() & 0o022 != 0) return error.UnsafeArtifactDirectory;
+        return .{ .dir = dir };
+    }
+};
+
+fn publish(allocator: Allocator, io: Io, files: anytype, leaf: []const u8, source: []const u8, overwrite: bool) !void {
     if (source.len > artifacts.max_bytes) return error.InvalidEvaluationArtifact;
     try io.checkCancel();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
 
-    const leaf = try filename(allocator, id);
-    defer allocator.free(leaf);
     var directory = try files.prepare(io);
     defer directory.close(io);
     const nonce = try directory.temporaryId(io);
@@ -193,22 +226,24 @@ pub fn readRunId(allocator: Allocator, io: Io, root: Dir, id: []const u8) !ReadR
         else => return err,
     };
     defer directory.close(io);
-    const initial = directory.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    return readRunFile(allocator, io, directory, leaf);
+}
+
+/// Prefer the canonical run identity, then accept the source filename shorthand.
+pub fn readRun(allocator: Allocator, io: Io, root: Dir, selector: []const u8) !ReadRun {
+    const json_name = std.mem.endsWith(u8, selector, ".json");
+    if (std.fs.path.isAbsolute(selector) or std.mem.indexOfScalar(u8, selector, '/') != null or (json_name and !validId(selector)))
+        return readRunFile(allocator, io, root, selector);
+    const preferred = try readRunId(allocator, io, root, selector);
+    if (preferred == .refused and preferred.refused == .eval_run_not_found and json_name)
+        return readRunFile(allocator, io, root, selector);
+    return preferred;
+}
+
+fn readRunFile(allocator: Allocator, io: Io, directory: Dir, path: []const u8) !ReadRun {
+    const source = readSource(allocator, io, directory, path, artifacts.max_bytes) catch |err| switch (err) {
         error.FileNotFound => return .{ .refused = .eval_run_not_found },
-        else => return err,
-    };
-    if (initial.kind != .file or initial.size > artifacts.max_bytes) return .{ .refused = .eval_run_invalid };
-    const file = directory.openFile(io, leaf, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .refused = .eval_run_not_found },
-        else => return err,
-    };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.inode != initial.inode or stat.size > artifacts.max_bytes) return .{ .refused = .eval_run_invalid };
-    var buffer: [4096]u8 = undefined;
-    var reader = file.readerStreaming(io, &buffer);
-    const source = reader.interface.allocRemaining(allocator, .limited(artifacts.max_bytes + 1)) catch |err| switch (err) {
-        error.StreamTooLong => return .{ .refused = .eval_run_invalid },
+        error.InvalidEvaluationArtifact => return .{ .refused = .eval_run_invalid },
         else => return err,
     };
     defer allocator.free(source);
@@ -216,6 +251,23 @@ pub fn readRunId(allocator: Allocator, io: Io, root: Dir, id: []const u8) !ReadR
         error.InvalidEvaluationArtifact => return .{ .refused = .eval_run_invalid },
         error.OutOfMemory => return error.OutOfMemory,
     } };
+}
+
+/// Reads a bounded regular file without following a final symlink.
+pub fn readSource(allocator: Allocator, io: Io, directory: Dir, path: []const u8, max_bytes: usize) ![]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidEvaluationArtifact;
+    const initial = try directory.statFile(io, path, .{ .follow_symlinks = false });
+    if (initial.kind != .file or initial.size > max_bytes) return error.InvalidEvaluationArtifact;
+    const file = try directory.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.inode != initial.inode or stat.size > max_bytes) return error.InvalidEvaluationArtifact;
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InvalidEvaluationArtifact,
+        else => return err,
+    };
 }
 
 test "evaluation files use contained names and atomically publish on disk" {

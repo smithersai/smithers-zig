@@ -453,3 +453,36 @@ test "evaluation artifact rejects malformed saved fields and ignores unknown fie
         parts ++ row ++ "\"kind\":\"inconclusive\",\"reason\":null}]}",
     }) |input| try std.testing.expectError(error.InvalidEvaluationArtifact, read(allocator, input));
 }
+
+/// The CLI comparison embeds whole observations. The public Report module
+/// separately supports a compact versioned encoding for archived reports.
+pub fn comparison(arena: Allocator, report: @import("evals/regression.zig").Report) Error!Json {
+    var encoded = try trial_json.data(arena, report);
+    _ = encoded.object.orderedRemove("reportVersion");
+    const run = encoded.object.getPtr("run") orelse return error.InvalidEvaluationArtifact;
+    const observations = run.object.getPtr("observations") orelse return error.InvalidEvaluationArtifact;
+    const pool = try asArray(observations.*);
+    const cases = run.object.getPtr("cases") orelse return error.InvalidEvaluationArtifact;
+    for (cases.array.items) |*case| {
+        const refs = case.object.getPtr("observations") orelse return error.InvalidEvaluationArtifact;
+        for (refs.array.items) |*ref| ref.* = try resolve(pool, ref.*);
+    }
+    for ([_][]const u8{ "regressions", "nondeterminism" }) |group| {
+        const findings = encoded.object.getPtr(group) orelse return error.InvalidEvaluationArtifact;
+        for (findings.array.items) |*finding| {
+            const ref = finding.object.getPtr("actual") orelse return error.InvalidEvaluationArtifact;
+            ref.* = try resolve(pool, ref.*);
+        }
+    }
+    observations.* = try encodeObservations(arena, report.run.observations);
+    try encoded.object.put(arena, "samples", try encodeObservations(arena, report.samples));
+    try encoded.object.put(arena, "inconclusive", try encodeObservations(arena, report.inconclusive));
+    return encoded;
+}
+
+fn resolve(pool: []const Json, reference: Json) Error!Json {
+    const index = try count(reference);
+    return if (index < pool.len) pool[index] else error.InvalidEvaluationArtifact;
+}
+
+pub const observationsJson = encodeObservations;
