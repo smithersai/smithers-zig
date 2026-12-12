@@ -328,3 +328,7 @@ test "native parked wake delivery uses committed SQLite state" {
 test "terminal children repair parked parent wakes from committed SQLite evidence" {
     try smithers.engine_store_upstream.wake_parent_delivery.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
+
+test "native retention previews and deletes terminal SQLite histories child first" {
+    try smithers.engine_store_upstream.retention.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}

@@ -139,3 +139,13 @@ test "terminal children repair parked parent wakes from committed PostgreSQL evi
         options.port,
     );
 }
+
+test "native retention previews and deletes terminal PostgreSQL histories child first" {
+    try smithers.engine_store_upstream.retention.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}
