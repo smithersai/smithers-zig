@@ -60,6 +60,11 @@ const Fixture = struct {
     }
 
     fn native(fixture: *Fixture, id: []const u8, phase: enum { invoked, settled }, sequence: u53) !void {
+        return fixture.nativeInput(id, phase == .invoked, sequence, "input");
+    }
+
+    fn nativeInput(fixture: *Fixture, id: []const u8, invoked: bool, sequence: u53, input: []const u8) !void {
+        const phase = if (invoked) "invoked" else "settled";
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -71,15 +76,15 @@ const Fixture = struct {
             .emittedAtMs = 15,
             .eventType = "flows.harness.call-fact.v1",
             .sourceSequence = 0,
-            .sourceId = try std.fmt.allocPrint(scratch, "call-fact-v1:{s}:{t}", .{ call_id, phase }),
+            .sourceId = try std.fmt.allocPrint(scratch, "call-fact-v1:{s}:{s}", .{ call_id, phase }),
             .payload = .{
                 .version = 1,
                 .phase = phase,
                 .callId = call_id,
                 .flowName = "committed fixture",
-                .input = if (phase == .invoked) @as(?[]const u8, "input") else null,
-                .outcome = if (phase == .settled) @as(?[]const u8, "success") else null,
-                .value = if (phase == .settled) @as(?[]const u8, "result") else null,
+                .input = if (invoked) @as(?[]const u8, input) else null,
+                .outcome = if (!invoked) @as(?[]const u8, "success") else null,
+                .value = if (!invoked) @as(?[]const u8, "result") else null,
                 .identity = .{ .runId = id, .frame = 2, .cell = "cell", .ordinal = 1, .declaration = "fixture", .layers = &.{"base"} },
             },
         });
@@ -194,6 +199,40 @@ test "action fact watch refuses an oversized retained observation and ends that 
     var ended = try stream.next(.none);
     defer ended.deinit();
     try std.testing.expectEqual(.done, std.meta.activeTag(ended));
+    try std.testing.expectError(error.ResourceLimit, service.open(allocator, access, .{ .selector = select }, false));
+}
+
+test "action fact watch keeps a large typed receipt inside the bounded journal and projection" {
+    var fixture: Fixture = .{ .store = .init(allocator) };
+    defer fixture.store.deinit();
+    const service = fixture.services();
+    const input: [projection.max_event_bytes + 1]u8 = @splat('x');
+    try fixture.nativeInput(run, true, 0, &input);
+    var session = try service.open(allocator, access, .{ .selector = select }, false);
+    defer session.deinit();
+    var snapshot = try session.snapshot();
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings("call committed fixture", field(snapshot.items[0], "text"));
+
+    const boundary = fixture.source().max_entry_bytes;
+    const bytes = try allocator.alloc(u8, boundary + 1);
+    defer allocator.free(bytes);
+    @memset(bytes, 'x');
+    try std.testing.expectError(error.InvalidEvent, fixture.source().emitDurableUnfenced(allocator, .{
+        .run_id = run,
+        .source_id = "journal-boundary",
+        .event_type = "control.engine.event",
+        .payload = .{ .string = bytes },
+    }));
+    for (0..5) |index| {
+        _ = try fixture.source().emitDurableUnfenced(allocator, .{
+            .run_id = run,
+            .source_id = "window-boundary",
+            .source_seq = index,
+            .event_type = "control.engine.event",
+            .payload = .{ .string = bytes[0 .. 1024 * 1024] },
+        });
+    }
     try std.testing.expectError(error.ResourceLimit, service.open(allocator, access, .{ .selector = select }, false));
 }
 

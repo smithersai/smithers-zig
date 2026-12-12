@@ -2,6 +2,7 @@
 const std = @import("std");
 const model = @import("model.zig");
 const facts = @import("action_fact_events.zig");
+const producer = @import("../journal/action_fact_projection.zig");
 const encoding = @import("action_fact_events_key.zig");
 const rows = @import("action_fact_watch_rows.zig");
 const watch = @import("../control/watch.zig");
@@ -262,7 +263,10 @@ pub const Session = struct {
         if (session.events.items.len == max_events) return error.ResourceLimit;
         const arena = session.arena.allocator();
         const size = try sizeOf(session.allocator, event);
-        if (size > max_event_bytes or size > max_projection_bytes - session.encoded_bytes) return error.ResourceLimit;
+        // Typed native results retain their entire envelope. They still share
+        // the projection window and the source journal's admission budget.
+        if (size > max_projection_bytes - session.encoded_bytes or
+            (size > max_event_bytes and !std.mem.eql(u8, event.kind.?, producer.bridge_event))) return error.ResourceLimit;
         const payload = encoding.copy(arena, event.payload) catch |err| return foldError(err);
         const kind = try arena.dupe(u8, event.kind.?);
         try session.events.append(arena, .{
@@ -283,7 +287,7 @@ fn observation(arena: Allocator, event: watch.Event) Error!facts.Event {
         .lineage => |lineage| try record(arena, lineage),
         .delivery => .null,
     };
-    const relevant = rows.reported(event.kind) or std.mem.eql(u8, event.kind, "control.engine.event");
+    const relevant = rows.reported(event.kind) or std.mem.eql(u8, event.kind, producer.bridge_event);
     return .{
         .kind = if (relevant) event.kind else "",
         .run_id = event.runId,
