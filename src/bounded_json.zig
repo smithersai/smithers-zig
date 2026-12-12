@@ -80,7 +80,7 @@ pub const Options = struct {
     preflight_objects: bool = true,
     lossless_numbers: bool = false,
     stringify_non_finite: bool = false,
-    path_format: enum { json, bounded_dot } = .json,
+    path_format: enum { json, bounded_dot, redacted_segments } = .json,
 };
 
 pub const StrictOptions = struct {
@@ -500,7 +500,8 @@ const Walker = struct {
         var output: std.Io.Writer.Allocating = .init(walker.arena.allocator());
         defer output.deinit();
         const writer = &output.writer;
-        if (walker.policy == .ordinary and walker.policy.ordinary.path_format == .bounded_dot) {
+        const format = if (walker.policy == .ordinary) walker.policy.ordinary.path_format else .json;
+        if (format == .bounded_dot) {
             var first = true;
             for (walker.stack.items) |frame| if (frame.edge) |segment| {
                 path.writeBoundedDot(writer, segment, &first) catch return error.OutOfMemory;
@@ -508,6 +509,17 @@ const Walker = struct {
             if (edge) |segment| path.writeBoundedDot(writer, segment, &first) catch return error.OutOfMemory;
             if (first) return "the value";
             writer.writeByte('"') catch return error.OutOfMemory;
+        } else if (format == .redacted_segments) {
+            var depth: usize = 0;
+            for (walker.stack.items) |frame| if (frame.edge) |segment| {
+                path.writeRedacted(writer, segment, depth) catch return error.OutOfMemory;
+                depth += 1;
+            };
+            if (edge) |segment| {
+                path.writeRedacted(writer, segment, depth) catch return error.OutOfMemory;
+                depth += 1;
+            }
+            if (key) |segment| path.writeRedacted(writer, segment, depth) catch return error.OutOfMemory;
         } else {
             writer.writeByte('$') catch return error.OutOfMemory;
             for (walker.stack.items) |frame| if (frame.edge) |segment| {

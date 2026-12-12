@@ -3,6 +3,11 @@ const std = @import("std");
 const faults = @import("plugin/error.zig");
 
 pub const config = @import("plugin/config.zig");
+pub const manifest = @import("plugin/manifest.zig");
+pub const bind = @import("plugin/bind.zig");
+pub const when = @import("plugin/when.zig");
+pub const json_schema = @import("plugin/json_schema.zig");
+pub const keys = @import("plugin/keys.zig");
 pub const hooks = @import("plugin/hooks.zig");
 pub const resolution = @import("plugin/resolve.zig");
 pub const dispatch = @import("plugin/dispatch.zig");
@@ -95,6 +100,11 @@ fn preserveFault(allocator: std.mem.Allocator, fault: PluginError) std.mem.Alloc
 
 test {
     _ = config;
+    _ = manifest;
+    _ = bind;
+    _ = when;
+    _ = json_schema;
+    _ = keys;
 }
 
 test "plugin startup honors apply against initial config, hook precedence and lossy observers" {
