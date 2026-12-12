@@ -13,6 +13,7 @@ const human_attempt = @import("human_attempt_conformance.zig");
 const sealed_rejection = @import("sealed_rejection_conformance.zig");
 const human_turn = @import("human_turn_conformance.zig");
 const action_attempt = @import("action_attempt_conformance.zig");
+const action_boundary = @import("action_boundary_conformance.zig");
 const step_cache_fold = @import("step_cache_fold_conformance.zig");
 const step_cache_publish = @import("step_cache_publish_conformance.zig");
 const step_cache_replay = @import("step_cache_replay_conformance.zig");
@@ -47,6 +48,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     try step_cache_publish.verify(&writer);
     try step_cache_replay.verify(&writer);
     try plan_result.verifyCache(&writer);
+    try action_boundary.verify(&writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
     if (@import("builtin").is_test) {
         var tmp = testing.tmpDir(.{});
@@ -102,6 +104,8 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try step_cache_replay.verify(&writer);
     try step_cache_replay.verifyCompetition(&writer, &other);
     try plan_result.verifyCache(&writer);
+    try action_boundary.verify(&writer);
+    try action_boundary.verifyReopen(&writer, &other);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }

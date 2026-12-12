@@ -8,6 +8,7 @@ const runs = @import("../run_store_upstream.zig");
 const run_model = @import("../run_store_upstream/model.zig");
 const owner_lock = @import("../owned_flow_wait.zig");
 const history = @import("action_history.zig");
+const generation = @import("step_cache_publish_sql.zig").generation;
 const provenance = @import("provenance.zig");
 const rows = @import("action_attempt_rows.zig");
 const waits = @import("waits.zig");
@@ -21,7 +22,8 @@ pub const cause = @import("action_cause.zig");
 pub const local_key = @import("action_key_local.zig");
 pub const Tier = history.Tier;
 pub const History = history.Sink;
-pub const Error = waits.Error || error{ InvalidAttempt, AttemptAdmissionRejected, AttemptConflict, UnsupportedBoundary };
+pub const boundary = @import("action_boundary_model.zig");
+pub const Error = waits.Error || boundary.Error || error{ InvalidAttempt, AttemptAdmissionRejected, AttemptConflict, UnsupportedBoundary };
 
 /// The dispatcher supplies the exact key already derived by its ActionKey
 /// policy and allocates the durable retry number. Neither is inferred here.
@@ -52,6 +54,7 @@ pub const Record = struct {
     heartbeat_at_ms: ?i64,
     metadata_json: []const u8,
     checkpoint_json: ?[]const u8,
+    preparation: ?boundary.Prepared = null,
     state: union(enum) { running, suspended, succeeded: ?[]const u8, failed: []const u8 },
 };
 
@@ -67,6 +70,10 @@ pub const Command = union(enum) {
     begin: runs.OwnerId,
     recover: struct { owner: runs.OwnerId, permit: RecoveryPermit },
     finish: struct { owner: runs.OwnerId, result: Settlement },
+    boundary_open: boundary.Authority,
+    boundary_prepare: boundary.Plan,
+    boundary_check: boundary.Plan,
+    boundary_finish: boundary.Completion,
     /// Repairs a legacy missing finish announcement after verifying current ownership.
     converge: runs.OwnerId,
 };
@@ -125,6 +132,7 @@ const Metadata = struct {
     owner: ?runs.OwnerId,
     crossing: ?Crossing,
     external_evidence: bool,
+    preparation: ?boundary.Prepared,
 };
 
 const Operation = struct {
@@ -167,13 +175,17 @@ const Operation = struct {
             .begin, .converge => |value| value,
             .recover => |value| value.owner,
             .finish => |value| value.owner,
+            .boundary_open => |value| value.owner,
+            .boundary_prepare, .boundary_check => |value| value.authority.owner,
+            .boundary_finish => |value| value.authority.owner,
         };
         if (owner) |current| {
             try op.authorize(tx, current);
         } else if (!try hasExecution(tx, op.invocation)) return .missing;
+        if (op.command == .boundary_open) try op.checkBoundaryGeneration(tx, op.command.boundary_open);
         const found = try rows.get(tx, scratch, op.address, owner != null);
         const held = found orelse {
-            if (op.command != .begin) return .missing;
+            if (op.command != .begin and op.command != .boundary_open) return .missing;
             if (op.invocation.tier == .compensable) return error.UnsupportedBoundary;
             const current = owner orelse return error.InvalidTransaction;
             try op.insert(tx, scratch, current);
@@ -182,7 +194,7 @@ const Operation = struct {
         var document = try cause.parseJson(scratch, held.meta, false);
         defer document.deinit();
         const meta = try metadata(document.value, op.invocation);
-        const record = try project(scratch, held);
+        const record = try project(scratch, held, meta.preparation);
         switch (op.command) {
             .observe, .begin => return .{ .observed = record },
             .converge => |current| {
@@ -201,6 +213,7 @@ const Operation = struct {
                 }
                 if (op.invocation.tier == .compensable or meta.external_evidence or held.success != null or held.failure != null) return error.UnsupportedBoundary;
                 const allocator = document.arena.allocator();
+                _ = document.value.object.orderedRemove(boundary.preparation_member);
                 try document.value.object.put(allocator, "admittedBy", try ownerJson(allocator, recovery.owner));
                 const encoded = try encodeMeta(scratch, document.value);
                 if (!try rows.patchMeta(tx, op.address, encoded)) return error.FenceLost;
@@ -209,7 +222,153 @@ const Operation = struct {
                 return .{ .adopted = try op.read(tx, scratch) };
             },
             .finish => |request| return op.finish(tx, scratch, request.owner, request.result, held, meta, record),
+            .boundary_open => |current| {
+                if (terminal(record) == null) try verifyRunningBoundary(meta, record, current.owner);
+                return .{ .observed = record };
+            },
+            .boundary_check, .boundary_prepare => |request| return op.prepareBoundary(tx, scratch, request, record, meta, document.value, op.command == .boundary_prepare),
+            .boundary_finish => |request| return op.finishBoundary(tx, scratch, request, held, record, meta),
         }
+    }
+
+    fn prepareBoundary(
+        op: *const Operation,
+        tx: *Tx,
+        scratch: Allocator,
+        request: boundary.Plan,
+        record: Record,
+        meta: Metadata,
+        original: Json,
+        persist: bool,
+    ) Error!Outcome {
+        try op.checkBoundaryGeneration(tx, request.authority);
+        if (!request.prepared.valid() or request.prepared.generation != request.authority.generation) return error.InvalidBoundaryEvidence;
+        if (terminal(record) != null and !persist) return .{ .observed = record };
+        try verifyRunningBoundary(meta, record, request.authority.owner);
+        if (meta.preparation) |saved| {
+            if (!saved.eql(request.prepared)) return error.BoundaryPreparationChanged;
+            return .{ .observed = record };
+        }
+        if (!persist) return error.BoundaryPreparationChanged;
+        var next = try cloneFields(scratch, original);
+        try next.object.put(scratch, boundary.preparation_member, try request.prepared.encode(scratch));
+        if (!try rows.patchMeta(tx, op.address, try encodeMeta(scratch, next))) return error.FenceLost;
+        return .{ .observed = try op.read(tx, scratch) };
+    }
+
+    fn finishBoundary(op: *const Operation, tx: *Tx, scratch: Allocator, request: boundary.Completion, previous: rows.Row, record: Record, meta: Metadata) Error!Outcome {
+        try op.checkBoundaryGeneration(tx, request.authority);
+        if (request.prepared) |prepared| {
+            if (!prepared.valid() or prepared.generation != request.authority.generation) return error.InvalidBoundaryEvidence;
+        } else if (request.result != .refusal) return error.InvalidBoundaryEvidence;
+        var final_meta = try declarationValue(scratch, op.invocation, null);
+        var violation: ?std.json.Parsed(Json) = null;
+        defer if (violation) |*document| document.deinit();
+        var unverified = false;
+        const final = switch (request.result) {
+            .success => |success| blk: {
+                const prepared = request.prepared orelse return error.InvalidBoundaryEvidence;
+                try final_meta.object.put(scratch, "boundary", try success.evidence.encode(scratch));
+                if (prepared.read_set_verified) try final_meta.object.put(scratch, "readSetVerified", .{ .bool = true });
+                unverified = !prepared.read_set_verified and success.evidence.proof == .complete;
+                break :blk try admitSettlement(scratch, .{ .succeeded = success.result_json });
+            },
+            .refusal => |refused| blk: {
+                var decoded = try cause.Owned.parse(scratch, refused.cause_json, .submission);
+                defer decoded.deinit();
+                var known = false;
+                var hard = false;
+                for (decoded.reasons) |reason| if (boundary.fault(reason)) |fault| {
+                    known = true;
+                    hard = hard or fault.hard();
+                };
+                if (!known) return error.InvalidBoundaryEvidence;
+                if (hard) violation = try cause.parseJson(scratch, refused.cause_json, true);
+                break :blk EncodedSettlement{ .state = .failed, .failure = refused.cause_json };
+            },
+            .failed => |raw| blk: {
+                var decoded = try cause.Owned.parse(scratch, raw, .submission);
+                defer decoded.deinit();
+                for (decoded.reasons) |reason| switch (boundary.fault(reason) orelse continue) {
+                    .undeclared_read, .undeclared_write => {
+                        violation = try cause.parseJson(scratch, raw, true);
+                        break;
+                    },
+                    else => {},
+                };
+                break :blk try admitSettlement(scratch, .{ .failed = raw });
+            },
+            .interrupted => |interruption| try admitSettlement(scratch, .{ .interrupted = .{
+                .disposition = switch (interruption.disposition) {
+                    .parked => .parked,
+                    .released => .released,
+                    .cancelled => .cancelled,
+                },
+                .cause_json = interruption.cause_json,
+            } }),
+        };
+        if (violation != null) try final_meta.object.put(scratch, "hardViolation", .{ .bool = true });
+        const encoded = try std.json.Stringify.valueAlloc(scratch, final_meta, .{});
+        if (terminal(record)) |status| {
+            const completed = final orelse return error.AttemptConflict;
+            if (status != completed.state or !optionalEqual(previous.success, completed.success) or
+                !optionalEqual(previous.failure, completed.failure) or !equal(encoded, previous.meta)) return error.AttemptConflict;
+            return .{ .observed = record };
+        }
+        try verifyRunningBoundary(meta, record, request.authority.owner);
+        if (previous.success != null or previous.failure != null) return error.UnsupportedBoundary;
+        if (meta.preparation) |prepared| {
+            if (!prepared.eql(request.prepared orelse return error.BoundaryPreparationChanged)) return error.BoundaryPreparationChanged;
+        } else if (request.prepared != null) return error.BoundaryPreparationChanged;
+        const completed = final orelse return .{ .preserved = record };
+        if (violation) |failure| try op.hardViolation(tx, scratch, request.authority.owner, failure.value);
+        try op.settle(tx, scratch, request.authority.owner, completed.state, completed.success, completed.failure, encoded);
+        if (unverified) try op.unverifiedReads(tx, scratch, request.authority.owner);
+        return .{ .finished = try op.read(tx, scratch) };
+    }
+
+    fn checkBoundaryGeneration(op: *const Operation, tx: *Tx, authority: boundary.Authority) Error!void {
+        if (op.invocation.tier != .sealed) return error.UnsupportedBoundary;
+        if (tx.writer.client.dialect == .postgres)
+            _ = try tx.execute("LOCK TABLE flows_journal_events, flows_journal_checkpoints, flows_journal_generations IN SHARE ROW EXCLUSIVE MODE", &.{}, null);
+        if (try generation(tx, op.address.run) != authority.generation) return error.GenerationChanged;
+    }
+
+    fn hardViolation(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, failure: Json) Error!void {
+        const source = try std.fmt.allocPrint(scratch, "{s}:attempt:{s}:{d}:hard-violation", .{ op.store.history.source, &op.address.digest, op.address.number });
+        const key = op.invocation.cache_key orelse op.address.digest;
+        const data = try provenance.object(scratch, &.{
+            .{ "runId", .{ .string = op.address.run } },
+            .{ "stepKeyDigest", .{ .string = &op.address.digest } },
+            .{ "attempt", .{ .integer = op.address.number } },
+            .{ "error", failure },
+        });
+        try op.emitBoundary(tx, scratch, owner, source, "flows.engine.hard-violation", data, &key);
+    }
+
+    fn unverifiedReads(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId) Error!void {
+        const key = op.invocation.cache_key orelse op.address.digest;
+        const source = try std.fmt.allocPrint(scratch, "cache:{s}:unverified_read_set", .{&key});
+        const data = try provenance.object(scratch, &.{
+            .{ "keyDigest", .{ .string = &key } },
+            .{ "action", .{ .string = "unverified_read_set" } },
+        });
+        try op.emitBoundary(tx, scratch, owner, source, "flows.engine.cache-provenance", data, null);
+    }
+
+    fn emitBoundary(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, source: []const u8, kind: []const u8, data: Json, key: ?[]const u8) Error!void {
+        var meta = try provenance.object(scratch, &.{
+            .{ "lineageId", .{ .string = try provenance.journalLineage(scratch, op.address.run) } },
+        });
+        if (key) |value| try meta.object.put(scratch, "cacheKey", .{ .string = value });
+        _ = try op.store.history.store.appendInTransaction(tx, scratch, .{
+            .run_id = op.address.run,
+            .source_id = source,
+            .source_seq = 0,
+            .event_type = kind,
+            .payload = data,
+            .meta = meta,
+        }, .{ .owned = owner }, op.store.history.services);
     }
 
     fn authorize(op: *const Operation, tx: *Tx, owner: runs.OwnerId) Error!void {
@@ -267,7 +426,10 @@ const Operation = struct {
     }
 
     fn read(op: *const Operation, tx: *Tx, allocator: Allocator) Error!Record {
-        return project(allocator, try rows.get(tx, allocator, op.address, false) orelse return error.DecodeFailed);
+        const row = try rows.get(tx, allocator, op.address, false) orelse return error.DecodeFailed;
+        var document = try cause.parseJson(allocator, row.meta, false);
+        defer document.deinit();
+        return project(allocator, row, try boundary.Prepared.fromMeta(document.value));
     }
 };
 
@@ -278,12 +440,16 @@ fn ownerJson(allocator: Allocator, owner: runs.OwnerId) Allocator.Error!Json {
 }
 
 fn declarationMeta(allocator: Allocator, invocation: Invocation, owner: ?runs.OwnerId) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(allocator, try declarationValue(allocator, invocation, owner), .{});
+}
+
+fn declarationValue(allocator: Allocator, invocation: Invocation, owner: ?runs.OwnerId) Allocator.Error!Json {
     var meta = try provenance.object(allocator, &.{
         .{ "tier", .{ .string = @tagName(invocation.tier) } }, .{ "keyed", .{ .bool = true } },
     });
     if (invocation.nondeterministic) try meta.object.put(allocator, "nondeterministic", .{ .bool = true });
     if (owner) |value| try meta.object.put(allocator, "admittedBy", try ownerJson(allocator, value));
-    return std.json.Stringify.valueAlloc(allocator, meta, .{});
+    return meta;
 }
 
 fn metadata(value: Json, invocation: Invocation) Error!Metadata {
@@ -308,7 +474,7 @@ fn metadata(value: Json, invocation: Invocation) Error!Metadata {
         owner = current;
     }
     const crossing: ?Crossing = if (fields.get("effectCrossing")) |raw| std.meta.stringToEnum(Crossing, jsonString(raw) orelse return error.DecodeFailed) orelse return error.DecodeFailed else null;
-    return .{ .owner = owner, .crossing = crossing, .external_evidence = fields.contains("boundary") or fields.contains("snapshotId") or
+    return .{ .owner = owner, .crossing = crossing, .preparation = try boundary.Prepared.fromMeta(value), .external_evidence = fields.contains("boundary") or fields.contains("snapshotId") or
         fields.contains("boundarySnapshot") or fields.contains("hardViolation") or fields.contains("evidenceQuarantined") };
 }
 
@@ -337,10 +503,21 @@ fn admitSettlement(allocator: Allocator, result: Settlement) Error!?EncodedSettl
 }
 
 fn supportedReplay(meta: Metadata) Error!void {
-    if (meta.external_evidence) return error.UnsupportedBoundary;
+    if (meta.external_evidence or meta.preparation != null) return error.UnsupportedBoundary;
 }
 
-fn project(allocator: Allocator, row: rows.Row) Error!Record {
+fn verifyRunningBoundary(meta: Metadata, record: Record, owner: runs.OwnerId) Error!void {
+    if (record.state != .running or meta.external_evidence or meta.crossing != null) return error.UnsupportedBoundary;
+    const admitted = meta.owner orelse return error.FenceLost;
+    if (!admitted.eql(owner)) return error.FenceLost;
+}
+
+fn cloneFields(allocator: Allocator, data: Json) Error!Json {
+    if (data != .object) return error.DecodeFailed;
+    return .{ .object = try data.object.clone(allocator) };
+}
+
+fn project(allocator: Allocator, row: rows.Row, preparation: ?boundary.Prepared) Error!Record {
     const state = std.meta.stringToEnum(std.meta.Tag(@FieldType(Record, "state")), row.state) orelse return error.DecodeFailed;
     if (row.checkpoint) |checkpoint| (try cause.parseJson(allocator, checkpoint, false)).deinit();
     if (row.success) |raw| (try cause.parseJson(allocator, raw, false)).deinit();
@@ -353,6 +530,7 @@ fn project(allocator: Allocator, row: rows.Row) Error!Record {
         .heartbeat_at_ms = row.heartbeat,
         .metadata_json = row.meta,
         .checkpoint_json = row.checkpoint,
+        .preparation = if (preparation) |prepared| try prepared.copy(allocator) else null,
         .state = switch (state) {
             .running => .running,
             .suspended => .suspended,
