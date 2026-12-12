@@ -188,3 +188,105 @@ pub fn verifyDeviations(writer: *db.DurableWriter) !void {
     try std.testing.expectEqualStrings("flows.engine.node-reconciled", entries.entries[6].event_type);
     try std.testing.expectEqualStrings("flows.engine.node-settled", entries.entries[7].event_type);
 }
+
+pub fn verifySelection(writer: *db.DurableWriter) !void {
+    const selection = @import("plan_selection.zig");
+    const Harness = struct {
+        consultations: usize = 0,
+        calls: usize = 0,
+
+        fn select(ctx: ?*anyopaque, arena: Allocator, _: Io, input: selection.Input) selection.Error![]const selection.Selected {
+            const harness: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidSelection));
+            if (input.sinks.len != 2) return error.InvalidSelection;
+            harness.consultations += 1;
+            const edge: selection.Edge = .{ .scope = "fixture/**", .affects = "future-check", .confidence = 0.2, .validFromMs = 0, .evidence = &.{} };
+            const debt: selection.Verdict = .{ .defer_node = .{ .edge = edge, .likelihood = 0.1 } };
+            return try arena.dupe(selection.Selected, &.{
+                .{ .node_id = "producer", .verdict = debt },
+                .{ .node_id = "good-sink", .verdict = debt },
+                .{ .node_id = "blocked-sink", .verdict = debt },
+                .{ .node_id = "missing-flow", .verdict = .{ .propose = .{ .flow = "missing-flow", .edge = edge, .confidence = 0.2 } } },
+            });
+        }
+
+        fn drive(ctx: ?*anyopaque, _: Allocator, _: Io, request: scheduler.Invocation) scheduler.Error!scheduler.Outcome {
+            const harness: *@This() = @ptrCast(@alignCast(ctx orelse return error.DispatchFailed));
+            harness.calls += 1;
+            if (std.mem.eql(u8, request.node.id, "failure")) return .failed;
+            if (std.mem.eql(u8, request.node.id, "blocked-sink")) return error.DispatchFailed;
+            return .{ .built = request.node.material.body };
+        }
+
+        fn create(store: runs.Store, arbiter: runs.OwnerId, id: []const u8) !void {
+            try std.testing.expectEqual(.created, try store.apply(id, .{ .create = "{\"version\":1,\"flowName\":\"SchedulerFixture\",\"payload\":null}" }));
+            var initial = try store.get(store.writer.allocator, id);
+            defer initial.deinit();
+            const claim = try store.apply(id, .{ .claim_and_own = .{ .claim = .{ .expected = initial.row.snapshot, .claimant = arbiter, .now_ms = 910 } } });
+            try std.testing.expect(claim.claim_and_own == .activated);
+        }
+    };
+    const allocator = writer.allocator;
+    const store: runs.Store = .{
+        .writer = writer,
+        .clock = .{ .context = null, .now_ms = now },
+        .consensus = .sql,
+        .transitions = .{ .context = null, .record = ignore },
+    };
+    const source: native.Journal = .{
+        .journal_store = .{ .writer = writer, .consensus = .sql },
+        .services = .{ .clock = .{ .context = null, .now = clock }, .redactor = .structural, .digest = .standard },
+    };
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "selection-fixture",
+        .flow = "SchedulerFixture",
+        .nodes = &.{
+            .{ .id = "producer", .material = .{ .body = .null } },
+            .{ .id = "failure", .material = .{ .body = .{ .bool = false } } },
+            .{ .id = "good-sink", .material = .{ .body = .null, .inputs = &.{.{ .pending = "producer" }} } },
+            .{ .id = "blocked-sink", .material = .{ .body = .null, .inputs = &.{.{ .pending = "failure" }} } },
+        },
+    });
+    defer compiled.deinit();
+    var harness: Harness = .{};
+    const services: scheduler.Services = .{
+        .digest = .standard,
+        .boundary = .{ .measure = .{ .context = null, .measure = measure }, .environment = .{ .declared = true } },
+        .executor = .{ .context = &harness, .run = Harness.drive },
+        .recorder = source.recorder(),
+        .selector = .{ .context = &harness, .select = Harness.select },
+    };
+    var options: scheduler.Options = .{ .run_id = "scheduler-selection", .source_id = "selection", .owner = owner, .steps = 1 };
+    try Harness.create(store, owner, options.run_id);
+    var report = try scheduler.run(allocator, writer.io, compiled, options, services);
+    defer report.deinit();
+    try std.testing.expectEqual(@as(usize, 1), harness.consultations);
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
+    for (report.settlements) |entry| {
+        if (std.mem.eql(u8, entry.node_id, "good-sink")) try std.testing.expectEqual(.deferred, entry.outcome);
+        if (std.mem.eql(u8, entry.node_id, "blocked-sink")) try std.testing.expectEqual(.skipped, entry.outcome);
+    }
+    var entries = try source.journal_store.entries(allocator, .{ .run_id = options.run_id, .limit = 16 }, null);
+    defer entries.deinit();
+    try std.testing.expectEqualStrings("flows.engine.selection-inconsistent", entries.entries[0].event_type);
+    try std.testing.expectEqualStrings("selection/selection/inconsistent/0", entries.entries[0].source_id);
+    try std.testing.expectEqualStrings("flows.engine.selection-proposed", entries.entries[1].event_type);
+    try std.testing.expectEqualStrings("selection/selection/proposed/3", entries.entries[1].source_id);
+    var found: usize = 0;
+    for (entries.entries, 0..) |entry, index| {
+        if (!std.mem.eql(u8, entry.event_type, "flows.engine.selection-deferred")) continue;
+        found += 1;
+        try std.testing.expectEqualStrings("selection/node/good-sink/selection-deferred", entry.source_id);
+        try std.testing.expectEqualStrings("selection/node/good-sink/settled", entries.entries[index + 1].source_id);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found);
+    options.run_id = "scheduler-selection-full";
+    options.selection.full = true;
+    try Harness.create(store, owner, options.run_id);
+    var full = try scheduler.run(allocator, writer.io, compiled, options, services);
+    defer full.deinit();
+    try std.testing.expectEqual(@as(usize, 1), harness.consultations);
+    try std.testing.expectEqual(@as(usize, 5), harness.calls);
+    var override = try source.journal_store.entries(allocator, .{ .run_id = options.run_id, .limit = 1 }, null);
+    defer override.deinit();
+    try std.testing.expectEqualStrings("flows.engine.selection-overridden", override.entries[0].event_type);
+}

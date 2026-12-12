@@ -124,16 +124,11 @@ fn encode(arena: Allocator, run: scheduler.RunIdentity, event: scheduler.Event, 
         },
         .reconciled => |row| reconciled: {
             const decision = row.decision;
-            const encoded = try std.json.Stringify.valueAlloc(arena, decision.verdict, .{});
-            const verdict = std.json.parseFromSliceLeaky(Json, arena, encoded, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidSettlement,
-            };
             const payload = try provenance.object(arena, &.{
                 .{ "planId", .{ .string = run.plan_id } },
                 .{ "nodeId", .{ .string = decision.node_id } },
                 .{ "trigger", .{ .string = @tagName(decision.trigger) } },
-                .{ "verdict", verdict },
+                .{ "verdict", try typedJson(arena, decision.verdict) },
             });
             break :reconciled .{
                 .run_id = run.run_id,
@@ -144,5 +139,63 @@ fn encode(arena: Allocator, run: scheduler.RunIdentity, event: scheduler.Event, 
                 .meta = meta,
             };
         },
+        .selection_observed => |observation| selectionObservation(arena, run, observation, meta),
+        .selection_deferred => |row| .{
+            .run_id = run.run_id,
+            .source_id = try std.fmt.allocPrint(arena, "{s}/node/{s}/selection-deferred", .{ run.source_id, row.node_id }),
+            .source_seq = 0,
+            .event_type = "flows.engine.selection-deferred",
+            .payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "nodeId", .{ .string = row.node_id } },
+                .{ "planKey", .{ .string = try arena.dupe(u8, &row.debt.plan_key.text()) } },
+                .{ "edge", try typedJson(arena, row.debt.edge) },
+                .{ "likelihood", .{ .float = row.debt.likelihood } },
+            }),
+            .meta = meta,
+        },
+    };
+}
+
+fn selectionObservation(arena: Allocator, run: scheduler.RunIdentity, observation: @FieldType(scheduler.Event, "selection_observed"), meta: Json) scheduler.Error!journal.Input {
+    var input: journal.Input = .{ .run_id = run.run_id, .source_id = "", .source_seq = 0, .event_type = "", .payload = .null, .meta = meta };
+    switch (observation) {
+        .overridden => {
+            input.source_id = try std.fmt.allocPrint(arena, "{s}/selection/override", .{run.source_id});
+            input.event_type = "flows.engine.selection-overridden";
+            input.payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "mode", .{ .string = "full" } },
+            });
+        },
+        .proposed => |row| {
+            input.source_id = try std.fmt.allocPrint(arena, "{s}/selection/proposed/{d}", .{ run.source_id, row.index });
+            input.event_type = "flows.engine.selection-proposed";
+            input.payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "flow", .{ .string = row.proposal.flow } },
+                .{ "edge", try typedJson(arena, row.proposal.edge) },
+                .{ "confidence", .{ .float = row.proposal.confidence } },
+            });
+        },
+        .inconsistent => |row| {
+            input.source_id = try std.fmt.allocPrint(arena, "{s}/selection/inconsistent/{d}", .{ run.source_id, row.index });
+            input.event_type = "flows.engine.selection-inconsistent";
+            input.payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "nodeId", .{ .string = row.node_id } },
+                .{ "verdict", .{ .string = @tagName(row.verdict) } },
+                .{ "reason", .{ .string = @tagName(row.reason) } },
+            });
+        },
+    }
+    return input;
+}
+
+fn typedJson(arena: Allocator, value: anytype) scheduler.Error!Json {
+    const encoded = try std.json.Stringify.valueAlloc(arena, value, .{});
+    return std.json.parseFromSliceLeaky(Json, arena, encoded, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSettlement,
     };
 }

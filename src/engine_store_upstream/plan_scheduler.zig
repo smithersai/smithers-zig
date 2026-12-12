@@ -12,6 +12,7 @@ const run_model = @import("../run_store_upstream/model.zig");
 const deviations = @import("plan_deviations.zig");
 const merges = @import("plan_merge_graph.zig");
 const reconciliation = @import("reconciliation.zig");
+const selection = @import("plan_selection.zig");
 const runtime = @import("runtime_graph.zig");
 const writer_fences = @import("writer_fences.zig");
 
@@ -20,7 +21,7 @@ const Io = std.Io;
 const Json = std.json.Value;
 
 pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError ||
-    merges.Error || reconciliation.Error || deviations.Error || Io.ConcurrentError || error{
+    merges.Error || reconciliation.Error || deviations.Error || selection.Error || Io.ConcurrentError || error{
     CapabilityOutsideGrant,
     DispatchFailed,
     AttemptAdmissionRejected,
@@ -96,6 +97,8 @@ pub const Event = union(enum) {
     },
     settled: Settlement,
     reconciled: struct { decision: Decision, ordinal: usize },
+    selection_observed: selection.Observation,
+    selection_deferred: struct { node_id: []const u8, debt: selection.Deferral },
 };
 
 pub const Decision = struct {
@@ -140,6 +143,7 @@ pub const Services = struct {
     evolution: ?Evolution = null,
     reconciler: reconciliation.Service = .deterministic,
     deviations: ?deviations.Reader = null,
+    selector: selection.Selector = .noop,
 };
 
 pub const Options = struct {
@@ -149,6 +153,7 @@ pub const Options = struct {
     steps: ?usize = null,
     agents: ?usize = null,
     rebase_limit: u32 = 3,
+    selection: selection.Options = .{},
     authority: ?*const capability.CapabilitySet = null,
 };
 
@@ -220,6 +225,11 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
         try evolution.open(evolution.context, allocator, io, identity, report.compiled, options.authority);
         break :restored decisions;
     } else &.{};
+    var consulted = try selection.consult(allocator, io, report.compiled, services.selector, options.selection);
+    defer consulted.deinit();
+    for (consulted.observations) |observation| {
+        try services.recorder.record(services.recorder.context, allocator, io, identity, .{ .selection_observed = observation });
+    }
     if (report.compiled.nodes.len == 0) return report;
     const capacity = if (services.evolution != null) plan_model.maximum_nodes else report.compiled.nodes.len;
     if (services.evolution != null) {
@@ -265,6 +275,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
         .rebase_limit = options.rebase_limit,
         .arena = arena,
         .retired = report.retired,
+        .selection = &consulted,
         .services = services,
     };
     if (services.deviations != null) try scheduler.deviations.indexWriters(arena, report.compiled.nodes);
@@ -299,6 +310,7 @@ const Scheduler = struct {
     rebase_limit: u32,
     arena: Allocator,
     retired: []Generation,
+    selection: *const selection.Consulted,
     services: Services,
     active: plan.scheduling.Usage = .{},
     pending_merges: std.ArrayList(merges.Intent) = .empty,
@@ -484,7 +496,7 @@ const Scheduler = struct {
 
     fn advance(scheduler: *Scheduler) Error!void {
         while (true) {
-            try scheduler.skipBlocked();
+            try scheduler.passiveSettlements();
             const evolution = scheduler.services.evolution orelse return;
             const before = scheduler.compiled.generation;
             var index: usize = 0;
@@ -498,6 +510,28 @@ const Scheduler = struct {
                 index += 1;
             }
             if (scheduler.compiled.generation == before) return;
+        }
+    }
+
+    fn passiveSettlements(scheduler: *Scheduler) Error!void {
+        if (scheduler.selection.postponed.count() == 0) return scheduler.skipBlocked();
+        while (true) {
+            var scratch: std.heap.ArenaAllocator = .init(scheduler.allocator);
+            defer scratch.deinit();
+            switch (try scheduler.selection.nextPassive(scratch.allocator(), scheduler.graph)) {
+                .dispatch => return,
+                .skip => |blocked| for (blocked) |index| {
+                    try scheduler.io.checkCancel();
+                    try scheduler.settle(index, .skipped, null, 0, null);
+                },
+                .defer_nodes => |marked| for (marked) |item| {
+                    try scheduler.io.checkCancel();
+                    const node = scheduler.graph.nodeAt(item.index) orelse return error.SchedulerInvariant;
+                    try scheduler.record(.{ .selection_deferred = .{ .node_id = node.id, .debt = item.deferral } });
+                    try scheduler.settle(item.index, .deferred, null, 0, null);
+                },
+            }
+            scheduler.graph.reconcile();
         }
     }
 
@@ -733,7 +767,7 @@ test "the native scheduler overlaps ready work, projects refs and skips only the
                     self.scheduled += 1;
                 },
                 .settled => self.settled += 1,
-                .reconciled => return error.ScheduleRecordFailed,
+                .reconciled, .selection_observed, .selection_deferred => return error.ScheduleRecordFailed,
             }
         }
 

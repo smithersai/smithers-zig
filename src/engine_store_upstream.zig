@@ -42,6 +42,8 @@ pub const writer_fences = @import("engine_store_upstream/writer_fences.zig");
 pub const plan_scheduler = @import("engine_store_upstream/plan_scheduler.zig");
 pub const plan_scheduler_evolution = @import("engine_store_upstream/plan_scheduler_evolution.zig");
 pub const plan_scheduler_journal = @import("engine_store_upstream/plan_scheduler_journal.zig");
+pub const plan_selection = @import("engine_store_upstream/plan_selection.zig");
+pub const plan_selection_store = @import("engine_store_upstream/plan_selection_store.zig");
 pub const reconciliation = @import("engine_store_upstream/reconciliation.zig");
 pub const plan_result_executor = @import("engine_store_upstream/plan_result_executor.zig");
 pub const plan_boundary_executor = @import("engine_store_upstream/plan_boundary_executor.zig");
@@ -54,6 +56,7 @@ test {
     _ = plan_merge_store;
     _ = @import("engine_store_upstream/plan_merge_graph_conformance.zig");
     _ = @import("engine_store_upstream/plan_scheduler_evolution_conformance.zig");
+    _ = @import("engine_store_upstream/plan_selection_conformance.zig");
 }
 
 /// The caller supplies its engine's join rules for execution identity and

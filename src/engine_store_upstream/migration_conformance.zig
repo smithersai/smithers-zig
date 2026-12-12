@@ -46,7 +46,7 @@ pub fn checkFresh(writer: *db.DurableWriter, applied: []const loader.Entry) !voi
         "INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES ('fresh-schema','pending',0,'{\"flowName\":\"Fresh\"}')",
         "INSERT INTO flows_deferred_completions VALUES ('Fresh','fresh-schema','wait','true',NULL,9007199254740991,NULL)",
         "INSERT INTO flows_clock_deadlines VALUES ('Fresh','fresh-schema','clock','wait',9007199254740991,NULL)",
-        "INSERT INTO flows_selection_suspected_edges VALUES ('fresh','leaf',0.5,1,'{}')",
+        "INSERT INTO flows_selection_suspected_edges VALUES ('fresh','leaf',0.5,1,'[]')",
         "INSERT INTO flows_plan_input_heads VALUES ('fresh-schema','p','base',0,'environment',1)",
         "INSERT INTO flows_plan_input_generations VALUES ('fresh-schema','p',0,'{\"fresh\":true}'," ++ digest ++ ")",
         "INSERT INTO flows_plan_merge_intents VALUES ('fresh-schema','stop','{}'," ++ digest ++ ")",

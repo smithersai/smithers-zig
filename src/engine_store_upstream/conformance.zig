@@ -20,6 +20,7 @@ const step_cache_replay = @import("step_cache_replay_conformance.zig");
 const plan_inputs = @import("plan_inputs_conformance.zig");
 const plan_merge_store = @import("plan_merge_store_conformance.zig");
 const plan_scheduler = @import("plan_scheduler_journal_conformance.zig");
+const plan_selection = @import("plan_selection_store_conformance.zig");
 const plan_result = @import("plan_result_executor_conformance.zig");
 const plan_boundary = @import("plan_boundary_executor_conformance.zig");
 const migrations = @import("../migrations.zig");
@@ -95,6 +96,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try compete(allocator, &writer, &other, inspector.service(), .duplicate);
     try compete(allocator, &writer, &other, inspector.service(), .opposite);
     try competeDeferred(allocator, &writer, &other, inspector.service());
+    try plan_selection.verifyCompetition(&writer, &other);
     try approval.runPostgresContention(&writer, &other, inspector.service());
     try human_turn.verifyReopen(&writer, &other);
     var reader: db.DurableWriter = .{ .client = inspector.service(), .allocator = allocator, .io = io, .observer = observer };
@@ -131,6 +133,8 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try plan_inputs.verify(writer);
     try plan_scheduler.verify(writer);
     try plan_scheduler.verifyDeviations(writer);
+    try plan_scheduler.verifySelection(writer);
+    try plan_selection.verify(writer);
     try @import("../plan_store.zig").testing.verify(writer);
     try plan_merge_store.verify(writer);
     try native.plan_merge_commit.testing.verify(writer);
