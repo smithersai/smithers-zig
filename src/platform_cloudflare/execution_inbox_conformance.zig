@@ -126,6 +126,8 @@ pub fn sqliteConformance(allocator: Allocator, io: Io, library_path: []const u8)
     try std.testing.expectEqual(@as(?i64, 400), (try reopened.inspect()).alarm_at);
 
     try racingAnswers(allocator, io, &fixture, &reopened, store.service(), peer_store.service());
+    try update(&writer, "UPDATE flows_runs SET waiting_token=? WHERE run_id='inbox-run'", &.{.{ .text = token }});
+    try waitingAcrossExclusiveCommit(allocator, io, store, b.service(), after);
     try std.testing.expectEqual(@as(i64, 1), try scalar(&writer, "SELECT count(*) FROM flows_deferred_completions WHERE deferred_name='WaitFor/release#2' AND completed_at_ms=500 AND json_extract(exit_json,'$.value') IN (1,2)"));
 
     // Signal persists before waking and remains idempotent after consumption.
@@ -275,6 +277,84 @@ fn racingAnswers(allocator: Allocator, io: Io, fixture: *Fixture, object: *execu
     try std.testing.expect(try second.answer(allocator, io, &person, "release", .{ .integer = 2 }));
     try std.testing.expect(try left.await(io));
 }
+
+/// Forces the rollback-journal read denial on an independent live connection.
+fn waitingAcrossExclusiveCommit(allocator: Allocator, io: Io, store: native.SqliteInbox, peer: db.SqlClient, want: []const u8) !void {
+    var probe: WaitingProbe = .{ .underlying = store.writer.client };
+    var writer: db.DurableWriter = .{
+        .client = probe.service(),
+        .allocator = allocator,
+        .io = io,
+        .observer = observer,
+        .retry = .{ .max_attempts = 1, .delay_ms = 25, .max_delay_ms = 100 },
+    };
+    var observed = store;
+    observed.writer = &writer;
+    const api = observed.service();
+    _ = try peer.execute(allocator, io, "BEGIN EXCLUSIVE", &.{}, null);
+    var held = true;
+    defer if (held) peer.control(io, .rollback) catch |err| std.log.err("releasing inbox peer exclusion: {t}", .{err});
+    _ = try peer.execute(allocator, io, "UPDATE flows_runs SET waiting_token=? WHERE run_id='inbox-run'", &.{.{ .text = want }}, null);
+    try std.testing.expectError(error.InputUnavailable, readWaiting(api, allocator, io));
+
+    writer.retry.max_attempts = 10;
+    probe.busy = .unset;
+    const wait: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+    {
+        var canceled = try io.concurrent(readWaiting, .{ api, allocator, io });
+        defer joinWaiting(&canceled, allocator, io);
+        try probe.busy.waitTimeout(io, wait);
+        if (canceled.cancel(io)) |maybe| {
+            if (maybe) |token| allocator.free(token);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == error.Canceled);
+    }
+
+    probe.busy = .unset;
+    var request = try io.concurrent(readWaiting, .{ api, allocator, io });
+    defer joinWaiting(&request, allocator, io);
+    try probe.busy.waitTimeout(io, wait);
+    try peer.control(io, .commit);
+    held = false;
+    const token = (try request.await(io)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(token);
+    try std.testing.expectEqualStrings(want, token);
+}
+
+fn joinWaiting(request: *Io.Future(inbox.Error!?[]u8), allocator: Allocator, io: Io) void {
+    if (request.any_future == null) return;
+    if (request.cancel(io)) |maybe| {
+        if (maybe) |token| allocator.free(token);
+    } else |err| {
+        if (err != error.Canceled) std.log.err("joining inbox wait observation: {t}", .{err});
+    }
+}
+
+fn readWaiting(api: inbox.Store, allocator: Allocator, io: Io) inbox.Error!?[]u8 {
+    return api.waiting(api.context, allocator, io, run);
+}
+
+const WaitingProbe = struct {
+    underlying: db.SqlClient,
+    busy: Io.Event = .unset,
+
+    fn service(probe: *WaitingProbe) db.SqlClient {
+        return .{ .context = probe, .dialect = .sqlite, .vtable = &.{ .control = control, .execute = execute } };
+    }
+
+    fn control(context: *anyopaque, io: Io, command: db.Command) db.DatabaseError!void {
+        const probe: *WaitingProbe = @ptrCast(@alignCast(context));
+        return probe.underlying.control(io, command);
+    }
+
+    fn execute(context: *anyopaque, allocator: Allocator, io: Io, sql: []const u8, args: []const db.Value, sink: ?db.RowSink) db.DatabaseError!u64 {
+        const probe: *WaitingProbe = @ptrCast(@alignCast(context));
+        return probe.underlying.execute(allocator, io, sql, args, sink) catch |err| {
+            if (err == error.Busy and std.mem.indexOf(u8, sql, "f.waiting_token") != null) probe.busy.set(io);
+            return err;
+        };
+    }
+};
 
 fn observe(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
 

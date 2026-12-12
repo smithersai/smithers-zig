@@ -43,18 +43,36 @@ pub const SqliteInbox = struct {
 
     fn waiting(context: ?*anyopaque, allocator: Allocator, io: Io, id: []const u8) Error!?[]u8 {
         const store = try checked(context, io, id);
-        var row: Waiting = .{ .allocator = allocator, .source = store.scope.source };
-        errdefer if (row.token) |token| allocator.free(token);
-        store.writer.query(
-            \\SELECT s.source, f.waiting_token
-            \\FROM flows_run_source s LEFT JOIN flows_runs f ON f.run_id=?1 AND f.waiting_reason='approval'
-            \\WHERE s.singleton=1
-        , &.{model.text(id)}, .{ .context = &row, .row = Waiting.read }) catch |err| {
-            if (err == error.Constraint and row.changed) return error.InputSourceChanged;
-            return sqlError(err);
-        };
-        if (!row.found) return error.InvalidInputState;
-        return row.token;
+        // A rollback-journal commit can deny a SELECT on a peer connection.
+        // Retry the whole observation, discarding any partial projection.
+        const retry = store.writer.retry;
+        const attempts = @max(retry.max_attempts, 1);
+        const max_delay = @max(retry.max_delay_ms, 1);
+        var delay = @min(@max(retry.delay_ms, 1), max_delay);
+        for (0..attempts) |attempt| {
+            try io.checkCancel();
+            var row: Waiting = .{ .allocator = allocator, .source = store.scope.source };
+            defer if (row.token) |token| allocator.free(token);
+            store.writer.query(
+                \\SELECT s.source, f.waiting_token
+                \\FROM flows_run_source s LEFT JOIN flows_runs f ON f.run_id=?1 AND f.waiting_reason='approval'
+                \\WHERE s.singleton=1
+            , &.{model.text(id)}, .{ .context = &row, .row = Waiting.read }) catch |err| {
+                if (err == error.Busy and attempt + 1 < attempts) {
+                    try io.sleep(.fromMilliseconds(delay), .awake);
+                    delay = @min(delay *| 2, max_delay);
+                    continue;
+                }
+                if (err == error.Busy) std.log.scoped(.cloudflare_execution_inbox).debug("waiting-token read exhausted SQLite retries", .{});
+                if (err == error.Constraint and row.changed) return error.InputSourceChanged;
+                return sqlError(err);
+            };
+            if (!row.found) return error.InvalidInputState;
+            const token = row.token;
+            row.token = null;
+            return token;
+        }
+        return error.InputUnavailable;
     }
 
     fn put(context: ?*anyopaque, allocator: Allocator, io: Io, delivery: inbox.Delivery) Error!inbox.Status {
