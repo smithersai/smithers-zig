@@ -8,6 +8,8 @@ pub const bind = @import("plugin/bind.zig");
 pub const when = @import("plugin/when.zig");
 pub const json_schema = @import("plugin/json_schema.zig");
 pub const keys = @import("plugin/keys.zig");
+pub const contributions = @import("plugin/contribution.zig");
+pub const load = @import("plugin/load.zig");
 pub const hooks = @import("plugin/hooks.zig");
 pub const resolution = @import("plugin/resolve.zig");
 pub const dispatch = @import("plugin/dispatch.zig");
@@ -105,6 +107,7 @@ test {
     _ = when;
     _ = json_schema;
     _ = keys;
+    _ = load;
 }
 
 test "plugin startup honors apply against initial config, hook precedence and lossy observers" {

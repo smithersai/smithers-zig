@@ -70,6 +70,15 @@ const Keyword = enum {
 /// The output owns the resolved tree. Refusals borrow the diagnostics arena.
 /// Additional schemas in the same manifest can debit the same budget.
 pub fn resolve(allocator: Allocator, diagnostics: Allocator, io: Io, input: Json, definitions: Object, at: []const u8, budget: *Budget) Error!Result {
+    return resolveWithin(allocator, diagnostics, io, input, definitions, at, budget, false);
+}
+
+/// Definitions borrow a live, detached manifest admission.
+pub fn resolveAdmitted(allocator: Allocator, diagnostics: Allocator, io: Io, input: Json, definitions: Object, at: []const u8, budget: *Budget) Error!Result {
+    return resolveWithin(allocator, diagnostics, io, input, definitions, at, budget, true);
+}
+
+fn resolveWithin(allocator: Allocator, diagnostics: Allocator, io: Io, input: Json, definitions: Object, at: []const u8, budget: *Budget, admitted: bool) Error!Result {
     try io.checkCancel();
     var original = try bounded.admit(allocator, input, limits, .{});
     defer original.deinit();
@@ -78,16 +87,21 @@ pub fn resolve(allocator: Allocator, diagnostics: Allocator, io: Io, input: Json
         else => original.refused.complaint,
     });
 
-    var definition_limits = limits;
-    definition_limits.max_bytes = maximum_inlined_bytes;
-    definition_limits.max_nodes = maximum_inlined_bytes;
-    var defs = try bounded.admit(allocator, .{ .object = definitions }, definition_limits, .{});
-    defer defs.deinit();
-    if (defs == .refused) return refuse(diagnostics, .invalid, "$defs", defs.refused.complaint);
+    var copied: ?bounded.Result = null;
+    defer if (copied) |*result| result.deinit();
+    const defs = if (admitted) definitions else checked: {
+        var definition_limits = limits;
+        definition_limits.max_bytes = maximum_inlined_bytes;
+        definition_limits.max_nodes = maximum_inlined_bytes;
+        const result = try bounded.admit(allocator, .{ .object = definitions }, definition_limits, .{});
+        copied = result;
+        if (result == .refused) return refuse(diagnostics, .invalid, "$defs", result.refused.complaint);
+        break :checked result.ok.value.object;
+    };
 
     var scratch: std.heap.ArenaAllocator = .init(allocator);
     defer scratch.deinit();
-    var walk: Walk = .{ .arena = scratch.allocator(), .io = io, .definitions = defs.ok.value.object };
+    var walk: Walk = .{ .arena = scratch.allocator(), .io = io, .definitions = defs };
     const value = walk.node(original.ok.value, at, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
