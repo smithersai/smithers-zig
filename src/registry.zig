@@ -17,6 +17,7 @@ pub const module_closure = @import("registry/module_closure.zig");
 pub const module_scan = @import("registry/module_scan.zig");
 pub const module_scan_verify = @import("registry/module_scan_verify.zig");
 pub const module_metadata = @import("registry/module_metadata.zig");
+pub const module_projector = @import("registry/module_projector.zig");
 pub const module_resolver_files = @import("registry/module_resolver_files.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
@@ -340,6 +341,7 @@ test {
     _ = module_scan;
     _ = module_scan_verify;
     _ = module_metadata;
+    _ = module_projector;
     _ = @import("registry/lockfile_scope_conformance.zig");
 }
 
