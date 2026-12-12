@@ -138,7 +138,7 @@ fn observationJson(arena: Allocator, observation: model.Observation) Allocator.E
     return output;
 }
 
-fn aggregateTrials(arena: Allocator, aggregate: trials.Aggregate) Allocator.Error!Json {
+pub fn aggregateTrials(arena: Allocator, aggregate: trials.Aggregate) Allocator.Error!Json {
     var cases: std.json.ObjectMap = .empty;
     for (aggregate.per_case) |case_| try cases.put(arena, case_.name, try trialSummary(arena, case_.summary));
     return object(arena, &.{
@@ -148,7 +148,7 @@ fn aggregateTrials(arena: Allocator, aggregate: trials.Aggregate) Allocator.Erro
     });
 }
 
-fn trialSummary(arena: Allocator, summary: trials.Summary) Allocator.Error!Json {
+pub fn trialSummary(arena: Allocator, summary: trials.Summary) Allocator.Error!Json {
     return object(arena, &.{
         .{ "n", integer(summary.n) },           .{ "passes", integer(summary.passes) }, .{ "rate", num(summary.rate) },
         .{ "passAt1", num(summary.pass_at_1) }, .{ "passAtK", num(summary.pass_at_k) }, .{ "passHatK", num(summary.pass_hat_k) },
