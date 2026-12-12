@@ -6,16 +6,26 @@ const kernel = @import("../kernel.zig");
 const native = @import("../platform_node.zig");
 const registry = @import("../registry.zig");
 const discovery = @import("discovery.zig");
+const local_module = @import("local_module.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Error = registry.DiscoveryError;
 
 pub const LocalDiscovery = struct {
+    pub const StaticModules = local_module.StaticModules;
+
     filesystem: *native.LocalFileSystem,
     ceiling: *const cap.CapabilitySet,
     grants: kernel.GrantStore,
     lockfile_options: registry.lockfiles.Options = .{},
+    static_modules: ?*const StaticModules = null,
+
+    /// Attach the returned projector to the existing Markdown projector's
+    /// opt-in module field. Keep the borrowed config and scope alive through discovery.
+    pub fn moduleProjector(local: *LocalDiscovery, digest: crypto.Digest) ?local_module.ModuleProjector {
+        return .{ .config = local.static_modules orelse return null, .ceiling = local.ceiling, .grants = local.grants, .digest = digest };
+    }
 
     pub fn service(local: *LocalDiscovery) discovery.FileSystem {
         return .{ .context = local, .open = open, .measure_lockfiles = measureLockfiles };
@@ -28,11 +38,17 @@ pub const LocalDiscovery = struct {
     fn pin(local: *LocalDiscovery, allocator: Allocator, io: Io, path: []const u8) kernel.HostError!kernel.Target {
         const request = cap.Capability.init(.@"fs:read", path) catch return error.InvalidResource;
         if (!local.ceiling.allows(request)) return error.PermissionDenied;
+        const target = try local.resolve(allocator, io, path);
+        errdefer target.release(target.context, io);
+        try local.grants.check(local.grants.context, allocator, io, request, .null);
+        return target;
+    }
+
+    fn resolve(local: *LocalDiscovery, allocator: Allocator, io: Io, path: []const u8) kernel.HostError!kernel.Target {
         const fs = local.filesystem.service();
         const target = try fs.resolve(fs.context, allocator, io, local.filesystem.rootPath(), path, .read);
         errdefer target.release(target.context, io);
         if (!std.mem.eql(u8, path, target.resource)) return error.PermissionDenied;
-        try local.grants.check(local.grants.context, allocator, io, request, .null);
         return target;
     }
 
@@ -61,19 +77,31 @@ pub const LocalDiscovery = struct {
         if (source.confinement_root) |boundary| {
             if (!validPath(boundary) or !inside(boundary, source.root)) return error.InvalidRoot;
         }
-        return local.directory(allocator, io, source.root);
+        const modules: ?*const StaticModules = if (local.static_modules) |configured|
+            if (configured.selects(source)) configured else null
+        else
+            null;
+        return local.directory(allocator, io, source.root, source, modules);
     }
 
-    fn directory(local: *LocalDiscovery, allocator: Allocator, io: Io, path: []const u8) Error!discovery.Directory {
-        const target = local.pin(allocator, io, path) catch |err| return switch (err) {
+    fn directory(local: *LocalDiscovery, allocator: Allocator, io: Io, path: []const u8, source: registry.Source, modules: ?*const StaticModules) Error!discovery.Directory {
+        if (modules) |config| try local.authorizeDirectory(allocator, io, source, config, path);
+        const opened = if (modules == null) local.pin(allocator, io, path) else local.resolve(allocator, io, path);
+        const target = opened catch |err| return switch (err) {
             error.InvalidResource => error.RootMissing,
             else => classify(err),
         };
         errdefer target.release(target.context, io);
         const pinned = native.pinnedDirectory(target) catch return error.InvalidRoot;
+        if (modules) |config| try local.authorizeDirectory(allocator, io, source, config, path);
         const state = try allocator.create(Directory);
-        state.* = .{ .allocator = allocator, .local = local, .target = target, .dir = pinned };
+        state.* = .{ .allocator = allocator, .local = local, .target = target, .dir = pinned, .source = source, .modules = modules };
         return .{ .context = state, .path = target.resource, .identity = null, .list = Directory.list, .child = Directory.child, .read = Directory.read, .close = Directory.close };
+    }
+
+    fn authorizeDirectory(local: *LocalDiscovery, allocator: Allocator, io: Io, source: registry.Source, config: *const StaticModules, path: []const u8) Error!void {
+        config.authorize(allocator, io, path) catch |err| return classify(err);
+        config.bind(io, source, local.ceiling, local.grants) catch |err| return classify(err);
     }
 
     fn body(context: ?*anyopaque, allocator: Allocator, io: Io, boundary: []const u8, source: []const u8, limit: usize) registry.RegistryError![]u8 {
@@ -94,17 +122,31 @@ const Directory = struct {
     local: *LocalDiscovery,
     target: kernel.Target,
     dir: Io.Dir,
+    source: registry.Source,
+    modules: ?*const LocalDiscovery.StaticModules,
 
     fn list(context: ?*anyopaque, allocator: Allocator, io: Io, limit: usize) Error![]const discovery.Node {
         const state: *Directory = @ptrCast(@alignCast(context orelse return error.ReadFailed));
+        var entries: std.ArrayList(discovery.Node) = .empty;
+        if (state.modules) |config| {
+            try state.local.authorizeDirectory(allocator, io, state.source, config, state.target.resource);
+            try state.verifyPath(io);
+            try state.listModules(allocator, io, config, &entries, limit);
+            // Module probes can trigger grant changes. Recheck before the
+            // ordinary directory enumeration as a separate operation.
+            try state.local.authorizeDirectory(allocator, io, state.source, config, state.target.resource);
+        }
         const separate = state.dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false }) catch |err| return classify(err);
         defer separate.close(io);
         var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const length = separate.realPath(io, &path_buffer) catch |err| return classify(err);
         if (!std.mem.eql(u8, state.target.resource, path_buffer[0..length])) return error.ReadFailed;
-        var entries: std.ArrayList(discovery.Node) = .empty;
         var iterator = separate.iterate();
+        var examined: usize = 0;
         while (iterator.next(io) catch |err| return classify(err)) |entry| {
+            if (examined >= limit) return error.LimitExceeded;
+            examined += 1;
+            if (state.modules != null and local_module.isModule(entry.name)) continue;
             if (entries.items.len >= limit) return error.LimitExceeded;
             const kind: discovery.NodeKind = switch (entry.kind) {
                 .directory => .directory,
@@ -114,18 +156,56 @@ const Directory = struct {
             };
             try entries.append(allocator, .{ .name = try allocator.dupe(u8, entry.name), .kind = kind });
         }
+        if (state.modules) |config| try state.local.authorizeDirectory(allocator, io, state.source, config, state.target.resource);
         return entries.items;
+    }
+
+    fn listModules(state: *Directory, allocator: Allocator, io: Io, config: *const LocalDiscovery.StaticModules, entries: *std.ArrayList(discovery.Node), limit: usize) Error!void {
+        const fs = config.scope.service();
+        for ([_][]const u8{ "flow.ts", "flow.vibe" }) |name| {
+            const path = try state.lexicalChildPath(allocator, name);
+            defer allocator.free(path);
+            const relative = config.relative(path) catch |err| return classify(err);
+            const kind = fs.kind(fs.context, io, relative) catch |err| switch (err) {
+                error.PermissionDenied => continue,
+                error.UnsafeModulePath => {
+                    if (entries.items.len >= limit) return error.LimitExceeded;
+                    try entries.append(allocator, .{ .name = name, .kind = .outside_root });
+                    continue;
+                },
+                else => return classify(err),
+            };
+            if (kind == .missing) continue;
+            if (entries.items.len >= limit) return error.LimitExceeded;
+            try entries.append(allocator, .{ .name = name, .kind = if (kind == .file) .file else .directory });
+        }
     }
 
     fn child(context: ?*anyopaque, allocator: Allocator, io: Io, name: []const u8) Error!discovery.Directory {
         const state: *Directory = @ptrCast(@alignCast(context orelse return error.ReadFailed));
-        const path = try state.childPath(allocator, io, name);
+        const path = try state.lexicalChildPath(allocator, name);
         defer allocator.free(path);
-        return state.local.directory(allocator, io, path);
+        if (state.modules) |config| try state.local.authorizeDirectory(allocator, io, state.source, config, path);
+        try state.verifyPath(io);
+        return state.local.directory(allocator, io, path, state.source, state.modules);
     }
 
     fn read(context: ?*anyopaque, allocator: Allocator, io: Io, name: []const u8, limit: usize) Error![]const u8 {
         const state: *Directory = @ptrCast(@alignCast(context orelse return error.ReadFailed));
+        if (state.modules) |config| {
+            try state.local.authorizeDirectory(allocator, io, state.source, config, state.target.resource);
+            if (local_module.isModule(name)) {
+                const path = try state.lexicalChildPath(allocator, name);
+                defer allocator.free(path);
+                const relative = config.relative(path) catch |err| return classify(err);
+                try state.verifyPath(io);
+                const fs = config.scope.service();
+                return (fs.read(fs.context, allocator, io, relative, limit) catch |err| switch (err) {
+                    error.ModuleFileTooLarge => return error.LimitExceeded,
+                    else => return classify(err),
+                }) orelse error.ReadFailed;
+            }
+        }
         const path = try state.childPath(allocator, io, name);
         defer allocator.free(path);
         const target = state.local.pin(allocator, io, path) catch |err| return classify(err);
@@ -135,11 +215,21 @@ const Directory = struct {
     }
 
     fn childPath(state: *Directory, allocator: Allocator, io: Io, name: []const u8) Error![]u8 {
-        if (name.len == 0 or std.mem.findAny(u8, name, "/\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.ReadFailed;
+        const path = try state.lexicalChildPath(allocator, name);
+        errdefer allocator.free(path);
+        try state.verifyPath(io);
+        return path;
+    }
+
+    fn verifyPath(state: *const Directory, io: Io) Error!void {
         var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const length = state.dir.realPath(io, &buffer) catch |err| return classify(err);
-        const path = buffer[0..length];
-        if (!std.mem.eql(u8, state.target.resource, path)) return error.ReadFailed;
+        if (!std.mem.eql(u8, state.target.resource, buffer[0..length])) return error.ReadFailed;
+    }
+
+    fn lexicalChildPath(state: *const Directory, allocator: Allocator, name: []const u8) Error![]u8 {
+        if (name.len == 0 or std.mem.findAny(u8, name, "/\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.ReadFailed;
+        const path = state.target.resource;
         return std.mem.concat(allocator, u8, &.{ path, if (path.len == 1) "" else "/", name });
     }
 
@@ -213,6 +303,10 @@ fn bodyError(err: kernel.HostError) registry.RegistryError {
         error.Canceled => error.Canceled,
         else => error.BodyUnavailable,
     };
+}
+
+test {
+    _ = @import("local_module_conformance.zig");
 }
 
 test "local discovery uses directory and leaf grants and denies unconfined body paths" {

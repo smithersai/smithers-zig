@@ -69,31 +69,21 @@ pub const Scope = struct {
         return .{ .context = scope, .kind = kind, .read = read };
     }
 
-    fn kind(context: ?*anyopaque, io: Io, relative: []const u8) Error!files.Kind {
-        const scope: *Scope = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
-        try scope.authorize(scope.allocator, io, relative);
+    /// Bind a production discovery source to the same physical directory and
+    /// authority ports as the caller. An injected fixture cannot satisfy it.
+    pub fn bindLocal(scope: *const Scope, io: Io, absolute_root: []const u8, ceiling: *const cap.CapabilitySet, grants: kernel.GrantStore) Error!void {
+        if (scope.backend != .pinned or !std.mem.eql(u8, scope.root_label, absolute_root) or
+            !std.mem.eql(u8, scope.backend.pinned.physical, absolute_root) or scope.ceiling != ceiling or
+            scope.grants.context != grants.context or scope.grants.check != grants.check)
+            return error.PermissionDenied;
         try scope.check(io);
-        const backend = scope.fileSystem();
-        const found = try backend.kind(backend.context, io, relative);
-        try scope.check(io);
-        return found;
     }
 
-    fn read(context: ?*anyopaque, allocator: Allocator, io: Io, relative: []const u8, maximum: usize) Error!?[]u8 {
-        const scope: *Scope = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
-        try scope.authorize(allocator, io, relative);
-        try scope.check(io);
-        const backend = scope.fileSystem();
-        const bytes = try backend.read(backend.context, allocator, io, relative, maximum);
-        errdefer if (bytes) |value| allocator.free(value);
-        try scope.check(io);
-        if (bytes) |value| if (value.len > maximum) return error.ModuleFileTooLarge;
-        return bytes;
-    }
-
-    fn authorize(scope: *const Scope, allocator: Allocator, io: Io, relative: []const u8) Error!void {
-        if (!validRoot(scope.root_label) or !files.validRelative(relative)) return error.InvalidModulePath;
-        const separator = if (scope.root_label.len == 1) "" else "/";
+    /// Check current authority without touching the filesystem. An empty
+    /// relative path names the scoped root directory itself.
+    pub fn checkAuthority(scope: *const Scope, allocator: Allocator, io: Io, relative: []const u8) Error!void {
+        if (!validRoot(scope.root_label) or (relative.len != 0 and !files.validRelative(relative))) return error.InvalidModulePath;
+        const separator = if (scope.root_label.len == 1 or relative.len == 0) "" else "/";
         if (scope.root_label.len +| separator.len +| relative.len > Dir.max_path_bytes) return error.InvalidModulePath;
         try io.checkCancel();
         const path = try std.mem.concat(allocator, u8, &.{ scope.root_label, separator, relative });
@@ -106,6 +96,32 @@ pub const Scope = struct {
             else => return error.ModuleFileUnreadable,
         };
         try io.checkCancel();
+    }
+
+    fn kind(context: ?*anyopaque, io: Io, relative: []const u8) Error!files.Kind {
+        const scope: *Scope = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
+        if (relative.len == 0) return error.InvalidModulePath;
+        try scope.checkAuthority(scope.allocator, io, relative);
+        try scope.check(io);
+        const backend = scope.fileSystem();
+        const found = try backend.kind(backend.context, io, relative);
+        try scope.checkAuthority(scope.allocator, io, relative);
+        try scope.check(io);
+        return found;
+    }
+
+    fn read(context: ?*anyopaque, allocator: Allocator, io: Io, relative: []const u8, maximum: usize) Error!?[]u8 {
+        const scope: *Scope = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
+        if (relative.len == 0) return error.InvalidModulePath;
+        try scope.checkAuthority(allocator, io, relative);
+        try scope.check(io);
+        const backend = scope.fileSystem();
+        const bytes = try backend.read(backend.context, allocator, io, relative, maximum);
+        errdefer if (bytes) |value| allocator.free(value);
+        try scope.checkAuthority(allocator, io, relative);
+        try scope.check(io);
+        if (bytes) |value| if (value.len > maximum) return error.ModuleFileTooLarge;
+        return bytes;
     }
 
     fn check(scope: *const Scope, io: Io) Error!void {

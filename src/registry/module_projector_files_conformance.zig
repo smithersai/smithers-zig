@@ -12,6 +12,7 @@ const io = std.testing.io;
 const Trace = struct {
     denied: ?[]const u8 = null,
     moved_at: ?usize = null,
+    revoke_on_read: bool = false,
     permission_calls: usize = 0,
     identity_calls: usize = 0,
     stat_calls: usize = 0,
@@ -47,6 +48,7 @@ const Trace = struct {
         const self: *Trace = @ptrCast(@alignCast(raw.?));
         self.read_calls += 1;
         try self.record(path);
+        if (self.revoke_on_read) self.denied = self.last_grant[0..self.grant_len];
         if (std.mem.endsWith(u8, path, "package.json")) return null;
         const bytes = "fixture";
         if (bytes.len > max) return error.ModuleFileTooLarge;
@@ -118,7 +120,7 @@ test "placement-scoped module files refuse denied config as authority failure an
     try std.testing.expectError(error.PermissionDenied, port.resolve(allocator, io, "task/flow.ts", "effect/Effect"));
     // The authorized missing task/package.json is visited first. Denial of
     // the root config ends resolution before tsconfig or host fallback.
-    try std.testing.expectEqual(@as(usize, 2), trace.permission_calls);
+    try std.testing.expectEqual(@as(usize, 3), trace.permission_calls);
     try std.testing.expectEqual(@as(usize, 1), trace.read_calls);
     try std.testing.expectEqual(@as(usize, 2), trace.identity_calls);
     try std.testing.expectEqual(@as(usize, 0), trace.stat_calls);
@@ -136,6 +138,19 @@ test "placement-scoped module files discard read bytes if the observed identity 
     const fs = scope.service();
     try std.testing.expectError(error.ModuleFileChanged, fs.read(fs.context, allocator, io, "task/readable.ts", 8));
     try std.testing.expectEqual(@as(usize, 1), trace.read_calls);
+}
+
+test "placement-scoped module files discard bytes if the grant is revoked during a read" {
+    const allowed = try cap.CapabilityPattern.init(.@"fs:read", "/workspace/allowed/**");
+    var ceiling = try cap.CapabilitySet.fromPatterns(allocator, &.{allowed});
+    defer ceiling.deinit();
+    var trace: Trace = .{ .revoke_on_read = true };
+    var scope = trace.scope(&ceiling);
+    defer scope.deinit();
+    const fs = scope.service();
+    try std.testing.expectError(error.PermissionDenied, fs.read(fs.context, allocator, io, "task/readable.ts", 8));
+    try std.testing.expectEqual(@as(usize, 1), trace.read_calls);
+    try std.testing.expectEqual(@as(usize, 2), trace.permission_calls);
 }
 
 test "placement-scoped module files bind the physical directory and refuse a renamed root" {
