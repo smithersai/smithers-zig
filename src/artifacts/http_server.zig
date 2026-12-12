@@ -31,6 +31,7 @@ pub const Request = struct {
     /// The raw query component after the separating question mark.
     query: []const u8 = "",
     headers: []const remote.Header = &.{},
+    /// Trusted mount evidence used only by the proof-based authority path.
     proof: Proof = null,
     /// Ownership transfers to handle. Every exit releases the request body.
     body: ?r2.Body = null,
@@ -51,7 +52,16 @@ pub const Grant = struct {
 };
 pub const Authority = struct {
     context: ?*anyopaque,
-    authorize: *const fn (?*anyopaque, Io, Io.Timeout, []const u8, std.http.Method, Proof) Error!Admission,
+    /// Configure exactly one callback. Header admission never receives a proof.
+    authorize: ?*const fn (?*anyopaque, Io, Io.Timeout, []const u8, std.http.Method, Proof) Error!Admission = null,
+    authorize_headers: ?*const fn (?*anyopaque, Io, Io.Timeout, []const u8, std.http.Method, []const remote.Header) Error!Admission = null,
+
+    fn admit(authority: Authority, io: Io, timeout: Io.Timeout, namespace: []const u8, request: Request) Error!Admission {
+        if ((authority.authorize == null) == (authority.authorize_headers == null)) return error.InvalidConfiguration;
+        if (authority.authorize_headers) |check|
+            return check(authority.context, io, timeout, namespace, request.method, request.headers);
+        return authority.authorize.?(authority.context, io, timeout, namespace, request.method, request.proof);
+    }
 };
 pub const Budget = struct {
     context: ?*anyopaque,
@@ -191,7 +201,8 @@ pub const Server = struct {
     /// Namespace and callbacks borrow the host scope. Keep this server alive
     /// until every accepted request and returned response has been released.
     pub fn init(namespace: []const u8, backend: Backend, authority: Authority, budget: ?Budget, limits: Limits) Error!Server {
-        if (namespace.len == 0 or namespace.len > 1024 or !std.unicode.utf8ValidateSlice(namespace) or
+        if ((authority.authorize == null) == (authority.authorize_headers == null) or
+            namespace.len == 0 or namespace.len > 1024 or !std.unicode.utf8ValidateSlice(namespace) or
             std.mem.findScalar(u8, namespace, 0) != null or limits.max_artifact_bytes == 0 or
             limits.max_artifact_bytes > r2.max_artifact_bytes or limits.total == 0 or limits.downloads == 0 or
             limits.uploads == 0 or limits.probes == 0 or limits.action_publications == 0 or limits.body_total_ms <= 0 or limits.body_idle_ms <= 0 or limits.dependency_ms <= 0)
@@ -249,7 +260,7 @@ pub const Server = struct {
     fn route(server: *Server, runtime: Runtime, allocator: Allocator, request: Request, permit: *Permit) Error!Response {
         const bounded = runtime.bounded(server.limits.dependency_ms);
         try ready(bounded);
-        const grant = switch (try server.authority.authorize(server.authority.context, bounded.io, bounded.timeout, server.namespace, request.method, request.proof)) {
+        const grant = switch (try server.authority.admit(bounded.io, bounded.timeout, server.namespace, request)) {
             .unauthenticated => return .{ .status = 401, .www_authenticate = "Bearer realm=\"smithers-build-cache\"" },
             .forbidden => return forbidden(),
             .allowed => |value| value,

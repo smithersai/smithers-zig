@@ -10,6 +10,7 @@ pub const remote = @import("artifacts/remote.zig");
 pub const r2 = @import("artifacts/r2.zig");
 pub const action_cache = @import("artifacts/action_cache.zig");
 pub const d1_action_cache = @import("artifacts/d1_action_cache.zig");
+pub const hosted_authority = @import("artifacts/hosted_authority.zig");
 pub const http_server = @import("artifacts/http_server.zig");
 pub const immutable = @import("artifacts/immutable.zig");
 pub const ArtifactStoreError = contract.ArtifactStoreError;
@@ -34,6 +35,7 @@ pub const testing = struct {
 
 test {
     _ = @import("artifacts/d1/conformance.zig");
+    _ = @import("artifacts/hosted_authority_conformance.zig");
     _ = @import("artifacts/r2_conformance.zig");
     _ = @import("artifacts/http_server_conformance.zig");
 }
