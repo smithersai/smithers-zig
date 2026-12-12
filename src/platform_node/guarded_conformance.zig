@@ -1,4 +1,8 @@
 const std = @import("std");
+
+test {
+    _ = @import("directory_rename_conformance.zig");
+}
 const builtin = @import("builtin");
 const node = @import("../platform_node.zig");
 const bun = @import("../platform_bun.zig");

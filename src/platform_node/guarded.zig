@@ -9,6 +9,7 @@ const directory_read = @import("directory_read.zig");
 const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
 const removal = @import("removal.zig");
+const directory_rename = @import("directory_rename.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -62,6 +63,9 @@ pub const GuardedFileSystem = struct {
     remover: removal.Remover = .native,
     directory_sync: publication.DirectorySync = .native,
     observer: ?publication.Observer = null,
+
+    pub const DirectoryRenameAuthority = directory_rename.Authority;
+    pub const DirectoryRenamePolicy = directory_rename.PolicySource;
 
     pub fn stat(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8) Error!metadata.Info {
         const path = try service.absolute(allocator, name);
@@ -222,19 +226,8 @@ pub const GuardedFileSystem = struct {
         defer source.deinit(allocator, io);
         var target = try service.locate(allocator, io, target_path);
         defer target.deinit(allocator, io);
-        try service.authorize(allocator, io, .@"fs:read", source.resource);
-        _ = try service.verify(allocator, io, source_path, source);
-        try service.authorize(allocator, io, .@"fs:write", source.resource);
-        _ = try service.verify(allocator, io, source_path, source);
-        try service.authorize(allocator, io, .@"fs:write", target.resource);
-        _ = try service.verify(allocator, io, target_path, target);
-
-        // The filesystem may resolve the destination to an existing name with
-        // different spelling. Publication can still create the requested name.
+        try service.authorizeRename(allocator, io, source_path, source, target_path, target);
         const requested = std.fs.path.basename(target_path);
-        const destination = try std.fs.path.join(allocator, &.{ target.parent.resource, requested });
-        defer allocator.free(destination);
-        if (!eql(u8, destination, target.resource)) try service.authorize(allocator, io, .@"fs:write", destination);
 
         const from_dir = try publication.syncable(try filesystem.pinnedDirectory(source.parent), io);
         defer from_dir.close(io);
@@ -263,6 +256,107 @@ pub const GuardedFileSystem = struct {
         publication.verifyDirectory(to_dir, io, target.parent.resource) catch return service.uncertain(.validate);
         const current = service.measure(io, to_dir, std.mem.sliceTo(&new_name, 0)) catch return service.uncertain(.validate);
         if (!sameEntry(current, moved)) return service.uncertain(.validate);
+    }
+
+    /// Move an isolated subtree to an absent destination, retaining its inode
+    /// and contents. The authority covers effects on every descendant.
+    pub fn renameDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, authority: DirectoryRenameAuthority, from: []const u8, to: []const u8) Error!void {
+        const source_path = try service.absolute(allocator, from);
+        defer allocator.free(source_path);
+        const target_path = try service.absolute(allocator, to);
+        defer allocator.free(target_path);
+        const root = service.root.rootPath();
+        if (eql(u8, source_path, root) or eql(u8, target_path, root)) return error.PermissionDenied;
+        try service.verifyBoundary(io);
+        const root_info = (try service.measure(io, service.root.root, ".")) orelse return error.PermissionDenied;
+
+        var source = try service.locate(allocator, io, source_path);
+        defer source.deinit(allocator, io);
+        var target = try service.locate(allocator, io, target_path);
+        defer target.deinit(allocator, io);
+        if (filesystem.relative(source.resource, target.resource) != null or
+            filesystem.relative(target.resource, source.resource) != null) return error.PermissionDenied;
+        try service.authorizeRename(allocator, io, source_path, source, target_path, target);
+        const moved = source.info orelse return error.NotFound;
+        if (moved.kind != .directory) return error.PermissionDenied;
+        if (target.info != null) return error.AlreadyExists;
+        if (moved.identity.device != root_info.identity.device or source.parent_id.device != root_info.identity.device or
+            target.parent_id.device != root_info.identity.device) return error.PermissionDenied;
+
+        const from_dir = try publication.syncable(try filesystem.pinnedDirectory(source.parent), io);
+        defer from_dir.close(io);
+        const to_dir = try publication.syncable(try filesystem.pinnedDirectory(target.parent), io);
+        defer to_dir.close(io);
+        const old_buffer = std.posix.toPosixPath(std.fs.path.basename(source.resource)) catch return error.ResourceLimit;
+        const new_buffer = std.posix.toPosixPath(std.fs.path.basename(target.resource)) catch return error.ResourceLimit;
+        const old_name = std.mem.sliceTo(&old_buffer, 0);
+        const new_name = std.mem.sliceTo(&new_buffer, 0);
+        const subtree = from_dir.openDir(io, old_name, .{ .follow_symlinks = false }) catch |err| return publication.ioError(err);
+        defer subtree.close(io);
+        if (!sameEntry(moved, try service.measure(io, subtree, "."))) return error.PermissionDenied;
+        const isolation = authority.isolation;
+        try isolation.check(isolation.context, allocator, io, root, service.root.root, root_info.identity);
+        try directory_rename.authorize(allocator, io, authority.policy, service.ceiling, source.resource, target.resource);
+
+        try io.checkCancel();
+        const shield = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(shield);
+        try service.verifyBoundary(io);
+        if (!sameEntry(root_info, try service.measure(io, service.root.root, "."))) return error.PermissionDenied;
+        _ = try service.verify(allocator, io, source_path, source);
+        _ = try service.verify(allocator, io, target_path, target);
+        try service.verifyRenameParent(io, from_dir, source);
+        try service.verifyRenameParent(io, to_dir, target);
+        if (!sameEntry(moved, try service.measure(io, from_dir, old_name)) or
+            !sameEntry(moved, try service.measure(io, subtree, ".")) or
+            try service.measure(io, to_dir, new_name) != null) return error.PermissionDenied;
+        try service.renamer.move(service.renamer.context, io, from_dir, old_name, to_dir, new_name, .exclusive);
+
+        const source_sync = service.directory_sync.run(io, from_dir);
+        const target_sync = service.directory_sync.run(io, to_dir);
+        source_sync catch return service.uncertain(.flush);
+        target_sync catch return service.uncertain(.flush);
+        service.verifyBoundary(io) catch return service.uncertain(.validate);
+        service.verifyRenameParent(io, from_dir, source) catch return service.uncertain(.validate);
+        service.verifyRenameParent(io, to_dir, target) catch return service.uncertain(.validate);
+        const old = service.measure(io, from_dir, old_name) catch return service.uncertain(.validate);
+        const new = service.measure(io, to_dir, new_name) catch return service.uncertain(.validate);
+        const held = service.measure(io, subtree, ".") catch return service.uncertain(.validate);
+        if (old != null or !sameEntry(moved, new) or !sameEntry(moved, held)) return service.uncertain(.validate);
+    }
+
+    fn verifyRenameParent(service: GuardedFileSystem, io: Io, dir: Dir, entry: Entry) Error!void {
+        try publication.verifyDirectory(dir, io, entry.parent.resource);
+        const info = (try service.measure(io, dir, ".")) orelse return error.PermissionDenied;
+        if (info.kind != .directory or !sameIdentity(entry.parent_id, info.identity)) return error.PermissionDenied;
+        const relative = filesystem.relative(service.root.rootPath(), entry.parent.resource) orelse return error.PermissionDenied;
+        var current = service.root.root.openDir(io, ".", .{ .follow_symlinks = false }) catch |err| return publication.ioError(err);
+        defer current.close(io);
+        var parts = std.mem.tokenizeScalar(u8, relative, '/');
+        while (parts.next()) |part| {
+            const child = current.openDir(io, part, .{ .follow_symlinks = false }) catch |err| return publication.ioError(err);
+            current.close(io);
+            current = child;
+            const ancestor = (try service.measure(io, current, ".")) orelse return error.PermissionDenied;
+            if (ancestor.kind != .directory or ancestor.identity.device != entry.parent_id.device) return error.PermissionDenied;
+        }
+        if (!sameEntry(info, try service.measure(io, current, "."))) return error.PermissionDenied;
+    }
+
+    fn authorizeRename(service: GuardedFileSystem, allocator: Allocator, io: Io, source_path: []const u8, source: Entry, target_path: []const u8, target: Entry) Error!void {
+        try service.authorize(allocator, io, .@"fs:read", source.resource);
+        _ = try service.verify(allocator, io, source_path, source);
+        try service.authorize(allocator, io, .@"fs:write", source.resource);
+        _ = try service.verify(allocator, io, source_path, source);
+        try service.authorize(allocator, io, .@"fs:write", target.resource);
+        _ = try service.verify(allocator, io, target_path, target);
+
+        // A filesystem may resolve an existing destination spelling
+        // differently from the explicitly requested name.
+        const requested = std.fs.path.basename(target_path);
+        const destination = try std.fs.path.join(allocator, &.{ target.parent.resource, requested });
+        defer allocator.free(destination);
+        if (!eql(u8, destination, target.resource)) try service.authorize(allocator, io, .@"fs:write", destination);
     }
 
     fn absolute(service: GuardedFileSystem, allocator: Allocator, name: []const u8) Error![]u8 {
