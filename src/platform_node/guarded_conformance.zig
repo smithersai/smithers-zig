@@ -4,6 +4,7 @@ test {
     _ = @import("directory_rename_conformance.zig");
     _ = @import("directory_create_conformance.zig");
     _ = @import("file_copy_conformance.zig");
+    _ = @import("recursive_removal_conformance.zig");
 }
 const builtin = @import("builtin");
 const node = @import("../platform_node.zig");

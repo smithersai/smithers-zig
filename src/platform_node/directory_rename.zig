@@ -17,7 +17,7 @@ pub const Authority = struct {
         context: ?*anyopaque,
         /// Attest that this exact held root and its descendants are isolated.
         /// Namespace and mount changes from other writers must be excluded
-        /// across verification and rename, including through aliases.
+        /// across verification and publication, including through aliases.
         check: *const fn (?*anyopaque, Allocator, Io, []const u8, Io.Dir, metadata.Identity) kernel.HostError!void,
     };
 };
@@ -55,6 +55,15 @@ pub fn authorize(allocator: Allocator, io: Io, policy_source: PolicySource, ceil
         if (!covers(ceiling.groups, content) or !covers(policy.ceiling.groups, content) or restricts(&policy.groups, content))
             return error.PermissionDenied;
     }
+}
+
+pub fn authorizeRemoval(allocator: Allocator, io: Io, source: PolicySource, path: []const u8) kernel.HostError!void {
+    var policy = try source.snapshot(source.context, allocator, io);
+    defer policy.deinit();
+    const pattern = try std.mem.concat(allocator, u8, &.{ path, "/**" });
+    defer allocator.free(pattern);
+    const content = Pattern.init(.@"fs:write", pattern) catch return error.PermissionDenied;
+    if (restricts(&policy.groups, content)) return error.PermissionDenied;
 }
 
 /// Smithers evaluates restrictions against potential descendants, including

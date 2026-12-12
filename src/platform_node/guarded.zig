@@ -9,6 +9,7 @@ const directory_read = @import("directory_read.zig");
 const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
 const removal = @import("removal.zig");
+const recursive_removal = @import("recursive_removal.zig");
 const directory_rename = @import("directory_rename.zig");
 const directory_create = @import("directory_create.zig");
 const file_copy = @import("file_copy.zig");
@@ -78,6 +79,10 @@ pub const GuardedFileSystem = struct {
     pub const DirectoryRecovery = directory_create.Recovery;
     pub const CopyFileIsolation = file_copy.Isolation;
     pub const CopyFileOptions = file_copy.Options;
+    pub const RecursiveRemoval = recursive_removal.Receipt;
+    pub const RecursiveRemovalEvidence = recursive_removal.Evidence;
+    pub const RecursiveRemovalError = recursive_removal.Error;
+    pub const RecursiveRemovalOptions = recursive_removal.Options;
 
     pub fn makeDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, options: MakeDirectoryOptions) DirectoryCreationError!DirectoryCreation {
         return service.creation().make(allocator, io, name, options);
@@ -85,6 +90,27 @@ pub const GuardedFileSystem = struct {
 
     pub fn recoverDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, evidence: *const DirectoryRecovery) DirectoryCreationError!void {
         return service.creation().recover(allocator, io, evidence);
+    }
+
+    pub fn removeRecursive(service: GuardedFileSystem, allocator: Allocator, io: Io, authority: DirectoryRenameAuthority, name: []const u8, options: RecursiveRemovalOptions) RecursiveRemovalError!RecursiveRemoval {
+        return service.recursiveRemoval().remove(allocator, io, authority, name, options);
+    }
+
+    pub fn recoverRemoval(service: GuardedFileSystem, allocator: Allocator, io: Io, isolation: DirectoryRenameAuthority.Isolation, evidence: RecursiveRemovalEvidence) RecursiveRemovalError!void {
+        return service.recursiveRemoval().recover(allocator, io, isolation, evidence);
+    }
+
+    fn recursiveRemoval(service: GuardedFileSystem) recursive_removal.Service {
+        return .{
+            .root = service.root,
+            .ceiling = service.ceiling,
+            .grants = service.grants,
+            .probe = service.probe,
+            .pins = service.mutator,
+            .remover = service.remover,
+            .directory_sync = service.directory_sync,
+            .observer = service.observer,
+        };
     }
 
     /// Copies a bounded regular-file snapshot within the isolated root.
