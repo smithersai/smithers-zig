@@ -11,6 +11,7 @@ pub const RemoveOptions = node.RemoveOptions;
 pub const ReadDirectoryOptions = node.ReadDirectoryOptions;
 pub const DirectoryListing = node.DirectoryListing;
 pub const DirectoryEntries = node.DirectoryEntries;
+pub const directory_watch = node.directory_watch;
 pub const TrustedProcess = node.TrustedProcess;
 pub const ProcessProgram = node.ProcessProgram;
 pub const ProcessPort = node.ProcessPort;
