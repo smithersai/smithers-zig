@@ -14,6 +14,7 @@ pub const watch = @import("control/watch.zig");
 pub const cancel = @import("control/cancel.zig");
 pub const steer = @import("control/steer.zig");
 pub const signal = @import("control/signal.zig");
+pub const signal_delivery = @import("control/signal_delivery.zig");
 pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");

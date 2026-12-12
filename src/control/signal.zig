@@ -17,6 +17,13 @@ const SqlError = database.DatabaseError;
 pub const Error = Allocator.Error || Io.Cancelable;
 pub const Result = union(enum) { receipt: json.Json, fail: protocol.ControlError };
 
+pub const DeliveryOutcome = enum { pending, delivered, no_match, unauthorized, terminal, missing };
+pub const DeliveryError = Error || error{SignalDeliveryFailed};
+pub const Delivery = struct {
+    context: *const anyopaque,
+    deliver: *const fn (*const anyopaque, Allocator, Io, []const u8) DeliveryError!DeliveryOutcome,
+};
+
 pub const Signal = struct {
     name: []const u8,
     payload: json.Json,
@@ -51,6 +58,7 @@ pub const SqliteService = struct {
     store: runs.RunStore,
     history: *journal.SqliteStore,
     redactor: journal.Redactor,
+    delivery: ?Delivery = null,
 
     pub fn service(value: *const SqliteService) Port {
         return .{ .context = value, .submit = begin };
@@ -89,7 +97,17 @@ pub const SqliteService = struct {
             if (err != error.RollbackFailed) if (op.refusal) |fault| return .{ .fail = fault };
             return hostError(err);
         };
-        return op.result orelse persistence();
+        const result = op.result orelse return persistence();
+        if (op.pending) if (value.delivery) |driver| {
+            const outcome = driver.deliver(driver.context, arena, io, identity.key) catch |err| return hostError(err);
+            switch (outcome) {
+                .unauthorized => return .{ .fail = .{ .Unauthorized = {} } },
+                .no_match => return .{ .fail = .{ .NoMatchingWait = .{ .runId = input.run_id, .waitName = input.signal.name } } },
+                .missing => return persistence(),
+                .terminal, .delivered, .pending => {},
+            }
+        };
+        return result;
     }
 };
 
@@ -151,7 +169,7 @@ pub const Inbox = struct {
             else => null,
         };
         if (token) |value| if (!identifier(value, 4096)) return error.InvalidStatement;
-        var operation: Settle = .{ .id = id, .change = change, .token = token };
+        var operation: Settle = .{ .id = id, .change = change };
         try inbox.writer.write(.{ .context = &operation, .run = Settle.run });
         return operation.changed;
     }
@@ -165,45 +183,58 @@ const Bind = struct {
 
     fn run(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const op: *Bind = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-        _ = try tx.execute(
-            "UPDATE control_signal_commands SET wait_token=?2 WHERE command_id=?1 AND wait_token IS NULL AND state='pending' " ++
-                "AND NOT EXISTS(SELECT 1 FROM control_signal_commands WHERE wait_token=?2)",
-            &.{ .{ .text = op.id }, .{ .text = op.token } },
-            null,
-        );
-        const command = try readCommand(tx, op.arena, op.id) orelse return error.Schema;
-        op.bound = command.token;
+        op.bound = try bindWait(tx, op.arena, op.id, op.token);
     }
 };
+
+pub fn bindWait(tx: *database.Transaction, arena: Allocator, id: []const u8, token: []const u8) SqlError!?[]const u8 {
+    if (!identifier(token, 4096)) return error.InvalidStatement;
+    _ = try tx.execute(
+        "UPDATE control_signal_commands SET wait_token=?2 WHERE command_id=?1 AND wait_token IS NULL AND state='pending' " ++
+            "AND NOT EXISTS(SELECT 1 FROM control_signal_commands WHERE wait_token=?2)",
+        &.{ .{ .text = id }, .{ .text = token } },
+        null,
+    );
+    const command = try readCommand(tx, arena, id) orelse return error.Schema;
+    return command.token;
+}
 
 const Settle = struct {
     id: []const u8,
     change: Inbox.Settlement,
-    token: ?[]const u8,
     changed: bool = false,
 
     fn run(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const op: *Settle = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-        const status: State = switch (op.change) {
-            .delivered => .delivered,
-            .terminal => .terminal,
-            .no_match, .unauthorized => .rejected,
-        };
-        const count = try tx.execute(
-            "UPDATE control_signal_commands SET state=?2,rejection=?3 WHERE command_id=?1 AND state='pending' " ++
-                "AND (?4 IS NULL OR wait_token=?4)",
-            &.{
-                .{ .text = op.id },
-                .{ .text = @tagName(status) },
-                if (op.change == .unauthorized) .{ .text = "unauthorized" } else .null,
-                if (op.token) |token| .{ .text = token } else .null,
-            },
-            null,
-        );
-        if (count > 1) return error.Schema;
-        op.changed = count == 1;
+        op.changed = try settleWait(tx, op.id, op.change);
     }
 };
+
+pub fn settleWait(tx: *database.Transaction, id: []const u8, change: Inbox.Settlement) SqlError!bool {
+    const expected = switch (change) {
+        .delivered => |value| value,
+        else => null,
+    };
+    if (expected) |value| if (!identifier(value, 4096)) return error.InvalidStatement;
+    const status: State = switch (change) {
+        .delivered => .delivered,
+        .terminal => .terminal,
+        .no_match, .unauthorized => .rejected,
+    };
+    const count = try tx.execute(
+        "UPDATE control_signal_commands SET state=?2,rejection=?3 WHERE command_id=?1 AND state='pending' " ++
+            "AND (?4 IS NULL OR wait_token=?4)",
+        &.{
+            .{ .text = id },
+            .{ .text = @tagName(status) },
+            if (change == .unauthorized) .{ .text = "unauthorized" } else .null,
+            if (expected) |token| .{ .text = token } else .null,
+        },
+        null,
+    );
+    if (count > 1) return error.Schema;
+    return count == 1;
+}
 
 const Single = struct {
     arena: Allocator,
@@ -237,7 +268,7 @@ const Commands = struct {
     }
 };
 
-fn readCommand(tx: *database.Transaction, arena: Allocator, id: []const u8) SqlError!?Command {
+pub fn readCommand(tx: *database.Transaction, arena: Allocator, id: []const u8) SqlError!?Command {
     var rows: Single = .{ .arena = arena };
     _ = try tx.execute(selection ++ "WHERE command_id=?1", &.{.{ .text = id }}, .{ .context = &rows, .row = Single.read });
     return rows.command;
@@ -290,11 +321,13 @@ const Operation = struct {
     stamp: i64,
     signal: []const u8,
     identity: MutationIdentity,
+    pending: bool = false,
     refusal: ?protocol.ControlError = null,
     result: ?Result = null,
 
     fn run(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const op: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        op.pending = false;
         op.refusal = null;
         op.result = null;
         const backing: engine_store.TransactionStore = .{ .transaction = tx };
@@ -356,6 +389,7 @@ const Operation = struct {
         if (!std.mem.eql(u8, key, op.input.key)) return error.Schema;
         const command = try readCommand(tx, arena, op.identity.key) orelse return error.Schema;
         if (!try op.same(command)) return error.Schema;
+        op.pending = command.state == .pending;
         op.result = try op.outcome(command, "AlreadyApplied");
     }
 
@@ -395,6 +429,7 @@ const Operation = struct {
         }) catch |err| return sql.sqlError(err);
         _ = op.service.history.appendInTransaction(tx, event, .unfenced, history.fingerprint()) catch |err| return sql.sqlError(err);
         try op.record(tx, try op.accepted("Accepted"));
+        op.pending = command.state == .pending;
         op.result = try op.outcome(command, "Accepted");
     }
 
