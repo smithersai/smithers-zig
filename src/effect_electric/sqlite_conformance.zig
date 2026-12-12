@@ -403,7 +403,14 @@ pub fn progressiveSubset(allocator: Allocator, io: Io, library_path: []const u8)
         const started = try advance(&store, allocator, io, 0, initial, true, "[]");
         try std.testing.expect(started == .staged);
         try std.testing.expectEqualDeep(driver.Snapshot{ .revision = 1, .position = initial }, try store.rootFrontier(mem, io));
-        try std.testing.expectEqualDeep(progressive.SubsetReceipt{ .installed = 2 }, try store.installSubset(io, ticket, subset));
+        const captured = (try store.captureSubset(mem, io)).?;
+        try std.testing.expectEqualDeep(ticket, captured.ticket);
+        try std.testing.expectEqualDeep(initial, captured.frontier.?);
+        const subset_wire = @import("subset_request_conformance.zig");
+        const subset_boundary = @import("subset_request.zig");
+        const installed = (try subset_wire.ingestFixture(allocator, io, subset_boundary.Store.sqliteStore(&store), metadata ++ row_a ++ "," ++ row_b ++ "]}")) orelse
+            try store.installSubset(io, ticket, subset);
+        try std.testing.expectEqualDeep(progressive.SubsetReceipt{ .installed = 2 }, installed);
         try expectState(&store, allocator, io, 1, null, before_full);
         try expectState(&neighbor, allocator, io, 0, null, &.{});
         try std.testing.expectError(error.SubsetConflict, store.installSubset(io, ticket, conflicting));

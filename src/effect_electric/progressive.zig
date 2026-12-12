@@ -58,6 +58,7 @@ pub const Subset = struct {
 /// A load begins under one shape and initial-sync generation, carried by the
 /// host through its scoped subset fetch. Ordinary root turns do not change it.
 pub const Ticket = struct { shape_id: Text, schema_version: u32, generation: u64 };
+pub const Start = struct { ticket: Ticket, frontier: ?client.Position };
 pub const SubsetReceipt = union(enum) { installed: usize, established, stale };
 pub const RootReceipt = union(enum) { staged: batch.Info, installed: batch.Info, stale };
 

@@ -1,0 +1,341 @@
+//! Synthetic subset admission, coalescing and guarded loopback fixtures.
+const builtin = @import("builtin");
+const std = @import("std");
+const http = @import("http.zig");
+const query = @import("query.zig");
+const progressive = @import("progressive.zig");
+const subset = @import("subset_request.zig");
+const native = @import("native_http.zig");
+const retry = @import("retry.zig");
+const secret = @import("../secrets/binding.zig").Redacted;
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+const io = std.testing.io;
+const gpa = std.testing.allocator;
+const native_socket = builtin.os.tag == .linux or builtin.os.tag == .macos;
+const shape_path = "/v1/shape";
+const synthetic_body = "{\"metadata\":{\"snapshot_mark\":3,\"database_lsn\":\"42\",\"xmin\":\"2\",\"xmax\":\"4\",\"xip_list\":[]},\"data\":[]}";
+const shape_params: []const query.Pair = &.{
+    .{ .key = "where", .value = "\"owner\" = $1" },
+    .{ .key = "table", .value = "public.items" },
+    .{ .key = "params[1]", .value = "root principal" },
+};
+
+const standard = subset.Demand{
+    .where = "\"id\" = $1",
+    .order_by = "\"n\" DESC",
+    .limit = 2,
+    .offset = 3,
+    .parameters = &.{
+        .{ .index = 10, .value = .{ .bigint = 9_007_199_254_740_993 } },
+        .{ .index = 2, .value = .{ .number = 4 } },
+        .{ .index = 1, .value = .{ .string = "O'Neil +" } },
+    },
+};
+
+const tail = "log=full&offset=4_7&params%5B1%5D=root+principal&subset__limit=2&subset__offset=3" ++
+    "&subset__order_by=%22n%22+DESC&subset__params=%7B%221%22%3A%22O%27Neil+%2B%22%2C%222%22%3A4%2C%2210%22%3A%229007199254740993%22%7D" ++
+    "&subset__where=%22id%22+%3D+%241&table=public.items&where=%22owner%22+%3D+%241";
+
+test "Electric subset request canonical GET retains only scoped shape, offset and subset parameters" {
+    const shape: subset.Shape = .{ .origin = "http://127.0.0.1:8123", .parameters = shape_params };
+    const url = try subset.url(gpa, shape, .{ .offset = "4_7", .handle = "original" }, standard);
+    defer subset.wipeUrl(gpa, url);
+    try std.testing.expectEqualStrings(shape.origin ++ shape_path ++ "?handle=original&" ++ tail, url);
+    const cold = try subset.url(gpa, shape, .{}, .{});
+    defer subset.wipeUrl(gpa, cold);
+    try std.testing.expectEqualStrings(shape.origin ++ shape_path ++
+        "?log=full&offset=-1&params%5B1%5D=root+principal&subset__params=%7B%7D&subset__where=true+%3D+true&table=public.items&where=%22owner%22+%3D+%241", cold);
+    try std.testing.expectError(error.InvalidConfiguration, subset.url(gpa, .{
+        .origin = shape.origin,
+        .parameters = &.{.{ .key = "cursor", .value = "cannot-rebind" }},
+    }, .{}, .{}));
+    try std.testing.expectError(error.InvalidDemand, subset.url(gpa, shape, .{}, .{
+        .parameters = &.{ .{ .index = 1, .value = .{ .string = "a" } }, .{ .index = 1, .value = .{ .string = "b" } } },
+    }));
+}
+
+test "Electric subset request guarded loopback preserves captured root state across throttling and subset 409" {
+    if (!native_socket) return error.SkipZigTest;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const origin = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer gpa.free(origin);
+    const endpoint = try std.mem.concat(gpa, u8, &.{ origin, shape_path });
+    defer gpa.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var native_client = try native.Client.init(gpa, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4_000,
+        .body_idle_ms = 4_000,
+    });
+    defer native_client.deinit();
+    var storage: Memory = .{};
+    var clock: Clock = .{};
+    var scheduler = try subset.Scheduler.init(gpa, io, .{
+        .store = storage.port(),
+        .transport = native_client.transport(),
+        .clock = .{ .context = &clock, .now = Clock.now, .sleep = Clock.sleep, .random = Clock.random },
+    }, .{
+        .shape = .{ .origin = origin, .parameters = shape_params },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+    });
+    defer scheduler.deinit() catch |err| std.log.err("closing subset fixture: {t}", .{err});
+    const replies: []const WireReply = &.{
+        .{
+            .target = shape_path ++ "?handle=original&" ++ tail,
+            .wire = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n",
+        },
+        .{
+            .target = shape_path ++ "?handle=original&" ++ tail,
+            .wire = "HTTP/1.1 409 Conflict\r\nElectric-Handle: refreshed\r\nContent-Length: 0\r\n\r\n",
+        },
+        .{
+            .target = shape_path ++ "?cache-buster=1000-i&expired_handle=original&handle=refreshed&" ++ tail,
+            .wire = "HTTP/1.0 200 OK\r\nElectric-Handle: returned\r\nElectric-Offset: 999_0\r\nElectric-Schema: {}\r\n\r\n" ++ synthetic_body,
+        },
+    };
+    var peer = try io.concurrent(serve, .{ io, &listener, replies });
+    defer stop(io, &peer);
+    const receipt = try scheduler.load(standard, .{ .request_id = "subset-fixture" });
+    try peer.await(io);
+    try std.testing.expectEqualDeep(progressive.SubsetReceipt{ .installed = 0 }, receipt.receipt);
+    try std.testing.expect(!receipt.shared);
+    try std.testing.expectEqual(@as(usize, 3), authority.calls);
+    try std.testing.expectEqual(@as(usize, 1), clock.sleeps);
+    try std.testing.expectEqual(@as(u32, 3000), clock.delay);
+    try std.testing.expectEqual(@as(usize, 1), storage.installs);
+    try std.testing.expectEqualStrings("4_7", storage.start.frontier.?.offset);
+    try std.testing.expectEqualStrings("original", storage.start.frontier.?.handle);
+}
+
+test "Electric subset request shares exact demands, respects independent owners and clears a closed scope" {
+    if (!native_socket) return error.SkipZigTest;
+    var storage: Memory = .{};
+    var gate: MockWire = .{};
+    var scheduler = try subset.Scheduler.init(gpa, io, .{
+        .store = storage.port(),
+        .transport = .{ .context = &gate, .send = MockWire.send },
+    }, .{ .shape = .{ .origin = "http://localhost:8123", .parameters = shape_params } });
+
+    var live = true;
+    defer if (live) scheduler.deinit() catch |err| std.log.err("closing subset fixture: {t}", .{err});
+    var first = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "first" } });
+    defer stop(io, &first);
+    try gate.started.wait(io);
+    var shared = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{ .offset = 0 }, subset.Options{ .request_id = "shared" } });
+    defer stop(io, &shared);
+    try waitCounts(&scheduler, 1, 2);
+    var cancelled = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "canceled" } });
+    defer stop(io, &cancelled);
+    try waitCounts(&scheduler, 1, 3);
+    try std.testing.expectError(error.Canceled, cancelled.cancel(io));
+
+    var independent = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "independent", .independent = true } });
+    defer stop(io, &independent);
+    try waitCounts(&scheduler, 2, 2);
+    gate.open.set(io);
+    const receipt = try first.await(io);
+    try std.testing.expect(!receipt.shared);
+    try std.testing.expect((try shared.await(io)).shared);
+    try std.testing.expect(!(try independent.await(io)).shared);
+    try std.testing.expectEqual(@as(usize, 2), gate.calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), storage.installs);
+    try std.testing.expect((try scheduler.load(.{}, .{ .request_id = "cache" })).shared);
+
+    // A reset generation cannot reuse the completed result from its predecessor.
+    storage.start.ticket.generation += 1;
+    try std.testing.expect(!(try scheduler.load(.{}, .{ .request_id = "new-generation" })).shared);
+    try std.testing.expect(!(try scheduler.load(.{}, .{ .request_id = "forced", .refetch = true })).shared);
+    try std.testing.expectEqual(@as(usize, 4), gate.calls.load(.monotonic));
+
+    gate.open = .unset;
+    var closing = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "closing", .refetch = true } });
+    defer stop(io, &closing);
+    try waitCounts(&scheduler, 1, 1);
+    try std.testing.expectError(error.RequestsActive, scheduler.deinit());
+    gate.open.set(io);
+    try std.testing.expectError(error.Closed, closing.await(io));
+    try std.testing.expectError(error.Closed, scheduler.load(.{}, .{ .request_id = "closed" }));
+    try std.testing.expectEqual(@as(usize, 4), storage.installs);
+    try scheduler.deinit();
+    live = false;
+}
+
+const Memory = struct {
+    start: progressive.Start = .{
+        .frontier = .{ .handle = "original", .offset = "4_7", .cursor = "private-live-cursor" },
+        .ticket = .{ .shape_id = "fixture/shape", .schema_version = 1, .generation = 2 },
+    },
+    installs: usize = 0,
+
+    fn port(storage: *Memory) subset.Store {
+        return .{ .context = storage, .capture = capture, .install = install };
+    }
+
+    fn capture(context: ?*const anyopaque, _: Allocator, _: Io) subset.Error!?progressive.Start {
+        const storage: *const Memory = @ptrCast(@alignCast(context orelse return error.InvalidConfiguration));
+        return storage.start;
+    }
+
+    fn install(context: ?*const anyopaque, _: Io, ticket: progressive.Ticket, snapshot: progressive.Subset) subset.Error!progressive.SubsetReceipt {
+        const storage: *Memory = @ptrCast(@alignCast(@constCast(context orelse return error.InvalidConfiguration)));
+        if (ticket.generation != storage.start.ticket.generation) return .stale;
+        if (snapshot.metadata.snapshot_mark != 3) return error.UnreadableSubset;
+        storage.installs += 1;
+        return .{ .installed = snapshot.data.len };
+    }
+};
+
+const Pin = struct {
+    address: Io.net.IpAddress,
+    endpoint: Text,
+    calls: usize = 0,
+
+    fn authorize(context: ?*anyopaque, _: Io, target: secret, _: Io.Clock.Timestamp) native.ConnectionError!?Io.net.IpAddress {
+        const pin: *Pin = @ptrCast(@alignCast(context orelse return error.ProtocolError));
+        if (!http.equal(target.reveal(), pin.endpoint)) return error.ProtocolError;
+        pin.calls += 1;
+        return pin.address;
+    }
+};
+
+const Clock = struct {
+    sleeps: usize = 0,
+    delay: u32 = 0,
+
+    fn now(_: ?*anyopaque, _: Io) i64 {
+        return 1000;
+    }
+    fn random(_: ?*anyopaque, _: Io) f64 {
+        return 0.5;
+    }
+    fn sleep(context: ?*anyopaque, runtime: Io, milliseconds: u32) Io.Cancelable!void {
+        try runtime.checkCancel();
+        const clock: *Clock = @ptrCast(@alignCast(context.?));
+        clock.sleeps += 1;
+        clock.delay = milliseconds;
+    }
+};
+
+const WireReply = struct { target: Text, wire: Text };
+
+fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
+    for (replies) |reply| {
+        const socket = try listener.accept(runtime);
+        defer socket.close(runtime);
+        var read_buffer: [4096]u8 = undefined;
+        var write_buffer: [512]u8 = undefined;
+        var input = socket.reader(runtime, &read_buffer);
+        var output = socket.writer(runtime, &write_buffer);
+        var server: std.http.Server = .init(&input.interface, &output.interface);
+        const request = try server.receiveHead();
+        try std.testing.expectEqual(std.http.Method.GET, request.head.method);
+        try std.testing.expectEqualStrings(reply.target, request.head.target);
+        var headers = request.iterateHeaders();
+        var auth = false;
+        var correlation = false;
+        while (headers.next()) |field| {
+            if (std.ascii.eqlIgnoreCase(field.name, "authorization")) auth = http.equal(field.value, "Bearer synthetic");
+            if (std.ascii.eqlIgnoreCase(field.name, "x-request-id")) correlation = http.equal(field.value, "subset-fixture");
+        }
+        try std.testing.expect(auth and correlation);
+        try output.interface.writeAll(reply.wire);
+        try output.interface.flush();
+    }
+}
+
+const MockWire = struct {
+    started: Io.Event = .unset,
+    open: Io.Event = .unset,
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn send(context: ?*anyopaque, allocator: Allocator, runtime: Io, request: http.Request) http.Error!http.Response {
+        const gate: *MockWire = @ptrCast(@alignCast(context orelse return error.RequestFailed));
+        if (std.mem.indexOf(u8, request.url.bytes, "cursor=") != null) return error.RequestFailed;
+        _ = gate.calls.fetchAdd(1, .monotonic);
+        gate.started.set(runtime);
+        try gate.open.wait(runtime);
+        const body = try allocator.create(Body);
+        body.* = .{};
+        return .{
+            .status = 200,
+            .headers = &.{.{ .name = "electric-schema", .value = "{}" }},
+            .body = .{ .context = body, .read = Body.read, .finish = Body.finish },
+        };
+    }
+};
+
+const Body = struct {
+    offset: usize = 0,
+
+    fn read(context: ?*anyopaque, _: Io, output: []u8) http.Error!usize {
+        const body: *Body = @ptrCast(@alignCast(context orelse return error.BodyFailed));
+        const amount = @min(output.len, synthetic_body.len - body.offset);
+        @memcpy(output[0..amount], synthetic_body[body.offset..][0..amount]);
+        body.offset += amount;
+        return amount;
+    }
+
+    fn finish(_: ?*anyopaque, _: Io, _: http.Finish) void {}
+};
+
+fn waitCounts(scheduler: *subset.Scheduler, count: usize, waiters: usize) !void {
+    for (0..1000) |_| {
+        {
+            try scheduler.mutex.lock(io);
+            defer scheduler.mutex.unlock(io);
+            if (scheduler.flights.items.len == count and scheduler.flights.items[0].waiters == waiters) return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn stop(runtime: Io, future: anytype) void {
+    if (future.any_future == null) return;
+    if (future.cancel(runtime)) |_| {} else |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("stopping subset fixture: {t}", .{err}),
+    }
+}
+
+pub fn ingestFixture(allocator: Allocator, runtime: Io, store: subset.Store, body: Text) !?progressive.SubsetReceipt {
+    if (!native_socket) return null;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var native_client = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4_000,
+        .body_idle_ms = 4_000,
+    });
+    defer native_client.deinit();
+    var scheduler = try subset.Scheduler.init(allocator, runtime, .{ .store = store, .transport = native_client.transport() }, .{
+        .shape = .{ .origin = origin, .parameters = shape_params },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+    });
+    defer scheduler.deinit() catch |err| std.log.err("closing subset SQLite fixture: {t}", .{err});
+    const wire = try std.mem.concat(allocator, u8, &.{
+        "HTTP/1.0 200 OK\r\nElectric-Handle: unrelated\r\nElectric-Offset: 99_9\r\nElectric-Schema: {}\r\n\r\n",
+        body,
+    });
+    defer allocator.free(wire);
+    const reply: WireReply = .{
+        .target = shape_path ++ "?handle=fixture-shape&log=full&offset=10_1&params%5B1%5D=root+principal&subset__params=%7B%7D" ++
+            "&subset__where=true+%3D+true&table=public.items&where=%22owner%22+%3D+%241",
+        .wire = wire,
+    };
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &.{reply}) });
+    defer stop(runtime, &peer);
+    const receipt = try scheduler.load(.{}, .{ .request_id = "subset-fixture" });
+    try peer.await(runtime);
+    try std.testing.expectEqual(@as(usize, 1), authority.calls);
+    return receipt.receipt;
+}

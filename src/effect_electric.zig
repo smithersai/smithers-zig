@@ -7,9 +7,11 @@ pub const proxy = @import("effect_electric/proxy.zig");
 pub const client = @import("effect_electric/client.zig");
 pub const sqlite = @import("effect_electric/sqlite.zig");
 pub const progressive = @import("effect_electric/progressive.zig");
+pub const subset_request = @import("effect_electric/subset_request.zig");
 pub const sqlite_testing = @import("effect_electric/sqlite_conformance.zig");
 
 test {
     _ = @import("effect_electric/conformance.zig");
     _ = @import("effect_electric/native_http_conformance.zig");
+    _ = @import("effect_electric/subset_request_conformance.zig");
 }

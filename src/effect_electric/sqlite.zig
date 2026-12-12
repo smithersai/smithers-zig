@@ -154,10 +154,23 @@ pub const Store = struct {
     }
 
     pub fn beginSubset(self: *const Store, io: Io) Error!?progressive.Ticket {
+        var arena: std.heap.ArenaAllocator = .init(self.writer.allocator);
+        defer arena.deinit();
+        const start = (try self.captureSubset(arena.allocator(), io)) orelse return null;
+        return start.ticket;
+    }
+
+    /// Capture the root request position and provisional admission fence in
+    /// one read transaction. Frontier fields live in the supplied allocator.
+    pub fn captureSubset(self: *const Store, allocator: Allocator, io: Io) Error!?progressive.Start {
         if (self.limits.progressive == null) return error.UnsupportedShape;
-        var work = Work{ .store = self, .operation = .{ .ticket = null } };
+        var arena: std.heap.ArenaAllocator = .init(self.writer.allocator);
+        defer arena.deinit();
+        var work = Work{ .store = self, .operation = .{ .ticket = .{ .arena = &arena } } };
         try work.run(io);
-        return work.operation.ticket;
+        var result = work.operation.ticket.result orelse return null;
+        result.frontier = try copyPosition(allocator, result.frontier);
+        return result;
     }
 
     /// The caller finishes the scoped fetch and decoding before entering the
@@ -208,6 +221,7 @@ const Read = struct {
 };
 
 const Commit = struct { expected: u64, update: driver.Update, applied: bool = false };
+const TicketWork = struct { arena: *std.heap.ArenaAllocator, result: ?progressive.Start = null };
 const SubsetWork = struct {
     ticket: progressive.Ticket,
     value: progressive.Subset,
@@ -221,7 +235,7 @@ const Work = struct {
         initialize,
         read: Read,
         commit: Commit,
-        ticket: ?progressive.Ticket,
+        ticket: TicketWork,
         subset: SubsetWork,
         advance: RootWork,
     },
@@ -300,13 +314,20 @@ const Work = struct {
                 try session.publish(current, current.version);
                 attempt.applied = true;
             },
-            .ticket => {
+            .ticket => |*read| {
+                _ = read.arena.reset(.free_all);
+                read.result = null;
                 const current = (try session.current(session.allocator)) orelse return error.Schema;
                 if (current.version != session.shape.schema_version) return error.SchemaVersionMismatch;
-                work.operation.ticket = if (current.position != null) null else .{
-                    .shape_id = session.shape.id,
-                    .schema_version = current.version,
-                    .generation = (try session.loadStaging(current, session.allocator)).generation,
+                if (current.position != null) return;
+                const staging = try session.loadStaging(current, session.allocator);
+                read.result = .{
+                    .ticket = .{
+                        .shape_id = session.shape.id,
+                        .schema_version = current.version,
+                        .generation = staging.generation,
+                    },
+                    .frontier = try copyPosition(read.arena.allocator(), staging.frontier),
                 };
             },
             .subset => |*subset| {
