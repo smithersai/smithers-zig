@@ -89,6 +89,15 @@ pub fn provider(seat: ?[]const u8) []const u8 {
     return providers.get(route[0..end]) orelse "Model";
 }
 
+/// Provider-free headline for a typed failure crossing a model host boundary.
+pub fn modelHeadline(code: model.ModelErrorCode) []const u8 {
+    return switch (code) {
+        .rate_limited => "Model usage limit reached",
+        .quota_exceeded => "Model quota exhausted",
+        else => model_copy.get(code).headline,
+    };
+}
+
 pub const Context = struct {
     registry: *faults.Registry,
     io: Io,
