@@ -68,6 +68,7 @@ const Fixture = struct {
             .stopReason = if (fixture.mode == .length) .length else .stop,
             .responseId = "response-fixture",
             .servedTier = "fixture-tier",
+            .timing = &.{ .headersMs = 13 },
         } });
         return null;
     }
@@ -106,6 +107,7 @@ test "seat evaluator folds interleaved model blocks, validates the whole judgmen
     try std.testing.expectEqual(@as(f64, 0.001), value.usage.?.costUsd.?);
     try std.testing.expectEqualStrings("response-fixture", value.response_id.?);
     try std.testing.expectEqualStrings("fixture-tier", value.served_tier.?);
+    try std.testing.expectEqual(@as(f64, 13), value.timing.?.headersMs.?);
     try std.testing.expect(value.decided_by.? == .seat);
 
     for ([_]@FieldType(Fixture, "mode"){ .tool, .length, .extra }) |mode| {

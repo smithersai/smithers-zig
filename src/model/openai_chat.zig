@@ -296,6 +296,7 @@ const State = struct {
         if (chunk.@"error") |err| return try streamError(allocator, err);
         if (state.settled or chunk.choices.len == 0) {
             if (chunk.usage) |usage| {
+                if (state.settled and chunk.choices.len == 0) sink.terminalFrame();
                 try sink.receive(sink.context, usage.event());
                 if (state.settled and chunk.choices.len == 0) return .terminal;
             }
@@ -303,6 +304,7 @@ const State = struct {
         }
 
         const choice = chunk.choices[0];
+        if (choice.finish_reason != null and chunk.usage != null) sink.terminalFrame();
         var events: std.ArrayList(route.ModelEvent) = .empty;
         defer events.deinit(allocator);
         if (chunk.id) |id| try state.replace(&state.response_id, id);

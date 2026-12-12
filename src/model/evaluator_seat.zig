@@ -99,6 +99,7 @@ pub const Seat = struct {
             .usage = usage,
             .latency_ms = seat.clock.now(seat.clock.context, io) -| started,
             .decided_by = .seat,
+            .timing = captured.timing,
             .response_id = settled.responseId,
             .served_tier = settled.servedTier,
         } };

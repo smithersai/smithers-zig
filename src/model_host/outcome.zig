@@ -238,6 +238,27 @@ fn malformed(err: anyerror) OutcomeError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidModelOutcome;
 }
 
+test "outcome codec retains retry defaults and detached timing without requiring newer fields" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const legacy = try std.json.parseFromSliceLeaky(Json, arena, "{\"type\":\"retry\",\"attempt\":2,\"code\":\"transport\"}", .{});
+    const retry = (try decodeEvent(arena, legacy)).retry;
+    try std.testing.expectEqual(@as(f64, 0), retry.delayMillis);
+    try std.testing.expect(retry.elapsedMs == null);
+    const settlement: Event = .{ .settle = .{
+        .stopReason = .stop,
+        .timing = &.{ .attempts = 2, .headersMs = 67, .failedTries = &.{.{ .failedMs = 21, .code = "provider_internal", .httpStatus = 503 }} },
+    } };
+    const wire = try std.json.Stringify.valueAlloc(arena, settlement, .{});
+    const input = try std.json.parseFromSliceLeaky(Json, arena, wire, .{});
+    const replay = (try decodeEvent(arena, input)).settle;
+    try std.testing.expectEqual(@as(i64, 2), replay.timing.?.attempts.?);
+    try std.testing.expectEqual(@as(f64, 67), replay.timing.?.headersMs.?);
+    try std.testing.expectEqual(@as(u16, 503), replay.timing.?.failedTries.?[0].httpStatus.?);
+    try std.testing.expect(replay.timing.?.closedMs == null);
+}
+
 /// Upstream hashes the canonical request and prepared material with body bytes
 /// represented as a JSON array. Write that array directly to avoid an extra
 /// heap object for every request byte.

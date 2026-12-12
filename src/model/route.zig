@@ -7,6 +7,7 @@ const endpoint = @import("endpoint.zig");
 const failure = @import("failure.zig");
 const framing = @import("framing.zig");
 const retry = @import("retry.zig");
+const timing = @import("timing.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
@@ -45,10 +46,18 @@ pub const ModelEvent = union(enum) {
     @"tool-call-end": struct { id: []const u8, arguments: ?[]const u8 = null },
     @"tool-result": struct { id: []const u8, output: []const u8, isError: ?bool = null },
     usage: Usage,
+    retry: struct {
+        attempt: i64,
+        code: []const u8,
+        delayMillis: f64 = 0,
+        elapsedMs: ?f64 = null,
+        httpStatus: ?u16 = null,
+    },
     settle: struct {
         stopReason: StopReason,
         responseId: ?[]const u8 = null,
         servedTier: ?[]const u8 = null,
+        timing: ?*const timing.Timing = null,
         sessionId: ?[]const u8 = null,
         itemIds: ?[]const []const u8 = null,
     },
@@ -79,6 +88,12 @@ pub const EventSink = struct {
     context: ?*anyopaque,
     /// Events borrow the current frame's lifetime.
     receive: *const fn (?*anyopaque, ModelEvent) anyerror!void,
+    on_terminal_frame: ?*const fn (?*anyopaque) void = null,
+
+    /// Report a recognized terminal frame before delivering its events.
+    pub fn terminalFrame(sink: EventSink) void {
+        if (sink.on_terminal_frame) |mark| mark(sink.context);
+    }
 };
 
 pub const Model = struct {
@@ -248,6 +263,9 @@ pub const Route = struct {
 
     fn execute(context: ?*anyopaque, allocator: Allocator, io: std.Io, request: Json, sink: EventSink, liveness: ?Liveness) anyerror!?failure.ModelError {
         const route: *Route = @ptrCast(@alignCast(context.?));
+        const clock = route.retries.clock;
+        var watch = timing.Watch.start(allocator, io, .{ .context = clock.context, .now = clock.now });
+        defer watch.deinit();
         var prepared = route.prepare(allocator, request) catch |err| switch (err) {
             error.InvalidRequest => {
                 if (route.protocol.invalid_request_detail) |detail| {
@@ -258,6 +276,7 @@ pub const Route = struct {
             else => return err,
         };
         defer prepared.deinit();
+        watch.prepared(prepared.body.len);
         try route.permission.check(route.permission.context, io, prepared.modelId, prepared.url);
         var refreshed = false;
         while (true) {
@@ -266,6 +285,7 @@ pub const Route = struct {
             const signed = route.auth.sign(route.auth.context, scratch.allocator(), io, &prepared) catch |err| return runtimeFailure(err);
             for (signed) |header| if (!validHeader(header) or transportHeader(header.name))
                 return .{ .code = .invalid_request, .message = "Signed model header failed validation" };
+            watch.signed();
 
             const conversation = try route.affinityKey(scratch.allocator(), &prepared, signed);
             var token: ?[]u8 = null;
@@ -278,13 +298,14 @@ pub const Route = struct {
                 }
             }
 
-            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = delivery })) {
+            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = delivery }, &watch)) {
                 .response => |response| {
                     defer response.close(response.context, io);
+                    watch.headers();
                     if (conversation) |slot| {
                         if (affinity.returned(response.headers, slot.name)) |bytes| try slot.store.remember(slot.store.context, io, slot.key, bytes);
                     }
-                    return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness);
+                    return readEvents(route, allocator, io, response, prepared.request.ok.value, sink, liveness, &watch);
                 },
                 .failure => |refusal| {
                     if (refusal.code == .authentication and !refreshed) {
@@ -313,7 +334,7 @@ pub const Route = struct {
 
     const Open = union(enum) { response: Response, failure: failure.ModelError };
 
-    fn open(route: *const Route, allocator: Allocator, io: std.Io, request: Request) RuntimeError!Open {
+    fn open(route: *const Route, allocator: Allocator, io: std.Io, request: Request, watch: *timing.Watch) RuntimeError!Open {
         const policy = route.retries;
         const clock = policy.clock;
         const started = clock.now(clock.context, io);
@@ -324,6 +345,7 @@ pub const Route = struct {
         while (true) : (retries += 1) {
             const sent_at = clock.now(clock.context, io);
             policy.report(.{ .sent = .{ .at = sent_at } });
+            watch.sent(sent_at);
             const opening = route.transport.send(route.transport.context, io, request, timeout);
             const refusal: failure.ModelError = if (opening) |response| body: {
                 if (response.status >= 200 and response.status < 300) return .{ .response = response };
@@ -336,12 +358,14 @@ pub const Route = struct {
                 error.CallTimeout => .{ .code = .transport, .message = "The provider did not start a response before its deadline" },
                 else => return err,
             };
+            const failed_at = clock.now(clock.context, io);
             policy.report(.{ .failed = .{
                 .sent_at = sent_at,
-                .at = clock.now(clock.context, io),
+                .at = failed_at,
                 .code = @tagName(refusal.code),
                 .http_status = refusal.httpStatus,
             } });
+            try watch.failed(sent_at, failed_at, @tagName(refusal.code), refusal.httpStatus);
             const delay = retry.delay(policy, io, started, retries, refusal) orelse return .{ .failure = refusal };
             try clock.sleep(clock.context, io, delay);
         }
@@ -479,12 +503,14 @@ const FrameContext = struct {
     clock: retry.Clock,
     session: ProtocolSession,
     sink: EventSink,
+    watch: *timing.Watch,
     terminal: bool = false,
     refusal: ?failure.ModelError = null,
 
     fn frame(context: ?*anyopaque, text: []const u8) anyerror!void {
         const state: *FrameContext = @ptrCast(@alignCast(context.?));
         if (state.terminal) return error.StopFrameStream;
+        state.watch.frame();
         switch (try state.session.step(state.allocator, state.io, state.clock, text, state.sink)) {
             .more => return,
             .terminal => state.terminal = true,
@@ -497,6 +523,33 @@ const FrameContext = struct {
     }
 };
 
+const TimedDelivery = struct {
+    watch: *timing.Watch,
+    downstream: EventSink,
+
+    fn terminalFrame(pointer: ?*anyopaque) void {
+        const delivery: *TimedDelivery = @ptrCast(@alignCast(pointer.?));
+        delivery.watch.closed();
+    }
+
+    fn receive(pointer: ?*anyopaque, event: ModelEvent) anyerror!void {
+        const delivery: *TimedDelivery = @ptrCast(@alignCast(pointer.?));
+        switch (event) {
+            .@"thinking-start", .@"thinking-delta" => delivery.watch.thinking(),
+            .@"text-delta", .@"tool-call-delta" => delivery.watch.output(),
+            .settle => |settlement| {
+                delivery.watch.completed();
+                const observed = delivery.watch.read();
+                var enriched = settlement;
+                enriched.timing = &observed;
+                return delivery.downstream.receive(delivery.downstream.context, .{ .settle = enriched });
+            },
+            else => {},
+        }
+        return delivery.downstream.receive(delivery.downstream.context, event);
+    }
+};
+
 fn readEvents(
     route: *const Route,
     allocator: Allocator,
@@ -505,17 +558,30 @@ fn readEvents(
     request: Json,
     sink: EventSink,
     liveness: ?Liveness,
+    watch: *timing.Watch,
 ) anyerror!?failure.ModelError {
     var decoder = framing.Decoder.init(allocator, route.format, route.limits, true) catch |err| return frameFailure(err);
     defer decoder.deinit();
     const session = route.protocol.start(route.protocol.context, allocator, request) catch |err| return frameFailure(err);
     defer session.close(session.context, allocator);
-    var context: FrameContext = .{ .allocator = allocator, .io = io, .clock = route.retries.clock, .session = session, .sink = sink };
+    var timed: TimedDelivery = .{ .watch = watch, .downstream = sink };
+    const timed_sink: EventSink = .{ .context = &timed, .receive = TimedDelivery.receive, .on_terminal_frame = TimedDelivery.terminalFrame };
+    var context: FrameContext = .{
+        .allocator = allocator,
+        .io = io,
+        .clock = route.retries.clock,
+        .session = session,
+        .sink = timed_sink,
+        .watch = watch,
+    };
     const frame_sink: framing.Sink = .{ .context = &context, .receive = FrameContext.frame };
     var bytes: [8192]u8 = undefined;
     while (!decoder.ended and !context.terminal) {
         const count = response.read(response.context, io, &bytes, .none) catch |err| return runtimeFailure(err);
-        if (count == 0) break;
+        if (count == 0) {
+            watch.closed();
+            break;
+        }
         if (count > bytes.len) return .{ .code = .transport, .message = "Model transport returned an invalid read length" };
         if (liveness) |beat| try beat.beat(beat.context, io);
         decoder.push(bytes[0..count], frame_sink) catch |err| {
@@ -529,7 +595,8 @@ fn readEvents(
         };
     }
     if (context.refusal) |refusal| return refusal;
-    if (session.finish) |finish| try finish(session.context, sink);
+    watch.closed();
+    if (session.finish) |finish| try finish(session.context, timed_sink);
     return null;
 }
 
@@ -632,6 +699,7 @@ test "route preparation is deterministic and signing refresh retries authorizati
                 return .more;
             }
             if (!std.mem.eql(u8, text, "terminal")) return error.InvalidProviderOutput;
+            sink.terminalFrame();
             try sink.receive(sink.context, .{ .settle = .{ .stopReason = .stop } });
             return .terminal;
         }
@@ -640,7 +708,19 @@ test "route preparation is deterministic and signing refresh retries authorizati
             const self = harness(context);
             self.events += 1;
             if (self.events == 1) try std.testing.expectEqualStrings("answer", event.@"text-delta".text);
-            if (self.events == 2) try std.testing.expectEqual(StopReason.stop, event.settle.stopReason);
+            if (self.events == 2) {
+                try std.testing.expectEqual(StopReason.stop, event.settle.stopReason);
+                const observed = event.settle.timing orelse return error.MissingTiming;
+                try std.testing.expectEqual(@as(i64, 2), observed.attempts.?);
+                try std.testing.expectEqual(@as(usize, 1), observed.failedTries.?.len);
+                try std.testing.expectEqualStrings("authentication", observed.failedTries.?[0].code);
+                try std.testing.expect(observed.requestBytes != null);
+                try std.testing.expect(observed.headersMs != null);
+                try std.testing.expect(observed.firstOutputMs != null);
+                try std.testing.expect(observed.completedMs != null);
+                try std.testing.expect(observed.closedMs != null);
+                try std.testing.expect(observed.firstThinkingMs == null);
+            }
         }
 
         fn beat(context: ?*anyopaque, _: std.Io) std.Io.Cancelable!void {
@@ -779,7 +859,9 @@ test "executor closes each failed response and spends only remaining retry budge
     defer input.deinit();
     var prepared = try route.prepare(allocator, input.value);
     defer prepared.deinit();
-    const result = try route.open(allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} });
+    var watch = timing.Watch.start(allocator, std.testing.io, .{ .context = clock.context, .now = clock.now });
+    defer watch.deinit();
+    const result = try route.open(allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} }, &watch);
     try std.testing.expect(result == .failure);
     try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, result.failure.code);
     try std.testing.expectEqual(@as(?u64, 45_000), result.failure.retryAfterMillis);

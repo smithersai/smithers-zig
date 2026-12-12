@@ -3,6 +3,7 @@ const std = @import("std");
 const canonical = @import("../canonical.zig");
 const calendar = @import("../triggers/calendar.zig");
 const order = @import("../bounded_json/object_order.zig");
+const timings = @import("timing.zig");
 const wire = @import("responses/request_wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -77,7 +78,7 @@ pub const Response = struct {
     usage: ?Usage = null,
     latency_ms: i64,
     decided_by: ?enum { seat } = null,
-    timing: ?Json = null,
+    timing: ?timings.Timing = null,
     response_id: ?[]const u8 = null,
     served_tier: ?[]const u8 = null,
 };

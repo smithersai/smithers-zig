@@ -213,6 +213,10 @@ const Scan = struct {
                 .@"text-delta" => |part| try appendDelta(&streams, owner, .{ .kind = .text, .id = part.id }, part.text),
                 .@"thinking-delta" => |part| try appendDelta(&streams, owner, .{ .kind = .thinking, .id = part.id }, part.text),
                 .@"tool-call-delta" => |part| try appendDelta(&streams, owner, .{ .kind = .tool_call, .id = part.id }, part.arguments),
+                .retry => {
+                    for (streams.values()) |stream_text| try guard.text(stream_text.items);
+                    streams.clearRetainingCapacity();
+                },
                 else => {},
             }
         }
@@ -240,6 +244,7 @@ const Scan = struct {
             },
             .optional => |shape| if (value) |present| try guard.typed(shape.child, present),
             .pointer => |shape| {
+                if (shape.size == .one) return guard.typed(shape.child, value.*);
                 if (shape.child == u8) return guard.text(value);
                 for (value) |item| try guard.typed(shape.child, item);
             },

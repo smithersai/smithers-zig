@@ -61,23 +61,37 @@ const State = struct {
     arguments_bytes: usize = 0,
 
     fn deinit(state: *State) void {
+        state.reset();
+        state.text.deinit(state.allocator);
+        state.thinking.deinit(state.allocator);
+        state.arguments.deinit(state.allocator);
+    }
+
+    fn reset(state: *State) void {
         for ([_]*TextBuffers{ &state.text, &state.thinking }) |buffers| {
             for (buffers.keys(), buffers.values()) |id, *buffer| {
                 state.allocator.free(id);
                 buffer.deinit();
             }
-            buffers.deinit(state.allocator);
+            buffers.clearRetainingCapacity();
         }
         for (state.arguments.keys(), state.arguments.values()) |id, *bytes| {
             state.allocator.free(id);
             cutter.wipeFree(state.allocator, bytes.allocatedSlice());
         }
-        state.arguments.deinit(state.allocator);
+        state.arguments.clearRetainingCapacity();
+        state.arguments_bytes = 0;
+        state.settled = false;
     }
 
     fn receive(context: ?*anyopaque, event: Event) anyerror!void {
         const state: *State = @ptrCast(@alignCast(context.?));
         if (event == .settle) state.settled = true;
+        if (event == .retry) {
+            try state.checkIdentity(event.retry.code);
+            state.reset();
+            return state.emit(event);
+        }
         if (state.parts.longest == 0) return state.emit(event);
 
         switch (event) {
@@ -105,6 +119,9 @@ const State = struct {
                 try state.checkIdentity(settle.responseId);
                 try state.checkIdentity(settle.sessionId);
                 for (settle.itemIds orelse &.{}) |id| try state.checkIdentity(id);
+                if (settle.timing) |timing| {
+                    for (timing.failedTries orelse &.{}) |failed| try state.checkIdentity(failed.code);
+                }
                 try state.flushAll(.thinking);
                 try state.flushAll(.text);
                 if (settle.servedTier) |tier| {

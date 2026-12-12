@@ -211,6 +211,7 @@ const State = struct {
     }
 
     fn terminate(state: *State, allocator: Allocator, sink: Sink) !route.Step {
+        sink.terminalFrame();
         const truncated = state.reason == .length or state.reason == .@"content-filter";
         if (!truncated) {
             for (state.blocks.items) |block| {

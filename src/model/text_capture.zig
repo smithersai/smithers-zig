@@ -1,6 +1,7 @@
 //! Bounded text projection of the pinned model event fold.
 const std = @import("std");
 const route = @import("route.zig");
+const timings = @import("timing.zig");
 
 const Allocator = std.mem.Allocator;
 const Event = route.ModelEvent;
@@ -13,6 +14,7 @@ pub const Capture = struct {
     blocks: std.StringArrayHashMapUnmanaged(?std.ArrayList(u8)) = .empty,
     bytes: usize = 0,
     settlement: ?Settlement = null,
+    timing: ?timings.Timing = null,
     saw_tool: bool = false,
     excess: bool = false,
     usage: route.Usage = .{},
@@ -42,16 +44,43 @@ pub const Capture = struct {
                 _ = try capture.open(part.id, false);
             },
             .usage => |value| capture.usage = capture.usage.merge(value),
+            .retry => capture.reset(),
             .settle => |value| {
                 if (capture.settlement != null) return;
+                if (value.timing) |timing| capture.timing = try timing.detach(capture.arena);
                 capture.settlement = .{
                     .stopReason = value.stopReason,
                     .responseId = try capture.copy(value.responseId),
                     .servedTier = try capture.copy(value.servedTier),
+                    .timing = if (capture.timing != null) &capture.timing.? else null,
                 };
             },
             else => {},
         }
+    }
+
+    fn reset(capture: *Capture) void {
+        if (capture.settlement) |previous| {
+            if (previous.timing) |timing| {
+                if (timing.failedTries) |tries| {
+                    for (tries) |failed| capture.arena.free(failed.code);
+                    capture.arena.free(tries);
+                }
+            }
+            if (previous.servedTier) |value| capture.arena.free(value);
+            if (previous.responseId) |value| capture.arena.free(value);
+        }
+        for (capture.blocks.keys(), capture.blocks.values()) |id, *block| {
+            if (block.*) |*present| present.deinit(capture.arena);
+            capture.arena.free(id);
+        }
+        capture.blocks.clearRetainingCapacity();
+        capture.bytes = 0;
+        capture.settlement = null;
+        capture.saw_tool = false;
+        capture.excess = false;
+        capture.usage = .{};
+        capture.timing = null;
     }
 
     fn copy(capture: *Capture, maybe: ?[]const u8) Allocator.Error!?[]const u8 {

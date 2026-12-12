@@ -204,7 +204,12 @@ fn askChunk(binding: *const Binding, chunk: *Chunk, io: Io, context: Json, items
         .decidedBy = if (reading.transport.decided_by != null) "seat" else "jev",
     });
     if (reading.transport.usage) |usage| try evidence.object.put(arena, "usage", try encodeUsage(arena, usage));
-    if (reading.transport.timing) |timing| try evidence.object.put(arena, "timing", timing);
+    if (reading.transport.timing) |timing| {
+        const encoded = try std.json.Stringify.valueAlloc(arena, timing, .{});
+        defer arena.free(encoded);
+        const detached = try canonical.parseDocumentWith(arena, encoded, .{ .lone_surrogates = .escape });
+        try evidence.object.put(arena, "timing", detached.value);
+    }
     return .{ .good = .{ .reading = evidence, .answers = extracted, .usage = reading.transport.usage } };
 }
 

@@ -153,6 +153,7 @@ const State = struct {
     }
 
     fn terminal(state: *State, scratch: Allocator, sink: Sink, response: Json, incomplete: bool) anyerror!route.Step {
+        sink.terminalFrame();
         const completed = if (incomplete) null else try state.calls.prepare(scratch, event.field(response, "output"));
         try state.endThinking(sink);
         if (event.usage(event.field(response, "usage"))) |billed| try emit(sink, .{ .usage = billed });

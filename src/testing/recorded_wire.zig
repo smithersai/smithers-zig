@@ -33,8 +33,6 @@ pub fn call(allocator: Allocator, input: Json, max_events: usize) Error!recorded
 fn eventValue(allocator: Allocator, input: Json) Error!route.ModelEvent {
     if (input != .object) return error.InvalidFixture;
     const tag = try decode([]const u8, allocator, input.object.get("type") orelse return error.InvalidFixture);
-    if (std.mem.eql(u8, tag, "retry") or (std.mem.eql(u8, tag, "settle") and input.object.contains("timing")))
-        return error.UnsupportedFixtureEvent;
     const shape = @typeInfo(route.ModelEvent).@"union";
     inline for (shape.field_names, shape.field_types) |name, Type| {
         if (std.mem.eql(u8, tag, name)) return @unionInit(route.ModelEvent, name, try decode(Type, allocator, input));
@@ -49,7 +47,7 @@ fn decode(comptime T: type, allocator: Allocator, value: Json) Error!T {
         .@"struct" => |shape| {
             if (value != .object) return error.InvalidFixture;
             var result: T = undefined;
-            inline for (shape.field_names, shape.field_types) |name, Field| {
+            inline for (shape.field_names, shape.field_types, shape.field_attrs) |name, Field, attributes| {
                 const input = value.object.get(name);
                 if (@typeInfo(Field) == .optional) {
                     @field(result, name) = if (input) |member|
@@ -57,12 +55,21 @@ fn decode(comptime T: type, allocator: Allocator, value: Json) Error!T {
                     else
                         null;
                 } else {
-                    @field(result, name) = try decode(Field, allocator, input orelse return error.InvalidFixture);
+                    @field(result, name) = if (input) |member|
+                        try decode(Field, allocator, member)
+                    else
+                        attributes.defaultValue(Field) orelse return error.InvalidFixture;
                 }
             }
             return result;
         },
         .pointer => |shape| {
+            if (shape.size == .one) {
+                const result = try allocator.create(shape.child);
+                errdefer allocator.destroy(result);
+                result.* = try decode(shape.child, allocator, value);
+                return result;
+            }
             if (shape.child == u8) return if (value == .string) value.string else error.InvalidFixture;
             if (value != .array) return error.InvalidFixture;
             const list = try allocator.alloc(shape.child, value.array.items.len);
@@ -74,8 +81,10 @@ fn decode(comptime T: type, allocator: Allocator, value: Json) Error!T {
         .float => return number(value),
         .int => {
             const numeral = try number(value);
+            const lower = comptime @as(f64, @floatFromInt(std.math.minInt(T)));
             const upper = comptime @as(f64, @floatFromInt(@as(u128, std.math.maxInt(T)) + 1));
-            if (numeral < 0 or numeral >= upper or @trunc(numeral) != numeral) return error.UnsupportedFixtureNumber;
+            if (numeral < lower or numeral >= upper or @trunc(numeral) != numeral) return error.UnsupportedFixtureNumber;
+            if (T == i64 and @abs(numeral) > 9_007_199_254_740_991) return error.UnsupportedFixtureNumber;
             return @intFromFloat(numeral);
         },
         else => @compileError("unsupported fixture field type " ++ @typeName(T)),

@@ -6,7 +6,6 @@ const native_http = @import("../model_host/http.zig");
 const evaluator = @import("evaluator.zig");
 const gateway = @import("evaluator_gateway.zig");
 const route = @import("route.zig");
-const wire = @import("responses/request_wire.zig");
 
 const questions: []const evaluator.NamedQuestion = &.{
     .{ .id = "ok", .question = .{ .boolean = .{ .instructions = "Evidence?" } } },
@@ -101,8 +100,8 @@ test "gateway evaluator wraps scalars and retains ordered bodies, metering, and 
     try std.testing.expectEqual(@as(usize, 1), first.confidence.?.len);
     try std.testing.expectEqual(@as(f64, 12), first.usage.?.inputTokens);
     try std.testing.expectEqualStrings(gateway.default_model, first.usage.?.modelId.?);
-    try std.testing.expectEqual(@as(i64, 1), wire.field(first.timing.?, "attempts").?.integer);
-    try std.testing.expectEqual(@as(i64, state_literal.len), wire.field(first.timing.?, "requestBytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), first.timing.?.attempts.?);
+    try std.testing.expectEqual(@as(f64, state_literal.len), first.timing.?.requestBytes.?);
 
     var record = try canonical.parseDocument(arena, "{\"z\":1,\"10\":2,\"2\":3,\"a\":true}");
     defer record.deinit();

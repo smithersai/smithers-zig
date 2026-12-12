@@ -119,6 +119,13 @@ fn clone(comptime T: type, allocator: Allocator, bytes: *usize, value: T) Error!
         },
         .optional => |t| return if (value) |present| try clone(t.child, allocator, bytes, present) else null,
         .pointer => |t| {
+            if (t.size == .one) {
+                try spend(bytes, @sizeOf(t.child));
+                const copy = try allocator.create(t.child);
+                errdefer allocator.destroy(copy);
+                copy.* = try clone(t.child, allocator, bytes, value.*);
+                return copy;
+            }
             if (t.child == u8) {
                 if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidFixture;
                 try spend(bytes, value.len);

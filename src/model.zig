@@ -17,6 +17,8 @@ pub const openai_responses = @import("model/openai_responses.zig");
 pub const pricing = @import("model/pricing.zig");
 pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
+pub const settled_message = @import("model/settled_message.zig");
+pub const timing = @import("model/timing.zig");
 pub const Model = route.Model;
 pub const ModelError = failure.ModelError;
 pub const ModelErrorCode = failure.ModelErrorCode;
@@ -39,4 +41,6 @@ test {
     _ = pricing;
     _ = retry;
     _ = route;
+    _ = settled_message;
+    _ = timing;
 }

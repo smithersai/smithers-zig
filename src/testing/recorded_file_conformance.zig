@@ -125,8 +125,8 @@ test "fixture decode rejects unrepresentable model events and unsuitable numbers
     defer tmp.cleanup();
     const prefix = "{\"calls\":[{\"request\":" ++ simple_request ++ ",\"model\":\"test:model\",";
     const cases = [_]struct { []const u8, anyerror }{
-        .{ prefix ++ "\"events\":[{\"type\":\"settle\",\"stopReason\":\"stop\",\"timing\":{\"attempts\":1}}]}]}", error.UnsupportedFixtureEvent },
-        .{ prefix ++ "\"events\":[{\"type\":\"retry\",\"attempt\":1,\"code\":\"transport\",\"delayMillis\":1}]}]}", error.UnsupportedFixtureEvent },
+        .{ prefix ++ "\"events\":[{\"type\":\"settle\",\"stopReason\":\"stop\",\"timing\":{\"attempts\":1.5}}]}]}", error.UnsupportedFixtureNumber },
+        .{ prefix ++ "\"events\":[{\"type\":\"retry\",\"attempt\":9007199254740992,\"code\":\"transport\",\"delayMillis\":1}]}]}", error.UnsupportedFixtureNumber },
         .{ prefix ++ "\"events\":[{\"type\":\"usage\",\"inputTokens\":\"5\"}]}]}", error.InvalidFixture },
         .{ prefix ++ "\"events\":[{\"type\":\"settle\",\"stopReason\":\"stop\",\"responseId\":null}]}]}", error.InvalidFixture },
         .{ prefix ++ "\"events\":[],\"failure\":{\"code\":\"unknown\",\"message\":\"synthetic\",\"retryAfterMillis\":18446744073709551616}}]}", error.UnsupportedFixtureNumber },
@@ -136,6 +136,26 @@ test "fixture decode rejects unrepresentable model events and unsuitable numbers
         try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = case[0] });
         try testing.expectError(case[1], file.load(allocator, io, tmp.dir, "f", .{}));
     }
+}
+
+test "pinned fixture reopens retry defaults and wire timings as detached typed events" {
+    if (comptime !native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = "{\"calls\":[{\"request\":" ++ simple_request ++ ",\"model\":\"test:model\",";
+    const bytes = prefix ++ "\"events\":[{\"type\":\"retry\",\"attempt\":2,\"code\":\"transport\"}," ++
+        "{\"type\":\"settle\",\"stopReason\":\"stop\",\"timing\":{\"attempts\":2,\"closedMs\":85," ++
+        "\"failedTries\":[{\"failedMs\":11,\"code\":\"transport\"}]}}]}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = bytes });
+    var result = (try file.load(allocator, io, tmp.dir, "f", .{})) orelse return error.MissingFixture;
+    defer result.deinit();
+    try tmp.dir.deleteFile(io, "f");
+    const first = result.calls[0].events;
+    try testing.expectEqual(@as(f64, 0), first[0].retry.delayMillis);
+    try testing.expectEqual(@as(i64, 2), first[0].retry.attempt);
+    const timing = first[1].settle.timing.?;
+    try testing.expectEqual(@as(f64, 85), timing.closedMs.?);
+    try testing.expectEqualStrings("transport", timing.failedTries.?[0].code);
 }
 
 test "file fixtures are bounded before replay and release allocations on failure" {

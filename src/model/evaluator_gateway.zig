@@ -7,6 +7,7 @@ const evaluator = @import("evaluator.zig");
 const framing = @import("framing.zig");
 const retry = @import("retry.zig");
 const route = @import("route.zig");
+const timings = @import("timing.zig");
 const wire = @import("responses/request_wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -47,6 +48,8 @@ pub const Gateway = struct {
         const gateway: *const Gateway = @ptrCast(@alignCast(pointer.?));
         try io.checkCancel();
         const started = gateway.now(io);
+        var watch = timings.Watch.start(output, io, .{ .context = gateway.clock.context, .now = gateway.clock.now });
+        defer watch.deinit();
         const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(gateway.timeout_ms) } };
         const deadline = timeout.toDeadline(io);
         var delivery: std.heap.ArenaAllocator = .init(output);
@@ -73,7 +76,7 @@ pub const Gateway = struct {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => return invalidState(),
         };
-        const prepared_at = gateway.now(io);
+        watch.prepared(bytes.len);
         if (expired(io, deadline)) return gateway.timedOut(output);
         try io.checkCancel();
         gateway.permission.check(gateway.permission.context, io, gateway.model_id, url) catch |err|
@@ -85,7 +88,7 @@ pub const Gateway = struct {
             return .{ .failure = .{ .code = .unconfigured, .message = evaluator.unconfigured_message } };
         const token = try std.mem.concat(owned, u8, &.{ "Bearer ", secret.reveal() });
         defer std.crypto.secureZero(u8, token);
-        const signed_at = gateway.now(io);
+        watch.signed();
         if (expired(io, deadline)) return gateway.timedOut(output);
         const headers = [_]route.Header{
             .{ .name = "ai-gateway-protocol-version", .value = protocol_version },
@@ -106,7 +109,7 @@ pub const Gateway = struct {
             .publicHeaders = &headers,
             .body = bytes,
         };
-        const sent_at = gateway.now(io);
+        watch.sent(gateway.now(io));
         const response = gateway.transport.send(gateway.transport.context, io, .{
             .public = &prepared,
             .signed = &.{.{ .name = "authorization", .value = token }},
@@ -118,7 +121,7 @@ pub const Gateway = struct {
             .status = response.status,
             .message = try std.fmt.allocPrint(output, "The gateway answered {d}", .{response.status}),
         } };
-        const headers_at = gateway.now(io);
+        watch.headers();
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(owned);
         var buffer: [8192]u8 = undefined;
@@ -137,7 +140,7 @@ pub const Gateway = struct {
             try body.appendSlice(owned, buffer[0..count]);
         }
         if (expired(io, deadline)) return gateway.timedOut(output);
-        const closed_at = gateway.now(io);
+        watch.closed();
         var replaced: std.ArrayList(u8) = .empty;
         defer replaced.deinit(owned);
         const text = try framing.replaceInvalidText(owned, &replaced, framing.stripBom(body.items));
@@ -159,22 +162,12 @@ pub const Gateway = struct {
             } },
         };
         const confidence = try confidenceOf(output, decoded.value);
-        const timing = try wire.object(output, .{
-            .startedAt = Json{ .integer = started },
-            .attempts = Json{ .integer = default_attempts },
-            .requestBytes = Json{ .integer = @intCast(bytes.len) },
-            .preparedMs = Json{ .integer = prepared_at -| started },
-            .signedMs = Json{ .integer = signed_at -| started },
-            .sentMs = Json{ .integer = sent_at -| started },
-            .headersMs = Json{ .integer = headers_at -| started },
-            .closedMs = Json{ .integer = closed_at -| started },
-        });
         return .{ .ok = .{
             .answers = answers,
             .usage = usage,
             .confidence = confidence,
             .latency_ms = gateway.now(io) -| started,
-            .timing = timing,
+            .timing = watch.read(),
         } };
     }
 
