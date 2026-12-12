@@ -88,6 +88,14 @@ pub const Digests = struct {
 pub const EntropyError = Io.Cancelable || error{EntropyUnavailable};
 pub const max_chunk: usize = 65_536;
 
+/// Native composition of the independent Digest and SecureRandom services.
+pub const Services = struct {
+    digests: Digests,
+    random: SecureRandom,
+
+    pub const native: Services = .{ .digests = .standard, .random = .system };
+};
+
 pub const SecureRandom = struct {
     context: ?*anyopaque = null,
     draw: *const fn (?*anyopaque, Io, []u8) EntropyError!void,
@@ -140,6 +148,31 @@ pub const SecureRandom = struct {
             if (value < limit) return min + @as(i64, @intCast(value / bucket));
         }
         return error.EntropyUnavailable;
+    }
+
+    /// Round the wire bounds as Effect SecureRandom does before drawing.
+    pub fn intBetweenRounded(service: SecureRandom, io: Io, min: f64, max: f64, half_open: bool) (EntropyError || error{InvalidRange})!i64 {
+        const minimum = @ceil(min);
+        const maximum = @floor(max);
+        const safe = (1 << 53) - 1;
+        if (!std.math.isFinite(minimum) or !std.math.isFinite(maximum) or @abs(minimum) > safe or @abs(maximum) > safe)
+            return error.InvalidRange;
+        return service.intBetween(io, @intFromFloat(minimum), @intFromFloat(maximum), half_open);
+    }
+
+    /// Fisher–Yates over an owned copy. A failed draw leaves the input intact.
+    pub fn shuffle(service: SecureRandom, io: Io, allocator: Allocator, comptime T: type, items: []const T) (EntropyError || Allocator.Error || error{InvalidRange})![]T {
+        if (items.len > (1 << 53)) return error.InvalidRange;
+        try io.checkCancel();
+        const shuffled = try allocator.dupe(T, items);
+        errdefer allocator.free(shuffled);
+        var end = shuffled.len;
+        while (end > 1) {
+            end -= 1;
+            const index = try service.intBetween(io, 0, @intCast(end), false);
+            std.mem.swap(T, &shuffled[end], &shuffled[@intCast(index)]);
+        }
+        return shuffled;
     }
 };
 
@@ -194,4 +227,31 @@ test "host secure random draws only on demand and clears an interrupted fill" {
     try std.testing.expectError(error.InvalidRange, random.intBetween(io, 8, 7, false));
     fixture.byte = 0;
     try std.testing.expectEqual(@as(i64, -9_007_199_254_740_991), try random.intBetween(io, -9_007_199_254_740_991, 9_007_199_254_740_991, false));
+}
+
+test "host shuffle uses Effect's descending Fisher–Yates draws and retains the source on failure" {
+    const Fixture = struct {
+        calls: usize = 0,
+        limit: usize = 3,
+
+        fn draw(context: ?*anyopaque, _: Io, output: []u8) EntropyError!void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.EntropyUnavailable));
+            if (fixture.calls >= fixture.limit or output.len != 7) return error.EntropyUnavailable;
+            fixture.calls += 1;
+            @memset(output, 0);
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: Fixture = .{};
+    const service: SecureRandom = .{ .context = &fixture, .draw = Fixture.draw };
+    const input = [_]u8{ 1, 2, 3, 4 };
+    const shuffled = try service.shuffle(io, allocator, u8, &input);
+    defer allocator.free(shuffled);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 4, 1 }, shuffled);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(@as(i64, 0), try service.intBetweenRounded(io, -0.2, 0.7, false));
+    try std.testing.expectError(error.InvalidRange, service.intBetweenRounded(io, 0, 0.99, true));
+    try std.testing.expectError(error.EntropyUnavailable, service.shuffle(io, allocator, u8, &input));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &input);
 }

@@ -5,6 +5,7 @@ const incremental = @import("crypto/incremental.zig");
 pub const host = @import("crypto/host.zig");
 pub const monotonic = @import("crypto/monotonic.zig");
 pub const identity = @import("crypto/identity.zig");
+pub const Sha256 = @import("crypto/sha256.zig");
 pub const DigestParts = incremental.DigestParts;
 pub const Sha256State = incremental.State;
 pub const Sha256StreamError = incremental.StreamError;
@@ -64,6 +65,11 @@ pub fn parseDigest(s: []const u8) Sha256Error![64]u8 {
 pub const Uuid = struct {
     bytes: [16]u8,
 
+    pub fn isUuid(s: []const u8) bool {
+        _ = parse(s) catch return false;
+        return true;
+    }
+
     pub fn parse(s: []const u8) UuidError!Uuid {
         if (s.len != 36) return error.InvalidNamespace;
         var hex: [32]u8 = undefined;
@@ -110,6 +116,8 @@ test "UUID v5 matches the RFC 9562 DNS namespace example" {
     const uuid = try dns.v5(.standard, "www.example.com");
     try std.testing.expectEqualStrings("2ed6657d-e927-568b-95e1-2665a8aea6a2", &uuid.text());
     try std.testing.expectError(error.InvalidNamespace, Uuid.parse("6ba7b810+9dad-11d1-80b4-00c04fd430c8"));
+    try std.testing.expect(Uuid.isUuid("6BA7B810-9DAD-11D1-80B4-00C04FD430C8"));
+    try std.testing.expect(!Uuid.isUuid("6ba7b810-9dad-11d1-80b4-00c04fd430cX"));
 }
 
 test {
@@ -117,4 +125,5 @@ test {
     _ = identity;
     _ = host;
     _ = monotonic;
+    _ = Sha256;
 }
