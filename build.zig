@@ -14,7 +14,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run.step);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
-    if (b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests")) |path| {
+    const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
+    if (sqlite_library) |path| {
         const options = b.addOptions();
         options.addOption([]const u8, "path", path);
         const sqlite_tests = b.addTest(.{
@@ -39,6 +40,7 @@ pub fn build(b: *std.Build) void {
         options.addOption([]const u8, "library", postgres_library.?);
         options.addOption([]const u8, "directory", postgres_socket.?);
         options.addOption(u16, "port", postgres_port);
+        options.addOption(?[]const u8, "sqlite_library", sqlite_library);
         const postgres_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/postgres.zig"),

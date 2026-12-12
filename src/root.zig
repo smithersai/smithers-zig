@@ -16,6 +16,7 @@ pub const coding_workflows = @import("coding_workflows.zig");
 pub const core = @import("core.zig");
 pub const crypto = @import("crypto.zig");
 pub const database = @import("database.zig");
+pub const database_dialect = @import("database_dialect.zig");
 pub const debugger = @import("debugger.zig");
 pub const deprecation = @import("deprecation.zig");
 pub const sqlite = @import("database_sqlite.zig");
@@ -118,6 +119,7 @@ test {
     _ = core;
     _ = crypto;
     _ = database;
+    _ = database_dialect;
     _ = postgres;
     _ = debugger;
     _ = deprecation;

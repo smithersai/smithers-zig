@@ -25,7 +25,7 @@ Run `zig build test-jj -Djj-executable=/absolute/path/to/jj` to verify snapshots
 
 The native `jj_wasm.simple.native_engine.Root` service accepts a preopened POSIX workspace, injected metadata and an allocator. It supports embedded SimpleBackend initialization, snapshot, status, diff, resolved restore, operation restore, workspace add and workspace forget through the reactor request contract. Workspace add requires an explicit grant to a preopened destination. Opening a linked checkout requires a resolver that supplies a pinned repository directory. Checkout, registry and operation-head updates recover from interrupted publication.
 
-The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fixture role `fixture_admin`. Supply `-Dpostgres-library`, `-Dpostgres-fixture-socket`, and `-Dpostgres-fixture-port` to `zig build test-postgres`.
+The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fixture role `fixture_admin`. Supply `-Dpostgres-library`, `-Dpostgres-fixture-socket`, and `-Dpostgres-fixture-port` to `zig build test-postgres`. Include `-Dsqlite-library` to exercise the shared trigger contract across both engines.
 
 ## Target inspection
 
