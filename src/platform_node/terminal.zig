@@ -26,6 +26,9 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
     TimedOut,
     DriverFailed,
     CleanupFailed,
+    TerminalViewerSessionEnded,
+    TerminalViewerAccessChanged,
+    TerminalViewerUnverified,
 };
 
 pub const Identity = struct {

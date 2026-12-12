@@ -24,6 +24,10 @@ const headers = "Host: localhost\r\nOrigin: http://localhost\r\nUpgrade: websock
     "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 const credentials = "Cookie: terminal-fixture=owner\r\n";
 
+test {
+    _ = @import("terminal_registry_conformance.zig");
+}
+
 const Fixture = struct {
     session: ?*mux.Session = null,
     calls: usize = 0,

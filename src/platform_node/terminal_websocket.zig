@@ -85,6 +85,8 @@ pub const Connection = struct {
     allocator: Allocator,
     session: *mux.Session,
     view: mux.View,
+    authorizer: terminal.Authorizer,
+    identity: terminal.Identity,
     mode: Mode,
     channel: ?Channel,
     storage: []u8,
@@ -124,6 +126,8 @@ pub const Connection = struct {
             .allocator = allocator,
             .session = session,
             .view = view,
+            .authorizer = attach.admission.authorizer,
+            .identity = session.attachment.request.child,
             .mode = attach.mode,
             .channel = channel,
             .storage = storage,
@@ -157,6 +161,8 @@ pub const Connection = struct {
                 error.InvalidPayloadData => 1007,
                 error.InvalidCursor, error.PermissionDenied, error.ChildIdentityMismatch => 1008,
                 error.FrameTooBig => 1009,
+                error.TerminalViewerSessionEnded => 4401,
+                error.TerminalViewerAccessChanged, error.TerminalViewerUnverified => 1012,
                 error.Canceled, error.TimedOut, error.ChannelFailed, error.TruncatedFrame => return err,
                 else => 1011,
             };
@@ -220,6 +226,7 @@ pub const Connection = struct {
                 const deadline = writeDeadline(io);
                 if (connection.mode == .resumable)
                     try connection.sendRange(io, "output", offered.offset, offered.next, deadline);
+                try connection.verifyDelivery(io);
                 try connection.send(io, .binary, offered.bytes, deadline);
                 try connection.recordDelivery(io, offered.next);
             },
@@ -230,6 +237,7 @@ pub const Connection = struct {
             },
             .ended => |ended| {
                 const deadline = writeDeadline(io);
+                try connection.verifyDelivery(io);
                 try connection.sendControl(io, .{ .ended = ended.reason }, deadline);
                 try connection.sendClose(io, @backingInt(ended.code), deadline);
                 connection.detachViewer(io);
@@ -303,6 +311,7 @@ pub const Connection = struct {
     }
 
     fn sendReady(connection: *Connection, io: Io, access: terminal.Access, cursor: Cursor) Error!void {
+        try connection.verifyDelivery(io);
         if (connection.mode == .legacy) return connection.sendControl(io, .{ .ready = access }, writeDeadline(io));
         var control: [192]u8 = undefined;
         const json = std.fmt.bufPrint(&control, "{{\"type\":\"ready\",\"access\":\"{s}\",\"cursor\":\"{s}\"}}", .{
@@ -321,7 +330,15 @@ pub const Connection = struct {
         const json = std.fmt.bufPrint(&control, "{{\"type\":\"{s}\",\"offset\":\"{d}\",\"next\":\"{d}\",\"cursor\":\"{s}\"}}", .{
             name, offset, next, cursor.encode(),
         }) catch return error.DriverFailed;
+        try connection.verifyDelivery(io);
         try connection.send(io, .text, json, deadline);
+    }
+
+    fn verifyDelivery(connection: *const Connection, io: Io) Error!void {
+        try io.checkCancel();
+        const authorizer = connection.authorizer;
+        const grant = try authorizer.check(authorizer.context, io, connection.view.terminal_id, connection.identity);
+        if (grant == .deny) return error.PermissionDenied;
     }
 
     fn sendControl(connection: *Connection, io: Io, control: terminal.protocol.ServerControl, deadline: Io.Clock.Timestamp) Error!void {

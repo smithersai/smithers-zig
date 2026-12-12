@@ -7,6 +7,8 @@ const mux = terminal.multiplexer;
 const ws = terminal.websocket;
 const native = @import("terminal_upgrade_socket.zig");
 
+pub const registry = @import("terminal_registry.zig");
+
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Http = std.http;
@@ -191,6 +193,8 @@ pub fn serve(
     }) catch |err| switch (err) {
         error.InvalidCursor => return refuse(request, status, .bad_request),
         error.PermissionDenied => return refuse(request, status, .forbidden),
+        error.TerminalViewerSessionEnded => return refuse(request, status, .unauthorized),
+        error.TerminalViewerAccessChanged, error.TerminalViewerUnverified => return refuse(request, status, .service_unavailable),
         error.InvalidSession, error.ChildIdentityMismatch => return refuse(request, status, .gone),
         error.ResourceLimit => return refuse(request, status, .too_many_requests),
         else => return err,
