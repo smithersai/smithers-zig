@@ -58,6 +58,7 @@ const lock_sql = scope_sql ++ ", pg_catalog.set_config('lock_timeout', $2, true)
     "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 2099))";
 const read_begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const write_begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+const cancel_grace_ms = 10;
 
 /// One exclusive physical connection; a DurableWriter owns its transaction
 /// lease. Keep the connection stable while its service is borrowed.
@@ -186,7 +187,9 @@ pub const Connection = struct {
     fn begin(connection: *Connection, io: Io, writer_lock: bool) Error!void {
         if (try connection.state() != .idle) return error.InvalidTransaction;
         const allocator = connection.allocator;
-        _ = try connection.exchange(allocator, io, if (connection.read_only) read_begin else write_begin, &.{}, null, .ordinary);
+        _ = connection.exchange(allocator, io, if (connection.read_only) read_begin else write_begin, &.{}, null, .ordinary) catch |err| {
+            return connection.abort(io, err);
+        };
         var buffer: [16]u8 = undefined;
         const timeout = std.fmt.bufPrint(&buffer, "{d}", .{connection.writer_lock_timeout_ms}) catch return error.InvalidTransaction;
         const scope: database.Value = .{ .text = connection.schema };
@@ -255,18 +258,19 @@ pub const Connection = struct {
             connection.quarantine();
             return error.DatabaseIo;
         }
-        var complete = false;
-        return connection.finishQuery(io, allocator, handle, deadline, sink, &complete) catch |err| {
-            if (!complete) {
-                const recovered = phase == .ordinary and (err == error.Canceled or err == error.DeadlineExceeded) and
-                    connection.cancelAndDrain(io, allocator, handle);
-                if (!recovered) connection.quarantine();
-            } else if (api.PQstatus(handle) != 0) connection.quarantine();
+        var query: Query = .{};
+        connection.finishQuery(io, allocator, handle, deadline, sink, &query) catch |err| {
+            const recovered = phase == .ordinary and (err == error.Canceled or err == error.DeadlineExceeded) and
+                connection.cancelAndDrain(io, allocator, handle, &query);
+            if (!recovered) connection.quarantine();
             return mapWire(err);
         };
+        if (query.row_failure) |err| return err;
+        if (query.server_failure) |err| return mapWire(err);
+        return query.final orelse error.UnsupportedBackend;
     }
 
-    fn finishQuery(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle, deadline: Io.Clock.Timestamp, sink: ?database.RowSink, complete: *bool) WireError!Outcome {
+    fn finishQuery(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle, deadline: Io.Clock.Timestamp, sink: ?database.RowSink, query: *Query) WireError!void {
         const api = &connection.library.api;
         while (true) {
             try check(io, deadline);
@@ -276,8 +280,6 @@ pub const Connection = struct {
                 else => return error.BrokenConnection,
             }
         }
-        var final: ?Outcome = null;
-        var failure: ?WireError = null;
         while (true) {
             try check(io, deadline);
             if (api.PQconsumeInput(handle) != 1) return error.BrokenConnection;
@@ -287,66 +289,92 @@ pub const Connection = struct {
             }
             const result = api.PQgetResult(handle) orelse break;
             defer api.PQclear(result);
-            if (final != null) return error.UnsupportedResult;
+            if (query.final != null) return error.UnsupportedResult;
             switch (api.PQresultStatus(result)) {
-                .single => if (failure == null) {
+                .single => if (query.row_failure == null) {
                     if (sink) |callback| codec.oneRow(api, result, allocator, callback) catch |err| {
-                        failure = err;
+                        query.row_failure = err;
                     };
                 },
                 .command, .tuples => {
                     if (api.PQntuples(result) != 0) return error.UnsupportedResult;
-                    final = try commandOutcome(api, result);
+                    query.final = try commandOutcome(api, result);
                 },
                 .fatal, .nonfatal => {
-                    if (failure == null) failure = classify(api.PQresultErrorField(result, 'C'));
-                    final = .{};
+                    query.server_failure = classify(api.PQresultErrorField(result, 'C'));
+                    query.final = .{};
                 },
                 .empty => {
-                    failure = error.InvalidStatement;
-                    final = .{};
+                    query.server_failure = error.InvalidStatement;
+                    query.final = .{};
                 },
                 else => return error.UnsupportedResult,
             }
         }
-        if (api.PQstatus(handle) != 0 or final == null) return error.BrokenConnection;
-        complete.* = true;
-        if (failure) |err| return err;
-        return final orelse error.UnsupportedResult;
+        if (api.PQstatus(handle) != 0 or query.final == null) return error.BrokenConnection;
     }
 
     fn waitFor(connection: *Connection, io: Io, handle: *native.Handle, interest: Interest, deadline: Io.Clock.Timestamp) WaitError!void {
         try connection.wait.ready(connection.wait.context, io, connection.library.api.PQsocket(handle), interest, deadline);
     }
 
-    fn cancelAndDrain(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle) bool {
-        const api = connection.library.cancel orelse return false;
+    fn cancelAndDrain(connection: *Connection, io: Io, allocator: Allocator, handle: *native.Handle, query: *Query) bool {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
+        // As in Effect's PostgreSQL drain, first give the original command a
+        // brief chance to reach ReadyForQuery before submitting a CancelRequest.
+        // Preserve the terminal PGresult if only the ready boundary remains.
+        const grace = expiration(io, @min(cancel_grace_ms, connection.cancellation_timeout_ms));
         const deadline = expiration(io, connection.cancellation_timeout_ms);
+        if (connection.finishQuery(io, allocator, handle, grace, null, query)) |_| {
+            return connection.drainedState(handle);
+        } else |err| if (err != error.DeadlineExceeded) return false;
+        if (query.final != null) {
+            connection.finishQuery(io, allocator, handle, deadline, null, query) catch return false;
+            return connection.drainedState(handle);
+        }
+
+        // A request still queued in libpq might reach the server after the
+        // cancellation. Close the session if we cannot flush it here.
+        check(io, deadline) catch return false;
+        if (connection.library.api.PQflush(handle) != 0) return false;
+        const api = connection.library.cancel orelse return false;
         const cancel = api.PQcancelCreate(handle) orelse return false;
         defer api.PQcancelFinish(cancel);
         if (api.PQcancelStart(cancel) != 1) return false;
+        var interest: Interest = .write;
         while (true) {
+            connection.wait.ready(connection.wait.context, io, api.PQcancelSocket(cancel), interest, deadline) catch return false;
             check(io, deadline) catch return false;
-            const interest: Interest = switch (api.PQcancelPoll(cancel)) {
+            interest = switch (api.PQcancelPoll(cancel)) {
                 .reading => .read,
                 .writing => .write,
                 .ok => break,
                 else => return false,
             };
-            connection.wait.ready(connection.wait.context, io, api.PQcancelSocket(cancel), interest, deadline) catch return false;
         }
-        var drained = false;
-        _ = connection.finishQuery(io, allocator, handle, deadline, null, &drained) catch |err| {
-            return drained and err == error.ServerCanceled;
+        connection.finishQuery(io, allocator, handle, deadline, null, query) catch return false;
+        // A server-side cancellation result proves the current command observed
+        // the request. Dispatch alone is insufficient across a local pooler.
+        const failure = query.server_failure orelse return false;
+        return failure == error.ServerCanceled and connection.drainedState(handle);
+    }
+
+    fn drainedState(connection: *Connection, handle: *native.Handle) bool {
+        return switch (connection.library.api.PQtransactionStatus(handle)) {
+            .idle, .open, .aborted => true,
+            else => false,
         };
-        return false;
     }
 };
 
 const Phase = enum { ordinary, commit, rollback };
 const Outcome = struct { affected: u64 = 0, command: enum { commit, rollback, other } = .other };
+const Query = struct {
+    final: ?Outcome = null,
+    server_failure: ?WireError = null,
+    row_failure: ?Error = null,
+};
 
 fn commandOutcome(api: *const native.Api, result: *native.Result) error{UnsupportedResult}!Outcome {
     const tag = std.mem.span(api.PQcmdStatus(result));

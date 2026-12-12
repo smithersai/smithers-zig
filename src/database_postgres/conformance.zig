@@ -87,6 +87,7 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
     options.schema = "schema does not exist";
     try testing.expectError(error.Schema, postgres.Connection.open(&library, allocator, io, .system, options));
     options.schema = missing;
+    try cancellationAfterCompletion(allocator, io, &library, options, setup.service());
     try cancellation(allocator, io, &library, options, setup.service());
     try uncertainCommit(allocator, io, &library, options, client);
 }
@@ -151,6 +152,60 @@ fn cancellation(allocator: Allocator, io: Io, library: *const postgres.Library, 
 
 fn slowRead(client: database.SqlClient, allocator: Allocator, io: Io) Error!void {
     _ = try client.execute(allocator, io, sleep_query, &.{}, null);
+}
+
+fn cancellationAfterCompletion(allocator: Allocator, io: Io, library: *const postgres.Library, options: postgres.Options, inspector: database.SqlClient) !void {
+    const Fixture = struct {
+        armed: bool = false,
+        noticed: Io.Event = .unset,
+        stop: Io.Event = .unset,
+
+        const query = "SELECT pg_catalog.pg_advisory_xact_lock(209901) /* fixture completed before cancellation */";
+
+        fn ready(context: ?*anyopaque, runtime: Io, descriptor: c_int, interest: postgres.Interest, deadline: Io.Clock.Timestamp) postgres.WaitError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.armed and interest == .read) {
+                self.armed = false;
+                self.noticed.set(runtime);
+                try self.stop.wait(runtime);
+            }
+            try postgres.Wait.system.ready(postgres.Wait.system.context, runtime, descriptor, interest, deadline);
+        }
+
+        fn read(client: database.SqlClient, args: Allocator, runtime: Io) Error!void {
+            _ = try client.execute(args, runtime, query, &.{}, null);
+        }
+    };
+
+    var fixture: Fixture = .{};
+    var wired = try postgres.Connection.open(library, allocator, io, .{ .context = &fixture, .ready = Fixture.ready }, options);
+    defer wired.close();
+    const client = wired.service();
+    try client.control(io, .begin);
+    _ = try client.execute(allocator, io, "SET LOCAL lock_timeout = '0'", &.{}, null);
+    try inspector.control(io, .begin);
+    errdefer inspector.control(io, .rollback) catch |err| std.log.err("fixture lock rollback: {s}", .{@errorName(err)});
+    _ = try inspector.execute(allocator, io, "SELECT pg_catalog.pg_advisory_xact_lock(209901)", &.{}, null);
+    fixture.armed = true;
+    var pending = try io.concurrent(Fixture.read, .{ client, allocator, io });
+    defer _ = pending.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("fixture completed-query cancellation: {s}", .{@errorName(err)}),
+    };
+    try fixture.noticed.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    try inspector.control(io, .commit);
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    while (true) {
+        var completed: i64 = 0;
+        _ = try inspector.execute(allocator, io, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE state = 'idle in transaction' AND query = $1", &.{.{ .text = Fixture.query }}, .{ .context = &completed, .row = counted });
+        if (completed == 1) break;
+        if (deadline.untilNow(io).raw.nanoseconds >= 0) return error.FixtureQueryDidNotComplete;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    try testing.expectError(error.Canceled, pending.cancel(io));
+    try client.control(io, .rollback);
+    try testing.expectEqual(@as(i64, 3), try countRows(client, allocator, io));
 }
 
 fn uncertainCommit(allocator: Allocator, io: Io, library: *const postgres.Library, options: postgres.Options, setup: database.SqlClient) !void {
