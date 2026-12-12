@@ -1,12 +1,16 @@
 //! Scoped change hints for caller-attested isolated volume roots.
 const std = @import("std");
+const builtin = @import("builtin");
 const capability = @import("../capability.zig");
 const kernel = @import("../kernel.zig");
 const filesystem = @import("filesystem.zig");
 const guarded = @import("guarded.zig");
 const metadata = @import("metadata.zig");
 const events = @import("directory_watch_events.zig");
-const backend = @import("directory_watch_linux.zig");
+const backend = switch (builtin.os.tag) {
+    .macos => @import("directory_watch_macos.zig"),
+    else => @import("directory_watch_linux.zig"),
+};
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,6 +37,8 @@ pub const Attestation = struct {
 
 /// One serialized pull scope. Events are change hints; the kernel may
 /// coalesce them. After loss, rescan with the guarded filesystem and reopen.
+/// macOS vnode notifications carry no child names. They invalidate the watch,
+/// and an in-place child write may leave the watched directory unchanged.
 pub const Watch = struct {
     host: guarded.GuardedFileSystem,
     attestation: Attestation,
@@ -70,23 +76,13 @@ pub const Watch = struct {
         errdefer watch.release(io);
 
         _ = watch.check(allocator, io) catch |err| return watch.onCheckError(io, err);
-        const ready = backend.wait(io, mark.stream, timeout) catch |err| return watch.onBackendError(io, err);
-        if (!ready) {
-            _ = watch.check(allocator, io) catch |err| return watch.onCheckError(io, err);
-            return .pending;
-        }
-
-        var buffer: [backend.read_bytes]u8 = undefined;
-        const length = backend.read(io, mark.stream, &buffer) catch |err| return watch.onBackendError(io, err);
-        var result: Result = if (length) |count|
-            events.decode(allocator, buffer[0..count], mark.id) catch |err| {
-                // The kernel frame was consumed, so retrying the pull cannot
-                // deliver it. Surface that discontinuity on the next call.
-                watch.pending_loss = .discarded_batch;
-                return err;
-            }
-        else
-            .pending;
+        var result = backend.next(allocator, io, mark, timeout) catch |err| {
+            if (err != error.OutOfMemory) return watch.onBackendError(io, err);
+            // The kernel frame was consumed before decoding ran out of
+            // memory. Surface the discontinuity on the next call.
+            watch.pending_loss = .discarded_batch;
+            return err;
+        };
         var transfer = false;
         defer if (!transfer and result == .events) result.events.deinit();
         _ = watch.check(allocator, io) catch |err| return watch.onCheckError(io, err);

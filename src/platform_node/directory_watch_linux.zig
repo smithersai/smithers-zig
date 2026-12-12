@@ -1,6 +1,7 @@
 //! Nonblocking inotify for an already pinned and authorized volume root.
 const std = @import("std");
 const builtin = @import("builtin");
+const events = @import("directory_watch_events.zig");
 const kernel = @import("../kernel.zig");
 const metadata = @import("metadata.zig");
 
@@ -21,6 +22,13 @@ pub const Mark = struct {
     stream: File,
     id: i32,
 };
+
+pub fn next(allocator: std.mem.Allocator, io: Io, mark: Mark, timeout: Io.Timeout) Error!events.Result {
+    if (!try wait(io, mark.stream, timeout)) return .pending;
+    var buffer: [read_bytes]u8 = undefined;
+    const length = try read(io, mark.stream, &buffer) orelse return .pending;
+    return events.decode(allocator, buffer[0..length], mark.id);
+}
 
 pub fn register(io: Io, root: Io.Dir, expected: metadata.Identity) Error!Mark {
     if (comptime !supported) return error.WatchUnavailable;

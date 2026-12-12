@@ -20,6 +20,7 @@ const Authority = struct {
     root: []const u8,
     isolated: bool = true,
     allowed: bool = true,
+    deny_at: ?usize = null,
     granted: usize = 0,
     checked: usize = 0,
     waiting: ?*Io.Event = null,
@@ -27,6 +28,7 @@ const Authority = struct {
     fn grant(context: ?*anyopaque, _: Allocator, _: Io, claim: capability.Capability, _: std.json.Value) kernel.HostError!void {
         const self: *Authority = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
         self.granted += 1;
+        if (self.deny_at) |attempt| if (self.granted >= attempt) return error.PermissionDenied;
         if (!self.allowed or claim.action != .@"fs:read" or !std.mem.eql(u8, self.root, claim.resource))
             return error.PermissionDenied;
     }
@@ -65,7 +67,7 @@ test "isolated directory watch uses scoped grants, emits actual changes, and rep
     defer ceiling.deinit();
     var auth: Authority = .{ .root = path };
 
-    if (comptime !backend.supported) {
+    if (comptime !backend.supported and builtin.os.tag != .macos) {
         try std.testing.expectError(error.WatchUnavailable, bun.directory_watch.Watch.open(auth.fs(&root, &ceiling), allocator, io, auth.isolatedRoot(), .{}));
         try std.testing.expectEqual(0, auth.granted);
         return;
@@ -88,26 +90,33 @@ test "isolated directory watch uses scoped grants, emits actual changes, and rep
     try original.rename("first", original, "second", io);
     try original.deleteFile(io, "second");
     const result = try watch.next(allocator, io, .none);
-    try std.testing.expect(result == .events);
-    var batch = result.events;
-    defer batch.deinit();
-    var first_created = false;
-    var first_updated = false;
-    var first_removed = false;
-    var second_created = false;
-    var second_removed = false;
-    for (batch.events) |event| {
-        if (std.mem.eql(u8, event.path, "first")) switch (event.kind) {
-            .create => first_created = true,
-            .update => first_updated = true,
-            .remove => first_removed = true,
-        } else if (std.mem.eql(u8, event.path, "second")) {
-            try std.testing.expect(first_removed);
-            second_created = second_created or event.kind == .create;
-            second_removed = second_removed or event.kind == .remove;
-        } else return error.TestUnexpectedResult;
+    if (comptime builtin.os.tag == .macos) {
+        try std.testing.expect(result == .lost);
+        try std.testing.expectEqual(.invalidated, result.lost);
+        try std.testing.expect((try watch.next(allocator, io, .none)) == .closed);
+        watch = try bun.directory_watch.Watch.open(auth.fs(&root, &ceiling), allocator, io, auth.isolatedRoot(), .{});
+    } else {
+        try std.testing.expect(result == .events);
+        var batch = result.events;
+        defer batch.deinit();
+        var first_created = false;
+        var first_updated = false;
+        var first_removed = false;
+        var second_created = false;
+        var second_removed = false;
+        for (batch.events) |event| {
+            if (std.mem.eql(u8, event.path, "first")) switch (event.kind) {
+                .create => first_created = true,
+                .update => first_updated = true,
+                .remove => first_removed = true,
+            } else if (std.mem.eql(u8, event.path, "second")) {
+                try std.testing.expect(first_removed);
+                second_created = second_created or event.kind == .create;
+                second_removed = second_removed or event.kind == .remove;
+            } else return error.TestUnexpectedResult;
+        }
+        try std.testing.expect(first_created and first_updated and first_removed and second_created and second_removed);
     }
-    try std.testing.expect(first_created and first_updated and first_removed and second_created and second_removed);
 
     try tmp.dir.rename("volume", tmp.dir, "parked", io);
     try tmp.dir.rename("parked", tmp.dir, "volume", io);
@@ -123,7 +132,7 @@ test "isolated directory watch uses scoped grants, emits actual changes, and rep
 }
 
 test "isolated directory watch discards events on revocation and closes a canceled pull" {
-    if (comptime !backend.supported) return error.SkipZigTest;
+    if (comptime !backend.supported and builtin.os.tag != .macos) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try filesystem.realDirectory(allocator, io, tmp.dir);
@@ -138,11 +147,11 @@ test "isolated directory watch discards events on revocation and closes a cancel
     var denied = try bun.directory_watch.Watch.open(policy, allocator, io, auth.isolatedRoot(), .{});
     defer denied.close(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "queued", .data = "fixture" });
-    auth.allowed = false;
+    auth.deny_at = auth.granted + 2;
     try std.testing.expectError(error.PermissionDenied, denied.next(allocator, io, .none));
     try std.testing.expect((try denied.next(allocator, io, .none)) == .closed);
 
-    auth.allowed = true;
+    auth.deny_at = null;
     var watch = try bun.directory_watch.Watch.open(policy, allocator, io, auth.isolatedRoot(), .{});
     defer watch.close(io);
     var waiting: Io.Event = .unset;
