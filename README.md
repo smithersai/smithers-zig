@@ -66,6 +66,14 @@ curl http://127.0.0.1:3000/health
 
 When `SMITHERS_TOKEN` is set, RPC requests require its bearer credential. A non-loopback bind requires an explicit `--listen` and `SMITHERS_TOKEN`.
 
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export gateway request spans over OTLP/HTTP. Pass `--otlp-ip` with the collector's numeric address. The endpoint supplies the port and HTTPS hostname. For an HTTPS collector, pass `--otlp-ca` with the absolute path to its trusted PEM CA bundle. The CLI accepts the standard `OTEL_EXPORTER_OTLP_HEADERS` encoding for optional collector headers. On SIGINT or SIGTERM, the traced gateway joins active requests and gives the exporter up to three seconds to drain.
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  zig-out/bin/smithers-zig serve --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so --otlp-ip 127.0.0.1
+```
+
 With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution.
 
 `--flow-root /absolute/path/to/flows` enables `List` with `_tag` set to `flows`. The native scanner reads metadata from Markdown flows with JSON frontmatter and includes discovery warnings in the response.

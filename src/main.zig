@@ -10,7 +10,7 @@ const help =
     \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
     \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
     \\       smithers-zig --mcp --packages <manifest.json>
-    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--flow-root <dir>] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>]
+    \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--flow-root <dir>] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>] [--otlp-ip <address>] [--otlp-ca <pem>]
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig --version
@@ -18,6 +18,7 @@ const help =
     \\canonical and key accept JSON on stdin.
     \\Run filters include --flow, --status, --since, --until, --sort, --parent and --trigger.
     \\runs list and ps accept --limit and --cursor. Run commands print JSON.
+    \\serve tracing uses OTEL_EXPORTER_OTLP_ENDPOINT with --otlp-ip and --otlp-ca for HTTPS.
     \\codemode requires SMITHERS_ZIG_ROOT, SMITHERS_BUBBLEWRAP and SMITHERS_CODEMODE_SCRATCH.
     \\
 ;

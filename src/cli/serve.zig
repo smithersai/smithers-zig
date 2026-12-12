@@ -3,6 +3,8 @@ const std = @import("std");
 const smithers = @import("smithers");
 const native_read = @import("native_read.zig");
 const flow_discovery = @import("flow_discovery.zig");
+const telemetry = @import("serve_telemetry.zig");
+const shutdown = @import("serve_shutdown.zig");
 
 const Arguments = struct {
     state: []const u8,
@@ -13,6 +15,8 @@ const Arguments = struct {
     zoneinfo: ?[]const u8,
     execution_store: ?[]const u8,
     plan_store: ?[]const u8,
+    otlp_ip: ?[]const u8,
+    otlp_ca: ?[]const u8,
 
     fn parse(args: []const []const u8) !Arguments {
         var state: ?[]const u8 = null;
@@ -23,6 +27,8 @@ const Arguments = struct {
         var zoneinfo: ?[]const u8 = null;
         var execution_store: ?[]const u8 = null;
         var plan_store: ?[]const u8 = null;
+        var otlp_ip: ?[]const u8 = null;
+        var otlp_ca: ?[]const u8 = null;
         var network = false;
         var writable = false;
         var index: usize = 0;
@@ -39,8 +45,8 @@ const Arguments = struct {
                 writable = true;
                 continue;
             }
-            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store", "--plan-store" };
-            const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store, &plan_store };
+            const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store", "--plan-store", "--otlp-ip", "--otlp-ca" };
+            const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store, &plan_store, &otlp_ip, &otlp_ca };
             const field = selected: {
                 for (flags, fields) |flag, field| {
                     if (std.mem.eql(u8, option, flag)) break :selected field;
@@ -59,6 +65,8 @@ const Arguments = struct {
             .zoneinfo = zoneinfo,
             .execution_store = execution_store,
             .plan_store = plan_store,
+            .otlp_ip = otlp_ip,
+            .otlp_ca = otlp_ca,
             .options = .{
                 .host = host orelse "127.0.0.1",
                 .port = if (port) |value| try std.fmt.parseInt(u16, value, 10) else 3000,
@@ -79,6 +87,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     if (arguments.writable and bearer == null) return error.ControlCredentialRequired;
     if (bearer) |*auth| arguments.options.authorizer = .{ .context = auth, .accept = authorize };
     if (arguments.options.bindRefusal(false)) |refusal| return refused(output, refusal);
+    const otlp = try telemetry.Configuration.parse(init.environ_map.get("OTEL_EXPORTER_OTLP_ENDPOINT"), arguments.otlp_ip, arguments.otlp_ca);
 
     var native: native_read.NativeRead = undefined;
     try native.initExisting(allocator, io, arguments.state, arguments.sqlite_library, !arguments.writable);
@@ -150,13 +159,23 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .ready => |server| server,
         .refused => |failure| return refused(output, failure),
     };
-    var server = switch (try smithers.gateway.http.Server.listen(io, gateway, .{ .observer = .{ .context = null, .failed = requestFailure } })) {
+    const signals = if (otlp != null) try shutdown.Signals.install() else null;
+    defer if (signals) |installed| installed.deinit();
+    var telemetry_session: telemetry.Session = undefined;
+    const headers = if (otlp != null) init.environ_map.get("OTEL_EXPORTER_OTLP_HEADERS") else null;
+    try telemetry_session.init(allocator, io, otlp, headers, version);
+    defer telemetry_session.deinit();
+    var server = switch (try smithers.gateway.http.Server.listen(io, gateway, .{
+        .observer = .{ .context = null, .failed = requestFailure },
+        .tracing = telemetry_session.tracing(),
+    })) {
         .ready => |server| server,
         .refused => |failure| return refused(output, failure),
     };
     defer server.close(io);
     try output.print("smithers-zig serve listening on http://{f}\n", .{server.address()});
     try output.flush();
+    if (signals) |installed| return installed.run(&server, allocator, io, 8);
     try server.run(allocator, io, 8);
     return 0;
 }
