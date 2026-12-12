@@ -1,4 +1,4 @@
-//! Exclusive temporary file handles in caller-attested isolated directories.
+//! Exclusive temporary files and directories in caller-attested isolated parents.
 const std = @import("std");
 const builtin = @import("builtin");
 const capability = @import("../capability.zig");
@@ -17,6 +17,7 @@ const attempts = 16;
 const supported = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
 pub const Error = kernel.HostError || error{ RandomFailed, ScopeClosed, CleanupUnverified, WriteUncertain };
+pub const DirectoryError = kernel.HostError || error{ RandomFailed, ScopeClosed, CleanupUnverified, DirectoryNotEmpty };
 
 pub const Attestation = struct {
     context: ?*anyopaque,
@@ -31,6 +32,10 @@ pub const Options = struct {
     suffix: []const u8 = ".tmp",
 };
 
+pub const DirectoryOptions = struct {
+    prefix: []const u8 = ".smithers-",
+};
+
 pub const Service = struct {
     host: guarded.GuardedFileSystem,
     attestation: Attestation,
@@ -39,6 +44,11 @@ pub const Service = struct {
     pub const Body = struct {
         context: ?*anyopaque,
         run: *const fn (?*anyopaque, Allocator, Io, *const ScopedFile) anyerror!void,
+    };
+
+    pub const DirectoryBody = struct {
+        context: ?*anyopaque,
+        run: *const fn (?*anyopaque, Allocator, Io, *const ScopedDirectory) anyerror!void,
     };
 
     /// Finalizes the file on success, failure, or cancellation. If the body
@@ -64,45 +74,17 @@ pub const Service = struct {
         const suffix = affixes[prefix.len..][0..options.suffix.len];
         @memcpy(prefix, options.prefix);
         @memcpy(suffix, options.suffix);
-        if (name.len == 0 or name.len > capability.max_resource_length or std.mem.indexOfScalar(u8, name, 0) != null)
-            return error.InvalidResource;
-        const host = service.host;
-        const path = try std.fs.path.resolve(allocator, &.{ host.root.rootPath(), name });
-        defer allocator.free(path);
-        try filesystem.validateAbsolute(path);
-        const relative = filesystem.relative(host.root.rootPath(), path) orelse return error.PermissionDenied;
-        const root_identity = try directoryIdentity(host, io, host.root.root);
-        const directory = try openDirectory(host, io, relative, root_identity.device);
-        errdefer directory.close(io);
-        const parent = try filesystem.realDirectory(allocator, io, directory);
-        errdefer allocator.free(parent);
-        const binding: Binding = .{
-            .host = host,
-            .directory = directory,
-            .path = parent,
-            .attestation = service.attestation,
-            .root = root_identity,
-            .parent = try directoryIdentity(host, io, directory),
-        };
-        try binding.verify(io);
-        try binding.authorize(allocator, io, .@"fs:write", parent);
-        _ = try binding.check(allocator, io);
+        const binding = try Binding.open(service, allocator, io, name);
+        errdefer binding.release(allocator, io);
 
         for (0..attempts) |_| {
-            var random: [16]u8 = undefined;
-            try service.entropy.fill(service.entropy.context, io, &random);
-            const hex = std.fmt.bytesToHex(random, .lower);
-            var buffer: [max_affix_bytes * 2 + hex.len]u8 = undefined;
-            const leaf = std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ prefix, &hex, suffix }) catch return error.ResourceLimit;
-            const resource = try std.fs.path.joinZ(allocator, &.{ parent, leaf });
-            errdefer allocator.free(resource);
-            try filesystem.validateAbsolute(resource);
-            const base = resource[resource.len - leaf.len .. :0];
+            const candidate = try Candidate.generate(allocator, io, binding.path, service.entropy, prefix, suffix);
+            errdefer allocator.free(candidate.resource);
             try io.checkCancel();
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             const verified = try binding.check(allocator, io);
-            const file = verified.createFile(io, base, .{
+            const file = verified.createFile(io, candidate.leaf, .{
                 .read = true,
                 .exclusive = true,
                 .truncate = false,
@@ -110,15 +92,76 @@ pub const Service = struct {
                 .resolve_beneath = true,
             }) catch |err| switch (err) {
                 error.PathAlreadyExists => {
-                    allocator.free(resource);
+                    allocator.free(candidate.resource);
                     continue;
                 },
                 else => return publication.ioError(err),
             };
             errdefer file.close(io);
             const info = metadata.describeFile(io, file) catch return error.CleanupUnverified;
-            const active: Active = .{ .binding = binding, .resource = resource, .leaf = base, .file = file, .identity = info.identity };
+            const active: Active = .{ .binding = binding, .resource = candidate.resource, .leaf = candidate.leaf, .file = file, .identity = info.identity };
             _ = active.check(allocator, io, false) catch |err| {
+                try active.remove(allocator, io);
+                return err;
+            };
+            return .{ .allocator = allocator, .active = active };
+        }
+        return error.ResourceLimit;
+    }
+
+    /// A scoped directory is finalized after success, failure, or cancellation.
+    /// If the body and cleanup both fail, reports the unresolved cleanup.
+    pub fn withTempDirectory(service: Service, allocator: Allocator, io: Io, name: []const u8, options: DirectoryOptions, body: DirectoryBody) anyerror!void {
+        var scope = try service.makeTempDirectory(allocator, io, name, options);
+        const result = if (io.checkCancel())
+            body.run(body.context, allocator, io, &scope)
+        else |err|
+            err;
+        try scope.close(io);
+        return result;
+    }
+
+    /// Acquires an empty, owner-private directory under the explicit parent.
+    /// The parent's isolation must span mkdir and the subsequent descriptor pin.
+    pub fn makeTempDirectory(service: Service, allocator: Allocator, io: Io, name: []const u8, options: DirectoryOptions) DirectoryError!ScopedDirectory {
+        if (comptime !supported) return error.HostUnavailable;
+        try validateAffix(options.prefix);
+        var prefix_buffer: [max_affix_bytes]u8 = undefined;
+        const prefix = prefix_buffer[0..options.prefix.len];
+        @memcpy(prefix, options.prefix);
+        const binding = try Binding.open(service, allocator, io, name);
+        errdefer binding.release(allocator, io);
+
+        for (0..attempts) |_| {
+            const candidate = try Candidate.generate(allocator, io, binding.path, service.entropy, prefix, "");
+            errdefer allocator.free(candidate.resource);
+            try io.checkCancel();
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            const verified = try binding.check(allocator, io);
+            verified.createDir(io, candidate.leaf, .fromMode(0o700)) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    allocator.free(candidate.resource);
+                    continue;
+                },
+                else => return directoryError(err),
+            };
+            const probe = binding.host.probe;
+            const created = (probe.stat(probe.context, io, verified, candidate.leaf) catch return error.CleanupUnverified) orelse
+                return error.CleanupUnverified;
+            if (created.kind != .directory or created.identity.device != binding.parent.device) return error.CleanupUnverified;
+            const directory = verified.openDir(io, candidate.leaf, .{ .follow_symlinks = false }) catch return error.CleanupUnverified;
+            errdefer directory.close(io);
+            const active: ActiveDirectory = .{ .binding = binding, .candidate = candidate, .directory = directory, .identity = created.identity };
+            const info = active.measure(io, verified, false) catch |err| {
+                try active.remove(allocator, io);
+                return err;
+            };
+            if (info.mode & 0o7077 != 0) {
+                try active.remove(allocator, io);
+                return error.PermissionDenied;
+            }
+            binding.verify(io) catch |err| {
                 try active.remove(allocator, io);
                 return err;
             };
@@ -181,9 +224,40 @@ pub const ScopedFile = struct {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         defer active.file.close(io);
-        defer active.binding.directory.close(io);
-        defer scope.allocator.free(active.binding.path);
+        defer active.binding.release(scope.allocator, io);
         defer scope.allocator.free(active.resource);
+        try active.remove(scope.allocator, io);
+    }
+};
+
+/// Single owner, serialized use. The host and isolation grant outlive the scope.
+pub const ScopedDirectory = struct {
+    allocator: Allocator,
+    active: ?ActiveDirectory,
+
+    /// Borrowed for the lifetime of this scope. Access through the guarded host
+    /// still needs grants for the requested operations and resources.
+    pub fn resource(scope: *const ScopedDirectory) DirectoryError![]const u8 {
+        return (scope.active orelse return error.ScopeClosed).candidate.resource;
+    }
+
+    pub fn stat(scope: *const ScopedDirectory, allocator: Allocator, io: Io) DirectoryError!metadata.Info {
+        const active = scope.active orelse return error.ScopeClosed;
+        try active.binding.authorize(allocator, io, .@"fs:read", active.candidate.resource);
+        const verified = try active.binding.check(allocator, io);
+        return active.measure(io, verified, false);
+    }
+
+    /// Attempts empty-directory removal once and releases all handles. If the
+    /// directory has entries, returns DirectoryNotEmpty with the tree intact.
+    pub fn close(scope: *ScopedDirectory, io: Io) DirectoryError!void {
+        const active = scope.active orelse return;
+        scope.active = null;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        defer active.directory.close(io);
+        defer active.binding.release(scope.allocator, io);
+        defer scope.allocator.free(active.candidate.resource);
         try active.remove(scope.allocator, io);
     }
 };
@@ -195,6 +269,38 @@ const Binding = struct {
     attestation: Attestation,
     root: metadata.Identity,
     parent: metadata.Identity,
+
+    fn open(service: Service, allocator: Allocator, io: Io, name: []const u8) kernel.HostError!Binding {
+        if (name.len == 0 or name.len > capability.max_resource_length or std.mem.indexOfScalar(u8, name, 0) != null)
+            return error.InvalidResource;
+        const host = service.host;
+        const path = try std.fs.path.resolve(allocator, &.{ host.root.rootPath(), name });
+        defer allocator.free(path);
+        try filesystem.validateAbsolute(path);
+        const relative = filesystem.relative(host.root.rootPath(), path) orelse return error.PermissionDenied;
+        const root = try directoryIdentity(host, io, host.root.root);
+        const directory = try openDirectory(host, io, relative, root.device);
+        errdefer directory.close(io);
+        const canonical = try filesystem.realDirectory(allocator, io, directory);
+        errdefer allocator.free(canonical);
+        const binding: Binding = .{
+            .host = host,
+            .directory = directory,
+            .path = canonical,
+            .attestation = service.attestation,
+            .root = root,
+            .parent = try directoryIdentity(host, io, directory),
+        };
+        try binding.verify(io);
+        try binding.authorize(allocator, io, .@"fs:write", canonical);
+        _ = try binding.check(allocator, io);
+        return binding;
+    }
+
+    fn release(binding: Binding, allocator: Allocator, io: Io) void {
+        binding.directory.close(io);
+        allocator.free(binding.path);
+    }
 
     fn authorize(binding: Binding, allocator: Allocator, io: Io, action: capability.Action, resource: []const u8) kernel.HostError!void {
         const claim = capability.Capability.init(action, resource) catch return error.InvalidResource;
@@ -223,6 +329,70 @@ const Binding = struct {
         var buffer: [Dir.max_path_bytes]u8 = undefined;
         const length = binding.directory.realPath(io, &buffer) catch |err| return directoryError(err);
         if (!std.mem.eql(u8, binding.path, buffer[0..length])) return error.PermissionDenied;
+    }
+};
+
+const Candidate = struct {
+    resource: [:0]const u8,
+    leaf: [:0]const u8,
+
+    fn generate(allocator: Allocator, io: Io, parent: []const u8, entropy: publication.Entropy, prefix: []const u8, suffix: []const u8) (kernel.HostError || error{RandomFailed})!Candidate {
+        var random: [16]u8 = undefined;
+        try entropy.fill(entropy.context, io, &random);
+        const hex = std.fmt.bytesToHex(random, .lower);
+        var buffer: [max_affix_bytes * 2 + hex.len]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ prefix, &hex, suffix }) catch return error.ResourceLimit;
+        const resource = try std.fs.path.joinZ(allocator, &.{ parent, leaf });
+        errdefer allocator.free(resource);
+        try filesystem.validateAbsolute(resource);
+        return .{ .resource = resource, .leaf = resource[resource.len - leaf.len .. :0] };
+    }
+};
+
+const ActiveDirectory = struct {
+    binding: Binding,
+    candidate: Candidate,
+    directory: Dir,
+    identity: metadata.Identity,
+
+    fn describe(active: ActiveDirectory, io: Io) kernel.HostError!metadata.Info {
+        const descriptor: File = .{ .handle = active.directory.handle, .flags = .{ .nonblocking = false } };
+        const held = try metadata.describeFile(io, descriptor);
+        if (held.kind != .directory or !std.meta.eql(active.identity, held.identity)) return error.PermissionDenied;
+        return held;
+    }
+
+    fn measure(active: ActiveDirectory, io: Io, parent: Dir, allow_absent: bool) kernel.HostError!metadata.Info {
+        const held = try active.describe(io);
+        const probe = active.binding.host.probe;
+        const named = (try probe.stat(probe.context, io, parent, active.candidate.leaf)) orelse {
+            if (allow_absent and held.nlink == 0) return held;
+            return error.PermissionDenied;
+        };
+        if (named.kind != .directory or held.nlink == 0 or !std.meta.eql(active.identity, named.identity))
+            return error.PermissionDenied;
+        return held;
+    }
+
+    fn remove(active: ActiveDirectory, allocator: Allocator, io: Io) DirectoryError!void {
+        const parent = active.binding.check(allocator, io) catch return error.CleanupUnverified;
+        const held = active.measure(io, parent, true) catch return error.CleanupUnverified;
+        if (held.nlink == 0) return;
+        const remover = active.binding.host.remover;
+        remover.remove(remover.context, io, parent, active.candidate.leaf, .directory) catch |err| switch (err) {
+            error.DirectoryNotEmpty => return error.DirectoryNotEmpty,
+            else => return error.CleanupUnverified,
+        };
+        const after = active.describe(io) catch return error.CleanupUnverified;
+        const probe = active.binding.host.probe;
+        const named = probe.stat(probe.context, io, parent, active.candidate.leaf) catch return error.CleanupUnverified;
+        if (named != null) return error.CleanupUnverified;
+        // APFS retains the directory link count and cached path on a held
+        // descriptor after rmdir. Its proof comes from successful rmdir in
+        // the attested parent, verified identity, and subsequent name absence.
+        if (comptime builtin.os.tag == .linux) {
+            if (after.nlink != 0) return error.CleanupUnverified;
+        }
     }
 };
 

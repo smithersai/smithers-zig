@@ -246,3 +246,167 @@ test "scoped temp finalizer removes the file after failure or cancellation" {
     try std.testing.expectError(error.FixtureFailed, service.withTempFile(allocator, io, ".", .{}, .{ .context = null, .run = Body.fail }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".smithers-01010101010101010101010101010101.tmp", .{}));
 }
+
+test "scoped temp directory retries collisions and cleans an empty owner-private entry after grant revocation" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scratch");
+    const parent_dir = try tmp.dir.openDir(io, "scratch", .{ .follow_symlinks = false });
+    defer parent_dir.close(io);
+    const path = try filesystem.realDirectory(allocator, io, tmp.dir);
+    defer allocator.free(path);
+    const parent = try filesystem.realDirectory(allocator, io, parent_dir);
+    defer allocator.free(parent);
+    var root = try node.LocalFileSystem.init(allocator, io, path, .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"fs:*", "**")});
+    defer ceiling.deinit();
+    var auth: Authority = .{ .parent = parent };
+    const service = auth.service(&root, &ceiling);
+    const options: node.scoped_temp.DirectoryOptions = .{ .prefix = "fixture-" };
+    const collision = "fixture-00000000000000000000000000000000";
+    try parent_dir.createDir(io, collision, .default_dir);
+    try parent_dir.writeFile(io, .{ .sub_path = collision ++ "/keep", .data = "untouched" });
+
+    auth.parent_write = false;
+    try std.testing.expectError(error.PermissionDenied, service.makeTempDirectory(allocator, io, "scratch", options));
+    auth.parent_write = true;
+    auth.isolated = false;
+    try std.testing.expectError(error.PermissionDenied, service.makeTempDirectory(allocator, io, "scratch", options));
+    auth.isolated = true;
+    try std.testing.expectError(error.InvalidResource, service.makeTempDirectory(allocator, io, "scratch", .{ .prefix = "../escape" }));
+    try std.testing.expectEqual(0, auth.entropy_calls);
+
+    var scope = try service.makeTempDirectory(allocator, io, "scratch", options);
+    defer scope.close(io) catch |err| @panic(@errorName(err));
+    const leaf = "fixture-01010101010101010101010101010101";
+    try std.testing.expectEqualStrings(leaf, std.fs.path.basename(try scope.resource()));
+    try std.testing.expectEqual(2, auth.entropy_calls);
+    try std.testing.expectError(error.PermissionDenied, scope.stat(allocator, io));
+    auth.child_read = true;
+    const info = try scope.stat(allocator, io);
+    try std.testing.expectEqual(.directory, info.kind);
+    try std.testing.expectEqual(@as(u16, 0o700), info.mode & 0o777);
+
+    auth.parent_write = false;
+    auth.child_read = false;
+    try scope.close(io);
+    try scope.close(io);
+    try std.testing.expectError(error.ScopeClosed, scope.resource());
+    try std.testing.expectError(error.FileNotFound, parent_dir.access(io, leaf, .{}));
+    var check: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("untouched", try parent_dir.readFile(io, collision ++ "/keep", &check));
+    auth.parent_write = true;
+    auth.zero_entropy = true;
+    try std.testing.expectError(error.ResourceLimit, service.makeTempDirectory(allocator, io, "scratch", options));
+    try std.testing.expectEqual(18, auth.entropy_calls);
+    try std.testing.expectEqualStrings("untouched", try parent_dir.readFile(io, collision ++ "/keep", &check));
+}
+
+test "scoped temp directory reports nonempty cleanup without visiting children or following links" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try filesystem.realDirectory(allocator, io, tmp.dir);
+    defer allocator.free(path);
+    var root = try node.LocalFileSystem.init(allocator, io, path, .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"fs:*", "**")});
+    defer ceiling.deinit();
+    var auth: Authority = .{ .parent = path };
+    const service = auth.service(&root, &ceiling);
+    const first = ".smithers-00000000000000000000000000000000";
+    var scope = try service.makeTempDirectory(allocator, io, ".", .{});
+    defer scope.close(io) catch |err| @panic(@errorName(err));
+    try tmp.dir.createDir(io, first ++ "/nested", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = first ++ "/nested/keep", .data = "kept" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "out", .data = "outside" });
+    try tmp.dir.symLink(io, "../out", first ++ "/link", .{});
+    try std.testing.expectError(error.DirectoryNotEmpty, scope.close(io));
+    try scope.close(io);
+    var check: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("kept", try tmp.dir.readFile(io, first ++ "/nested/keep", &check));
+    try std.testing.expectEqualStrings("outside", try tmp.dir.readFile(io, first ++ "/link", &check));
+    try std.testing.expectEqualStrings("outside", try tmp.dir.readFile(io, "out", &check));
+}
+
+test "scoped temp directory refuses rebinding and distinguishes proven prior removal" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try filesystem.realDirectory(allocator, io, tmp.dir);
+    defer allocator.free(path);
+    var root = try node.LocalFileSystem.init(allocator, io, path, .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"fs:*", "**")});
+    defer ceiling.deinit();
+    var auth: Authority = .{ .parent = path, .child_read = true };
+    const service = auth.service(&root, &ceiling);
+    const first = ".smithers-00000000000000000000000000000000";
+    var moved = try service.makeTempDirectory(allocator, io, ".", .{});
+    defer moved.close(io) catch |err| @panic(@errorName(err));
+    try tmp.dir.rename(first, tmp.dir, "moved", io);
+    try tmp.dir.createDir(io, first, .default_dir);
+    try std.testing.expectError(error.PermissionDenied, moved.stat(allocator, io));
+    try std.testing.expectError(error.CleanupUnverified, moved.close(io));
+    try tmp.dir.access(io, first, .{});
+    try tmp.dir.access(io, "moved", .{});
+
+    const second = ".smithers-01010101010101010101010101010101";
+    var absent = try service.makeTempDirectory(allocator, io, ".", .{});
+    defer absent.close(io) catch |err| @panic(@errorName(err));
+    try tmp.dir.deleteDir(io, second);
+    if (comptime builtin.os.tag == .linux) {
+        try absent.close(io);
+    } else {
+        try std.testing.expectError(error.CleanupUnverified, absent.close(io));
+    }
+}
+
+test "scoped temp directory finalizes empty entries when the body fails or is canceled" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try filesystem.realDirectory(allocator, io, tmp.dir);
+    defer allocator.free(path);
+    var root = try node.LocalFileSystem.init(allocator, io, path, .{});
+    defer root.deinit();
+    var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"fs:*", "**")});
+    defer ceiling.deinit();
+    var auth: Authority = .{ .parent = path };
+    const service = auth.service(&root, &ceiling);
+    const Body = struct {
+        ready: Io.Event = .unset,
+        wait: Io.Event = .unset,
+
+        fn run(context: ?*anyopaque, _: Allocator, run_io: Io, _: *const node.scoped_temp.ScopedDirectory) anyerror!void {
+            const body: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
+            body.ready.set(run_io);
+            try body.wait.wait(run_io);
+        }
+
+        fn fail(_: ?*anyopaque, _: Allocator, _: Io, _: *const node.scoped_temp.ScopedDirectory) anyerror!void {
+            return error.FixtureFailed;
+        }
+    };
+    var body: Body = .{};
+    var task = try io.concurrent(node.scoped_temp.Service.withTempDirectory, .{
+        service,
+        allocator,
+        io,
+        ".",
+        @as(node.scoped_temp.DirectoryOptions, .{}),
+        @as(node.scoped_temp.Service.DirectoryBody, .{ .context = &body, .run = Body.run }),
+    });
+    defer task.cancel(io) catch |err| {
+        if (err != error.Canceled) std.log.err("scoped temp directory fixture cleanup: {t}", .{err});
+    };
+    const leaf = ".smithers-00000000000000000000000000000000";
+    try body.ready.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try tmp.dir.access(io, leaf, .{});
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, leaf, .{}));
+    try std.testing.expectError(error.FixtureFailed, service.withTempDirectory(allocator, io, ".", .{}, .{ .context = null, .run = Body.fail }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".smithers-01010101010101010101010101010101", .{}));
+}
