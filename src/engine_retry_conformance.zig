@@ -161,3 +161,115 @@ test "typed infrastructure retries wake durably and retain the last failure when
     try std.testing.expectError(error.ActionDispatchFailed, runtime.advance("defect", compiled));
     try std.testing.expectEqual(called + 1, fixture.calls);
 }
+
+test "configured retry policy overrides the transient default and refuses a second unkeyed irreversible dispatch" {
+    const Fixture = struct {
+        now: i64 = 500,
+        calls: usize = 0,
+
+        fn dispatch(pointer: ?*anyopaque, _: Allocator, _: Io, _: engine.ActionRequest) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(pointer.?));
+            fixture.calls += 1;
+            return .{ .failure = .{ .string = "explicitly retryable work" } };
+        }
+
+        fn encode(_: ?*anyopaque, _: Allocator, _: Io, value: Json) engine.RuntimeError!Json {
+            return value;
+        }
+
+        fn nowMillis(pointer: ?*anyopaque, _: Io) i64 {
+            const fixture: *const @This() = @ptrCast(@alignCast(pointer.?));
+            return fixture.now;
+        }
+
+        fn observe(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var fixture: Fixture = .{};
+    const codec: action.Codec = .{ .identity = .null, .context = null, .apply = Fixture.encode };
+    const sealed: action.Declaration = .{
+        .name = "Configured/sealed",
+        .implementation_version = "pinned",
+        .has_idempotency_key = true,
+        .retry_policy = .{ .initial_ms = 13, .factor = 1, .max_ms = 13, .max_attempts = 2 },
+        .payload = codec,
+        .success = codec,
+        .failure = codec,
+    };
+    var keyed = sealed;
+    keyed.name = "Configured/keyed";
+    keyed.tier = .irreversible;
+    var single = keyed;
+    single.name = "Configured/unkeyed";
+    single.has_idempotency_key = false;
+    var catalog: action.Catalog = .{ .items = &.{ sealed, keyed, single } };
+    var draft: std.heap.ArenaAllocator = .init(allocator);
+    defer draft.deinit();
+    var faults = try fault.Registry.initFlow(allocator, io);
+    defer faults.deinit();
+    var random = std.Random.DefaultPrng.init(0);
+    var runtime: engine.Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = store.service(),
+        .actions = .{ .context = &fixture, .run = Fixture.dispatch },
+        .clock = .{ .context = &fixture, .now_ms = Fixture.nowMillis },
+        .digest = .standard,
+        .random = random.random(),
+        .policy = sealed.retry_policy.?,
+        .observer = .{ .context = null, .transition = Fixture.observe },
+        .transient_retries = catalog.transientRetries(&faults),
+    };
+    for ([_]action.Declaration{ sealed, keyed, single }) |definition| {
+        const node = try definition.call(draft.allocator(), "selected", .null);
+        const run_id = if (definition.tier == .sealed) "sealed" else if (definition.has_idempotency_key) "keyed" else "unkeyed";
+        var compiled = try plan.compile(allocator, .standard, .{ .plan_id = run_id, .flow = "Configured/host", .nodes = &.{node} });
+        defer compiled.deinit();
+        try std.testing.expectEqual(.pending, try runtime.admit(run_id, compiled, .null));
+        const before = fixture.calls;
+        if (!definition.has_idempotency_key) {
+            try std.testing.expectEqual(.failed, try runtime.advance(run_id, compiled));
+            var failed = try runtime.poll(run_id);
+            defer failed.deinit();
+            try std.testing.expect(failed.state.failure == null and failed.state.waiting == null);
+            const defect = failed.state.defect.?.object;
+            try std.testing.expectEqualStrings(action.IrreversibleRetryRequiresIdempotencyKey.tag, defect.get("_tag").?.string);
+            try std.testing.expectEqualStrings(action.IrreversibleRetryRequiresIdempotencyKey.code, defect.get("code").?.string);
+            try std.testing.expectEqualStrings(single.name, defect.get("actionName").?.string);
+            try std.testing.expectEqual(2, defect.get("attempt").?.integer);
+            try std.testing.expectEqual(.failed, try runtime.advance(run_id, compiled));
+            try std.testing.expectEqual(before + 1, fixture.calls);
+
+            // A previous runtime without the declaration could have already
+            // recorded a second attempt's wake time. Refuse it before dispatch.
+            var previous = runtime;
+            previous.transient_retries = null;
+            try std.testing.expectEqual(.pending, try previous.admit("legacy", compiled, .null));
+            try std.testing.expectEqual(.suspended, try previous.advance("legacy", compiled));
+            fixture.now += 13;
+            try std.testing.expectEqual(.failed, try runtime.advance("legacy", compiled));
+            try std.testing.expectEqual(before + 2, fixture.calls);
+            var refused = try runtime.poll("legacy");
+            defer refused.deinit();
+            try std.testing.expectEqual(2, refused.state.attempt);
+            try std.testing.expectEqualStrings(single.name, refused.state.defect.?.object.get("actionName").?.string);
+        } else {
+            try std.testing.expectEqual(.suspended, try runtime.advance(run_id, compiled));
+            var suspended = try runtime.poll(run_id);
+            defer suspended.deinit();
+            try std.testing.expectEqual(fixture.now + 13, suspended.state.waiting.?.wakeAt.?);
+            fixture.now += 13;
+            try std.testing.expectEqual(.failed, try runtime.advance(run_id, compiled));
+            try std.testing.expectEqual(before + 2, fixture.calls);
+            var failed = try runtime.poll(run_id);
+            defer failed.deinit();
+            try std.testing.expect(failed.state.defect == null);
+            try std.testing.expectEqualStrings("explicitly retryable work", failed.state.failure.?.string);
+        }
+    }
+}

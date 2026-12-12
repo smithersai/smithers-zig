@@ -1,4 +1,4 @@
-//! Default durable retry admission for the pinned FlowEngine dispatcher.
+//! Durable retry policy selection for the pinned FlowEngine dispatcher.
 const std = @import("std");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
@@ -8,8 +8,29 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const Error = Allocator.Error || Io.Cancelable || error{InvalidRetryDeclaration};
 
+pub const IrreversibleRetryRequiresIdempotencyKey = struct {
+    pub const tag = "@smthrs/flow/IrreversibleRetryRequiresIdempotencyKey";
+    pub const code = "irreversible_retry_requires_idempotency_key";
+
+    action_name: []const u8,
+    attempt: u64,
+
+    pub fn wire(refusal: @This(), allocator: Allocator) Error!std.json.Value {
+        if (refusal.attempt > (1 << 53) - 1) return error.InvalidRetryDeclaration;
+        var fields: std.json.ObjectMap = .empty;
+        errdefer fields.deinit(allocator);
+        try fields.put(allocator, "_tag", .{ .string = tag });
+        try fields.put(allocator, "code", .{ .string = code });
+        try fields.put(allocator, "actionName", .{ .string = refusal.action_name });
+        try fields.put(allocator, "attempt", .{ .integer = @intCast(refusal.attempt) });
+        return .{ .object = fields };
+    }
+};
+
 pub const Declaration = struct {
+    action_name: ?[]const u8 = null,
     idempotency_key: bool = false,
+    configured_policy: ?retry.RetryPolicy = null,
     /// Null means the action did not declare an effect envelope.
     writes: ?usize = null,
 
@@ -28,6 +49,14 @@ pub const Defaults = struct {
 
     pub fn select(defaults: Defaults, allocator: Allocator, io: Io, node: *const plan.PlanNode) Error!Choice {
         const declared = try defaults.declaration(defaults.context, allocator, io, node) orelse return .disabled;
+        if (declared.configured_policy) |policy| policy.validate() catch return error.InvalidRetryDeclaration;
+        if (node.material.kind == .irreversible and !declared.idempotency_key) return .{
+            .unkeyed_irreversible = .{
+                .name = declared.action_name orelse node.id,
+                .policy = declared.configured_policy,
+            },
+        };
+        if (declared.configured_policy) |policy| return .{ .configured = policy };
         if (!declared.repeatable(node.material.kind)) return .disabled;
         return .{ .transient = defaults.faults };
     }
@@ -37,11 +66,18 @@ pub const Choice = union(enum) {
     disabled,
     configured: retry.RetryPolicy,
     transient: *fault.Registry,
+    unkeyed_irreversible: struct { name: []const u8, policy: ?retry.RetryPolicy },
+
+    pub fn refusal(choice: Choice, attempt: u64) ?IrreversibleRetryRequiresIdempotencyKey {
+        if (attempt <= 1 or choice != .unkeyed_irreversible) return null;
+        return .{ .action_name = choice.unkeyed_irreversible.name, .attempt = attempt };
+    }
 
     pub fn decide(choice: Choice, attempt: u64, failure: std.json.Value, elapsed_ms: f64, random: std.Random) Io.Cancelable!retry.RetryDecision {
         const policy = switch (choice) {
             .disabled => return .{ .give_up = .non_retryable },
             .configured => |value| value,
+            .unkeyed_irreversible => |value| value.policy orelse return .{ .give_up = .non_retryable },
             .transient => |registry| typed: {
                 if (try registry.classOf(.{ .json = failure }) != .infra) return .{ .give_up = .non_retryable };
                 break :typed retry.transient;

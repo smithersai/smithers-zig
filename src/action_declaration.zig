@@ -7,11 +7,13 @@ const action_payload = @import("action_payload.zig");
 const engine = @import("engine.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
+const retry_policy = @import("retry_policy.zig");
 const scoped = @import("scope.zig");
 const wire = @import("plan/wire.zig");
 pub const RetryOrdinals = @import("action_ordinals.zig");
 pub const Retry = @import("action_retry.zig");
 pub const retry = Retry.retry;
+pub const IrreversibleRetryRequiresIdempotencyKey = engine.action_retry.IrreversibleRetryRequiresIdempotencyKey;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -30,6 +32,7 @@ pub const Declaration = struct {
     implementation_version: ?[]const u8 = null,
     tier: plan.Tier = .sealed,
     has_idempotency_key: bool = false,
+    retry_policy: ?retry_policy.RetryPolicy = null,
     nondeterministic: bool = false,
     payload: Codec,
     success: Codec,
@@ -74,6 +77,7 @@ pub const Declaration = struct {
 
     fn validate(declaration: Declaration) Error!void {
         if (declaration.name.len == 0 or !std.unicode.utf8ValidateSlice(declaration.name)) return error.InvalidActionDeclaration;
+        if (declaration.retry_policy) |policy| policy.validate() catch return error.InvalidActionDeclaration;
         if (declaration.implementation_version) |version| {
             if (version.len == 0 or !std.unicode.utf8ValidateSlice(version)) return error.InvalidActionDeclaration;
         }
@@ -129,7 +133,12 @@ pub const Catalog = struct {
             else => return error.InvalidRetryDeclaration,
         }) orelse return null;
         const writes = selected.effects.writes.len +| if (selected.effects.removes) |paths| paths.len else 0;
-        return .{ .idempotency_key = selected.has_idempotency_key, .writes = if (selected.has_effect_envelope) writes else null };
+        return .{
+            .action_name = selected.name,
+            .idempotency_key = selected.has_idempotency_key,
+            .configured_policy = selected.retry_policy,
+            .writes = if (selected.has_effect_envelope) writes else null,
+        };
     }
 
     fn find(context: ?*anyopaque, allocator: Allocator, io: Io, node: *const plan.PlanNode) action_plan.Error!?Declaration {

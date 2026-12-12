@@ -71,6 +71,7 @@ pub const State = struct {
     settled: []const Json = &.{},
     result: ?Json = null,
     failure: ?Json = null,
+    defect: ?Json = null,
     attempt: u64 = 1,
     firstAttemptAt: ?i64 = null,
     leaseUntil: ?i64 = null,
@@ -103,7 +104,7 @@ pub const State = struct {
             const value = @field(state, field);
             if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
                 std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest") or
-                std.mem.eql(u8, field, "environmentDigest"))
+                std.mem.eql(u8, field, "environmentDigest") or std.mem.eql(u8, field, "defect"))
             {
                 if (value != null) {
                     try writer.objectField(field);
@@ -320,6 +321,7 @@ pub const Runtime = struct {
         if (state.environmentDigest) |digest| _ = keys.StoredKey.parse(digest) catch return error.InvalidRunState;
         if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
         if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
+        if (state.defect != null and (state.status != .failed or state.failure != null)) return error.InvalidRunState;
         return .{ .arena = arena, .revision = snapshot.revision, .state = state };
     }
 
@@ -426,6 +428,15 @@ pub const Runtime = struct {
         }
         const arena = execution.arena.allocator();
         const state = &execution.state;
+        const retries = if (runtime.transient_retries) |defaults|
+            try defaults.select(arena, runtime.io, node)
+        else
+            action_retry.Choice{ .configured = runtime.policy };
+        if (retries.refusal(state.attempt)) |refusal| {
+            try recordRetryRefusal(arena, state, refusal);
+            _ = try runtime.persist(id, execution.revision, state.*);
+            return state.status;
+        }
         const prior: PriorResults = .{ .compiled = compiled, .settled = state.settled };
         const input = try prior.resolve(arena, node.material.inputs, environment == null);
         const dispatch_identity: ?plan_dispatch.Dispatch = if (runtime.dispatch_policy) |policy|
@@ -438,10 +449,6 @@ pub const Runtime = struct {
             }, .{ .context = &prior, .find = PriorResults.find }, null)
         else
             null;
-        const retries = if (runtime.transient_retries) |defaults|
-            try defaults.select(arena, runtime.io, node)
-        else
-            action_retry.Choice{ .configured = runtime.policy };
         const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
         state.firstAttemptAt = state.firstAttemptAt orelse now;
         state.status = .running;
@@ -490,11 +497,13 @@ pub const Runtime = struct {
                         state.failure = failure;
                     },
                     .retry_after => |delay| {
+                        const next = std.math.add(u64, state.attempt, 1) catch return error.InvalidRunState;
+                        if (retries.refusal(next)) |refusal| return recordRetryRefusal(arena, state, refusal);
                         if (delay >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) return error.InvalidClock;
                         const wake_at = std.math.add(i64, now, @intFromFloat(@ceil(delay))) catch return error.InvalidClock;
                         state.status = .suspended;
                         state.waiting = .{ .reason = "retry", .wakeAt = wake_at };
-                        state.attempt = std.math.add(u64, state.attempt, 1) catch return error.InvalidRunState;
+                        state.attempt = next;
                     },
                 }
             },
@@ -514,6 +523,15 @@ pub const Runtime = struct {
         return revision;
     }
 };
+
+fn recordRetryRefusal(arena: Allocator, state: *State, refusal: action_retry.IrreversibleRetryRequiresIdempotencyKey) RuntimeError!void {
+    state.defect = try refusal.wire(arena);
+    state.status = .failed;
+    state.leaseUntil = null;
+    state.waiting = null;
+    state.resumeValue = null;
+    state.hasResumeValue = false;
+}
 
 fn validateCeilings(groups: []const Ceiling.Group) RuntimeError!void {
     if (groups.len > 256) return error.CapabilityOutsideGrant;
