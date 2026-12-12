@@ -12,6 +12,7 @@ pub const action_cache = @import("artifacts/action_cache.zig");
 pub const d1_action_cache = @import("artifacts/d1_action_cache.zig");
 pub const hosted_authority = @import("artifacts/hosted_authority.zig");
 pub const hosted_listener = @import("artifacts/hosted_listener.zig");
+pub const hosted_cache = @import("artifacts/hosted_cache.zig");
 pub const http_server = @import("artifacts/http_server.zig");
 pub const immutable = @import("artifacts/immutable.zig");
 pub const ArtifactStoreError = contract.ArtifactStoreError;
@@ -32,6 +33,7 @@ pub fn runtime(io: std.Io, digest: crypto.Digest) Runtime {
 
 pub const testing = struct {
     pub const d1SqliteConformance = @import("artifacts/d1/conformance.zig").sqliteConformance;
+    pub const hostedCacheSqliteConformance = @import("artifacts/hosted_cache_conformance.zig").sqliteConformance;
 };
 
 test {

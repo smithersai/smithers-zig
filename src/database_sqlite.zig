@@ -8,6 +8,7 @@ const Statement = opaque {};
 const Destroy = ?*const fn (?*anyopaque) callconv(.c) void;
 
 const Api = struct {
+    sqlite3_libversion_number: *const fn () callconv(.c) c_int,
     sqlite3_open_v2: *const fn ([*:0]const u8, *?*Handle, c_int, ?[*:0]const u8) callconv(.c) c_int,
     sqlite3_close_v2: *const fn (*Handle) callconv(.c) c_int,
     sqlite3_busy_timeout: *const fn (*Handle, c_int) callconv(.c) c_int,
@@ -51,6 +52,10 @@ pub const Library = struct {
         return .{ .dynamic = dynamic, .api = api };
     }
 
+    pub fn versionNumber(library: *const Library) c_int {
+        return library.api.sqlite3_libversion_number();
+    }
+
     pub fn close(library: *Library) void {
         library.dynamic.close();
         library.* = undefined;
@@ -64,13 +69,21 @@ pub const Connection = struct {
 
     const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
 
-    pub const Options = struct { read_only: bool = false, create: bool = true, busy_timeout_ms: u31 = 0 };
+    pub const Options = struct {
+        read_only: bool = false,
+        create: bool = true,
+        busy_timeout_ms: u31 = 0,
+        /// Refuse a database path containing a symlink. Requires SQLite 3.31.
+        no_follow: bool = false,
+    };
 
     pub fn open(library: *const Library, io: std.Io, path: [:0]const u8, options: Options) database.DatabaseError!Connection {
         try io.checkCancel();
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidStatement;
+        if (options.no_follow and library.versionNumber() < 3_031_000) return error.UnsupportedBackend;
         const access: c_int = if (options.read_only) 1 else if (options.create) 2 | 4 else 2;
-        const flags: c_int = 0x10000 | access;
+        const no_follow: c_int = if (options.no_follow) 0x01000000 else 0;
+        const flags: c_int = 0x10000 | access | no_follow;
         var raw: ?*Handle = null;
         const code = library.api.sqlite3_open_v2(path, &raw, flags, null);
         const handle = raw orelse return classify(code, "");

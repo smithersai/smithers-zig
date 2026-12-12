@@ -64,6 +64,10 @@ test "browser SQLite leader commits data and replay receipts together across fai
     try smithers.platform_browser.testing.sqliteLeaderConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "hosted action cache reopens isolated native namespaces after atomic installation" {
+    try smithers.artifacts.testing.hostedCacheSqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "D1 action cache preserves first publication and fences deletion across SQLite connections" {
     try smithers.artifacts.testing.d1SqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
