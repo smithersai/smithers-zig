@@ -130,6 +130,7 @@ fn verifyRecovery(harness: *Harness, compiled: plan.Plan) !void {
     try testing.expectEqual(@as(u32, 1), adopted.settlements[0].attempts);
     try testing.expectEqual(initial + 1, harness.prepared);
     try testing.expectEqual(@as(usize, 1), harness.adopted);
+    try testing.expectEqual(@as(usize, 1), harness.redispatched);
     harness.allow_recover = false;
 }
 
@@ -260,6 +261,7 @@ const Harness = struct {
     bodies: usize = 0,
     prepared: usize = 0,
     adopted: usize = 0,
+    redispatched: usize = 0,
     scalar_bodies: usize = 0,
     restored_missing: usize = 0,
     restored_shared: usize = 0,
@@ -371,6 +373,15 @@ const Harness = struct {
         const harness: *Harness = @ptrCast(@alignCast(context orelse return error.DispatchFailed));
         try io.checkCancel();
         if (!marker.read_set_verified or !std.mem.eql(u8, marker.handle, "plan-boundary-fixture-handle")) return error.InvalidBoundary;
+        const fence = work.scheduled.action_context.fence orelse return error.AttemptAdmissionRejected;
+        const digest = try @import("../crypto.zig").Digest.standard.digest(&work.scheduled.dispatch.key.text());
+        if (!fence.owner.eql(actor) or fence.attempt != work.scheduled.attempt or
+            !std.mem.eql(u8, fence.run_id, work.scheduled.run.run_id) or
+            !std.mem.eql(u8, &fence.step_key_digest, &digest)) return error.AttemptAdmissionRejected;
+        if (work.scheduled.action_context.redispatch) {
+            if (!harness.allow_recover) return error.AttemptAdmissionRejected;
+            harness.redispatched += 1;
+        }
         harness.bodies += 1;
         return switch (harness.mode) {
             .normal, .expected_deviation => .{ .succeeded = result },

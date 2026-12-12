@@ -105,6 +105,11 @@ fn measure(_: ?*anyopaque, _: Allocator, _: Io, _: dispatch.BoundaryRequest) dis
 
 fn produce(context: ?*anyopaque, _: Allocator, _: Io, request: scheduler.Invocation) scheduler.Error!native.Result {
     const calls: *std.atomic.Value(usize) = @ptrCast(@alignCast(context orelse return error.DispatchFailed));
+    const fence = request.action_context.fence orelse return error.AttemptAdmissionRejected;
+    const digest = try @import("../crypto.zig").Digest.standard.digest(&request.dispatch.key.text());
+    if (request.action_context.redispatch or !fence.owner.eql(owner) or fence.attempt != request.attempt or
+        !std.mem.eql(u8, fence.run_id, request.run.run_id) or
+        !std.mem.eql(u8, &fence.step_key_digest, &digest)) return error.AttemptAdmissionRejected;
     _ = calls.fetchAdd(1, .acq_rel);
     if (std.mem.eql(u8, request.node.id, "failure")) return .{ .failed = .{ .string = "fixture-error" } };
     if (std.mem.eql(u8, request.node.id, "skip")) return error.DispatchFailed;

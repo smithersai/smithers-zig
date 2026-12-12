@@ -1,5 +1,6 @@
 //! Parallel scheduling of a verified plan through injected dispatch and journal ports.
 const std = @import("std");
+const action_context = @import("../action_context.zig");
 const canonical = @import("../canonical.zig");
 const capability = @import("../capability.zig");
 const crypto = @import("../crypto.zig");
@@ -49,6 +50,22 @@ pub const Invocation = struct {
     dispatch: dispatch.Dispatch,
     inputs: []const ResolvedInput,
     authority: ?*const capability.CapabilitySet,
+    action_context: action_context.Attempt = .{},
+
+    /// The executor supplies the digest from the admitted attempt row.
+    pub fn withAttemptFence(original: Invocation, step_key_digest: [64]u8, redispatch: bool) Invocation {
+        var invocation = original;
+        invocation.action_context = .{
+            .fence = .{
+                .run_id = original.run.run_id,
+                .step_key_digest = step_key_digest,
+                .attempt = original.attempt,
+                .owner = original.run.owner,
+            },
+            .redispatch = redispatch,
+        };
+        return invocation;
+    }
 };
 
 pub const Outcome = union(enum) {

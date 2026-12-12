@@ -35,6 +35,8 @@ pub const CreateRequest = model.CreateRequest;
 pub const LineageRead = model.LineageRead;
 pub const LineageRow = model.LineageRow;
 pub const Evidence = model.ownership.LivenessEvidence;
+pub const OwnedAttempt = @import("run_store_upstream/owned_attempt.zig");
+pub const owned = OwnedAttempt.owned;
 
 pub const Clock = struct {
     context: ?*anyopaque,

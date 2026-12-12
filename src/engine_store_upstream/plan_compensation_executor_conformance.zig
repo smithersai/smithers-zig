@@ -376,6 +376,11 @@ const Harness = struct {
     fn body(context: ?*anyopaque, _: Allocator, _: Io, work: native.Work, adopted: bool) compensation.Error!attempt.Settlement {
         const self = get(context);
         if (self.workspace_lease == null or !self.dispatchHeld() or !work.durable.owner.eql(owner)) return error.AttemptAdmissionRejected;
+        const fence = work.scheduled.action_context.fence orelse return error.AttemptAdmissionRejected;
+        const digest = try @import("../crypto.zig").Digest.standard.digest(&work.scheduled.dispatch.key.text());
+        if (work.scheduled.action_context.redispatch != adopted or !fence.owner.eql(owner) or
+            fence.attempt != work.scheduled.attempt or !std.mem.eql(u8, fence.run_id, work.scheduled.run.run_id) or
+            !std.mem.eql(u8, &fence.step_key_digest, &digest)) return error.AttemptAdmissionRejected;
         self.bodies += 1;
         if (adopted) self.redispatched += 1;
         if (self.fail_finish) self.failed_clock = true;

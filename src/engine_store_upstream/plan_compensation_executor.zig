@@ -72,8 +72,10 @@ pub const Executor = struct {
             .consensus = store.consensus,
         };
         const fence = fences.capture(.{ .execution = request.run.run_id, .flow = request.run.flow, .owner = request.run.owner }) catch |err| return storageError(err);
+        var scheduled = request;
+        scheduled.action_context = .{};
         const work: Work = .{
-            .scheduled = request,
+            .scheduled = scheduled,
             .durable = .{
                 .invocation = .{
                     .run = request.run.run_id,
@@ -123,9 +125,11 @@ const Body = struct {
     handler: Handler,
     work: Work,
 
-    fn run(context: ?*anyopaque, allocator: Allocator, io: Io, _: compensation.Request, redispatch: bool) compensation.Error!attempts.Settlement {
+    fn run(context: ?*anyopaque, allocator: Allocator, io: Io, request: compensation.Request, redispatch: bool) compensation.Error!attempts.Settlement {
         const body: *Body = @ptrCast(@alignCast(context orelse return error.InvalidAttempt));
-        return body.handler.run(body.handler.context, allocator, io, body.work, redispatch);
+        var work = body.work;
+        work.scheduled.action_context = request.action_context;
+        return body.handler.run(body.handler.context, allocator, io, work, redispatch);
     }
 };
 

@@ -1,6 +1,7 @@
 //! Pinned compensable action admission and restart recovery. The authorized
 //! workspace host is held by a scoped permit and never runs in SQL.
 const std = @import("std");
+const action_context = @import("../action_context.zig");
 const db = @import("../database.zig");
 const journal = @import("../journal.zig");
 const runs = @import("../run_store_upstream.zig");
@@ -37,6 +38,7 @@ pub const Request = struct {
     generation: u53,
     action_kind: []const u8,
     idempotency_key: ?[]const u8 = null,
+    action_context: action_context.Attempt = .{},
 };
 
 /// The trusted dispatcher pins the action key and workspace. Quiescence is
@@ -148,7 +150,17 @@ pub const Store = struct {
                 if (ready.saved != null) try host.restore_commit(host.context, io, request, snapshot.commit_id);
                 try op.transaction(scratch, .{ .anchor = .{ .snapshot = snapshot, .handle = fresh_handle } });
                 try op.transaction(scratch, .intended);
-                const settlement = runBody(body, scratch, io, request, ready.adopted) catch |err| switch (err) {
+                var admitted = request;
+                admitted.action_context = .{
+                    .fence = .{
+                        .run_id = address.run,
+                        .step_key_digest = address.digest,
+                        .attempt = address.number,
+                        .owner = request.owner,
+                    },
+                    .redispatch = ready.adopted,
+                };
+                const settlement = runBody(body, scratch, io, admitted, ready.adopted) catch |err| switch (err) {
                     error.Canceled => return op.closeCancelled(scratch),
                     else => return err,
                 };

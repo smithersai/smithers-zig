@@ -5,6 +5,7 @@ const effects = @import("action_implementations.zig");
 const action_plan = @import("action_plan.zig");
 const action_payload = @import("action_payload.zig");
 pub const Key = @import("action_key.zig");
+pub const Context = @import("action_context.zig");
 pub const UncanonicalIdempotencyKey = Key.UncanonicalIdempotencyKey;
 pub const AttemptBounds = @import("action_bounds.zig");
 pub const AttemptTimedOut = AttemptBounds.AttemptTimedOut;

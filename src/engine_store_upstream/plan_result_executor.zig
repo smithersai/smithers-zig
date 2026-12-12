@@ -120,27 +120,27 @@ pub const Executor = struct {
         if (executor.replay_only) return replayCommitted(store, arena, invocation, request, true);
         var begun = store.apply(arena, invocation, .{ .begin = request.run.owner }) catch |err| return storageError(err);
         defer begun.deinit();
-        switch (begun.value) {
-            .started => {},
+        const admitted = switch (begun.value) {
+            .started => |row| request.withAttemptFence(row.step_key_digest, false),
             .observed => |previous| switch (previous.state) {
                 .succeeded, .failed => return replayCommitted(store, arena, invocation, request, false),
                 .suspended => return error.AttemptSuspended,
-                .running => {
+                .running => resumed: {
                     if (tier == .irreversible) return error.IrreversibleRetryRequiresIdempotencyKey;
                     const permit = executor.recover_sealed orelse return error.AttemptAdmissionRejected;
                     var recovered = store.apply(arena, invocation, .{ .recover = .{ .owner = request.run.owner, .permit = permit } }) catch |err| return storageError(err);
                     defer recovered.deinit();
-                    switch (recovered.value) {
-                        .adopted => {},
+                    break :resumed switch (recovered.value) {
+                        .adopted => |row| request.withAttemptFence(row.step_key_digest, true),
                         .observed, .finished => return replayCommitted(store, arena, invocation, request, false),
                         else => return error.AttemptAdmissionRejected,
-                    }
+                    };
                 },
             },
             else => return error.AttemptAdmissionRejected,
-        }
+        };
         try io.checkCancel();
-        const result = try executor.handler.run(executor.handler.context, arena, io, request);
+        const result = try executor.handler.run(executor.handler.context, arena, io, admitted);
         const settlement: attempts.Settlement = switch (result) {
             .succeeded => |value| .{ .succeeded = if (value) |json| try encode(arena, json) else null },
             .failed => |failure| .{ .failed = try failureBytes(arena, request, failure) },

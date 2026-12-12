@@ -146,7 +146,9 @@ pub const Executor = struct {
         }
         try io.checkCancel();
         const fence = self.publisher.capture(.{ .execution = invocation.run, .flow = invocation.flow, .owner = request.run.owner }) catch |err| return map(err);
-        const work: Work = .{ .scheduled = request, .boundary_request = .{ .fence = fence, .invocation = invocation, .descriptor = descriptor } };
+        var scheduled = request;
+        scheduled.action_context = .{};
+        const work: Work = .{ .scheduled = scheduled, .boundary_request = .{ .fence = fence, .invocation = invocation, .descriptor = descriptor } };
         var store = self.store;
         store.history.source = try std.fmt.allocPrint(arena, "{s}/node/{s}", .{ request.run.source_id, request.node.id });
         return self.drive(arena, io, store, work, selected, &attempt_lock);
@@ -154,6 +156,7 @@ pub const Executor = struct {
 
     fn drive(self: *const Executor, arena: Allocator, io: Io, store: attempts.Store, work: Work, selected: ?CacheSelection, lease: *const admission.Lease) Error!scheduler.Outcome {
         const request = work.boundary_request;
+        var redispatch = false;
         var saved = store.apply(arena, request.invocation, .observe) catch |err| return map(err);
         defer saved.deinit();
         if (boundary.recordOf(saved.value)) |previous| {
@@ -189,6 +192,7 @@ pub const Executor = struct {
                             try self.checkFence(work);
                             try adopt_host(self.host.context, arena, io, work, previous);
                             try self.checkFence(work);
+                            redispatch = true;
                         },
                         .observed, .finished => |observed| return self.replayAttempt(arena, io, store, work, observed, selected),
                         else => return error.AttemptAdmissionRejected,
@@ -231,12 +235,14 @@ pub const Executor = struct {
         try io.checkCancel();
         try self.checkFence(work);
 
+        var admitted = work;
+        admitted.scheduled = work.scheduled.withAttemptFence(running.step_key_digest, redispatch);
         const receipted = if (self.host.run_receipted) |run|
-            try run(self.host.context, arena, io, work, measured, prepared)
+            try run(self.host.context, arena, io, admitted, measured, prepared)
         else
             .delegate;
         const raw: ?attempts.Settlement = switch (receipted) {
-            .delegate => try self.host.run(self.host.context, arena, io, work, prepared),
+            .delegate => try self.host.run(self.host.context, arena, io, admitted, prepared),
             .ordinary => |ordinary| switch (ordinary) {
                 .failed, .interrupted => ordinary,
                 .succeeded => return error.InvalidSettlement,

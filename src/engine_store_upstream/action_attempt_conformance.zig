@@ -1,5 +1,6 @@
 //! Isolated SQLite and PostgreSQL verification of the keyed action attempt boundary.
 const std = @import("std");
+const action_context = @import("../action_context.zig");
 const action_key = @import("../action_key.zig");
 const capability = @import("../capability.zig");
 const native = @import("action_attempt.zig");
@@ -132,6 +133,7 @@ fn checkRecorded(harness: *Harness, store: native.Store, writer: *db.DurableWrit
     defer first.deinit();
     try testing.expect(first.value == .started and first.value.started.state == .running);
     try testing.expectEqualStrings(step_digest, &first.value.started.step_key_digest);
+    try guardedWrites(writer, first.value.started.step_key_digest, true);
     var duplicate = try store.apply(allocator, keyed, .{ .begin = owner });
     defer duplicate.deinit();
     try testing.expect(duplicate.value == .observed and duplicate.value.observed.state == .running);
@@ -142,6 +144,7 @@ fn checkRecorded(harness: *Harness, store: native.Store, writer: *db.DurableWrit
     defer success.deinit();
     try testing.expectEqualStrings(result, success.value.finished.state.succeeded.?);
     try testing.expectEqual(@as(?i64, 2_002), success.value.finished.finished_at_ms);
+    try guardedWrites(writer, first.value.started.step_key_digest, false);
     harness.time = 2_003;
     var replay = try store.apply(allocator, keyed, complete);
     defer replay.deinit();
@@ -205,6 +208,46 @@ fn checkRecorded(harness: *Harness, store: native.Store, writer: *db.DurableWrit
         counted += 1;
     }
     try testing.expectEqual(@as(usize, 1), counted);
+}
+
+fn guardedWrites(writer: *db.DurableWriter, digest: [64]u8, running: bool) !void {
+    const Probe = struct {
+        sql: []const u8,
+        args: []const db.Value,
+        changed: u64 = 0,
+
+        fn runStatement(context: ?*anyopaque, tx: *Tx) db.DatabaseError!void {
+            const probe: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            probe.changed = try tx.execute(probe.sql, probe.args, null);
+        }
+    };
+    const allocator = writer.allocator;
+    if (running) _ = try writer.client.execute(allocator, writer.io, "CREATE TABLE owned_attempt_fixture (id BIGINT PRIMARY KEY, writes BIGINT NOT NULL)", &.{}, null);
+    if (running) _ = try writer.client.execute(allocator, writer.io, "INSERT INTO owned_attempt_fixture VALUES (1,0)", &.{}, null);
+    const qualified: ?[]const u8 = if (writer.client.dialect == .sqlite) "main" else null;
+    const prefix = switch (writer.client.dialect) {
+        .sqlite => "UPDATE owned_attempt_fixture SET writes=writes+1 WHERE id=?1 AND ",
+        .postgres => "UPDATE owned_attempt_fixture SET writes=writes+1 WHERE id=$1 AND ",
+    };
+    const fence: action_context.Fence = .{ .run_id = run, .step_key_digest = digest, .attempt = 1, .owner = owner };
+    var stale = fence;
+    stale.owner = replacement;
+    var options: runs.OwnedAttempt.Options = .{ .first_parameter = 2, .schema = qualified };
+    for ([_]action_context.Fence{ fence, stale, fence, fence }, 0..) |current, i| {
+        if (i == 2) options.in_progress_states = &.{ "staged", "running" };
+        if (i == 3) options.in_progress_states = &.{};
+        var predicate = try runs.owned(allocator, writer.client.dialect, current, options);
+        defer predicate.deinit();
+        const sql = try std.mem.concat(allocator, u8, &.{ prefix, predicate.sql });
+        defer allocator.free(sql);
+        const args = try allocator.alloc(db.Value, predicate.arguments.len + 1);
+        defer allocator.free(args);
+        args[0] = .{ .integer = 1 };
+        @memcpy(args[1..], predicate.arguments);
+        var probe: Probe = .{ .sql = sql, .args = args };
+        try writer.write(.{ .context = &probe, .run = Probe.runStatement });
+        try testing.expectEqual(@as(u64, @intFromBool(running and (i == 0 or i == 2))), probe.changed);
+    }
 }
 
 fn checkKeys(allocator: Allocator) !void {
