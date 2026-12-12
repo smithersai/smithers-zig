@@ -249,8 +249,44 @@ const WireReply = struct {
     post: ?Text = null,
 };
 
+fn observeDisconnect(input: *Io.net.Stream.Reader, step: usize) !void {
+    var meter: [1]u8 = undefined;
+    const count = input.interface.readSliceShort(&meter) catch |err| {
+        if (err == error.ReadFailed) {
+            if (input.err) |cause| {
+                // Closing with unread response bytes can reset the TCP peer.
+                if (cause == error.ConnectionResetByPeer) return;
+            }
+        }
+        std.log.warn("Electric fixture disconnect failed at reply index {d}, read={t}, socket={?}", .{ step, err, input.err });
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 0), count);
+}
+
+test "Electric disconnect fixture observes a peer that closes with unread response bytes" {
+    if (!native_socket) return error.SkipZigTest;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var client_open = true;
+    defer if (client_open) client.close(io);
+    const witness = try listener.accept(io);
+    defer witness.close(io);
+    var output_buffer: [64]u8 = undefined;
+    var output = witness.writer(io, &output_buffer);
+    try output.interface.writeAll("unread response data");
+    try output.interface.flush();
+    client.close(io);
+    client_open = false;
+    var input_buffer: [64]u8 = undefined;
+    var input = witness.reader(io, &input_buffer);
+    try observeDisconnect(&input, 0);
+}
+
 fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
-    for (replies) |reply| {
+    for (replies, 0..) |reply, step| {
         const socket = try listener.accept(runtime);
         defer socket.close(runtime);
         var read_buffer: [4096]u8 = undefined;
@@ -295,9 +331,7 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
         if (reply.received) |event| event.set(runtime);
         if (reply.hold) |event| try event.wait(runtime);
         if (reply.disconnected) |event| {
-            var meter: [1]u8 = undefined;
-            const count = try input.interface.readSliceShort(&meter);
-            try std.testing.expectEqual(@as(usize, 0), count);
+            try observeDisconnect(&input, step);
             event.set(runtime);
         }
         try output.interface.writeAll(reply.wire);
