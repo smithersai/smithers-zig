@@ -5,12 +5,14 @@ const native_read = @import("native_read.zig");
 const flow_discovery = @import("flow_discovery.zig");
 const telemetry = @import("serve_telemetry.zig");
 const shutdown = @import("serve_shutdown.zig");
+const gateway_actor: smithers.control.protocol.Actor = .{ .id = "gateway", .kind = "bearer" };
 
 const Arguments = struct {
     state: []const u8,
     sqlite_library: []const u8,
     options: smithers.gateway.Options,
     writable: bool,
+    allow_plan_decisions: bool,
     flow_root: ?[]const u8,
     zoneinfo: ?[]const u8,
     execution_store: ?[]const u8,
@@ -31,6 +33,7 @@ const Arguments = struct {
         var otlp_ca: ?[]const u8 = null;
         var network = false;
         var writable = false;
+        var allow_plan_decisions = false;
         var index: usize = 0;
         while (index < args.len) {
             const option = args[index];
@@ -45,6 +48,11 @@ const Arguments = struct {
                 writable = true;
                 continue;
             }
+            if (std.mem.eql(u8, option, "--allow-plan-decisions")) {
+                if (allow_plan_decisions) return error.InvalidArguments;
+                allow_plan_decisions = true;
+                continue;
+            }
             const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store", "--plan-store", "--otlp-ip", "--otlp-ca" };
             const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store, &plan_store, &otlp_ip, &otlp_ca };
             const field = selected: {
@@ -57,10 +65,12 @@ const Arguments = struct {
             field.* = args[index];
             index += 1;
         }
+        if (allow_plan_decisions and !writable) return error.InvalidArguments;
         return .{
             .state = state orelse return error.MissingStatePath,
             .sqlite_library = library orelse return error.MissingSqliteLibrary,
             .writable = writable,
+            .allow_plan_decisions = allow_plan_decisions,
             .flow_root = flow_root,
             .zoneinfo = zoneinfo,
             .execution_store = execution_store,
@@ -83,7 +93,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     const digest: smithers.crypto.Digest = .standard;
     const clock = native_read.clock;
     const credential = init.environ_map.get("SMITHERS_TOKEN") orelse "";
-    var bearer = if (credential.len == 0) null else try smithers.control.BearerAuthenticator.init(credential, .{ .id = "gateway", .kind = "bearer" }, true, digest, clock);
+    var bearer = if (credential.len == 0) null else try smithers.control.BearerAuthenticator.init(credential, gateway_actor, true, digest, clock);
     if (arguments.writable and bearer == null) return error.ControlCredentialRequired;
     if (bearer) |*auth| arguments.options.authorizer = .{ .context = auth, .accept = authorize };
     if (arguments.options.bindRefusal(false)) |refusal| return refused(output, refusal);
@@ -113,9 +123,9 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     if (arguments.flow_root) |path| try discovery.init(allocator, io, path);
     defer if (arguments.flow_root != null) discovery.deinit();
     var markdown_plans: smithers.control.markdown_registry.Adapter = undefined;
-    const planner: ?smithers.control.plan_write.SqliteService = if (arguments.flow_root != null and mutations and
-        try native.hasTable("control_plan_keys") and try native.hasTable("control_tokens") and
-        try native.hasTable("control_plans") and try native.hasTable("control_sequences"))
+    const plan_ledger = mutations and try native.hasTable("control_tokens") and try native.hasTable("control_plans");
+    const planner: ?smithers.control.plan_write.SqliteService = if (arguments.flow_root != null and plan_ledger and
+        try native.hasTable("control_plan_keys") and try native.hasTable("control_sequences"))
     selected: {
         markdown_plans = .{ .registry = &discovery.registry, .digest = digest };
         break :selected .{
@@ -124,6 +134,23 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
             .digest = digest,
             .redactor = .structural,
         };
+    } else null;
+    if (arguments.allow_plan_decisions and !plan_ledger) return error.ControlPlanLedgerRequired;
+    var approval_policy = if (arguments.allow_plan_decisions)
+        try smithers.control.approval_authority.Policy.init(allocator, &.{.{
+            .principal = gateway_actor,
+            .scopes = &.{ .once, .run, .remembered },
+            .targets = &.{.Plan},
+        }}, null)
+    else
+        null;
+    defer if (approval_policy) |*policy| policy.deinit();
+    const decisions: ?smithers.control.plan_approval.SqliteService = if (approval_policy) |*policy| .{
+        .history = &history,
+        .policy = policy.service(),
+        .clock = clock,
+        .digest = digest,
+        .redactor = .structural,
     } else null;
     const zone_root = if (arguments.zoneinfo) |path| try std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) else null;
     defer if (zone_root) |directory| directory.close(io);
@@ -168,6 +195,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .execution_source = if (executions) |*engine| engine.service() else null,
         .plan_source = if (plans) |*archive| archive.service() else null,
         .planner = if (planner) |*configured| configured.service() else null,
+        .plan_decisions = if (decisions) |*configured| configured.service() else null,
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);
