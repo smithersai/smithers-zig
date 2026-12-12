@@ -20,6 +20,7 @@ pub const PreparedProcess = node.PreparedProcess;
 pub const process_ledger = node.process_ledger;
 pub const process_recovery = node.process_recovery;
 pub const terminal = node.terminal;
+pub const terminal_pty = node.terminal_pty;
 
 test {
     _ = @import("platform_bun/conformance.zig");

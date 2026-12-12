@@ -48,6 +48,7 @@ pub const PreparedProcess = trusted_process.Prepared;
 pub const process_ledger = @import("platform_node/process_ledger.zig");
 pub const process_recovery = @import("platform_node/process_recovery.zig");
 pub const terminal = @import("platform_node/terminal.zig");
+pub const terminal_pty = @import("platform_node/terminal_pty.zig");
 
 test {
     _ = @import("platform_node/conformance.zig");
@@ -60,4 +61,5 @@ test {
     _ = @import("platform_node/trusted_process_conformance.zig");
     _ = @import("platform_node/process_ledger_conformance.zig");
     _ = @import("platform_node/terminal_conformance.zig");
+    _ = @import("platform_node/terminal_pty_conformance.zig");
 }
