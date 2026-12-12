@@ -13,7 +13,8 @@ const Io = std.Io;
 const Text = []const u8;
 const Json = std.json.Value;
 const Sha = std.crypto.hash.sha2.Sha256;
-const Key = [Sha.digest_length]u8;
+pub const SemanticKey = [Sha.digest_length]u8;
+const Key = SemanticKey;
 
 pub const Error = sqlite.Error || http.Error || error{ Closed, RequestsActive, RequestLimit, InvalidDemand };
 const max_argument = 16 * 1024;
@@ -44,6 +45,9 @@ pub const Demand = struct {
     offset: ?u32 = null,
     where_expr: ?Json = null,
     order_by_expr: ?Json = null,
+    /// Optional exact-demand identity from a trusted structured compiler.
+    /// Only the scheduler consumes it. Wire bytes retain the compiled SQL.
+    semantic_key: ?SemanticKey = null,
 };
 
 pub const RequestState = struct {
@@ -207,7 +211,13 @@ fn demandKey(allocator: Allocator, start: progressive.Start, demand: Demand) Err
     std.mem.writeInt(u64, &number, start.ticket.shape_id.len, .little);
     h.update(&number);
     h.update(start.ticket.shape_id);
-    h.update(encoded);
+    if (demand.semantic_key) |key| {
+        h.update(&.{1});
+        h.update(&key);
+    } else {
+        h.update(&.{0});
+        h.update(encoded);
+    }
     return h.finalResult();
 }
 

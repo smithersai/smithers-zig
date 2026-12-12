@@ -5,6 +5,7 @@ const http = @import("http.zig");
 const query = @import("query.zig");
 const progressive = @import("progressive.zig");
 const subset = @import("subset_request.zig");
+const compiler = @import("demand_compiler.zig");
 const native = @import("native_http.zig");
 const retry = @import("retry.zig");
 const secret = @import("../secrets/binding.zig").Redacted;
@@ -122,18 +123,32 @@ test "Electric subset request shares exact demands, respects independent owners 
 
     var live = true;
     defer if (live) scheduler.deinit() catch |err| std.log.err("closing subset fixture: {t}", .{err});
-    var first = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "first" } });
+    const id: compiler.Expr = .{ .ref = &.{"id"} };
+    const score: compiler.Expr = .{ .ref = &.{"score"} };
+    const name: compiler.Expr = .{ .val = .{ .string = "a" } };
+    const rank: compiler.Expr = .{ .val = .{ .number = 2 } };
+    const has_id: compiler.Expr = .{ .func = .{ .name = "eq", .args = &.{ &id, &name } } };
+    const has_score: compiler.Expr = .{ .func = .{ .name = "eq", .args = &.{ &score, &rank } } };
+    const filter: compiler.Expr = .{ .func = .{ .name = "and", .args = &.{ &has_id, &has_score } } };
+    const reordered: compiler.Expr = .{ .func = .{ .name = "and", .args = &.{ &has_score, &has_id } } };
+    var left = try compiler.compile(gpa, .{ .where = &filter }, .{});
+    defer left.deinit();
+    var right = try compiler.compile(gpa, .{ .where = &reordered, .offset = 0 }, .{});
+    defer right.deinit();
+    try std.testing.expect(!http.equal(left.first.where.?, right.first.where.?));
+
+    var first = try io.concurrent(subset.Scheduler.load, .{ &scheduler, left.first, subset.Options{ .request_id = "first" } });
     defer stop(io, &first);
     try gate.started.wait(io);
-    var shared = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{ .offset = 0 }, subset.Options{ .request_id = "shared" } });
+    var shared = try io.concurrent(subset.Scheduler.load, .{ &scheduler, right.first, subset.Options{ .request_id = "shared" } });
     defer stop(io, &shared);
     try waitCounts(&scheduler, 1, 2);
-    var cancelled = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "canceled" } });
+    var cancelled = try io.concurrent(subset.Scheduler.load, .{ &scheduler, left.first, subset.Options{ .request_id = "canceled" } });
     defer stop(io, &cancelled);
     try waitCounts(&scheduler, 1, 3);
     try std.testing.expectError(error.Canceled, cancelled.cancel(io));
 
-    var independent = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "independent", .independent = true } });
+    var independent = try io.concurrent(subset.Scheduler.load, .{ &scheduler, left.first, subset.Options{ .request_id = "independent", .independent = true } });
     defer stop(io, &independent);
     try waitCounts(&scheduler, 2, 2);
     gate.open.set(io);
@@ -143,22 +158,22 @@ test "Electric subset request shares exact demands, respects independent owners 
     try std.testing.expect(!(try independent.await(io)).shared);
     try std.testing.expectEqual(@as(usize, 2), gate.calls.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 2), storage.installs);
-    try std.testing.expect((try scheduler.load(.{}, .{ .request_id = "cache" })).shared);
+    try std.testing.expect((try scheduler.load(left.first, .{ .request_id = "cache" })).shared);
 
     // A reset generation cannot reuse the completed result from its predecessor.
     storage.start.ticket.generation += 1;
-    try std.testing.expect(!(try scheduler.load(.{}, .{ .request_id = "new-generation" })).shared);
-    try std.testing.expect(!(try scheduler.load(.{}, .{ .request_id = "forced", .refetch = true })).shared);
+    try std.testing.expect(!(try scheduler.load(left.first, .{ .request_id = "new-generation" })).shared);
+    try std.testing.expect(!(try scheduler.load(left.first, .{ .request_id = "forced", .refetch = true })).shared);
     try std.testing.expectEqual(@as(usize, 4), gate.calls.load(.monotonic));
 
     gate.open = .unset;
-    var closing = try io.concurrent(subset.Scheduler.load, .{ &scheduler, subset.Demand{}, subset.Options{ .request_id = "closing", .refetch = true } });
+    var closing = try io.concurrent(subset.Scheduler.load, .{ &scheduler, left.first, subset.Options{ .request_id = "closing", .refetch = true } });
     defer stop(io, &closing);
     try waitCounts(&scheduler, 1, 1);
     try std.testing.expectError(error.RequestsActive, scheduler.deinit());
     gate.open.set(io);
     try std.testing.expectError(error.Closed, closing.await(io));
-    try std.testing.expectError(error.Closed, scheduler.load(.{}, .{ .request_id = "closed" }));
+    try std.testing.expectError(error.Closed, scheduler.load(left.first, .{ .request_id = "closed" }));
     try std.testing.expectEqual(@as(usize, 4), storage.installs);
     try scheduler.deinit();
     live = false;
@@ -328,13 +343,19 @@ pub fn ingestFixture(allocator: Allocator, runtime: Io, store: subset.Store, bod
     });
     defer allocator.free(wire);
     const reply: WireReply = .{
-        .target = shape_path ++ "?handle=fixture-shape&log=full&offset=10_1&params%5B1%5D=root+principal&subset__params=%7B%7D" ++
-            "&subset__where=true+%3D+true&table=public.items&where=%22owner%22+%3D+%241",
+        .target = shape_path ++ "?handle=fixture-shape&log=full&offset=10_1&params%5B1%5D=root+principal" ++
+            "&subset__params=%7B%221%22%3A%22%7B%5C%22a%5C%22%2C%5C%22b%5C%22%7D%22%7D" ++
+            "&subset__where=%22id%22+%3D+ANY%28%241%29&table=public.items&where=%22owner%22+%3D+%241",
         .wire = wire,
     };
     var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &.{reply}) });
     defer stop(runtime, &peer);
-    const receipt = try scheduler.load(.{}, .{ .request_id = "subset-fixture" });
+    const id: compiler.Expr = .{ .ref = &.{"id"} };
+    const candidates: compiler.Expr = .{ .val = .{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } } };
+    const filter: compiler.Expr = .{ .func = .{ .name = "in", .args = &.{ &id, &candidates } } };
+    var compiled = try compiler.compile(allocator, .{ .where = &filter }, .{});
+    defer compiled.deinit();
+    const receipt = try scheduler.load(compiled.first, .{ .request_id = "subset-fixture" });
     try peer.await(runtime);
     try std.testing.expectEqual(@as(usize, 1), authority.calls);
     return receipt.receipt;
