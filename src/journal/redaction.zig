@@ -1,8 +1,11 @@
 const std = @import("std");
 const canonical = @import("../canonical.zig");
 const model = @import("model.zig");
+const tokens = @import("redaction_tokens.zig");
 
-pub const placeholder = "[REDACTED]";
+pub const placeholder = tokens.placeholder;
+pub const RedactionMode = tokens.Mode;
+pub const redactTokenSpans = tokens.rewrite;
 const encoded_placeholder = "\"" ++ placeholder ++ "\"";
 pub const max_depth = 256;
 
@@ -204,7 +207,7 @@ const Traversal = struct {
         return switch (value) {
             .string => |text| blk: {
                 try walk.spend(text.len);
-                break :blk if (sensitiveText(text)) .{ .string = placeholder } else value;
+                break :blk .{ .string = try walk.protectText(text) };
             },
             .float => |number| if (std.math.isFinite(number)) value else .null,
             .number_string => |text| blk: {
@@ -216,6 +219,19 @@ const Traversal = struct {
             .object => |object| walk.objectValue(object, depth),
             else => value,
         };
+    }
+
+    fn protectText(walk: *Traversal, text: []const u8) model.JournalError![]const u8 {
+        if (sensitiveText(text)) return placeholder;
+        const replacement = tokens.rewrite(walk.allocator, text, text.len +| walk.budget, .durable) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.RedactionLimitExceeded => return error.InvalidEvent,
+        };
+        if (replacement) |edited| {
+            try walk.spend(edited.len -| text.len);
+            return edited;
+        }
+        return text;
     }
 
     fn arrayValue(walk: *Traversal, value: std.json.Array, depth: usize) model.JournalError!std.json.Value {
@@ -248,7 +264,7 @@ const Traversal = struct {
         var object: std.json.ObjectMap = .{};
         for (keys, value.values()) |key, item| {
             try walk.spend(key.len +| 1);
-            const transformed = if (sensitiveText(key)) placeholder else key;
+            const transformed = try walk.protectText(key);
             const output: std.json.Value = if (isSensitiveKey(key) and !tokenCount(key, item))
                 .{ .string = placeholder }
             else
@@ -345,4 +361,18 @@ test "redactJsonString bounds both input bytes and redactor output" {
     const exact = try redactJsonString(allocator, .noop, "null", .{ .input_bytes = 4, .output_bytes = 4 });
     defer allocator.free(exact);
     try std.testing.expectEqualStrings("null", exact);
+}
+
+test "journal redaction also removes standalone durable tokens missed by field names" {
+    const allocator = std.testing.allocator;
+    const input =
+        "{\"detail\":\"operation npm_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ completed\"," ++
+        "\"message\":\"fetch https://example.test/resource?signedKey=document&lang=en\"}";
+    const rendered = try redactJsonString(allocator, .structural, input, .{});
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings(
+        "{\"detail\":\"operation [REDACTED] completed\"," ++
+            "\"message\":\"fetch https://example.test/resource?signedKey=[REDACTED]&lang=en\"}",
+        rendered,
+    );
 }
