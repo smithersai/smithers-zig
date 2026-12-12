@@ -12,6 +12,7 @@ pub const ReadDirectoryOptions = node.ReadDirectoryOptions;
 pub const DirectoryListing = node.DirectoryListing;
 pub const DirectoryEntries = node.DirectoryEntries;
 pub const directory_watch = node.directory_watch;
+pub const mutation_batch = node.mutation_batch;
 pub const TrustedProcess = node.TrustedProcess;
 pub const ProcessProgram = node.ProcessProgram;
 pub const ProcessPort = node.ProcessPort;

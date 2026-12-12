@@ -40,6 +40,7 @@ pub const ReadDirectoryOptions = directory_read.Options;
 pub const DirectoryListing = directory_read.Listing;
 pub const DirectoryEntries = directory_read.Entries;
 pub const directory_watch = @import("platform_node/directory_watch.zig");
+pub const mutation_batch = @import("platform_node/mutation_batch.zig");
 pub const TrustedProcess = trusted_process.TrustedProcess;
 pub const ProcessProgram = trusted_process.Program;
 pub const ProcessPort = trusted_process.Port;
@@ -60,6 +61,7 @@ test {
     _ = @import("platform_node/removal_conformance.zig");
     _ = @import("platform_node/directory_read_conformance.zig");
     _ = @import("platform_node/directory_watch_conformance.zig");
+    _ = @import("platform_node/mutation_batch_conformance.zig");
     _ = @import("platform_node/trusted_process_conformance.zig");
     _ = @import("platform_node/process_ledger_conformance.zig");
     _ = @import("platform_node/terminal_conformance.zig");
