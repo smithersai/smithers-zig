@@ -22,6 +22,7 @@ pub const source_memo = @import("memory/source_memo.zig");
 pub const opening = @import("memory/opening.zig");
 pub const with_memory = @import("memory/with_memory.zig");
 pub const flows = @import("memory/flows.zig");
+pub const trellis = @import("memory/trellis.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -134,6 +135,7 @@ test {
     _ = opening;
     _ = with_memory;
     _ = flows;
+    _ = trellis;
     _ = maintenance;
     _ = @import("memory/vector_bytes.zig");
 }
