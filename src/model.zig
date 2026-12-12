@@ -21,6 +21,7 @@ pub const proxy = @import("model/proxy.zig");
 pub const proxy_observation = @import("model/proxy_observation.zig");
 pub const proxy_server = @import("model/proxy_server.zig");
 pub const proxy_wire = @import("model/proxy_wire.zig");
+pub const rebuild_transport = @import("model/rebuild_transport.zig");
 pub const request = @import("model/request.zig");
 pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
@@ -52,6 +53,7 @@ test {
     _ = proxy_observation;
     _ = proxy_server;
     _ = proxy_wire;
+    _ = rebuild_transport;
     _ = request;
     _ = retry;
     _ = route;

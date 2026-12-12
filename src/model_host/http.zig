@@ -1,10 +1,53 @@
 //! Native streaming provider transport with explicit deadlines and redirect refusal.
 const std = @import("std");
 const route = @import("../model/route.zig");
+const rebuild = @import("../model/rebuild_transport.zig");
 const wire_trace = @import("../model/wire_trace.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Error = route.RuntimeError;
+
+/// Deployment-owned configuration for fresh, independent native HTTP clients.
+/// The options and observer must outlive the pool they initialize.
+pub const PoolOptions = struct {
+    allow_loopback_http: bool = false,
+    observer: ?HttpTransport.Observer = null,
+
+    pub fn initPool(options: *PoolOptions, allocator: Allocator, io: Io) Allocator.Error!rebuild.Pool {
+        const initial = try options.openClient(allocator, io);
+        errdefer OwnedClient.destroy(initial.context, io);
+        return rebuild.Pool.init(allocator, io, initial, .{ .context = options, .replace = replace });
+    }
+
+    fn replace(context: ?*anyopaque, allocator: Allocator, io: Io, _: u64) Error!rebuild.Client {
+        const options: *const PoolOptions = @ptrCast(@alignCast(context orelse return error.Transport));
+        return options.openClient(allocator, io);
+    }
+
+    fn openClient(options: *const PoolOptions, allocator: Allocator, io: Io) Allocator.Error!rebuild.Client {
+        const owner = try allocator.create(OwnedClient);
+        owner.client = .{ .allocator = allocator, .io = io };
+        owner.transport = .{
+            .allocator = allocator,
+            .client = &owner.client,
+            .allow_loopback_http = options.allow_loopback_http,
+            .observer = options.observer,
+        };
+        return .{ .transport = owner.transport.service(), .context = owner, .destroy = OwnedClient.destroy };
+    }
+};
+
+const OwnedClient = struct {
+    client: std.http.Client,
+    transport: HttpTransport,
+
+    fn destroy(context: ?*anyopaque, _: Io) void {
+        const owner: *OwnedClient = @ptrCast(@alignCast(context orelse return));
+        const allocator = owner.client.allocator;
+        owner.client.deinit();
+        allocator.destroy(owner);
+    }
+};
 
 pub const HttpTransport = struct {
     allocator: Allocator,

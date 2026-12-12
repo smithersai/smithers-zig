@@ -157,3 +157,82 @@ test "provider transport streams an owned response and closes authenticated redi
         try std.testing.expectEqual(@as(?transport.HttpTransport.Stage, .read), peer.failed_stage);
     }
 }
+
+test "native HTTP replacement follows three disconnected attempts and leaves a live response readable" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const Peer = struct {
+        fn respond(io: std.Io, listener: *std.Io.net.Server, answer: bool) !void {
+            const client = try listener.accept(io);
+            defer client.close(io);
+            var in_buffer: [2048]u8 = undefined;
+            var out_buffer: [2048]u8 = undefined;
+            var input = client.reader(io, &in_buffer);
+            var output = client.writer(io, &out_buffer);
+            var server = std.http.Server.init(&input.interface, &output.interface);
+            var request = try server.receiveHead();
+            try std.testing.expectEqualStrings("/fixture", request.head.target);
+            const body = try request.readerExpectContinue(&.{});
+            var bytes: [2]u8 = undefined;
+            try body.readSliceAll(&bytes);
+            try std.testing.expectEqualStrings("{}", &bytes);
+            if (answer) try request.respond("held", .{ .keep_alive = false });
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/fixture", .{listener.socket.address.getPort()});
+    defer allocator.free(url);
+    var options: transport.PoolOptions = .{ .allow_loopback_http = true };
+    var pool = try options.initPool(allocator, io);
+    defer pool.deinit();
+    const service = pool.service();
+    const request: route.Request = .{ .public = .{
+        .routeId = "fixture",
+        .protocolId = "fixture",
+        .modelId = "fixture",
+        .url = url,
+        .body = "{}",
+        .publicHeaders = &.{},
+    }, .signed = &.{} };
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    var first = try io.concurrent(Peer.respond, .{ io, &listener, true });
+    defer first.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("loopback held response fixture failed: {t}", .{err}),
+    };
+    const held = try service.send(service.context, io, request, timeout);
+    defer held.close(held.context, io);
+    try first.await(io);
+    for (0..3) |_| {
+        var dropped = try io.concurrent(Peer.respond, .{ io, &listener, false });
+        defer dropped.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => std.log.err("loopback drop fixture failed: {t}", .{err}),
+        };
+        try std.testing.expectError(error.Transport, service.send(service.context, io, request, timeout));
+        try dropped.await(io);
+    }
+    try std.testing.expectEqual(0, pool.snapshot().generation);
+    var success = try io.concurrent(Peer.respond, .{ io, &listener, true });
+    defer success.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("loopback replacement fixture failed: {t}", .{err}),
+    };
+    const fresh = try service.send(service.context, io, request, timeout);
+    defer fresh.close(fresh.context, io);
+    try success.await(io);
+    try std.testing.expectEqual(1, pool.snapshot().generation);
+    try std.testing.expectEqual(200, fresh.status);
+    var bytes: [4]u8 = undefined;
+    var length: usize = 0;
+    while (length < bytes.len) {
+        const count = try held.read(held.context, io, bytes[length..], timeout);
+        if (count == 0) break;
+        length += count;
+    }
+    try std.testing.expectEqualStrings("held", bytes[0..length]);
+}

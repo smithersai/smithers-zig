@@ -27,8 +27,8 @@ pub const Services = struct {
 
 pub const Host = struct {
     allocator: Allocator,
-    client: std.http.Client,
-    http: smithers.model_host.HttpTransport,
+    http_options: smithers.model_host.HttpPoolOptions,
+    http: model.rebuild_transport.Pool,
     endpoint: []u8,
     model_id: []const u8,
     seat_name: []const u8,
@@ -79,9 +79,9 @@ pub const Host = struct {
         host.signed[0] = .{ .name = "authorization", .value = host.header };
         if (token.len != 0 and !model.route.validHeader(host.signed[0])) return error.InvalidMarkdownModelCredential;
         host.sensitive[0] = .init(token);
-        host.client = .{ .allocator = allocator, .io = io };
-        errdefer host.client.deinit();
-        host.http = .{ .allocator = allocator, .client = &host.client, .allow_loopback_http = true };
+        host.http_options = .{ .allow_loopback_http = true };
+        host.http = try host.http_options.initPool(allocator, io);
+        errdefer host.http.deinit();
         host.sandbox = .{
             .zig_root = env.get("SMITHERS_ZIG_ROOT") orelse return error.RunnerUnavailable,
             .bubblewrap = env.get("SMITHERS_BUBBLEWRAP") orelse return error.RunnerUnavailable,
@@ -99,9 +99,9 @@ pub const Host = struct {
     }
 
     pub fn deinit(host: *Host) void {
+        host.http.deinit();
         host.authority.deinit();
         host.catalog.deinit();
-        host.client.deinit();
         host.releaseHeader();
         host.allocator.free(host.model_resource);
         host.allocator.free(host.endpoint);
