@@ -25,6 +25,7 @@ pub const plan_write = @import("control/plan_write.zig");
 pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
+pub const credential_cipher = @import("control/credential_cipher.zig");
 pub const migration_set = @import("control/schema_sql.zig").set;
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
 const follow = @import("control/follow.zig");
@@ -420,6 +421,7 @@ test {
     _ = flow_list;
     _ = execution_list;
     _ = approval_authority;
+    _ = credential_cipher;
     _ = @import("control/plan_card.zig");
     _ = watch;
 }
