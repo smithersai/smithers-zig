@@ -83,6 +83,15 @@ pub const Scope = struct {
         return runProtected(finalizer, scope.io, exit);
     }
 
+    /// Attaches a finalizer only if its owner can still publish the resource.
+    /// Unlike addFinalizerExit, an already-closed scope leaves ownership with the caller.
+    pub fn addOpenFinalizer(scope: *Scope, finalizer: Finalizer) (std.mem.Allocator.Error || error{ScopeClosed})!void {
+        scope.mutex.lockUncancelable(scope.io);
+        defer scope.mutex.unlock(scope.io);
+        if (scope.closed_exit != null) return error.ScopeClosed;
+        try scope.entries.append(scope.allocator, .{ .finalizer = finalizer });
+    }
+
     /// The closer that transitions the scope owns the finalizer report. Later
     /// close calls return an empty report even when cleanup is still underway.
     pub fn close(scope: *Scope, exit: Exit) CloseReport {

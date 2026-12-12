@@ -5,6 +5,7 @@ const engine = @import("engine.zig");
 const keys = @import("keys.zig");
 const plan = @import("plan.zig");
 
+pub const ActionImplementations = @import("action_implementations.zig");
 pub const HumanTask = @import("human_task.zig");
 pub const HumanTaskRuntime = @import("human_task_runtime.zig");
 pub const Sleep = @import("flow_sleep.zig");
@@ -15,6 +16,7 @@ pub const DurableQueue = @import("flow_queue.zig");
 pub const DurableQueueWorker = @import("flow_queue_worker.zig");
 
 test {
+    _ = ActionImplementations;
     _ = HumanTask;
     _ = HumanTaskRuntime;
     _ = Sleep;
