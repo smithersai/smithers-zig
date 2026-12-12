@@ -22,6 +22,7 @@ pub const One = struct {
     model_id: []const u8,
     route: model.route.Route,
     execution_digest: [64]u8,
+    max_output_tokens: ?u32 = null,
     outcomes: model_host.outcome.Durable,
     credentials: []const secrets.binding.Redacted = &.{},
     interpreter: chain.Chain,
@@ -77,6 +78,7 @@ pub const One = struct {
             .source = &scope.source,
             .outcomes = outcomes,
             .model_id = seat.model_id,
+            .max_output_tokens = seat.max_output_tokens,
         };
         return .{
             .name = seat.name,

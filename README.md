@@ -80,6 +80,10 @@ With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an exis
 
 `--flow-root /absolute/path/to/flows` enables `List` with `_tag` set to `flows`. The native scanner reads metadata from Markdown flows with JSON or bounded YAML frontmatter and includes discovery warnings in the response. YAML preserves unquoted scalar text and supports block mappings, sequences, inline collections, bounded backward aliases, and folded or literal strings. With a writable migrated Control ledger, the authenticated `Plan` RPC also compiles a native review graph from the measured Markdown source and stores the review and its approval token. A new review requires the source bytes to match the discovery snapshot. Add `--allow-plan-decisions` to explicitly delegate Plan approvals and denials to the configured gateway bearer. This option requires `--write-control` and a migrated plan ledger.
 
+On Linux, add `--run-markdown` to `serve --write-control --flow-root /absolute/path/to/flows` to admit approved Markdown runs and start a local recovery worker. The worker supports `Run` with `Plan` or `Retry`, plus cooperative `Pause` and `Resume`. This mode serves loopback and requires `SMITHERS_TOKEN`, an existing migrated ledger, and the Zig Code Mode paths below. Startup checks that the sandbox can run the configured Zig compiler.
+
+Set `SMITHERS_MARKDOWN_SEAT` to the seat named in the flow and `SMITHERS_MARKDOWN_MODEL` to its provider model ID. Set `SMITHERS_MARKDOWN_MODEL_URL` to the exact OpenAI-compatible Chat Completions endpoint. The optional `SMITHERS_MARKDOWN_MODEL_TOKEN` supplies its bearer credential. The flow must declare the matching `model:call` capability. For HTTPS the capability resource is `host/model-id`, using `host:port/model-id` for a nondefault port. For loopback HTTP the resource includes `http://`. Each authoring call asks for up to 4,096 output tokens. This host supplies an empty tool catalog to the sandbox.
+
 When the database has a migrated trigger store, `List` also accepts `triggers` and `fires`. Pass `--zoneinfo /absolute/path/to/zoneinfo` to evaluate IANA schedules from a pinned directory.
 
 `List` with `_tag` set to `executions` returns observations within an authorized run tree. For a separate migrated engine database, pass `--execution-store /path/to/engine.sqlite`. The gateway opens it read-only and pins the source revision for the whole observation and ancestry check.
@@ -110,7 +114,7 @@ Set `CACHE_READ_TOKEN` and `CACHE_WRITE_TOKEN` to distinct lowercase SHA-256 dig
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.
 
-The Linux adapter takes absolute paths to a dedicated Zig installation, Bubblewrap, and a private scratch directory. It runs compilation and execution in separate namespaces under resource limits. The execution environment gets its compiled binary, the input and output pipes, and a syscall allowlist. Bubblewrap, GNU `timeout`, and util-linux `prlimit` are runtime requirements for this adapter.
+The Linux adapter takes normalized absolute paths to a dedicated Zig installation, Bubblewrap with descriptor-mount support, and an existing owner-private mode-0700 scratch directory. It runs compilation and execution in separate namespaces under resource limits. The execution environment gets its compiled binary, the input and output pipes, and a syscall allowlist. Bubblewrap, GNU `timeout`, and util-linux `prlimit` are runtime requirements for this adapter.
 
 ```sh
 export SMITHERS_ZIG_ROOT=/absolute/path/to/zig-distribution

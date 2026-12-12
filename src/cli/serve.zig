@@ -5,6 +5,7 @@ const native_read = @import("native_read.zig");
 const flow_discovery = @import("flow_discovery.zig");
 const telemetry = @import("serve_telemetry.zig");
 const shutdown = @import("serve_shutdown.zig");
+const markdown_host = @import("serve_markdown.zig");
 const gateway_actor: smithers.control.protocol.Actor = .{ .id = "gateway", .kind = "bearer" };
 
 const Arguments = struct {
@@ -13,6 +14,7 @@ const Arguments = struct {
     options: smithers.gateway.Options,
     writable: bool,
     allow_plan_decisions: bool,
+    run_markdown: bool,
     flow_root: ?[]const u8,
     zoneinfo: ?[]const u8,
     execution_store: ?[]const u8,
@@ -34,6 +36,7 @@ const Arguments = struct {
         var network = false;
         var writable = false;
         var allow_plan_decisions = false;
+        var run_markdown = false;
         var index: usize = 0;
         while (index < args.len) {
             const option = args[index];
@@ -53,6 +56,11 @@ const Arguments = struct {
                 allow_plan_decisions = true;
                 continue;
             }
+            if (std.mem.eql(u8, option, "--run-markdown")) {
+                if (run_markdown) return error.InvalidArguments;
+                run_markdown = true;
+                continue;
+            }
             const flags = [_][]const u8{ "--state", "--sqlite-library", "--host", "--port", "--flow-root", "--zoneinfo", "--execution-store", "--plan-store", "--otlp-ip", "--otlp-ca" };
             const fields = [_]*?[]const u8{ &state, &library, &host, &port, &flow_root, &zoneinfo, &execution_store, &plan_store, &otlp_ip, &otlp_ca };
             const field = selected: {
@@ -66,11 +74,13 @@ const Arguments = struct {
             index += 1;
         }
         if (allow_plan_decisions and !writable) return error.InvalidArguments;
+        if (run_markdown and (!writable or flow_root == null or network)) return error.InvalidArguments;
         return .{
             .state = state orelse return error.MissingStatePath,
             .sqlite_library = library orelse return error.MissingSqliteLibrary,
             .writable = writable,
             .allow_plan_decisions = allow_plan_decisions,
+            .run_markdown = run_markdown,
             .flow_root = flow_root,
             .zoneinfo = zoneinfo,
             .execution_store = execution_store,
@@ -197,6 +207,20 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .planner = if (planner) |*configured| configured.service() else null,
         .plan_decisions = if (decisions) |*configured| configured.service() else null,
     };
+    var markdown: markdown_host.Host = undefined;
+    if (arguments.run_markdown) {
+        if (planner == null or !try native.hasTable("control_run_resumes")) return error.ControlPlanLedgerRequired;
+        try markdown.init(init, .{
+            .registry = &discovery.registry,
+            .pins = markdown_plans.pins(),
+            .history = &history,
+            .read = service,
+            .backend = native.snapshots.service(),
+            .actor = gateway_actor,
+        });
+        markdown.mount(&control);
+    }
+    defer if (arguments.run_markdown) markdown.deinit();
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);
     const workspace_hash = try digest.digest(root[0..len]);
@@ -212,7 +236,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .ready => |server| server,
         .refused => |failure| return refused(output, failure),
     };
-    const signals = if (otlp != null) try shutdown.Signals.install() else null;
+    const signals = if (otlp != null or arguments.run_markdown) try shutdown.Signals.install() else null;
     defer if (signals) |installed| installed.deinit();
     var telemetry_session: telemetry.Session = undefined;
     const headers = if (otlp != null) init.environ_map.get("OTEL_EXPORTER_OTLP_HEADERS") else null;
@@ -228,7 +252,10 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     defer server.close(io);
     try output.print("smithers-zig serve listening on http://{f}\n", .{server.address()});
     try output.flush();
-    if (signals) |installed| return installed.run(&server, allocator, io, 8);
+    if (signals) |installed| {
+        if (arguments.run_markdown) return installed.runTask(io, markdown_host.Host.serve, .{ &markdown, &server, allocator, io });
+        return installed.run(&server, allocator, io, 8);
+    }
     try server.run(allocator, io, 8);
     return 0;
 }

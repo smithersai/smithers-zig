@@ -1,0 +1,240 @@
+"""Run the installed Linux gateway against a synthetic loopback model and private SQLite."""
+import argparse
+import contextlib
+import hashlib
+import http.client
+import http.server
+import json
+import pathlib
+import select
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+
+GATEWAY_BEARER = "synthetic-native-gateway"
+MODEL_BEARER = "synthetic-native-provider"
+FLOW_ID = "fixture-markdown"
+
+SOURCE = """```zig
+const std = @import("std");
+const sdk = @import("smithers");
+pub fn main(init: std.process.Init) !void {
+    var input: std.Io.Reader = .fixed("");
+    var output = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    const client: sdk.Client = .{ .input = &input, .output = &output.interface };
+    try client.done(.{ .value = 17 });
+}
+```
+"""
+
+SCHEMA = """
+CREATE TABLE smithers_native_state(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload BLOB NOT NULL);
+CREATE TABLE flows_journal_events(run_id TEXT, seq INTEGER, event_id TEXT UNIQUE, source_id TEXT, source_seq INTEGER,
+emitted_at_ms INTEGER, event_type TEXT, payload_json TEXT, meta_json TEXT, PRIMARY KEY(run_id,seq), UNIQUE(run_id,source_id,source_seq));
+CREATE TABLE flows_journal_checkpoints(run_id TEXT, seq INTEGER, state_json TEXT, created_at_ms INTEGER,
+compacted_at_ms INTEGER, PRIMARY KEY(run_id,seq));
+CREATE TABLE flows_journal_dedup(run_id TEXT, source_id TEXT, source_seq INTEGER, event_id TEXT UNIQUE,
+seq INTEGER, content_hash TEXT, PRIMARY KEY(run_id,source_id,source_seq));
+CREATE TABLE control_signal_commands(seq INTEGER PRIMARY KEY AUTOINCREMENT,command_id TEXT UNIQUE,run_id TEXT,payload_json TEXT,principal_json TEXT,wait_token TEXT,state TEXT DEFAULT 'pending',rejection TEXT);
+CREATE UNIQUE INDEX control_signal_commands_wait ON control_signal_commands(wait_token) WHERE wait_token IS NOT NULL;
+CREATE TABLE control_plans(plan_id TEXT PRIMARY KEY,card_json TEXT NOT NULL,decoded_input_json TEXT NOT NULL,decision TEXT NOT NULL);
+CREATE TABLE control_plan_keys(idempotency_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,plan_id TEXT NOT NULL);
+CREATE TABLE control_sequences(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE control_tokens(target_tag TEXT NOT NULL,run_id TEXT NOT NULL,target_id TEXT NOT NULL,token_id TEXT NOT NULL,target_json TEXT NOT NULL,resolved INTEGER NOT NULL,decision_principal_json TEXT,decision_json TEXT,PRIMARY KEY(target_tag,run_id,target_id));
+CREATE TABLE control_mutations(mutation_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,receipt_json TEXT NOT NULL);
+CREATE TABLE control_run_resumes(run_id TEXT PRIMARY KEY, requested_seq INTEGER NOT NULL, requested_at_ms INTEGER NOT NULL, consent_seq INTEGER);
+"""
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != f"Bearer {MODEL_BEARER}":
+            self.send_error(401)
+            return
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(raw)
+        if request["model"] != "fixture" or request["stream"] is not True or request.get("tools") or request.get("max_tokens") != 4096:
+            self.send_error(422)
+            return
+        if not any("synthetic Markdown" in item["content"] for item in request["messages"]):
+            self.send_error(422)
+            return
+        self.server.calls += 1
+        events = [
+            {"choices": [{"index": 0, "delta": {"content": SOURCE}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        body = ("".join("data: " + json.dumps(item) + "\n\n" for item in events) + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def rpc(port, tag, payload):
+    request = {"_tag": "Request", "id": "q", "tag": tag, "headers": [], "payload": payload}
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+        connection.request("POST", "/rpc", json.dumps(request) + "\n", {"Authorization": f"Bearer {GATEWAY_BEARER}"})
+        response = connection.getresponse()
+        body = response.read()
+    assert response.status == 200, response.status
+    return json.loads(body)["exit"]
+
+
+def call(port, tag, payload):
+    exit = rpc(port, tag, payload)
+    assert exit["_tag"] == "Success", exit
+    return exit["value"]
+
+
+def settled(workspace, run, expected):
+    deadline = time.monotonic() + 35
+    address = "run-store/" + hashlib.sha256(run.encode()).hexdigest()
+    while time.monotonic() < deadline:
+        with sqlite3.connect(workspace) as sql:
+            row = sql.execute(
+                "SELECT json_extract(CAST(payload AS TEXT),'$.stateJson') FROM smithers_native_state "
+                "WHERE id=?", (address,),
+            ).fetchone()
+        if row:
+            result = json.loads(row[0])
+            if result["status"] in {"completed", "failed", "cancelled"}:
+                assert result["status"] == expected, result["status"]
+                return result
+        time.sleep(0.1)
+    raise RuntimeError(f"run {run} failed to settle")
+
+
+@contextlib.contextmanager
+def gateway(command, environment):
+    with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        passed = False
+        try:
+            assert select.select([process.stdout], [], [], 18)[0], "gateway startup timed out"
+            address = process.stdout.readline().strip()
+            if not address:
+                raise RuntimeError(process.stderr.read(2048))
+            yield int(address.rsplit(":", 1)[-1])
+            passed = True
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            _, diagnostics = process.communicate(timeout=7)
+            assert MODEL_BEARER not in diagnostics and GATEWAY_BEARER not in diagnostics
+            if passed and process.returncode not in {143, -15}:
+                raise RuntimeError(diagnostics)
+
+
+def exercise(args, server):
+    with tempfile.TemporaryDirectory(prefix="smithers-markdown-") as tmp:
+        root = pathlib.Path(tmp)
+        workspace = root / "state.sqlite"
+        with sqlite3.connect(workspace) as sql:
+            sql.executescript(SCHEMA)
+        flows = root / "flows"
+        folder = flows / FLOW_ID
+        folder.mkdir(parents=True)
+        scratch = root / "scratch"
+        scratch.mkdir(mode=0o700)
+        source = folder / "flow.mdx"
+        model_port = server.server_port
+        resource = f"http://127.0.0.1:{model_port}/fixture"
+        source.write_text(
+            f'---\ndescription: Local model fixture\nmodel: fixture-seat\ncapabilities: ["model:call:{resource}"]\n---\n'
+            "Run the synthetic Markdown fixture.\n"
+        )
+        refused_flow = "fixture-wrong-model"
+        other = flows / refused_flow
+        other.mkdir()
+        (other / "flow.mdx").write_text(source.read_text().replace(resource, resource + "-elsewhere"))
+        environment = {
+            "PATH": "/usr/bin:/bin",
+            "SMITHERS_TOKEN": GATEWAY_BEARER,
+            "SMITHERS_MARKDOWN_MODEL_URL": f"http://127.0.0.1:{model_port}/v1/chat/completions",
+            "SMITHERS_MARKDOWN_MODEL_TOKEN": MODEL_BEARER,
+            "SMITHERS_MARKDOWN_MODEL": "fixture",
+            "SMITHERS_MARKDOWN_SEAT": "fixture-seat",
+            "SMITHERS_ZIG_ROOT": args.zig_root,
+            "SMITHERS_BUBBLEWRAP": args.bwrap,
+            "SMITHERS_CODEMODE_SCRATCH": str(scratch),
+        }
+        command = [
+            args.binary, "serve", "--state", str(workspace), "--sqlite-library", args.sqlite,
+            "--port", "0", "--flow-root", str(flows), "--write-control",
+            "--allow-plan-decisions", "--run-markdown",
+        ]
+        bad = subprocess.run(command + ["--listen"], capture_output=True, text=True, env=environment, timeout=5)
+        assert bad.returncode != 0 and "InvalidArguments" in bad.stderr
+        public_scratch = root / "public-scratch"
+        public_scratch.mkdir()
+        public_scratch.chmod(0o755)
+        rejected = subprocess.run(command, capture_output=True, text=True, timeout=10, env={
+            **environment, "SMITHERS_CODEMODE_SCRATCH": str(public_scratch),
+        })
+        assert rejected.returncode != 0 and "listening" not in rejected.stdout and server.calls == 0
+        with gateway(command, environment) as port:
+            card = call(port, "Plan", {"flowId": FLOW_ID, "idempotencyKey": "p", "input": {"args": "test"}})
+            request = {"_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"], "idempotencyKey": "run"}
+            assert call(port, "Run", request)["_tag"] == "Parked"
+            assert server.calls == 0
+            assert call(port, "Approve", card["approval"])["_tag"] == "Accepted"
+            unreachable = call(port, "Plan", {"flowId": refused_flow, "idempotencyKey": "other", "input": {"args": "test"}})
+            assert call(port, "Approve", unreachable["approval"])["_tag"] == "Accepted"
+            denied = rpc(port, "Run", {
+                "_tag": "Plan", "planId": unreachable["planId"], "digest": unreachable["digest"],
+                "envelope": unreachable["envelope"], "idempotencyKey": "out-of-scope-run",
+            })
+            assert denied["_tag"] == "Failure" and "Unauthorized" in json.dumps(denied), denied
+            assert server.calls == 0
+            accepted = call(port, "Run", request)
+            assert accepted["_tag"] == "Accepted", accepted
+            run_id = accepted["runId"]
+            assert run_id == "run-1"
+            assert settled(workspace, run_id, "completed")["result"] == {"value": 17}
+            assert call(port, "Run", request)["_tag"] == "AlreadyApplied"
+            assert server.calls == 1
+
+            retry = {"_tag": "Retry", "runId": run_id, "step": FLOW_ID, "idempotencyKey": "retry"}
+            again = call(port, "Run", retry)
+            assert again["_tag"] == "Accepted"
+            assert again["runId"] != run_id
+            state = settled(workspace, again["runId"], "completed")
+            assert state["retryOf"] == {"runId": run_id, "step": FLOW_ID}
+            assert state["result"] == {"value": 17}
+            assert call(port, "Run", retry)["_tag"] == "AlreadyApplied"
+            assert server.calls == 2
+
+        with gateway(command, environment) as port:
+            assert call(port, "Run", request)["_tag"] == "AlreadyApplied"
+            assert call(port, "Run", retry)["_tag"] == "AlreadyApplied"
+            assert server.calls == 2
+        assert not list(scratch.iterdir())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("sqlite")
+    parser.add_argument("zig_root")
+    parser.add_argument("bwrap")
+    args = parser.parse_args()
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.calls = 0
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            exercise(args, server)
+        finally:
+            server.shutdown()
+            thread.join()
+    print("Installed gateway reviewed, compiled and ran the native Markdown fixture and retry")
+
+
+if __name__ == "__main__":
+    main()

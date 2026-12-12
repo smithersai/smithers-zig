@@ -19,6 +19,7 @@ pub const ModelAuthor = struct {
     source: *model_host.Source,
     outcomes: model_host.outcome.Durable,
     model_id: []const u8,
+    max_output_tokens: ?u32 = null,
     liveness: ?model.route.Liveness = null,
 
     pub fn author(service: *ModelAuthor) session.Author {
@@ -27,7 +28,12 @@ pub const ModelAuthor = struct {
 
     fn propose(context: ?*anyopaque, allocator: Allocator, _: std.Io, request: session.Request) session.HarnessError!session.Proposal {
         const service: *ModelAuthor = @ptrCast(@alignCast(context.?));
-        const prompt = requestJson(allocator, service.model_id, request) catch |err| return translate(err);
+        var prompt = requestJson(allocator, service.model_id, request) catch |err| return translate(err);
+        if (service.max_output_tokens) |limit| {
+            if (limit == 0) return error.ResourceLimit;
+            const parameters = try object(allocator, .{ .maxTokens = Json{ .integer = limit } });
+            try prompt.object.put(allocator, "params", parameters);
+        }
         var prepared = service.route.prepare(allocator, prompt) catch |err| return translate(err);
         defer prepared.deinit();
         const step = try std.fmt.allocPrint(allocator, "harness-frame-{d}", .{request.frame});
