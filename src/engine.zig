@@ -32,6 +32,7 @@ pub const RuntimeError = storage.StoreError || plan.Error || plan_dispatch.Sched
     FlowExecutionNotFound,
     InvalidClock,
     InvalidRunState,
+    InvalidInterruptRetrySchedule,
     InvalidWaitingAnnotation,
     StaleWait,
 } || action_retry.Error;
@@ -162,7 +163,7 @@ pub const Execution = struct {
     }
 };
 
-pub const ActionOutcome = union(enum) { success: Json, failure: Json, park: WaitingAnnotation };
+pub const ActionOutcome = union(enum) { success: Json, failure: Json, defect: Json, park: WaitingAnnotation };
 
 pub const ActionRequest = struct {
     execution_id: []const u8,
@@ -588,6 +589,10 @@ pub const Runtime = struct {
                     state.failure = failure;
                 }
             },
+            .defect => |defect| {
+                try validateJson(runtime.allocator, defect);
+                applyActionDefect(state, defect);
+            },
             .park => |wait| {
                 if (wait.reason.len == 0 or (wait.wakeAt orelse 0) < 0) return error.InvalidWaitingAnnotation;
                 state.status = .suspended;
@@ -608,11 +613,16 @@ pub const Runtime = struct {
             .timeout_ms = std.math.cast(u53, ms) orelse return error.InvalidRunState,
         };
         const defect = try timeout.wire(arena);
-        const cleanup: ?TimeoutCleanup = if (expiry.body) |outcome|
-            if (outcome == .failure) .{ .failure = outcome.failure } else null
-        else |err| if (err == error.Canceled) null else .{ .defect = @errorName(err) };
+        const cleanup: ?TimeoutCleanup = if (expiry.body) |outcome| switch (outcome) {
+            .failure => |failure| .{ .failure = failure },
+            .defect => |reason| .{ .defect = reason },
+            else => null,
+        } else |err| if (err == error.Canceled) null else .{ .defect = .{ .string = @errorName(err) } };
         if (cleanup) |reason| {
-            if (reason == .failure) try validateJson(runtime.allocator, reason.failure);
+            try validateJson(runtime.allocator, switch (reason) {
+                .failure => |value| value,
+                .defect => |value| value,
+            });
             applyActionDefect(state, try timeoutCause(arena, defect, reason));
             return;
         }
@@ -652,7 +662,7 @@ pub const Runtime = struct {
     }
 };
 
-const TimeoutCleanup = union(enum) { failure: Json, defect: []const u8 };
+const TimeoutCleanup = union(enum) { failure: Json, defect: Json };
 
 fn timeoutCause(arena: Allocator, timeout: Json, cleanup: TimeoutCleanup) Allocator.Error!Json {
     const wire = @import("plan/wire.zig");
@@ -666,9 +676,9 @@ fn timeoutCause(arena: Allocator, timeout: Json, cleanup: TimeoutCleanup) Alloca
             .{ .name = "_tag", .value = wire.str("Fail") },
             .{ .name = "error", .value = value },
         }),
-        .defect => |name| try wire.object(arena, &.{
+        .defect => |value| try wire.object(arena, &.{
             .{ .name = "_tag", .value = wire.str("Die") },
-            .{ .name = "defect", .value = wire.str(name) },
+            .{ .name = "defect", .value = value },
         }),
     };
     return wire.object(arena, &.{.{ .name = "reasons", .value = reasons }});

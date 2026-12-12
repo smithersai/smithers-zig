@@ -8,6 +8,9 @@ pub const Key = @import("action_key.zig");
 pub const UncanonicalIdempotencyKey = Key.UncanonicalIdempotencyKey;
 pub const AttemptBounds = @import("action_bounds.zig");
 pub const AttemptTimedOut = AttemptBounds.AttemptTimedOut;
+pub const InterruptRetry = @import("action_infra_interrupt.zig");
+pub const InfraInterrupt = InterruptRetry.InfraInterrupt;
+pub const InfraInterruptRetriesExhausted = InterruptRetry.InfraInterruptRetriesExhausted;
 const engine = @import("engine.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
@@ -41,6 +44,7 @@ pub const Declaration = struct {
     idempotency_key: ?Key.IdempotencyKey = null,
     retry_policy: ?retry_policy.RetryPolicy = null,
     bounds: AttemptBounds.Bounds = .{},
+    interrupt_retry_policy: ?InterruptRetry.Policy = null,
     nondeterministic: bool = false,
     payload: Codec,
     success: Codec,
@@ -102,6 +106,7 @@ pub const Declaration = struct {
         if (declaration.name.len == 0 or !std.unicode.utf8ValidateSlice(declaration.name)) return error.InvalidActionDeclaration;
         if (declaration.retry_policy) |policy| policy.validate() catch return error.InvalidActionDeclaration;
         declaration.bounds.validate() catch return error.InvalidActionDeclaration;
+        if (declaration.interrupt_retry_policy) |policy| if (!policy.valid()) return error.InvalidActionDeclaration;
         if (declaration.implementation_version) |version| {
             if (version.len == 0 or !std.unicode.utf8ValidateSlice(version)) return error.InvalidActionDeclaration;
         }
@@ -238,10 +243,15 @@ pub const Binding = struct {
         const handler = binding.handler;
         const assembled = try handler.assemble(handler.context, arena, io, request);
         const payload = try declaration.payload.apply(declaration.payload.context, arena, io, assembled);
-        const outcome = try handler.execute(handler.context, arena, io, .{ .action = request, .payload = payload });
+        const invocation: Invocation = .{ .action = request, .payload = payload };
+        const outcome = if (declaration.interrupt_retry_policy) |policy|
+            try InterruptRetry.run(arena, io, declaration.name, policy, handler.execute, .{ handler.context, arena, io, invocation })
+        else
+            try handler.execute(handler.context, arena, io, invocation);
         return switch (outcome) {
             .success => |value| .{ .success = try declaration.success.apply(declaration.success.context, arena, io, value) },
             .failure => |value| .{ .failure = try declaration.failure.apply(declaration.failure.context, arena, io, value) },
+            .defect => |value| .{ .defect = value },
             .park => |notice| .{ .park = notice },
         };
     }
@@ -279,6 +289,7 @@ fn literal(_: ?*anyopaque, _: Allocator, _: Io, request: engine.ActionRequest) e
 
 test {
     _ = Key;
+    _ = InterruptRetry;
     _ = RetryOrdinals;
     _ = Retry;
 }
