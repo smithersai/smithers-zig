@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "Effect SQL queue fences claims and preserves retry and delayed delivery on SQLite" {
+    try smithers.effect_queue.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "indexed step cache preserves immutable provenance across SQLite writers and rollback" {
     try smithers.step_cache.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

@@ -25,6 +25,7 @@ pub const postgres = @import("database_postgres.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
 pub const effect_code_storage = @import("effect_code_storage.zig");
 pub const effect_electric = @import("effect_electric.zig");
+pub const effect_queue = @import("effect_queue.zig");
 pub const effect_tanstack_db = @import("effect_tanstack_db.zig");
 pub const engine = @import("engine.zig");
 pub const engine_store = @import("engine_store.zig");
