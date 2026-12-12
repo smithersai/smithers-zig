@@ -2,6 +2,7 @@
 const std = @import("std");
 const database = @import("../database.zig");
 const journal = @import("../journal.zig");
+const cooperative = @import("cooperative_pause.zig");
 const json = @import("../rpc/json.zig");
 const runs = @import("../run_store.zig");
 const MutationIdentity = @import("mutation_identity.zig").Identity;
@@ -131,6 +132,23 @@ const Operation = struct {
         if (launch.review) |review| if (review.executionDigest) |recorded| {
             if (!try op.checkPin(current, recorded)) return;
         };
+        if (current.controlPaused) {
+            if (background) {
+                op.result = .{ .fail = .{ .ClaimLost = id } };
+                return;
+            }
+            switch (try cooperative.set(tx, op.arena, op.io, op.service.store, &observed, false, op.stamp)) {
+                .unsupported => {
+                    op.result = .{ .fail = .{ .Unavailable = "resume native boundary" } };
+                    return;
+                },
+                .raced => {
+                    op.result = .{ .fail = .{ .ClaimLost = id } };
+                    return;
+                },
+                .changed => {},
+            }
+        }
         try op.delegate(tx, current, background);
     }
 
@@ -189,7 +207,7 @@ const Operation = struct {
             .digest = op.service.store.digest,
             .redactor = op.service.redactor,
         };
-        const status: protocol.Status = switch (row.snapshot.status) {
+        const status: protocol.Status = if (row.controlPaused) .accepted else switch (row.snapshot.status) {
             .pending => .accepted,
             .running => .running,
             .suspended => if (row.waiting != null and std.mem.eql(u8, row.waiting.?.reason, "approval")) .@"waiting-approval" else .parked,

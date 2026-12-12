@@ -10,7 +10,7 @@ const retry = @import("retry_policy.zig");
 const Allocator = std.mem.Allocator;
 const max_state_bytes = 8 * 1024 * 1024;
 
-pub const Error = runs.RunStoreError || engine.RuntimeError || error{ Busy, EvidenceRequired, FenceLost, Quarantined, CancellationRequested };
+pub const Error = runs.RunStoreError || engine.RuntimeError || error{ Busy, EvidenceRequired, FenceLost, Quarantined, ControlPaused, CancellationRequested };
 pub const testing = if (@import("builtin").is_test) @import("claimed_runtime/conformance.zig") else void;
 
 pub const Claim = struct {
@@ -66,7 +66,10 @@ pub const ClaimedRuntime = struct {
         if (!std.mem.eql(u8, initial.state.planDigest, &checked.digest.text()) or
             !std.mem.eql(u8, initial.state.flowName, checked.flow)) return error.ExecutionIdentityConflict;
         var progress: Progress = .{};
-        var operation = try host.begin(id, claim, &progress);
+        var operation = host.begin(id, claim, &progress) catch |err| switch (err) {
+            error.ControlPaused => return .suspended,
+            else => return err,
+        };
         const result = if (initial.cancellation_requested)
             operation.runtime().cancel(id)
         else
@@ -83,7 +86,12 @@ pub const ClaimedRuntime = struct {
 
     pub fn cancel(host: ClaimedRuntime, id: []const u8, claim: Claim) Error!engine.Status {
         var progress: Progress = .{};
-        var operation = try host.begin(id, claim, &progress);
+        var operation = host.begin(id, claim, &progress) catch |err| paused: {
+            if (err != error.ControlPaused) return err;
+            const store = host.run_store;
+            _ = try store.requestCancel(id, store.clock.now_ms(store.clock.context, store.io));
+            break :paused try host.begin(id, claim, &progress);
+        };
         const result = operation.runtime().cancel(id);
         return operation.finish(engine.Status, result);
     }
@@ -97,6 +105,7 @@ pub const ClaimedRuntime = struct {
         defer current.deinit();
         const row = current.row();
         if (row.rewindAuditId != null) return error.Quarantined;
+        if (row.controlPaused and row.cancelRequestedAtMs == null) return error.ControlPaused;
         const snapshot = row.snapshot;
         if (runs.terminal(snapshot.status)) return operation;
         if (owns(row.*, claim.owner)) return operation;
@@ -231,7 +240,10 @@ const Operation = struct {
             const status = runStatus(state.value.status);
             row.snapshot = .{ .status = status };
             row.waiting = state.value.waiting;
-            if (runs.terminal(status)) row.finishedAtMs = try time(store);
+            if (runs.terminal(status)) {
+                row.controlPaused = false;
+                row.finishedAtMs = try time(store);
+            }
         } else {
             row.waiting = null;
         }

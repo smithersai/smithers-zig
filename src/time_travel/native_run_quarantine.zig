@@ -21,7 +21,7 @@ pub const NativeRunQuarantine = struct {
         const allocator = scratch.allocator();
         const address = try quarantine.key(tx, run_id);
         var current = (try quarantine.load(tx, allocator, &address, run_id)) orelse return error.InvalidStatement;
-        if (current.row.rewindAuditId != null or current.row.claim != null) return .busy;
+        if (current.row.rewindAuditId != null or current.row.claim != null or current.row.controlPaused) return .busy;
         current.row.rewindAuditId = audit_id;
         try quarantine.save(tx, allocator, &address, current);
         return .entered;

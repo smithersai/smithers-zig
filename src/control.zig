@@ -16,6 +16,7 @@ pub const steer = @import("control/steer.zig");
 pub const signal = @import("control/signal.zig");
 pub const signal_delivery = @import("control/signal_delivery.zig");
 pub const resume_run = @import("control/resume.zig");
+pub const pause_run = @import("control/pause.zig");
 pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
@@ -43,6 +44,7 @@ pub const Mount = struct {
     steer_service: ?steer.Port = null,
     signal_service: ?signal.Port = null,
     resume_service: ?resume_run.Port = null,
+    pause_service: ?pause_run.Port = null,
     flow_source: ?flow_list.Source = null,
     trigger_store: ?trigger_list.Store = null,
     execution_source: ?execution_list.Source = null,
@@ -235,6 +237,14 @@ pub const Mount = struct {
                 .fail => |fault| failed(arena, fault),
             };
         }
+        if (std.mem.eql(u8, request.tag, "Pause")) {
+            const service = mount.pause_service orelse return failed(arena, .{ .Unavailable = "Pause" });
+            const input = pause_run.Input.decode(request.payload) catch return died(arena);
+            return switch (try service.request(service.context, arena, io, access, input)) {
+                .receipt => |value| .{ .success = if (request.discard) .null else value },
+                .fail => |fault| failed(arena, fault),
+            };
+        }
         if (std.mem.eql(u8, request.tag, "Resume"))
             return mount.resumeRequest(arena, io, access, request, true);
         if (std.mem.eql(u8, request.tag, "Run")) {
@@ -282,7 +292,6 @@ pub const Mount = struct {
             };
         }
         if (!std.mem.eql(u8, request.tag, "List")) {
-            if (std.mem.eql(u8, request.tag, "Pause")) return failed(arena, .{ .Unavailable = request.tag });
             if (mount.flows) |flows| {
                 const principal: rpc_service.Principal = .{ .id = access.principal.actor.id, .kind = access.principal.actor.kind };
                 const result = flows.rpcRequest(arena, io, principal, request) catch |err| switch (err) {

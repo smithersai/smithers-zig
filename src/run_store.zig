@@ -94,6 +94,8 @@ pub const RunRow = struct {
     stateJson: []const u8,
     waiting: ?Waiting = null,
     launch: ?Launch = null,
+    controlPaused: bool = false,
+    controlChangedAtMs: ?i64 = null,
     // A rewind suspends normal claims while retaining the prior wait for rollback.
     rewindAuditId: ?[]const u8 = null,
 };
@@ -187,7 +189,7 @@ pub const RunStore = struct {
         };
         defer record.deinit();
         const row = record.row();
-        if (row.rewindAuditId != null) return .quarantined;
+        if (row.rewindAuditId != null or (row.controlPaused and row.cancelRequestedAtMs == null)) return .quarantined;
         if (row.claim != null) return .already_claimed;
         if (!row.snapshot.eql(expected) or (row.snapshot.status != .pending and row.snapshot.status != .suspended)) {
             return .snapshot_changed;
@@ -205,7 +207,7 @@ pub const RunStore = struct {
         };
         defer record.deinit();
         const row = record.row();
-        if (row.rewindAuditId != null) return .quarantined;
+        if (row.rewindAuditId != null or (row.controlPaused and row.cancelRequestedAtMs == null)) return .quarantined;
         if (!sameOwner(row.claim, claimant) or row.claimedAtMs != stamp) return .claim_lost;
         if (!row.snapshot.eql(expected) or terminal(row.snapshot.status)) return .snapshot_changed;
         installOwner(row, claimant, try store.now());
@@ -254,6 +256,7 @@ pub const RunStore = struct {
         defer record.deinit();
         const row = record.row();
         if (!permittedAudit(row.rewindAuditId, audit_id)) return .quarantined;
+        if (row.controlPaused and row.cancelRequestedAtMs == null and audit_id == null) return .quarantined;
         if (row.claim != null) return .already_claimed;
         if (!row.snapshot.eql(expected) or terminal(row.snapshot.status)) return .snapshot_changed;
         if (row.snapshot.owner) |current| {
@@ -303,6 +306,38 @@ pub const RunStore = struct {
             if (try store.replace(record.revision, row.*)) return .{ .requested = now_ms };
         }
         return error.PersistenceFailed;
+    }
+
+    pub const control_pause_reason = "paused";
+
+    /// Changes only an unclaimed execution boundary and the state encoded for it.
+    pub fn setControlPause(store: RunStore, id: []const u8, revision: u64, state: []const u8, paused: bool, at: i64) RunStoreError!bool {
+        if (at < 0 or at > (1 << 53) - 1) return error.InvalidRun;
+        try validateState(store.allocator, state);
+        var current = store.get(id) catch |err| switch (err) {
+            error.NotFoundRow => return false,
+            else => return err,
+        };
+        defer current.deinit();
+        const row = current.row();
+        if (current.revision != revision or row.launch == null or row.controlPaused == paused or
+            row.claim != null or row.snapshot.owner != null or row.rewindAuditId != null or row.cancelRequestedAtMs != null)
+            return false;
+        if (paused) {
+            if (row.snapshot.status != .pending or row.waiting != null) return false;
+            row.snapshot = .{ .status = .suspended };
+            row.waiting = .{ .reason = control_pause_reason };
+        } else {
+            const waiting = row.waiting orelse return false;
+            if (row.snapshot.status != .suspended or waiting.token != null or waiting.wakeAt != null or
+                waiting.request != null or !std.mem.eql(u8, waiting.reason, control_pause_reason)) return false;
+            row.snapshot = .{ .status = .pending };
+            row.waiting = null;
+        }
+        row.controlPaused = paused;
+        row.controlChangedAtMs = at;
+        row.stateJson = state;
+        return store.replace(revision, row.*);
     }
 
     pub const TransitionGuard = enum { any, cancel_absent, cancel_present };
@@ -388,6 +423,7 @@ pub const RunStore = struct {
         }
         row.snapshot = .{ .status = status };
         if (terminal(status)) {
+            row.controlPaused = false;
             row.finishedAtMs = try store.now();
             if (row.rewindAuditId == null) row.waiting = null;
         }

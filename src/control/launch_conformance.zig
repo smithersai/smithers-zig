@@ -10,6 +10,8 @@ const json = @import("../rpc/json.zig");
 const approval = @import("plan_approval.zig");
 const launch = @import("launch.zig");
 const cards = @import("plan_card.zig");
+const pause = @import("pause.zig");
+const resuming = @import("resume.zig");
 const protocol = @import("protocol.zig");
 
 pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, decisions: approval.Port) !void {
@@ -224,9 +226,80 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     try std.testing.expectEqualStrings("operator", try json.field(summary.get("launchedBy").?.object, "kind"));
     try std.testing.expectEqualStrings("execution-fixture", try json.field(summary, "executionDigest"));
 
-    const result = try runtime.advance("run-1", compiled, .{ .owner = .{ .host_id = "fixture", .pid = 7, .nonce = "lease" } });
+    const claim: claimed.Claim = .{ .owner = .{ .host_id = "fixture", .pid = 7, .nonce = "lease" } };
+    try pauseThenResume(scratch, io, store, history, runtime, compiled, claim, principal);
+    const result = try runtime.advance("run-1", compiled, claim);
     try std.testing.expectEqual(engine.Status.completed, result);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqualStrings("AlreadyApplied", try json.field((try port.launch(port.context, scratch, io, principal, input)).receipt.object, "_tag"));
     try std.testing.expectEqual(@as(usize, 2), fixture.wakes);
+}
+
+fn pauseThenResume(arena: std.mem.Allocator, io: std.Io, store: runs.RunStore, history: *journal.SqliteStore, runtime: claimed.ClaimedRuntime, compiled: plan.Plan, claim: claimed.Claim, principal: protocol.Principal) !void {
+    const Step = struct {
+        fn failPause(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute(
+                "CREATE TRIGGER fail_native_pause BEFORE INSERT ON flows_journal_events WHEN NEW.event_type='control.run.parked' " ++
+                    "BEGIN SELECT RAISE(ABORT,'fixture'); END",
+                &.{},
+                null,
+            );
+        }
+
+        fn repair(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            _ = try tx.execute("DROP TRIGGER fail_native_pause", &.{}, null);
+        }
+
+        fn pin(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, flow: []const u8) (resuming.Error || error{RegistryUnavailable})!?[]const u8 {
+            return if (std.mem.eql(u8, flow, "review-native")) "execution-fixture" else null;
+        }
+    };
+    const access: protocol.Access = .{ .principal = principal };
+    const pausing: pause.SqliteService = .{ .history = history, .store = store, .redactor = .structural };
+    const pauser = pausing.service();
+    const stop: pause.Input = .{ .run_id = "run-1", .key = "pause-fixture", .reason = "synthetic pause" };
+    try history.writer.write(.{ .context = null, .run = Step.failPause });
+    try std.testing.expect((try pauser.request(pauser.context, arena, io, access, stop)).fail == .PersistenceError);
+    var rolled_back = try store.get("run-1");
+    defer rolled_back.deinit();
+    try std.testing.expectEqual(.pending, rolled_back.row().snapshot.status);
+    try std.testing.expect(!rolled_back.row().controlPaused);
+    try history.writer.write(.{ .context = null, .run = Step.repair });
+
+    const accepted = (try pauser.request(pauser.context, arena, io, access, stop)).receipt.object;
+    try std.testing.expectEqualStrings("Accepted", try json.field(accepted, "_tag"));
+    var parked = try store.get("run-1");
+    defer parked.deinit();
+    try std.testing.expectEqual(.suspended, parked.row().snapshot.status);
+    try std.testing.expect(parked.row().controlPaused);
+    try std.testing.expectEqual(.quarantined, try store.claimAndOwn("run-1", parked.row().snapshot, claim.owner, 300, null));
+    try std.testing.expectEqual(.suspended, try runtime.advance("run-1", compiled, claim));
+    try std.testing.expectEqualStrings("AlreadyApplied", try json.field((try pauser.request(pauser.context, arena, io, access, stop)).receipt.object, "_tag"));
+
+    const service: resuming.SqliteService = .{
+        .history = history,
+        .store = store,
+        .pins = .{ .context = null, .current = Step.pin },
+        .redactor = .structural,
+    };
+    const resumer = service.service();
+    const wake: resuming.Input = .{ .id = "run-1", .key = "resume-fixture" };
+    var background = access;
+    background.sees_all_runs = true;
+    background.principal.actor.kind = "monitor";
+    try std.testing.expect((try resumer.request(resumer.context, arena, io, background, wake)).fail == .ClaimLost);
+    try std.testing.expectEqualStrings("Accepted", try json.field((try resumer.request(resumer.context, arena, io, access, wake)).receipt.object, "_tag"));
+    var runnable = try store.get("run-1");
+    defer runnable.deinit();
+    try std.testing.expectEqual(.pending, runnable.row().snapshot.status);
+    try std.testing.expect(!runnable.row().controlPaused);
+
+    const cancel_id = "another-paused-fixture";
+    _ = try runtime.admitLaunched(cancel_id, compiled, .null, .{ .sequence = 89, .actor = principal.actor }, null);
+    const second: pause.Input = .{ .run_id = cancel_id, .key = "separate-pause-key", .reason = null };
+    try std.testing.expectEqualStrings("Accepted", try json.field((try pauser.request(pauser.context, arena, io, access, second)).receipt.object, "_tag"));
+    try std.testing.expectEqual(.cancelled, try runtime.cancel(cancel_id, claim));
+    var cancelled = try store.get(cancel_id);
+    defer cancelled.deinit();
+    try std.testing.expect(!cancelled.row().controlPaused and cancelled.row().waiting == null);
 }

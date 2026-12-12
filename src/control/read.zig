@@ -187,7 +187,7 @@ pub const ReadService = struct {
         defer state.deinit();
         const flow = state.value.flowId orelse state.value.flowName orelse return error.PersistenceFailed;
         if (!matchesText(filters.flowId, flow)) return null;
-        const updated = @max(row.createdAtMs, row.startedAtMs orelse 0, row.finishedAtMs orelse 0, row.snapshot.heartbeatAtMs orelse 0, row.cancelRequestedAtMs orelse 0, row.cancelAcknowledgedAtMs orelse 0);
+        const updated = @max(row.createdAtMs, row.startedAtMs orelse 0, row.finishedAtMs orelse 0, row.snapshot.heartbeatAtMs orelse 0, row.cancelRequestedAtMs orelse 0, row.cancelAcknowledgedAtMs orelse 0, row.controlChangedAtMs orelse 0);
         if (updated > protocol.max_safe_integer) return error.PersistenceFailed;
         const reason = if (wait) |value| value.reason else try service.executorReason(row, status, updated);
         const review = if (row.launch) |launch| launch.review else null;

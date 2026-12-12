@@ -446,6 +446,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try std.testing.expectEqual(@as(usize, 0), original_end.ids.len);
     const newly_added = try ordering.page(ordering.context, scratch, io, .{ .after = first_archived.through, .through = null, .limit = 1 });
     try std.testing.expectEqualStrings("plan-1", newly_added.ids[0]);
+    try @import("resume_conformance.zig").verify(allocator, io, store, &decision_history);
     try @import("launch_conformance.zig").verify(allocator, io, store, &decision_history, port);
     const archive_watch: watch.Service = .{ .source = log, .catalog = catalog.service(), .plans = ordering };
     var global = (try archive_watch.open(allocator, reader, .{ .follow = false })).stream;
@@ -456,7 +457,6 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try @import("steer_conformance.zig").verify(allocator, io, store, &decision_history);
     try @import("signal_conformance.zig").verify(allocator, io, store, &decision_history);
     try @import("signal_delivery_conformance.zig").verify(allocator, io, store, &decision_history);
-    try @import("resume_conformance.zig").verify(allocator, io, store, &decision_history);
     const launched = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-1" } })).ok.items[0];
     try std.testing.expectEqualStrings("launch-fixture", launched.planId.?);
     _ = try @import("../crypto.zig").parseDigest(launched.planDigest.?);
