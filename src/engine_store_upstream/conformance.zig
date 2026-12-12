@@ -75,6 +75,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         try step_boundary_copy_back.verify(&writer, tmp.dir);
         try step_boundary_mediation.verify(&writer, tmp.dir);
         try native.step_boundary_codemode.verify(&writer, tmp.dir, null);
+        try native.plan_codemode_executor.verify(&writer, tmp.dir, null);
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/approval-race.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
         defer allocator.free(path);
         try approval.runSqliteContention(allocator, io, &dynamic, path);
@@ -143,6 +144,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
         try step_boundary_copy_back.verify(&writer, tmp.dir);
         try step_boundary_mediation.verify(&writer, tmp.dir);
         try native.step_boundary_codemode.verify(&writer, tmp.dir, null);
+        try native.plan_codemode_executor.verify(&writer, tmp.dir, null);
     }
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
@@ -158,6 +160,7 @@ pub fn runSandboxSqlite(allocator: Allocator, io: Io, library: []const u8, priva
     var migrated = try native.migrations.run(allocator, &writer, .{});
     defer migrated.deinit();
     try native.step_boundary_codemode.verify(&writer, private, sandbox);
+    try native.plan_codemode_executor.verify(&writer, private, sandbox);
 }
 
 fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {

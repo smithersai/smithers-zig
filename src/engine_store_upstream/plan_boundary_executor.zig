@@ -9,6 +9,8 @@ const evidence = @import("step_cache_replay_evidence.zig");
 const scalar = @import("plan_result_executor.zig");
 const scheduler = @import("plan_scheduler.zig");
 const history = @import("plan_boundary_executor_history.zig");
+const receipts = @import("step_boundary_tree_receipt_wire.zig");
+const snapshot = @import("step_boundary_tree_snapshot.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -18,6 +20,21 @@ const Error = scheduler.Error;
 pub const Work = struct {
     scheduled: scheduler.Invocation,
     boundary_request: boundary.Request,
+};
+
+pub const Receipt = struct {
+    destination: snapshot.Identity,
+    dispatch: receipts.Stamp,
+    manifest: receipts.Stamp,
+    result: ?receipts.Stamp,
+};
+
+pub const ReceiptedRun = union(enum) {
+    /// Declined before executing anything, leaving the ordinary host in charge.
+    delegate,
+    /// The selected host has established that no physical commit is pending.
+    ordinary: attempts.Settlement,
+    completed: Receipt,
 };
 
 pub const Host = struct {
@@ -36,6 +53,9 @@ pub const Host = struct {
     /// Restores only missing files or tree members. A surviving file or
     /// directory entry is never overwritten, pruned, or removed here.
     restore_missing: ?*const fn (?*anyopaque, Allocator, Io, Work, evidence.Approved) Error!replay.Materialization = null,
+    /// A second settlement path for a verified private workspace. A receipt
+    /// is returned only after the independently fenced durable finish.
+    run_receipted: ?*const fn (?*anyopaque, Allocator, Io, Work, boundary.Store, boundary.Prepared) Error!ReceiptedRun = null,
 };
 
 pub const CacheSelection = struct {
@@ -185,11 +205,25 @@ pub const Executor = struct {
         try io.checkCancel();
         try self.checkFence(work);
 
-        const raw = try self.host.run(self.host.context, arena, io, work, prepared);
-        var committed = measured.settle(arena, request, prepared, raw) catch |err| return map(err);
+        const receipted = if (self.host.run_receipted) |run|
+            try run(self.host.context, arena, io, work, measured, prepared)
+        else
+            .delegate;
+        const raw: ?attempts.Settlement = switch (receipted) {
+            .delegate => try self.host.run(self.host.context, arena, io, work, prepared),
+            .ordinary => |ordinary| switch (ordinary) {
+                .failed, .interrupted => ordinary,
+                .succeeded => return error.InvalidSettlement,
+            },
+            .completed => null,
+        };
+        var committed = if (raw) |ordinary|
+            measured.settle(arena, request, prepared, ordinary) catch |err| return map(err)
+        else
+            try readReceipt(arena, measured, request, prepared, receipted.completed);
         defer committed.deinit();
         const completed = boundary.recordOf(committed.value) orelse return error.InvalidSettlement;
-        if (raw == .interrupted) return switch (raw.interrupted.disposition) {
+        if (raw != null and raw.? == .interrupted) return switch (raw.?.interrupted.disposition) {
             .parked => error.AttemptSuspended,
             .released, .cancelled => error.Canceled,
         };
@@ -275,6 +309,47 @@ pub const Executor = struct {
         return request.invocation.nondeterministic;
     }
 };
+
+fn readReceipt(arena: Allocator, store: boundary.Store, request: boundary.Request, prepared: boundary.Prepared, receipt: Receipt) Error!boundary.Owned {
+    if (request.descriptor.mode != .hard or !prepared.read_set_verified or receipt.destination.inode == 0)
+        return error.InvalidSettlement;
+    var committed = store.attempts.apply(arena, request.invocation, .{
+        .boundary_check = .{
+            .authority = .{ .owner = request.fence.scope.owner, .generation = request.fence.generation },
+            .prepared = prepared,
+        },
+    }) catch |err| return map(err);
+    errdefer committed.deinit();
+    const record = boundary.recordOf(committed.value) orelse return error.InvalidSettlement;
+    if (record.state != .succeeded or record.number != request.invocation.number or record.finished_at_ms == null or record.preparation != null)
+        return error.InvalidSettlement;
+    const descriptor = store.descriptorDigest(arena, request.descriptor) catch |err| return map(err);
+    const hash = store.attempts.history.services.digest;
+    const key = request.invocation.key.encode() catch return error.InvalidSettlement;
+    const step = try hash.digest(&key);
+    if (!std.mem.eql(u8, &descriptor, &prepared.descriptor_digest) or !std.mem.eql(u8, &step, &record.step_key_digest))
+        return error.InvalidSettlement;
+    const dispatch = receipts.dispatch(arena, hash, request, prepared, store.attempts.history.source, step, receipt.destination) catch |err| return map(err);
+    const result: ?receipts.Stamp = if (record.state.succeeded) |bytes| try hash.digest(bytes) else null;
+    if (!std.mem.eql(u8, &dispatch, &receipt.dispatch) or !std.meta.eql(result, receipt.result)) return error.InvalidSettlement;
+    var metadata = attempts.cause.parseJson(arena, record.metadata_json, false) catch |err| return map(err);
+    defer metadata.deinit();
+    if (metadata.value != .object) return error.InvalidSettlement;
+    const verified = metadata.value.object.get("readSetVerified") orelse return error.InvalidSettlement;
+    if (verified != .bool or !verified.bool) return error.InvalidSettlement;
+    const admitted = try evidence.admit(arena, request.descriptor, store.canonical_path, metadata.value);
+    if (admitted != .approved or admitted.approved.abstract or admitted.approved.trees.len != 0) return error.InvalidSettlement;
+    const fields = admitted.approved.boundary.object;
+    const identity = fields.get("diffIdentity") orelse return error.InvalidSettlement;
+    const declared_outputs = fields.get("declaredOutputs") orelse return error.InvalidSettlement;
+    const stamp = receipts.manifest(arena, hash, .{
+        .declared_outputs = declared_outputs,
+        .diff_identity = identity.string,
+        .proof = .complete,
+    }) catch |err| return map(err);
+    if (!std.mem.eql(u8, &receipt.manifest, &stamp)) return error.InvalidSettlement;
+    return committed;
+}
 
 fn exactPinsPresent(arena: Allocator, request: scheduler.Invocation, reads: []const boundary.Read) Allocator.Error!bool {
     var measured: std.StringHashMapUnmanaged(void) = .empty;
