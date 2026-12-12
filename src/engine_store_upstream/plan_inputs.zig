@@ -4,6 +4,7 @@ const crypto = @import("../crypto.zig");
 const db = @import("../database.zig");
 const run = @import("../run_store_upstream/model.zig");
 const snapshot_wire = @import("plan_input_snapshot.zig");
+pub const projection = @import("plan_input_projection.zig");
 
 const Allocator = std.mem.Allocator;
 const Tx = db.Transaction;
@@ -333,5 +334,6 @@ const Queries = struct {
 };
 
 test {
+    _ = projection;
     _ = snapshot_wire;
 }

@@ -2,7 +2,7 @@
 const std = @import("std");
 const files = @import("../plan/file_set.zig");
 const model = @import("../plan/model.zig");
-const nfc = @import("../unicode_nfc.zig");
+const observed_path = @import("../plan/observed_path.zig");
 
 const Allocator = std.mem.Allocator;
 pub const maximum_characters = 16 * 1024 * 1024;
@@ -129,7 +129,10 @@ fn validateRead(allocator: Allocator, read: Read) Error!void {
         try unique(&seen, allocator, path);
         const matched = switch (read.entry) {
             .path => |exact| std.mem.eql(u8, path, exact),
-            .glob => |glob| try matchesGlob(allocator, glob, path),
+            .glob => |glob| observed_path.matchesGlob(allocator, glob, path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidText => return error.InvalidSnapshot,
+            },
         };
         if (!matched) return error.InvalidSnapshot;
     }
@@ -138,24 +141,6 @@ fn validateRead(allocator: Allocator, read: Read) Error!void {
 fn unique(seen: *std.StringHashMapUnmanaged(void), allocator: Allocator, key: []const u8) Error!void {
     const entry = try seen.getOrPut(allocator, key);
     if (entry.found_existing) return error.InvalidSnapshot;
-}
-
-fn matchesGlob(allocator: Allocator, glob: files.Glob, path: []const u8) Error!bool {
-    if (!try matchesAny(allocator, glob.include, path)) return false;
-    return !try matchesAny(allocator, glob.exclude orelse &.{}, path);
-}
-
-fn matchesAny(allocator: Allocator, patterns: []const []const u8, path: []const u8) Error!bool {
-    for (patterns) |pattern| {
-        // Source canonicalizes only the pattern. Measured path bytes stay exact.
-        const normalized = nfc.normalize(allocator, pattern) catch |err| switch (err) {
-            error.InvalidText => return error.InvalidSnapshot,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(normalized);
-        if (try files.matchPattern(allocator, normalized, path, false)) return true;
-    }
-    return false;
 }
 
 test "plan input snapshots encode pinned field order and preserve optional glob excludes" {
