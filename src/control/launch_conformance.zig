@@ -9,6 +9,8 @@ const journal = @import("../journal.zig");
 const json = @import("../rpc/json.zig");
 const approval = @import("plan_approval.zig");
 const launch = @import("launch.zig");
+const driver = @import("drive.zig");
+const capability = @import("../capability.zig");
 const cards = @import("plan_card.zig");
 const pause = @import("pause.zig");
 const resuming = @import("resume.zig");
@@ -95,6 +97,13 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
         calls: usize = 0,
         transitions: usize = 0,
         approvals: usize = 0,
+        executable: []const u8 = "changed-executable",
+
+        fn pin(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, flow: []const u8) resuming.Error!?[]const u8 {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return null));
+            if (!std.mem.eql(u8, flow, "review-native")) return null;
+            return fixture.executable;
+        }
 
         fn approve(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, principal: protocol.Principal, reviewed: launch.Review) launch.ApprovalError!void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.Unauthorized));
@@ -119,6 +128,7 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
             fixture.calls += 1;
             const rights = action.authority orelse return error.CapabilityOutsideGrant;
             if (!rights.allows(.{ .action = .@"fs:read", .resource = "fixture/allowed" }) or
+                rights.allows(.{ .action = .@"fs:read", .resource = "fixture/other" }) or
                 rights.allows(.{ .action = .@"fs:read", .resource = "outside" })) return error.CapabilityOutsideGrant;
             return .{ .success = .{ .integer = 3 } };
         }
@@ -228,8 +238,42 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
 
     const claim: claimed.Claim = .{ .owner = .{ .host_id = "fixture", .pid = 7, .nonce = "lease" } };
     try pauseThenResume(scratch, io, store, history, runtime, compiled, claim, principal);
-    const result = try runtime.advance("run-1", compiled, claim);
-    try std.testing.expectEqual(engine.Status.completed, result);
+    var host_ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{
+        try capability.parsePattern("fs:read:fixture/allowed"),
+    });
+    defer host_ceiling.deinit();
+    var host_runtime = runtime;
+    host_runtime.authority = &host_ceiling;
+    const executor: driver.Driver = .{
+        .review_store = history.writer,
+        .runtime = host_runtime,
+        .pins = .{ .context = &fixture, .current = Fixture.pin },
+    };
+    const drift = (try executor.advance(allocator, scratch, io, "run-1", claim)).fail.CodeDrift;
+    try std.testing.expectEqualStrings("execution-fixture", drift.recorded);
+    try std.testing.expectEqualStrings("changed-executable", drift.current.?);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    fixture.executable = "execution-fixture";
+    const Rewrite = struct {
+        payload: []const u8,
+
+        fn write(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            const changed_payload: *const @This() = @ptrCast(@alignCast(context orelse return error.Schema));
+            const affected = try tx.execute("UPDATE control_plans SET decoded_input_json=?1 WHERE plan_id='launch-fixture'", &.{
+                .{ .text = changed_payload.payload },
+            }, null);
+            if (affected != 1) return error.Constraint;
+        }
+    };
+    var rewrite: Rewrite = .{ .payload = "{}" };
+    try history.writer.write(.{ .context = &rewrite, .run = Rewrite.write });
+    try std.testing.expect((try executor.advance(allocator, scratch, io, "run-1", claim)).fail == .LaunchFailed);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    rewrite.payload = try std.json.Stringify.valueAlloc(scratch, payload, .{});
+    try history.writer.write(.{ .context = &rewrite, .run = Rewrite.write });
+    const result = try executor.advance(allocator, scratch, io, "run-1", claim);
+    try std.testing.expectEqual(engine.Status.completed, result.status);
+    try std.testing.expectEqual(engine.Status.completed, (try executor.advance(allocator, scratch, io, "run-1", claim)).status);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqualStrings("AlreadyApplied", try json.field((try port.launch(port.context, scratch, io, principal, input)).receipt.object, "_tag"));
     try std.testing.expectEqual(@as(usize, 2), fixture.wakes);

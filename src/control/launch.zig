@@ -91,48 +91,12 @@ pub const NativeAdmission = struct {
 
     fn admit(context: *const anyopaque, tx: *database.Transaction, allocator: Allocator, io: Io, id: []const u8, launch: runs.Launch, review: Review) AdmissionError!void {
         const provider: *const NativeAdmission = @ptrCast(@alignCast(context));
-        const persisted = review.compiled orelse return error.LaunchFailed;
-        const digest = provider.runtime.run_store.digest;
-        const encoded = canonical.serialize(allocator, persisted) catch |err| return admissionError(err);
-        defer allocator.free(encoded);
-        var plan = graph.decode(allocator, digest, encoded) catch |err| return admissionError(err);
-        defer plan.deinit();
-        if (!std.mem.eql(u8, plan.flow, review.flow) or !std.mem.eql(u8, plan.plan_id, review.plan_id))
-            return error.LaunchFailed;
-        const plan_digest = plan.digest.text();
-        const card_digest = cards.reviewDigest(allocator, digest, .{
-            .id = review.plan_id,
-            .flow = review.flow,
-            .payload = review.payload,
-            .envelope = review.envelope,
-            .deploy = review.deploy_class,
-            .execution_digest = review.execution_digest,
-        }, review.envelope, .{ .string = &plan_digest }) catch |err| return admissionError(err);
-        if (!std.mem.eql(u8, review.digest, &card_digest)) return error.LaunchFailed;
-        const envelope = json.object(review.envelope) catch return error.LaunchFailed;
-        const budget = json.object(envelope.get("budget") orelse return error.LaunchFailed) catch return error.LaunchFailed;
-        if (budget.count() != 0 or envelope.contains("host")) return error.LaunchFailed;
-        for ([_][]const u8{ "flows", "hostImports" }) |name| {
-            const value = envelope.get(name) orelse continue;
-            if (value != .array or value.array.items.len != 0) return error.LaunchFailed;
-        }
-        const declared = envelope.get("capabilities") orelse return error.LaunchFailed;
-        if (declared != .array) return error.LaunchFailed;
-        const patterns = try allocator.alloc(capability.CapabilityPattern, declared.array.items.len);
-        defer allocator.free(patterns);
-        for (declared.array.items, patterns) |item, *pattern| {
-            const value = json.string(item) catch return error.LaunchFailed;
-            pattern.* = capability.parsePattern(value) catch return error.LaunchFailed;
-        }
-        var approved = capability.CapabilitySet.fromPatterns(allocator, patterns) catch |err| return admissionError(err);
-        defer approved.deinit();
         var runtime = provider.runtime;
-        var ceiling = if (runtime.authority) |host|
-            capability.CapabilitySet.intersect(allocator, &approved, host) catch |err| return admissionError(err)
-        else
-            null;
-        defer if (ceiling) |*owned| owned.deinit();
-        runtime.authority = if (ceiling) |*scoped| scoped else &approved;
+        var plan = try verifiedPlan(allocator, runtime.run_store.digest, review);
+        defer plan.deinit();
+        var scoped = try enforceEnvelope(allocator, review.envelope, runtime.authority);
+        defer scoped.deinit();
+        runtime.authority = &scoped;
         const backing: engine_store.TransactionStore = .{ .transaction = tx };
         runtime.run_store.allocator = allocator;
         runtime.run_store.io = io;
@@ -145,6 +109,57 @@ pub const NativeAdmission = struct {
     // The only publication during admission is the journal write on the borrowed transaction.
     fn duringAdmission(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
 };
+
+/// Rebuilds the reviewed graph and binds its approval digest to immutable intent.
+pub fn verifiedPlan(allocator: Allocator, digest: crypto.Digest, review: Review) AdmissionError!graph.Plan {
+    const persisted = review.compiled orelse return error.LaunchFailed;
+    const encoded = canonical.serialize(allocator, persisted) catch |err| return admissionError(err);
+    defer allocator.free(encoded);
+    var plan = graph.decode(allocator, digest, encoded) catch |err| return admissionError(err);
+    errdefer plan.deinit();
+    if (!std.mem.eql(u8, plan.flow, review.flow) or !std.mem.eql(u8, plan.plan_id, review.plan_id))
+        return error.LaunchFailed;
+    const plan_digest = plan.digest.text();
+    const card_digest = cards.reviewDigest(allocator, digest, .{
+        .id = review.plan_id,
+        .flow = review.flow,
+        .payload = review.payload,
+        .envelope = review.envelope,
+        .deploy = review.deploy_class,
+        .execution_digest = review.execution_digest,
+    }, review.envelope, .{ .string = &plan_digest }) catch |err| return admissionError(err);
+    if (!std.mem.eql(u8, review.digest, &card_digest)) return error.LaunchFailed;
+    for (plan.nodes) |node| if (node.material.placement != null) return error.LaunchFailed;
+    return plan;
+}
+
+fn approvedCapabilities(allocator: Allocator, approved: json.Json) AdmissionError!capability.CapabilitySet {
+    const envelope = json.object(approved) catch return error.LaunchFailed;
+    const budget = json.object(envelope.get("budget") orelse return error.LaunchFailed) catch return error.LaunchFailed;
+    if (budget.count() != 0 or envelope.contains("host")) return error.LaunchFailed;
+    for ([_][]const u8{ "flows", "hostImports" }) |name| {
+        const value = envelope.get(name) orelse continue;
+        if (value != .array or value.array.items.len != 0) return error.LaunchFailed;
+    }
+    const declared = envelope.get("capabilities") orelse return error.LaunchFailed;
+    if (declared != .array) return error.LaunchFailed;
+    const patterns = try allocator.alloc(capability.CapabilityPattern, declared.array.items.len);
+    defer allocator.free(patterns);
+    for (declared.array.items, patterns) |item, *pattern| {
+        const value = json.string(item) catch return error.LaunchFailed;
+        pattern.* = capability.parsePattern(value) catch return error.LaunchFailed;
+    }
+    return capability.CapabilitySet.fromPatterns(allocator, patterns) catch |err| return admissionError(err);
+}
+
+pub fn enforceEnvelope(allocator: Allocator, envelope: json.Json, host: ?*const capability.CapabilitySet) AdmissionError!capability.CapabilitySet {
+    var approved = try approvedCapabilities(allocator, envelope);
+    if (host) |ceiling| {
+        defer approved.deinit();
+        return capability.CapabilitySet.intersect(allocator, &approved, ceiling) catch |err| admissionError(err);
+    }
+    return approved;
+}
 
 pub const SqliteService = struct {
     history: *journal.SqliteStore,
