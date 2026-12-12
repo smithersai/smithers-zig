@@ -24,6 +24,7 @@ pub const Provenance = events.Provenance;
 pub const Facts = events.Facts;
 pub const Baseline = events.Baseline;
 pub const schema = @import("engine_store_upstream/schema.zig");
+pub const migrations = @import("engine_store_upstream/migrations.zig");
 pub const testing = @import("engine_store_upstream/conformance.zig");
 
 /// The caller supplies its engine's join rules for execution identity and

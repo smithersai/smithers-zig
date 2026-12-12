@@ -15,7 +15,7 @@ pub fn executionListing(tx: *Tx) Error!void {
         "child_id TEXT NOT NULL CHECK (length(child_id) > 0), parent_id TEXT NOT NULL CHECK (length(parent_id) > 0), ";
     const sequence_check = " AND seq >= 0 AND seq <= 9007199254740991), PRIMARY KEY (child_id,parent_id))";
     try execute(tx, if (postgres)
-        parent_table ++ "seq BIGINT NOT NULL CHECK (TRUE" ++ sequence_check
+        parent_table ++ "seq NUMERIC NOT NULL CHECK (trunc(seq)=seq" ++ sequence_check
     else
         parent_table ++ "seq INTEGER NOT NULL CHECK (typeof(seq)='integer'" ++ sequence_check);
     try execute(tx, "CREATE INDEX IF NOT EXISTS flows_run_parents_parent_idx ON flows_run_parents (parent_id)");

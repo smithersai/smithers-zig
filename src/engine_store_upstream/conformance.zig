@@ -3,9 +3,6 @@ const std = @import("std");
 const db = @import("../database.zig");
 const sqlite = @import("../database_sqlite.zig");
 const postgres = @import("../database_postgres.zig");
-const migrations = @import("../migrations.zig");
-const run_sql = @import("../run_store_upstream_sql.zig");
-const journal_sql = @import("../journal_upstream_sql.zig");
 const runs = @import("../run_store_upstream.zig");
 const native = @import("../engine_store_upstream.zig");
 const native_journal = @import("../journal_upstream_store.zig");
@@ -33,7 +30,9 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     var memory = try sqlite.Connection.open(&dynamic, io, ":memory:", .{});
     defer memory.close() catch |err| std.log.err("engine fixture SQLite close: {s}", .{@errorName(err)});
     var writer: db.DurableWriter = .{ .client = memory.service(), .allocator = allocator, .io = io, .observer = observer };
+    _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
     try contract(allocator, &writer);
+    try native.migrations.testing.runSqlite(allocator, io, &dynamic);
 }
 
 pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir: []const u8, port: u16) !void {
@@ -59,11 +58,14 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     var other: db.DurableWriter = .{ .client = peer.service(), .allocator = allocator, .io = io, .observer = observer };
     try compete(allocator, &writer, &other, inspector.service(), .duplicate);
     try compete(allocator, &writer, &other, inspector.service(), .opposite);
+    options.read_only = false;
+    try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }
 
 fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
-    var migrated = try run_sql.run(allocator, writer, journal_sql.set);
+    var migrated = try native.migrations.run(allocator, writer, .{});
     defer migrated.deinit();
+    try native.migrations.testing.checkFresh(writer, migrated.entries);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
@@ -77,7 +79,6 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     };
     try testing.expectEqual(.created, try engine.runs.apply("root", .{ .create = run_state }));
     try testing.expectEqual(.created, try engine.runs.apply("diamond", .{ .create = run_state }));
-    try writer.write(.{ .context = null, .run = install });
     try testing.expectEqual(.created, try engine.runs.apply("fork", .{ .create_with_options = .{ .state_json = run_state, .options = .{ .parent_run_id = "root" } } }));
     try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, engine.edges, "fork", .parents));
     try expectEffective(writer, "fork", "root");
@@ -228,11 +229,6 @@ fn cancellation(allocator: Allocator, engine: native.Engine) !void {
     try testing.expectEqual(@as(?i64, clock_ms), (try engine.registerLinkedChild(allocator, attached, null)).inherited_cancellation_at_ms);
     const detached_late = linked("late-detached", "completed-parent", "{\"version\":1,\"flowName\":\"Leaf\",\"parentExecutionId\":\"completed-parent\",\"payload\":null,\"onParentExit\":\"detach\"}");
     try testing.expect((try engine.registerLinkedChild(allocator, detached_late, null)).inherited_cancellation_at_ms == null);
-}
-
-fn install(_: ?*anyopaque, tx: *Tx) Error!void {
-    try native.schema.executionListing(tx);
-    try native.schema.runParentSequence(tx);
 }
 
 fn deleteDiamond(_: ?*anyopaque, tx: *Tx) Error!void {
