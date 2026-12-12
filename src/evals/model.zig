@@ -26,6 +26,16 @@ pub const Execution = struct { output: common.Json, step_key: []const u8, latenc
 pub const CaseExecutor = struct {
     context: ?*anyopaque = null,
     run: *const fn (?*anyopaque, common.Allocator, std.Io, Case) common.Error!common.Result(Execution),
+
+    pub const noop: CaseExecutor = .{ .run = unavailable };
+
+    fn unavailable(_: ?*anyopaque, allocator: common.Allocator, io: std.Io, entry: Case) common.Error!common.Result(Execution) {
+        try io.checkCancel();
+        const message = try std.fmt.allocPrint(allocator, "No executor is available for case '{s}'", .{entry.name});
+        errdefer allocator.free(message);
+        const path = try std.fmt.allocPrint(allocator, "cases['{s}']", .{entry.name});
+        return .{ .refused = common.errorAt(.executor, message, path) };
+    }
 };
 
 pub const Observation = struct {

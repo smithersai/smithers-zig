@@ -3,6 +3,7 @@ const std = @import("std");
 const common = @import("common.zig");
 const model = @import("model.zig");
 const clone = @import("../json_clone.zig");
+const durable = @import("durable_data.zig");
 const Allocator = common.Allocator;
 const Json = common.Json;
 
@@ -15,6 +16,9 @@ pub const limits = struct {
 
 pub fn Module(comptime scorers: type) type {
     return struct {
+        pub const encodeData = durable.encode;
+        pub const decodeData = durable.decode;
+
         pub const Binding = struct {
             scorer: scorers.Scorer,
             applies_to: model.Target,

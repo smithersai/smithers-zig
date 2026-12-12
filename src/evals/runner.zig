@@ -661,3 +661,22 @@ test "eval runner spans inherit context and distinguish case recovery from inter
     try std.testing.expectEqual(@as(usize, 1), failed_export.result.ok.cases.len);
     try std.testing.expectEqual(@as(usize, 2), fixture.failed);
 }
+
+test "eval runner preserves the unavailable executor failure and case path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const services: Services = .{ .executor = .noop, .scoring = .{ .store = .noop, .redactor = .structural } };
+    var result = try run(allocator, io, services, .{
+        .name = "suite",
+        .concurrency = 1,
+        .trials = 1,
+        .bindings = &.{},
+        .cases = &.{.{ .name = "unavailable", .input = .null }},
+    }, .{ .run_id = "a", .at = "2026-01-01T00:00:00.000Z" });
+    defer result.deinit();
+    const failure = result.result.ok.cases[0].failure.?;
+    try std.testing.expectEqual(.executor, failure.code);
+    try std.testing.expectEqualStrings("cases['unavailable']", failure.path.?);
+    try std.testing.expectEqualStrings("Target failed for case 'unavailable': No executor is available for case 'unavailable'", failure.message);
+    try std.testing.expectEqual(@as(usize, 0), result.result.ok.observations.len);
+}
