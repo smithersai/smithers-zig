@@ -23,7 +23,8 @@ pub const local_key = @import("action_key_local.zig");
 pub const Tier = history.Tier;
 pub const History = history.Sink;
 pub const boundary = @import("action_boundary_model.zig");
-pub const Error = waits.Error || boundary.Error || error{ InvalidAttempt, AttemptAdmissionRejected, AttemptConflict, UnsupportedBoundary };
+pub const FactError = DbError || journal.JournalError || error{ InvalidActionFact, PersistedFactOutcomeMissing, DigestFailed };
+pub const Error = waits.Error || boundary.Error || FactError || error{ InvalidAttempt, AttemptAdmissionRejected, AttemptConflict, UnsupportedBoundary };
 
 /// The dispatcher supplies the exact key already derived by its ActionKey
 /// policy and allocates the durable retry number. Neither is inferred here.
@@ -36,6 +37,22 @@ pub const Invocation = struct {
     nondeterministic: bool = false,
     /// A scheduler-supplied scoped digest for sealed lifecycle metadata only.
     cache_key: ?[64]u8 = null,
+};
+
+/// Action declarations opt into individual facts. The trusted callbacks run
+/// in the existing owner-fenced transaction and only see committed row bytes.
+pub const Facts = struct {
+    context: ?*anyopaque = null,
+    invoked: ?Invoke = null,
+    step_settled: ?Settle = null,
+    call_settled: ?Settle = null,
+
+    const Invoke = *const fn (?*anyopaque, *Tx, Allocator, Invocation, runs.OwnerId) FactError!void;
+    const Settle = *const fn (?*anyopaque, *Tx, Allocator, Invocation, runs.OwnerId, []const u8) FactError!void;
+
+    fn observesResult(facts: Facts) bool {
+        return facts.step_settled != null or facts.call_settled != null;
+    }
 };
 
 pub const Disposition = enum { parked, released, cancelled };
@@ -92,6 +109,7 @@ pub const Store = struct {
     history: History,
     clock: runs.Clock,
     consensus: runs.Consensus,
+    facts: Facts = .{},
 
     /// `observe` is a read-only view and can also use a readSnapshot connection.
     /// A persisted result can be inspected here even after an owner changed.
@@ -200,10 +218,17 @@ const Operation = struct {
         const meta = try metadata(document.value, op.invocation);
         const record = try project(scratch, held, meta.preparation);
         switch (op.command) {
-            .observe, .begin => return .{ .observed = record },
+            .observe => return .{ .observed = record },
+            .begin => |current| {
+                if (terminal(record) != null) try op.emitInvoked(tx, scratch, current);
+                return .{ .observed = record };
+            },
             .converge => |current| {
                 try supportedReplay(meta);
-                if (terminal(record)) |status| try op.announce(tx, scratch, current, .{ .finished = status });
+                if (terminal(record)) |status| {
+                    try op.emitInvoked(tx, scratch, current);
+                    try op.finishHistory(tx, scratch, current, status, record, null);
+                }
                 return .{ .observed = record };
             },
             .recover => |recovery| {
@@ -212,6 +237,7 @@ const Operation = struct {
                 if (!try recovery.permit.verify(recovery.permit.context, tx, op.invocation, previous, recovery.owner)) return error.AttemptAdmissionRejected;
                 if (meta.crossing == .succeeded) {
                     // Its outcome was committed with its crossing already; keep the first bytes.
+                    try op.emitInvoked(tx, scratch, recovery.owner);
                     try op.settle(tx, scratch, recovery.owner, .succeeded, null, null, null, null);
                     return .{ .finished = try op.read(tx, scratch) };
                 }
@@ -222,18 +248,26 @@ const Operation = struct {
                 const encoded = try encodeMeta(scratch, document.value);
                 if (!try rows.patchMeta(tx, op.address, encoded)) return error.FenceLost;
                 try op.announce(tx, scratch, recovery.owner, .started);
+                try op.emitInvoked(tx, scratch, recovery.owner);
                 try op.announce(tx, scratch, recovery.owner, .snapshot);
                 return .{ .adopted = try op.read(tx, scratch) };
             },
             .finish => |request| return op.finish(tx, scratch, request.owner, request.result, held, meta, record),
             .boundary_open => |current| {
                 if (terminal(record) != null) {
+                    try op.emitInvoked(tx, scratch, current.owner);
+                    try op.emitStepFact(tx, scratch, current.owner, record);
                     try op.convergeDeviation(tx, scratch, current.owner, record, document.value);
                 } else try verifyRunningBoundary(meta, record, current.owner);
                 return .{ .observed = record };
             },
             .boundary_converge => |current| {
+                if (terminal(record) != null) try op.emitInvoked(tx, scratch, current.owner);
+                try op.emitStepFact(tx, scratch, current.owner, record);
                 try op.convergeDeviation(tx, scratch, current.owner, record, document.value);
+                if (record.state == .succeeded and op.store.facts.observesResult())
+                    try op.announce(tx, scratch, current.owner, .{ .finished = .succeeded });
+                try op.emitCallFact(tx, scratch, current.owner, record);
                 return .{ .observed = record };
             },
             .boundary_check, .boundary_prepare => |request| return op.prepareBoundary(tx, scratch, request, record, meta, document.value, op.command == .boundary_prepare),
@@ -254,6 +288,7 @@ const Operation = struct {
         try op.checkBoundaryGeneration(tx, request.authority);
         if (!request.prepared.valid() or request.prepared.generation != request.authority.generation) return error.InvalidBoundaryEvidence;
         if (terminal(record) != null and !persist) {
+            try op.emitStepFact(tx, scratch, request.authority.owner, record);
             try op.convergeDeviation(tx, scratch, request.authority.owner, record, original);
             return .{ .observed = record };
         }
@@ -329,6 +364,8 @@ const Operation = struct {
             const completed = final orelse return error.AttemptConflict;
             if (status != completed.state or !optionalEqual(previous.success, completed.success) or
                 !optionalEqual(previous.failure, completed.failure) or !equal(encoded, previous.meta)) return error.AttemptConflict;
+            if (op.store.facts.observesResult())
+                try op.finishHistory(tx, scratch, request.authority.owner, status, record, deviation);
             return .{ .observed = record };
         }
         try verifyRunningBoundary(meta, record, request.authority.owner);
@@ -418,6 +455,7 @@ const Operation = struct {
         const meta = try declarationMeta(scratch, op.invocation, owner);
         if (!try rows.insert(tx, op.address, try op.now(tx), meta)) return error.AttemptAdmissionRejected;
         try op.announce(tx, scratch, owner, .started);
+        try op.emitInvoked(tx, scratch, owner);
         try op.announce(tx, scratch, owner, .snapshot);
     }
 
@@ -428,7 +466,7 @@ const Operation = struct {
         if (terminal(record)) |status| {
             const requested = command orelse return error.AttemptConflict;
             if (status != requested.state or !optionalEqual(row.success, requested.success) or !optionalEqual(row.failure, requested.failure)) return error.AttemptConflict;
-            try op.announce(tx, scratch, owner, .{ .finished = status });
+            try op.finishHistory(tx, scratch, owner, status, record, null);
             return .{ .observed = record };
         }
         if (meta.crossing == .succeeded) return error.UnsupportedBoundary;
@@ -443,8 +481,37 @@ const Operation = struct {
 
     fn settle(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, status: history.Final, success: ?[]const u8, failure: ?[]const u8, meta: ?[]const u8, deviation: ?boundary.Deviation) Error!void {
         if (!try rows.finish(tx, op.address, status, try op.now(tx), success, failure, meta)) return error.FenceLost;
+        var committed: ?Record = null;
+        if (status == .succeeded and op.store.facts.observesResult()) {
+            const stored = try rows.get(tx, scratch, op.address, false) orelse return error.PersistedFactOutcomeMissing;
+            if (!equal(stored.state, "succeeded") or stored.success == null) return error.PersistedFactOutcomeMissing;
+            committed = try project(scratch, stored, null);
+        }
+        try op.finishHistory(tx, scratch, owner, status, committed, deviation);
+    }
+
+    fn finishHistory(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, status: history.Final, committed: ?Record, deviation: ?boundary.Deviation) Error!void {
+        if (committed) |record| try op.emitStepFact(tx, scratch, owner, record);
         if (deviation) |observed| try op.expectedDeviation(tx, scratch, owner, observed);
         try op.announce(tx, scratch, owner, .{ .finished = status });
+        if (committed) |record| try op.emitCallFact(tx, scratch, owner, record);
+    }
+
+    fn emitInvoked(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId) Error!void {
+        const facts = op.store.facts;
+        if (facts.invoked) |emit| try emit(facts.context, tx, scratch, op.invocation, owner);
+    }
+
+    fn emitStepFact(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, record: Record) Error!void {
+        const facts = op.store.facts;
+        if (record.state == .succeeded) if (facts.step_settled) |emit|
+            try emit(facts.context, tx, scratch, op.invocation, owner, record.state.succeeded orelse return error.PersistedFactOutcomeMissing);
+    }
+
+    fn emitCallFact(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, record: Record) Error!void {
+        const facts = op.store.facts;
+        if (record.state == .succeeded) if (facts.call_settled) |emit|
+            try emit(facts.context, tx, scratch, op.invocation, owner, record.state.succeeded orelse return error.PersistedFactOutcomeMissing);
     }
 
     fn announce(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, phase: history.Phase) Error!void {

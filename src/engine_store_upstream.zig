@@ -31,6 +31,7 @@ pub const human_attempt = @import("engine_store_upstream/human_attempt.zig");
 pub const sealed_rejection = @import("engine_store_upstream/sealed_rejection.zig");
 pub const human_turn = @import("engine_store_upstream/human_turn.zig");
 pub const action_attempt = @import("engine_store_upstream/action_attempt.zig");
+pub const action_facts = @import("engine_store_upstream/action_facts.zig");
 pub const action_boundary = @import("engine_store_upstream/action_boundary.zig");
 pub const step_boundary_native = @import("engine_store_upstream/step_boundary_native.zig");
 pub const step_boundary_native_replay = @import("engine_store_upstream/step_boundary_native_replay.zig");
@@ -73,6 +74,7 @@ pub const testing = @import("engine_store_upstream/conformance.zig");
 
 test {
     _ = disaster_recovery;
+    _ = action_facts.testing;
     _ = wake_bus;
     _ = wake_delivery;
     _ = wake_poll;

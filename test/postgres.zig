@@ -199,3 +199,13 @@ test "native PostgreSQL execution facts and lineage cancellation share the durab
         options.port,
     );
 }
+
+test "annotated PostgreSQL steps and cache hits persist invocation and settlement facts" {
+    try smithers.engine_store_upstream.action_facts.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}

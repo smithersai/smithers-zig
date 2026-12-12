@@ -349,6 +349,10 @@ test "native SQLite execution facts and lineage cancellation share the durable j
     try smithers.engine_store_upstream.execution_facts.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "annotated SQLite steps and cache hits persist invocation and settlement facts" {
+    try smithers.engine_store_upstream.action_facts.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native whole-tree snapshots agree with the mediated transcript and reject unsafe entries" {
     var scratch = std.testing.tmpDir(.{});
     defer scratch.cleanup();

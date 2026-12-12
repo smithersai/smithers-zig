@@ -25,7 +25,7 @@ const Tx = database.Transaction;
 const DbError = database.DatabaseError;
 const JSON = std.json.Value;
 
-pub const Error = commit_cache.Error || error{ InvalidReplayEvidence, CacheCorruptionDetected };
+pub const Error = commit_cache.Error || attempts.FactError || error{ InvalidReplayEvidence, CacheCorruptionDetected };
 pub const Descriptor = evidence.Descriptor;
 pub const CanonicalPath = evidence.CanonicalPath;
 pub const Read = evidence.Read;
@@ -59,6 +59,7 @@ pub const Candidate = struct {
 pub const Facts = struct {
     context: ?*anyopaque = null,
     invoked: ?*const fn (?*anyopaque, *Tx, Allocator, attempts.Invocation) Error!void = null,
+    step_settled: ?*const fn (?*anyopaque, *Tx, Allocator, attempts.Invocation, []const u8) Error!void = null,
     settled: ?*const fn (?*anyopaque, *Tx, Allocator, attempts.Invocation, []const u8) Error!void = null,
 };
 
@@ -393,8 +394,15 @@ const Operation = struct {
             .source = op.request.source_id,
         };
         const key: *const [64]u8 = op.key[0..64];
+        const facts = op.store.facts;
+        const committed = if (facts.step_settled != null or facts.settled != null) stored: {
+            const outcome = try attempt_rows.get(tx, scratch, op.address, false) orelse return error.PersistedFactOutcomeMissing;
+            if (!equal(outcome.state, "succeeded")) return error.PersistedFactOutcomeMissing;
+            break :stored outcome.success orelse return error.PersistedFactOutcomeMissing;
+        } else raw;
+        if (facts.step_settled) |step| try step(facts.context, tx, scratch, op.request.invocation, committed);
         try history.append(tx, scratch, current, op.address, .sealed, key.*, .{ .finished = .succeeded });
-        if (op.store.facts.settled) |settled| try settled(op.store.facts.context, tx, scratch, op.request.invocation, raw);
+        if (facts.settled) |settled| try settled(facts.context, tx, scratch, op.request.invocation, committed);
     }
 
     fn now(op: *const Operation, tx: *Tx) Error!i64 {
