@@ -137,6 +137,7 @@ test {
     _ = engine;
     _ = engine_store;
     _ = engine_store_upstream.plan_inputs;
+    _ = engine_store_upstream.plan_scheduler;
     _ = engine_store_upstream.runtime_graph;
     _ = engine_store_upstream.writer_fences;
     _ = errors;

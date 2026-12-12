@@ -76,6 +76,7 @@ pub fn prepare(
     policy: Policy,
     request: BoundaryRequest,
     results: identity.Results,
+    memo: ?*identity.DigestMemo,
 ) SchedulerError!Dispatch {
     try io.checkCancel();
     const read_set = try policy.measure.measure(policy.measure.context, arena, io, request);
@@ -102,6 +103,7 @@ pub fn prepare(
             .results = results,
             .hermetic = boundary,
             .environment = policy.capture(request.execution_id),
+            .digest_memo = memo,
         })
     else
         ordinalKey(arena, digest, request.execution_id, request.compiled.plan_id, request.step);

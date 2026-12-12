@@ -429,7 +429,7 @@ pub const Runtime = struct {
                 .step = node,
                 .environment_digest = environment orelse return error.ExecutionIdentityConflict,
                 .authority = authority,
-            }, .{ .context = &prior, .find = PriorResults.find })
+            }, .{ .context = &prior, .find = PriorResults.find }, null)
         else
             null;
         const lease = std.math.add(i64, now, runtime.lease_ms) catch return error.InvalidClock;
