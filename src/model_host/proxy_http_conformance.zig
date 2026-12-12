@@ -92,6 +92,121 @@ test "native proxy client and admitted host stream over loopback before settling
     try std.testing.expect(std.mem.find(u8, server_telemetry.span.?, "loopback-fixture") == null);
 }
 
+test "native proxy interrupts a silent provider on disconnect and serves a half-closed reader" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const HostFixture = struct {
+        pending: Io.Event = .unset,
+        resume_model: Io.Event = .unset,
+        canceled_model: bool = false,
+        meter_calls: usize = 0,
+        outcome: ?server_proxy.Outcome = null,
+        tokens: ?f64 = null,
+
+        fn accept(host: *@This(), allocator: Allocator, io: Io, listener: *Io.net.Server) anyerror!u16 {
+            const socket = try listener.accept(io);
+            defer socket.close(io);
+            var incoming: [4096]u8 = undefined;
+            var outgoing: [4096]u8 = undefined;
+            var input = socket.reader(io, &incoming);
+            var output = socket.writer(io, &outgoing);
+            var http = std.http.Server.init(&input.interface, &output.interface);
+            var head = try http.receiveHead();
+            return native.serve(.{ .context = host, .prepare = prepare, .on_end = meter }, allocator, io, &head);
+        }
+
+        fn prepare(host: ?*anyopaque, _: Allocator, _: Io, input: Json, _: server_proxy.Admission) anyerror!server_proxy.Decision {
+            return .{ .accepted = .{ .request = input, .model = .{ .context = host, .provider_name = "fixture", .stream = stream } } };
+        }
+
+        fn stream(pointer: ?*anyopaque, _: Allocator, io: Io, _: Json, sink: model.EventSink, _: ?model.Liveness) anyerror!?failure.ModelError {
+            const host: *@This() = @ptrCast(@alignCast(pointer.?));
+            try sink.receive(sink.context, .{ .usage = .{ .inputTokens = 9 } });
+            const Move = union(enum) { give_answer: Io.Cancelable!void, fixture_deadline: Io.Cancelable!void };
+            var results: [2]Move = undefined;
+            var group = Io.Select(Move).init(io, &results);
+            defer group.cancelDiscard();
+            try group.concurrent(.give_answer, Io.Event.wait, .{ &host.resume_model, io });
+            try group.concurrent(.fixture_deadline, Io.sleep, .{ io, .fromSeconds(8), .awake });
+            host.pending.set(io);
+            const move = group.await() catch |err| {
+                host.canceled_model = true;
+                return err;
+            };
+            switch (move) {
+                .give_answer => |resume_result| try resume_result,
+                .fixture_deadline => |limit| {
+                    try limit;
+                    return error.FixtureProviderWasNotCanceled;
+                },
+            }
+            try sink.receive(sink.context, .{ .settle = .{ .stopReason = .stop } });
+            return null;
+        }
+
+        fn meter(pointer: ?*anyopaque, io: Io, end: server_proxy.End) anyerror!void {
+            const host: *@This() = @ptrCast(@alignCast(pointer.?));
+            try io.checkCancel();
+            host.meter_calls += 1;
+            host.outcome = end.outcome;
+            host.tokens = end.usage.inputTokens;
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |half_close| {
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        var host: HostFixture = .{};
+        var server = try io.concurrent(HostFixture.accept, .{ &host, allocator, io, &listener });
+        var joined = false;
+        defer if (!joined) {
+            if (server.cancel(io)) |_| {} else |err| switch (err) {
+                error.Canceled, error.ModelProxyWrite => {},
+                else => std.log.err("proxy disconnect fixture cleanup failed: {t}", .{err}),
+            }
+        };
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        var closed = false;
+        defer if (!closed) client.close(io);
+        const body = "{\"modelId\":\"fixture\",\"system\":[],\"messages\":[],\"tools\":[],\"params\":{}}";
+        var out_buffer: [512]u8 = undefined;
+        var output = client.writer(io, &out_buffer);
+        try output.interface.print("POST /model HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        try output.interface.flush();
+        try host.pending.wait(io);
+        if (half_close) {
+            try client.shutdown(io, .send);
+            host.resume_model.set(io);
+            var in_buffer: [1024]u8 = undefined;
+            var input = client.reader(io, &in_buffer);
+            const response = try input.interface.allocRemaining(allocator, .limited(4096));
+            defer allocator.free(response);
+            try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"type\":\"end\"") != null);
+        } else {
+            client.close(io);
+            closed = true;
+        }
+
+        const result = server.await(io);
+        joined = true;
+        if (half_close) {
+            try std.testing.expectEqual(200, try result);
+        } else {
+            if (result) |_| return error.FixtureProviderWasNotCanceled else |err| switch (err) {
+                error.ModelProxyWrite, error.Canceled => {},
+                else => return err,
+            }
+        }
+        try std.testing.expectEqual(!half_close, host.canceled_model);
+        try std.testing.expectEqual(1, host.meter_calls);
+        try std.testing.expectEqual(@as(?server_proxy.Outcome, if (half_close) .success else .interrupted), host.outcome);
+        try std.testing.expectEqual(@as(?f64, 9), host.tokens);
+    }
+}
+
 const Telemetry = struct {
     allocator: Allocator,
     id_seed: u8,

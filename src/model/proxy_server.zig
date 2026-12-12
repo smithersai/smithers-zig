@@ -13,7 +13,7 @@ const wire = @import("proxy_wire.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
-pub const Error = Allocator.Error || Io.Cancelable || error{ ModelProxyWrite, ModelProxyRandom };
+pub const Error = Allocator.Error || Io.Cancelable || error{ ModelProxyWrite, ModelProxyRandom, ModelProxyConcurrency };
 
 pub const Refusal = struct {
     status: u16,
@@ -89,6 +89,9 @@ pub const Output = struct {
     /// May deliver a blank line immediately or offer it to a sliding slot.
     heartbeat: *const fn (?*anyopaque, Io) Error!void,
     finish: *const fn (?*anyopaque, Io) Error!void,
+    /// Waits for the peer to stop sending. A clean EOF may be a half-close,
+    /// so the body confirms departure with writes after this callback returns.
+    wait_peer: ?*const fn (?*anyopaque, Io) Error!void = null,
 };
 
 pub const Options = struct {
@@ -187,10 +190,7 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
         .outcome = .success,
         .produced = false,
     };
-    const call = prepared.model.stream(prepared.model.context, scratch, io, prepared.request, .{
-        .context = &stream,
-        .receive = Stream.receive,
-    }, .{ .context = &stream, .beat = Stream.beat });
+    const call = stream.invoke(scratch, prepared);
     ended.usage = observed.usage;
     ended.produced = observed.produced;
     var terminal: wire.Terminal = .end;
@@ -262,13 +262,57 @@ const Stream = struct {
     clock: timing.Clock,
     observed: *observation.Call,
     model_span: ?*gen_ai.Call,
+    mutex: Io.Mutex = .init,
     latest: ?i64 = null,
     disconnect: ?Error = null,
 
+    fn invoke(stream: *Stream, scratch: Allocator, prepared: Prepared) anyerror!?failure.ModelError {
+        const wait = stream.output.wait_peer orelse return stream.runModel(scratch, prepared);
+        const Result = union(enum) { call: anyerror!?failure.ModelError, peer: Error!void };
+        var results: [2]Result = undefined;
+        const io = stream.io;
+        var select = Io.Select(Result).init(io, &results);
+        defer select.cancelDiscard();
+        select.concurrent(.peer, watchPeer, .{ stream, wait }) catch return error.ModelProxyConcurrency;
+        select.concurrent(.call, runModel, .{ stream, scratch, prepared }) catch return error.ModelProxyConcurrency;
+        return switch (try select.await()) {
+            .call => |result| result,
+            // Only the winning watcher interrupts the call. Canceling a
+            // losing socket read may surface as a transport read failure.
+            .peer => |result| if (result) |_| error.Canceled else |err| switch (err) {
+                error.Canceled, error.ModelProxyWrite => error.Canceled,
+                else => err,
+            },
+        };
+    }
+
+    fn runModel(stream: *Stream, scratch: Allocator, prepared: Prepared) anyerror!?failure.ModelError {
+        return prepared.model.stream(prepared.model.context, scratch, stream.io, prepared.request, .{
+            .context = stream,
+            .receive = receive,
+        }, .{ .context = stream, .beat = beat });
+    }
+
+    fn watchPeer(stream: *Stream, wait: *const fn (?*anyopaque, Io) Error!void) Error!void {
+        const io = stream.io;
+        try wait(stream.output.context, io);
+        while (true) {
+            try stream.heartbeat(io, .peer);
+            try Io.sleep(io, .fromSeconds(1), .awake);
+        }
+    }
+
+    fn heartbeatTime(stream: *const Stream) i64 {
+        if (stream.output.wait_peer != null) return Io.Clock.awake.now(stream.io).toMilliseconds();
+        return stream.clock.now(stream.clock.context, stream.io);
+    }
+
     fn receive(pointer: ?*anyopaque, event: route.ModelEvent) anyerror!void {
         const stream: *Stream = @ptrCast(@alignCast(pointer.?));
+        try stream.mutex.lock(stream.io);
+        defer stream.mutex.unlock(stream.io);
         if (stream.disconnect) |err| return err;
-        stream.latest = stream.clock.now(stream.clock.context, stream.io);
+        stream.latest = stream.heartbeatTime();
         stream.observed.event(event);
         if (stream.model_span) |span| span.event(stream.allocator, event);
         var line: std.Io.Writer.Allocating = .init(stream.allocator);
@@ -282,14 +326,20 @@ const Stream = struct {
 
     fn beat(pointer: ?*anyopaque, io: Io) Io.Cancelable!void {
         const stream: *Stream = @ptrCast(@alignCast(pointer.?));
-        if (stream.disconnect != null) return error.Canceled;
+        stream.heartbeat(io, .model) catch return error.Canceled;
+    }
+
+    fn heartbeat(stream: *Stream, io: Io, source: enum { model, peer }) Error!void {
+        try stream.mutex.lock(io);
+        defer stream.mutex.unlock(io);
+        if (stream.disconnect) |err| return err;
         try io.checkCancel();
-        const time = stream.clock.now(stream.clock.context, io);
+        const time = stream.heartbeatTime();
         if (stream.latest) |previous| if (time -| previous < 1000) return;
         stream.latest = time;
         stream.output.heartbeat(stream.output.context, io) catch |err| {
-            stream.disconnect = err;
-            return error.Canceled;
+            if (source == .model) stream.disconnect = err;
+            return err;
         };
     }
 };

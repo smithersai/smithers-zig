@@ -45,6 +45,7 @@ pub fn serve(options: proxy.Options, allocator: std.mem.Allocator, io: Io, reque
         .write = Connection.write,
         .heartbeat = Connection.heartbeat,
         .finish = Connection.finish,
+        .wait_peer = Connection.waitPeer,
     });
     if (http) |*span| {
         span.status = connection.status;
@@ -114,6 +115,20 @@ const Connection = struct {
 
     fn heartbeat(pointer: ?*anyopaque, io: Io) proxy.Error!void {
         return write(pointer, io, "\n");
+    }
+
+    fn waitPeer(pointer: ?*anyopaque, io: Io) proxy.Error!void {
+        const connection: *Connection = @ptrCast(@alignCast(pointer.?));
+        // Request admission has consumed its body and the response is
+        // connection-close. The body producer only touches the writer now.
+        const reader = connection.request.server.reader.in;
+        _ = reader.peekGreedy(1) catch |err| {
+            try io.checkCancel();
+            if (err == error.EndOfStream) return;
+            return error.ModelProxyWrite;
+        };
+        // A pipelined request may already be buffered. Leave it in place
+        // and let bounded heartbeat writes monitor the response side.
     }
 
     fn finish(pointer: ?*anyopaque, io: Io) proxy.Error!void {
