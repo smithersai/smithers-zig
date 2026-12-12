@@ -108,6 +108,10 @@ test "native graph supervision releases a root separately from its detached chil
     try smithers.journal.engine_supervisor_graph.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native supervisor discovers accepted roots across pinned Control and engine databases" {
+    try smithers.journal.engine_supervisor_recovery.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

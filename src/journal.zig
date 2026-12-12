@@ -14,6 +14,8 @@ pub const engine_projection = @import("journal/engine_projection.zig");
 pub const engine_supervisor = @import("journal/engine_supervisor.zig");
 pub const engine_projection_graph = @import("journal/engine_projection_graph.zig");
 pub const engine_supervisor_graph = @import("journal/engine_supervisor_graph.zig");
+pub const engine_supervisor_recovery = @import("journal/engine_supervisor_recovery.zig");
+pub const engine_supervisor_ordering = @import("journal/engine_supervisor_ordering.zig");
 pub const execution_fact = @import("journal/execution_fact.zig");
 pub const step_fact = @import("journal/step_fact.zig");
 pub const call_fact = @import("journal/call_fact.zig");
@@ -255,5 +257,7 @@ test {
     _ = engine_supervisor.testing;
     _ = engine_projection_graph.testing;
     _ = engine_supervisor_graph.testing;
+    _ = engine_supervisor_recovery.testing;
+    _ = engine_supervisor_ordering.testing;
     _ = execution_fact;
 }
