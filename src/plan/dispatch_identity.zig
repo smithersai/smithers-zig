@@ -163,7 +163,7 @@ fn normalized(arena: Allocator, text: []const u8) NormalizationError![]const u8 
     };
 }
 
-fn normalizeSet(arena: Allocator, items: []const []const u8) NormalizationError![]const []const u8 {
+pub fn normalizeSet(arena: Allocator, items: []const []const u8) NormalizationError![]const []const u8 {
     const texts = try arena.alloc([]const u8, items.len);
     for (items, texts) |item, *text| text.* = try normalized(arena, item);
     std.mem.sortUnstable([]const u8, texts, {}, textLessThan);
