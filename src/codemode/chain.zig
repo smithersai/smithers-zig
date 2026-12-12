@@ -5,6 +5,7 @@ const crypto = @import("../crypto.zig");
 const storage = @import("../engine_store.zig");
 const runner = @import("runner.zig");
 const chain_commit = @import("chain_commit.zig");
+pub const steering = @import("chain_steering.zig");
 
 pub const catalog = @import("catalog.zig");
 pub const author = @import("author.zig");
@@ -46,6 +47,7 @@ pub const Chain = struct {
     authorize: Authorize,
     digest: crypto.Digest,
     event_commit: ?chain_commit.Port = null,
+    steering_port: ?steering.Port = null,
 
     pub fn commitState(chain: *const Chain, arena: std.mem.Allocator, io: std.Io, scope: []const u8, key: []const u8, expected: ?u64, bytes: []const u8, batch: chain_commit.Batch) storage.StoreError!u64 {
         if (chain.event_commit) |port| {
@@ -180,8 +182,18 @@ fn dispatch(
         }
     else
         request.payload;
+    const author_steering = if (std.mem.eql(u8, entry.name, author.declaration.name)) run.chain.steering_port else null;
+    const effective_payload = if (author_steering) |boundary|
+        try boundary.prepare(boundary.context, arena, io, .{
+            .slot = slot,
+            .payload = event_payload,
+            .payload_digest = &digest,
+        })
+    else
+        request.payload;
     const revision = try commit(run, arena, io, &id, null, record, .{ .reserve_event = true });
-    const invoked = try entry.invoke(entry.context, arena, io, request.payload, slot);
+    if (author_steering) |boundary| try boundary.verify(boundary.context, arena, io, run.id);
+    const invoked = try entry.invoke(entry.context, arena, io, effective_payload, slot);
     record.value = switch (invoked) {
         .value => |value| value,
         .failure => |failure| try observation(arena, "call_failed", failure),

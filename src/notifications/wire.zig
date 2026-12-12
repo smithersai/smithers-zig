@@ -26,7 +26,12 @@ pub const Admitted = struct {
     identity_fingerprint: ?[]const u8 = null,
     version: ?u64 = null,
 };
-pub const Promoted = struct { boundary: []const u8, target_lineage_id: []const u8, ids: []const []const u8 };
+pub const Promoted = struct {
+    boundary: []const u8,
+    target_lineage_id: []const u8,
+    ids: []const []const u8,
+    chain_cutoff_seq: ?journal.Seq = null,
+};
 pub const Event = union(enum) { admitted: Admitted, promoted: Promoted };
 
 pub fn invalid(detail: ?*model.Diagnostic, path: ?[]const u8) Error {
@@ -215,13 +220,14 @@ pub fn encodeAdmitted(allocator: Allocator, notification: Json, decision: model.
     return .{ .object = record };
 }
 
-pub fn encodePromoted(allocator: Allocator, boundary: []const u8, lineage: []const u8, notices: []const Notification) Allocator.Error!Json {
+pub fn encodePromoted(allocator: Allocator, boundary: []const u8, lineage: []const u8, notices: []const Notification, chain_cutoff_seq: ?journal.Seq) Allocator.Error!Json {
     var record: std.json.ObjectMap = .{};
     try put(allocator, &record, "boundary", boundary);
     try put(allocator, &record, "targetLineageId", lineage);
     var list = try std.json.Array.initCapacity(allocator, notices.len);
     for (notices) |notice| list.appendAssumeCapacity(.{ .string = notice.id });
     try record.put(allocator, "ids", .{ .array = list });
+    if (chain_cutoff_seq) |sequence| try record.put(allocator, "chainCutoffSeq", .{ .integer = @intCast(sequence) });
     return .{ .object = record };
 }
 
@@ -249,10 +255,20 @@ pub fn fromEntry(allocator: Allocator, entry: journal.Entry) Allocator.Error!?Ev
         if (!std.mem.eql(u8, entry.source_id[admission_prefix.len..], event.notification.id)) return null;
         return .{ .admitted = event };
     }
-    return .{ .promoted = decodePromoted(allocator, value) catch |err| switch (err) {
+    const promoted = decodePromoted(allocator, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidPayload => return null,
-    } };
+    };
+    if (promoted.chain_cutoff_seq) |cutoff| {
+        if (cutoff > entry.seq or entry.source_seq != 0) return null;
+        const source = drainSource(allocator, promoted.target_lineage_id, promoted.boundary, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer allocator.free(source);
+        if (!std.mem.eql(u8, entry.source_id, source)) return null;
+    }
+    return .{ .promoted = promoted };
 }
 
 pub fn decodeAdmitted(allocator: Allocator, value: Json) (Allocator.Error || error{InvalidPayload})!Admitted {
@@ -272,7 +288,12 @@ fn decodePromoted(allocator: Allocator, value: Json) (Allocator.Error || error{I
     if (vector != .array) return error.InvalidPayload;
     const list = try allocator.alloc([]const u8, vector.array.items.len);
     for (list, vector.array.items) |*id, item| id.* = try json.string(item);
-    return .{ .boundary = try json.field(record, "boundary"), .target_lineage_id = try json.field(record, "targetLineageId"), .ids = list };
+    return .{
+        .boundary = try json.field(record, "boundary"),
+        .target_lineage_id = try json.field(record, "targetLineageId"),
+        .ids = list,
+        .chain_cutoff_seq = if (record.contains("chainCutoffSeq")) try json.natur(record, "chainCutoffSeq") else null,
+    };
 }
 
 fn decodeNotification(allocator: Allocator, value: Json) (Allocator.Error || error{InvalidPayload})!Notification {

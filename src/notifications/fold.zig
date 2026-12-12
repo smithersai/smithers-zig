@@ -2,6 +2,7 @@
 const std = @import("std");
 const journal = @import("../journal.zig");
 const model = @import("model.zig");
+const json = @import("../rpc/json.zig");
 const wire = @import("wire.zig");
 const Session = @import("store.zig").Session;
 
@@ -26,6 +27,7 @@ pub const Pending = struct {
     at_boundary: bool,
     outside_change: bool,
     seq: journal.Seq,
+    chain_message: bool = false,
 
     fn matchesKey(item: Pending, lineage: []const u8, key: []const u8) bool {
         return if (item.coalesce) |existing| eql(u8, item.lineage, lineage) and eql(u8, existing, key) else false;
@@ -99,6 +101,7 @@ pub const State = struct {
             .at_boundary = notification.delivery == .steer or (notification.tag == .@"system-event" and outside_change),
             .outside_change = outside_change,
             .seq = if (replace) |index| state.pending.items[index].seq else seq,
+            .chain_message = chainMessage(notification) != null,
         };
         if (replace) |index| {
             state.pending.items[index] = item;
@@ -140,6 +143,11 @@ pub const State = struct {
         for (state.pending.items) |item| {
             if (!eql(u8, item.lineage, input.target_lineage_id) or (park and item.outside_change)) continue;
             if (!item.at_boundary) continue;
+            if (input.selection == .chain_messages) {
+                if (!item.chain_message) continue;
+                const admission = state.admissions.get(item.id) orelse continue;
+                if (admission.seq > cutoff) continue;
+            }
             if (input.ids) |ids| {
                 if (!hasId(ids, item.id)) continue;
             } else if (item.seq > cutoff) continue;
@@ -155,6 +163,16 @@ pub const State = struct {
         return selected.items;
     }
 };
+
+/// The Chain author accepts textual human steering at its author boundary.
+/// Turn-specific controls and system messages remain pending for their host.
+pub fn chainMessage(notice: Notification) ?[]const u8 {
+    if (notice.tag != .@"human-steer" or notice.delivery != .steer) return null;
+    const value = json.object(notice.payload) catch return null;
+    const kind = (json.optional(value, "kind") catch return null) orelse "Message";
+    if (!eql(u8, kind, "Message")) return null;
+    return json.field(value, "body") catch null;
+}
 
 fn hasId(ids: []const []const u8, id: []const u8) bool {
     for (ids) |candidate| if (eql(u8, candidate, id)) return true;

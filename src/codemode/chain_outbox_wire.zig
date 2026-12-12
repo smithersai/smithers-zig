@@ -6,6 +6,7 @@ const projection = @import("chain_journal_projection.zig");
 const storage = @import("../engine_store.zig");
 const journal = @import("../journal/model.zig");
 const wire = @import("chain_lineage_wire.zig");
+const steering = @import("chain_steering.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = storage.StoreError;
@@ -32,6 +33,7 @@ pub const Event = struct { revision: u53, body: []const u8 };
 pub const Image = struct {
     version: u8 = 1,
     scope: projection.Scope,
+    steering_queue: ?[]const u8 = null,
     records: []const Slot = &.{},
     first: u64 = 0,
     events: []const Event = &.{},
@@ -92,7 +94,7 @@ pub fn decode(arena: Allocator, body: []const u8, scope: projection.Scope, revis
 }
 
 pub fn validateId(id: []const u8) Error!void {
-    for ([_][]const u8{ "chain/v1/", "chain-author/v1/", "call/" }) |start| {
+    for ([_][]const u8{ "chain/v1/", "chain-author/v1/", "call/", steering.key_prefix }) |start| {
         if (std.mem.startsWith(u8, id, start) and wire.hashText(id[start.len..])) return;
     }
     return error.InvalidExecutionId;

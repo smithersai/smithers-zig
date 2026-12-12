@@ -18,6 +18,10 @@ test "native Chain outbox verifies the published prefix before reclaiming on Pos
     try smithers.chain.outbox.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "native Chain steering recovers exact authorized queue promotions on PostgreSQL" {
+    try smithers.chain.steering.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "native PostgreSQL notification queue serializes capacity and reopens committed decisions" {
     try smithers.notifications.postgres_testing.verify(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
     try smithers.notifications.postgres_testing.verifyReopened(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);

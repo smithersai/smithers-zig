@@ -51,6 +51,10 @@ pub const DurableQueue = struct {
         const queue: *const DurableQueue = @ptrCast(@alignCast(context orelse return error.NotificationUnavailable));
         if (!wire.validId(input.run_id)) return wire.invalid(detail, "runId");
         if (input.cutoff_seq) |seq| if (seq > journal.max_sequence + 1) return wire.invalid(detail, "cutoffSeq");
+        if (input.selection == .chain_messages and (input.would_idle or input.ids != null or
+            (input.cutoff_seq != null and input.cutoff_seq.? > journal.max_sequence)))
+            return wire.invalid(detail, "chain selection");
+        if (input.selection == .chain_messages and !queue.backend.commits_outermost) return error.NotificationUnavailable;
         const source = try wire.drainSource(allocator, input.target_lineage_id, input.boundary, detail);
         defer allocator.free(source);
         const result = try queue.perform(allocator, input.run_id, .{ .drain = .{ .input = input, .source = source } }, detail);
@@ -135,7 +139,13 @@ const Operation = struct {
             .drain => |input| {
                 const boundary = try view.result.dupe(u8, input.input.boundary);
                 const value = try drainIn(view, input);
-                operation.result = .{ .drain = .{ .arena = receipt, .boundary = boundary, .notifications = value.values, .duplicate = value.duplicate } };
+                operation.result = .{ .drain = .{
+                    .arena = receipt,
+                    .boundary = boundary,
+                    .notifications = value.values,
+                    .duplicate = value.duplicate,
+                    .chain_cutoff_seq = value.chain_cutoff_seq,
+                } };
             },
             .pending => {
                 const values = try view.resolvePending(state.pending.items);
@@ -291,20 +301,34 @@ fn identityOf(allocator: Allocator, value: model.Notification) Allocator.Error!m
     return wire.encodeNotification(allocator, copy);
 }
 
-const Delivery = struct { values: []const model.Notification, duplicate: bool };
+const Delivery = struct {
+    values: []const model.Notification,
+    duplicate: bool,
+    chain_cutoff_seq: ?journal.Seq,
+};
 
 fn drainIn(view: View, drain: Drain) Error!Delivery {
     if (view.state.promotions.get(drain.source)) |seq| return replayDrain(view, drain, seq);
-    const selected = try view.state.select(view.scratch, drain.input);
+    var input = drain.input;
+    const cutoff = if (input.selection == .chain_messages)
+        input.cutoff_seq orelse view.state.cursor orelse 0
+    else
+        null;
+    if (cutoff) |seq| {
+        if (seq > (view.state.cursor orelse 0)) return error.NotificationUnavailable;
+        input.cutoff_seq = seq;
+    }
+    const selected = try view.state.select(view.scratch, input);
     const notices = try view.resolvePending(selected);
-    const data = try wire.encodePromoted(view.scratch, drain.input.boundary, drain.input.target_lineage_id, notices);
+    try validateChainMessages(input, notices);
+    const data = try wire.encodePromoted(view.scratch, input.boundary, input.target_lineage_id, notices, cutoff);
     const emitted = try view.emit(drain.source, 0, wire.promoted_type, data);
     switch (emitted) {
         .accepted => |accepted| {
             const event = try promotionAt(view, drain, accepted.seq);
-            if (event.ids.len != notices.len) return error.NotificationUnavailable;
+            if (event.ids.len != notices.len or event.chain_cutoff_seq != cutoff) return error.NotificationUnavailable;
             for (event.ids, notices) |id, notice| if (!eql(u8, id, notice.id)) return error.NotificationUnavailable;
-            return .{ .values = notices, .duplicate = false };
+            return .{ .values = notices, .duplicate = false, .chain_cutoff_seq = cutoff };
         },
         .duplicate => |prior| {
             if (prior.status != .committed) return error.NotificationUnavailable;
@@ -316,13 +340,36 @@ fn drainIn(view: View, drain: Drain) Error!Delivery {
 fn replayDrain(view: View, drain: Drain, seq: journal.Seq) Error!Delivery {
     const event = try promotionAt(view, drain, seq);
     const values = try view.result.alloc(model.Notification, event.ids.len);
-    for (values, event.ids) |*value, id| value.* = try view.resolve(id);
-    return .{ .values = values, .duplicate = true };
+    for (values, event.ids) |*value, id| {
+        value.* = try view.resolve(id);
+        if (event.chain_cutoff_seq) |cutoff| {
+            const admission = view.state.admissions.get(id) orelse return error.NotificationUnavailable;
+            if (admission.seq > cutoff or fold.chainMessage(value.*) == null or
+                !eql(u8, value.target_lineage_id, drain.input.target_lineage_id)) return error.NotificationUnavailable;
+        }
+    }
+    try validateChainMessages(drain.input, values);
+    return .{ .values = values, .duplicate = true, .chain_cutoff_seq = event.chain_cutoff_seq };
+}
+
+fn validateChainMessages(input: model.DrainInput, notices: []const model.Notification) Error!void {
+    if (input.selection != .chain_messages) return;
+    if (notices.len > input.chain_limits.messages) return error.NotificationFull;
+    var bytes = input.chain_limits.bytes;
+    for (notices) |notice| {
+        const text = fold.chainMessage(notice) orelse return error.NotificationUnavailable;
+        bytes = std.math.sub(usize, bytes, text.len +| input.chain_limits.message_overhead) catch return error.NotificationFull;
+    }
 }
 
 fn promotionAt(view: View, drain: Drain, seq: journal.Seq) Error!wire.Promoted {
     const event = (try view.eventAt(view.scratch, seq)) orelse return error.NotificationUnavailable;
     if (event != .promoted or !eql(u8, event.promoted.boundary, drain.input.boundary) or
         !eql(u8, event.promoted.target_lineage_id, drain.input.target_lineage_id)) return error.NotificationUnavailable;
+    if ((drain.input.selection == .chain_messages) != (event.promoted.chain_cutoff_seq != null))
+        return error.NotificationUnavailable;
+    if (drain.input.selection == .chain_messages) {
+        if (drain.input.cutoff_seq) |requested| if (requested != event.promoted.chain_cutoff_seq.?) return error.NotificationUnavailable;
+    }
     return event.promoted;
 }

@@ -222,9 +222,18 @@ pub const Runtime = struct {
                 },
                 else => |failure| return failure,
             };
+            const effective_request = if (runtime.driver.steering_port) |steering|
+                try steering.prepare(steering.context, arena, io, .{
+                    .slot = claim,
+                    .payload = request,
+                    .payload_digest = &payload_digest,
+                })
+            else
+                request;
             var writing: AuthorReceipt = .{ .chain = state.id, .key = claim.key, .payload_digest = &payload_digest };
             const revision = try runtime.writeAuthor(arena, io, &key, null, writing, .{ .reserve_event = true });
-            const selected = try entry.selectAt(arena, io, request, claim);
+            if (runtime.driver.steering_port) |steering| try steering.verify(steering.context, arena, io, state.id);
+            const selected = try entry.selectAt(arena, io, effective_request, claim);
             var settled: EventBatch = .{};
             switch (selected) {
                 .script => |value| {

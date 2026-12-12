@@ -8,6 +8,7 @@ const events = @import("chain_events.zig");
 const projection = @import("chain_journal_projection.zig");
 const wire = @import("chain_outbox_wire.zig");
 const lineage_wire = @import("chain_lineage_wire.zig");
+const steering = @import("chain_steering.zig");
 const model = @import("../journal/model.zig");
 const redaction = @import("../journal/redaction.zig");
 const storage = @import("../engine_store.zig");
@@ -29,6 +30,7 @@ pub const Options = struct {
     digest: crypto.Digest,
     redactor: redaction.Redactor,
     limits: Limits = .{},
+    steering: ?steering.Options = null,
 };
 
 pub const Acknowledgement = struct {
@@ -50,6 +52,10 @@ pub const Profile = struct {
         profile.driver.store = profile.outbox.store();
         profile.driver.event_commit = profile.outbox.port();
         profile.driver.digest = options.digest;
+        profile.driver.steering_port = if (options.steering != null)
+            .{ .context = &profile.outbox, .prepare = Outbox.prepareSteering, .verify = Outbox.verifySteering }
+        else
+            null;
     }
 
     pub fn deinit(profile: *Profile) void {
@@ -76,10 +82,12 @@ pub const Outbox = struct {
         _ = try model.identifierLength(options.scope.lineage_id);
         if (!lineage_wire.rootId(options.scope.chain)) return error.InvalidExecutionId;
         if (options.scope.chain.len != 0) _ = try model.identifierLength(options.scope.chain);
+        if (options.steering) |configured| _ = try model.identifierLength(configured.queue_id);
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const scratch = arena.allocator();
         var owned = options;
+        if (owned.steering) |*configured| configured.queue_id = try scratch.dupe(u8, configured.queue_id);
         owned.scope = .{
             .run_id = try scratch.dupe(u8, options.scope.run_id),
             .lineage_id = try scratch.dupe(u8, options.scope.lineage_id),
@@ -104,6 +112,26 @@ pub const Outbox = struct {
 
     fn port(outbox: *const Outbox) commit_port.Port {
         return .{ .state = outbox.store(), .chain = outbox.options.scope.chain, .context = outbox, .commit = commitEvidence };
+    }
+
+    fn prepareSteering(context: *const anyopaque, arena: Allocator, io: Io, request: steering.Request) @import("runner.zig").ScriptFailure!Json {
+        const outbox: *const Outbox = @ptrCast(@alignCast(context));
+        const stage: steering.Stage = .{
+            .scope = outbox.options.scope,
+            .digest = outbox.options.digest,
+            .redactor = outbox.options.redactor,
+            .state = outbox.store(),
+            .commit = outbox.port(),
+            .options = outbox.options.steering orelse return error.SteeringUnavailable,
+        };
+        return stage.prepare(arena, io, request);
+    }
+
+    fn verifySteering(context: *const anyopaque, arena: Allocator, io: Io, scope: []const u8) @import("runner.zig").ScriptFailure!void {
+        const outbox: *const Outbox = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, scope, outbox.options.scope.chain)) return error.SteeringUnavailable;
+        const policy = outbox.options.steering orelse return error.SteeringUnavailable;
+        return steering.authorize(policy.authority, arena, io, outbox.options.scope);
     }
 
     pub fn source(outbox: *const Outbox) projection.Source {
@@ -165,11 +193,13 @@ pub const Outbox = struct {
     fn loadImage(outbox: *const Outbox, scratch: Allocator, io: Io) storage.StoreError!Loaded {
         try io.checkCancel();
         const backing = outbox.options.backing;
+        const queue = if (outbox.options.steering) |configured| configured.queue_id else null;
         var saved = (try backing.load(scratch, io, &outbox.key)) orelse
-            return .{ .revision = null, .image = .{ .scope = outbox.options.scope } };
+            return .{ .revision = null, .image = .{ .scope = outbox.options.scope, .steering_queue = queue } };
         defer saved.deinit(scratch);
         const image = try wire.decode(scratch, saved.bytes, outbox.options.scope, saved.revision, outbox.options.limits);
-        if (image.find(&outbox.head) == null) return error.IntegrityMismatch;
+        if (image.find(&outbox.head) == null or (image.steering_queue == null) != (queue == null)) return error.IntegrityMismatch;
+        if (queue) |claimed| if (!std.mem.eql(u8, image.steering_queue.?, claimed)) return error.IntegrityMismatch;
         return .{ .revision = saved.revision, .image = image };
     }
 
@@ -206,7 +236,9 @@ pub const Outbox = struct {
         if (body.len == 0 or body.len > outbox.options.limits.packed_bytes) return error.StateTooLarge;
         if (!std.unicode.utf8ValidateSlice(body)) return error.IntegrityMismatch;
         const batch = capture.events;
-        if (batch.len > 3 or (capture.reserve_event and (expected != null or batch.len != 0 or std.mem.startsWith(u8, id, "chain/v1/"))))
+        const steering_slot = std.mem.startsWith(u8, id, steering.key_prefix);
+        if (batch.len > 3 or (capture.reserve_event and (expected != null or batch.len != 0 or
+            steering_slot or std.mem.startsWith(u8, id, "chain/v1/"))))
             return error.IntegrityMismatch;
 
         var prepared_arena: std.heap.ArenaAllocator = .init(allocator);
@@ -233,7 +265,11 @@ pub const Outbox = struct {
             const found: ?u64 = if (index) |slot| current.image.records[slot].revision else null;
             if (found != expected) return error.RevisionConflict;
             try validateBatch(current.revision, id, expected, batch);
-            if (batch.len != 0 and !std.mem.startsWith(u8, id, "chain/v1/")) {
+            if (steering_slot) {
+                const prior = if (index) |slot| current.image.records[slot].body else null;
+                try steering.verifyUpdate(scratch, outbox.options.scope, outbox.options.digest, id, prior, body, batch);
+            }
+            if (batch.len != 0 and !steering_slot and !std.mem.startsWith(u8, id, "chain/v1/")) {
                 const slot = index orelse return error.IntegrityMismatch;
                 if (!current.image.records[slot].event_reserved) return error.IntegrityMismatch;
             }
@@ -270,6 +306,13 @@ pub const Outbox = struct {
                 record.* = .{ .revision = @intCast(physical), .body = encoded };
             }
             current.image.events = records;
+            if (steering_slot) {
+                const policy = outbox.options.steering orelse return error.IntegrityMismatch;
+                steering.authorize(policy.authority, scratch, io, outbox.options.scope) catch |failure| return switch (failure) {
+                    error.OutOfMemory, error.Canceled => |host| host,
+                    else => error.StoreUnavailable,
+                };
+            }
             _ = outbox.persist(scratch, io, current.revision, current.image) catch |err| switch (err) {
                 error.RevisionConflict => continue,
                 else => return err,
@@ -347,8 +390,9 @@ pub const Outbox = struct {
                 .Done => |*result| result.* = try outbox.redact(arena, result.*),
                 .Park => |*reason| reason.message = try outbox.safeText(arena, reason.message),
             },
-            // A running profile cannot claim a drain it does not own.
-            .SteeringDrained => return error.IntegrityMismatch,
+            // The steering stage redacts before writing any of these lines.
+            // Its private receipt is compared to the entire event in the CAS.
+            .SteeringDrained => if (outbox.options.steering == null) return error.IntegrityMismatch,
         }
         return copy;
     }
@@ -358,6 +402,10 @@ pub const Outbox = struct {
         if (revision == null) {
             if (!head or expected != null or batch.len == 0 or batch[0].data != .ChainStarted)
                 return error.IntegrityMismatch;
+        }
+        if (std.mem.startsWith(u8, id, steering.key_prefix)) {
+            if (batch.len > 1 or (batch.len == 1 and batch[0].data != .SteeringDrained)) return error.IntegrityMismatch;
+            return;
         }
         for (batch, 0..) |event, position| {
             if (head) {

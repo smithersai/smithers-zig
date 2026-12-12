@@ -120,6 +120,10 @@ test "native Chain outbox verifies the published prefix before reclaiming on SQL
     try smithers.chain.outbox.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native Chain steering recovers exact authorized queue promotions on SQLite" {
+    try smithers.chain.steering.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

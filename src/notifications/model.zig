@@ -96,6 +96,12 @@ pub const DrainInput = struct {
     would_idle: bool,
     cutoff_seq: ?journal.Seq = null,
     ids: ?[]const []const u8 = null,
+    selection: enum { turn, chain_messages } = .turn,
+    chain_limits: struct {
+        messages: usize = 4096,
+        bytes: usize = 1024 * 1024,
+        message_overhead: usize = 0,
+    } = .{},
 };
 
 pub const DrainReceipt = struct {
@@ -103,6 +109,7 @@ pub const DrainReceipt = struct {
     notifications: []const Notification,
     boundary: []const u8,
     duplicate: bool,
+    chain_cutoff_seq: ?journal.Seq = null,
 
     pub fn deinit(receipt: *DrainReceipt) void {
         freeArena(receipt.arena);
