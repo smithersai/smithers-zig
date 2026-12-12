@@ -109,3 +109,23 @@ test "upstream run-store ownership and journal transitions share PostgreSQL tran
 test "upstream engine links and journals children under competing PostgreSQL writers" {
     try smithers.engine_store_upstream.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
+
+test "disaster recovery fences every pre-backup PostgreSQL owner without deleting attempts" {
+    try smithers.engine_store_upstream.disaster_recovery.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}
+
+test "native parked wake delivery uses committed PostgreSQL state" {
+    try smithers.engine_store_upstream.wake_parked.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}

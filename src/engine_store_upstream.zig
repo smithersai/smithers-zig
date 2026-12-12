@@ -32,6 +32,7 @@ pub const sealed_rejection = @import("engine_store_upstream/sealed_rejection.zig
 pub const human_turn = @import("engine_store_upstream/human_turn.zig");
 pub const action_attempt = @import("engine_store_upstream/action_attempt.zig");
 pub const action_boundary = @import("engine_store_upstream/action_boundary.zig");
+pub const action_compensation = @import("engine_store_upstream/action_compensation.zig");
 pub const plan_inputs = @import("engine_store_upstream/plan_inputs.zig");
 pub const plan_merge_store = @import("engine_store_upstream/plan_merge_store.zig");
 pub const plan_merge_graph = @import("engine_store_upstream/plan_merge_graph.zig");
@@ -44,7 +45,15 @@ pub const plan_scheduler_evolution = @import("engine_store_upstream/plan_schedul
 pub const plan_scheduler_journal = @import("engine_store_upstream/plan_scheduler_journal.zig");
 pub const plan_selection = @import("engine_store_upstream/plan_selection.zig");
 pub const plan_selection_store = @import("engine_store_upstream/plan_selection_store.zig");
+pub const plan_selection_debt = @import("engine_store_upstream/plan_selection_debt.zig");
 pub const reconciliation = @import("engine_store_upstream/reconciliation.zig");
+pub const disaster_recovery = @import("engine_store_upstream/disaster_recovery.zig");
+pub const wake_bus = @import("engine_store_upstream/wake_bus.zig");
+pub const wake_delivery = @import("engine_store_upstream/wake_delivery.zig");
+pub const wake_poll = @import("engine_store_upstream/wake_poll.zig");
+pub const wake_parked = @import("engine_store_upstream/wake_parked.zig");
+pub const wake_parked_sql = @import("engine_store_upstream/wake_parked_sql.zig");
+pub const wake_hosted = @import("engine_store_upstream/wake_hosted.zig");
 pub const plan_result_executor = @import("engine_store_upstream/plan_result_executor.zig");
 pub const plan_boundary_executor = @import("engine_store_upstream/plan_boundary_executor.zig");
 pub const step_cache_fold = @import("engine_store_upstream/step_cache_fold.zig");
@@ -53,10 +62,15 @@ pub const step_cache_replay = @import("engine_store_upstream/step_cache_replay.z
 pub const testing = @import("engine_store_upstream/conformance.zig");
 
 test {
+    _ = disaster_recovery;
+    _ = wake_bus;
+    _ = wake_delivery;
+    _ = wake_poll;
     _ = plan_merge_store;
     _ = @import("engine_store_upstream/plan_merge_graph_conformance.zig");
     _ = @import("engine_store_upstream/plan_scheduler_evolution_conformance.zig");
     _ = @import("engine_store_upstream/plan_selection_conformance.zig");
+    _ = @import("engine_store_upstream/plan_selection_debt_conformance.zig");
 }
 
 /// The caller supplies its engine's join rules for execution identity and

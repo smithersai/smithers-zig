@@ -312,3 +312,15 @@ test "Cloudflare typed signals and answers commit scoped inbox receipts before w
 test "Cloudflare SQLite alarm state replays expired leases and fences stale deliveries" {
     try smithers.platform_cloudflare.testing.sqliteAlarmConformance(std.testing.allocator, std.testing.io, lib);
 }
+
+test "disaster recovery fences every pre-backup SQLite owner without deleting attempts" {
+    try smithers.engine_store_upstream.disaster_recovery.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
+test "disaster recovery captures, verifies and fences a real SQLite snapshot and artifact" {
+    try smithers.engine_store_upstream.disaster_recovery.testing.runBackup(std.testing.allocator, std.testing.io, lib);
+}
+
+test "native parked wake delivery uses committed SQLite state" {
+    try smithers.engine_store_upstream.wake_parked.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}

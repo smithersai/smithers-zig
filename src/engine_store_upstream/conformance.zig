@@ -14,6 +14,7 @@ const sealed_rejection = @import("sealed_rejection_conformance.zig");
 const human_turn = @import("human_turn_conformance.zig");
 const action_attempt = @import("action_attempt_conformance.zig");
 const action_boundary = @import("action_boundary_conformance.zig");
+const action_compensation = @import("action_compensation_conformance.zig");
 const step_cache_fold = @import("step_cache_fold_conformance.zig");
 const step_cache_publish = @import("step_cache_publish_conformance.zig");
 const step_cache_replay = @import("step_cache_replay_conformance.zig");
@@ -21,6 +22,7 @@ const plan_inputs = @import("plan_inputs_conformance.zig");
 const plan_merge_store = @import("plan_merge_store_conformance.zig");
 const plan_scheduler = @import("plan_scheduler_journal_conformance.zig");
 const plan_selection = @import("plan_selection_store_conformance.zig");
+const plan_selection_debt = @import("plan_selection_debt_sql_conformance.zig");
 const plan_result = @import("plan_result_executor_conformance.zig");
 const plan_boundary = @import("plan_boundary_executor_conformance.zig");
 const migrations = @import("../migrations.zig");
@@ -52,6 +54,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     try step_cache_replay.verify(&writer);
     try plan_result.verifyCache(&writer);
     try action_boundary.verify(&writer);
+    try action_compensation.verify(&writer);
     try plan_boundary.verify(&writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
     if (@import("builtin").is_test) {
@@ -111,6 +114,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try plan_result.verifyCache(&writer);
     try action_boundary.verify(&writer);
     try action_boundary.verifyReopen(&writer, &other);
+    try action_compensation.verify(&writer);
     try plan_boundary.verify(&writer);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
@@ -135,6 +139,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try plan_scheduler.verifyDeviations(writer);
     try plan_scheduler.verifySelection(writer);
     try plan_selection.verify(writer);
+    try plan_selection_debt.verify(writer);
     try @import("../plan_store.zig").testing.verify(writer);
     try plan_merge_store.verify(writer);
     try native.plan_merge_commit.testing.verify(writer);
