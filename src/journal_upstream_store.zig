@@ -9,12 +9,14 @@ const write = @import("journal_upstream_store/append.zig");
 const page = @import("journal_upstream_store/page.zig");
 const maintenance = @import("journal_upstream_store/maintenance.zig");
 const follower = @import("journal_upstream_store/follower.zig");
+const deferred = @import("journal_upstream_store/deferred.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
 
 pub const testing = @import("journal_upstream_store/conformance.zig");
 pub const follower_testing = @import("journal_upstream_store/follower_conformance.zig");
+pub const deferred_testing = @import("journal_upstream_store/deferred_conformance.zig");
 pub const Consensus = write.Consensus;
 pub const StagedReceipt = write.StagedReceipt;
 pub const ReaderGuard = maintenance.ReaderGuard;
@@ -23,6 +25,9 @@ pub const ReaderRegistry = follower.Registry;
 pub const RetentionLease = follower.RetentionLease;
 pub const Follower = follower.Follower;
 pub const FollowerWait = follower.Wait;
+pub const DeferredQueue = deferred.Queue;
+pub const DeferredLimits = deferred.Limits;
+pub const DeferredLoss = deferred.Loss;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -74,7 +79,9 @@ pub const Store = struct {
         return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
     }
 
-    fn prepare(store: Store, scratch: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.PreparedAppend {
+    /// Prepares redacted persisted bytes in the caller's scratch allocator.
+    /// Input identifier slices borrow the input until append or a detached copy.
+    pub fn prepare(store: Store, scratch: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.PreparedAppend {
         try store.validateLimits();
         try validateIdentity(input.run_id, input.source_id, input.event_type, input.source_seq, fence);
         const event: model.PreparedAppend = .{
