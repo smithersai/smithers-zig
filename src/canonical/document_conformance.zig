@@ -133,3 +133,23 @@ test "bounded legacy lexical profile refuses normalized duplicates and retains n
     try testing.expectError(error.CanonicalDocumentTooLarge, canonical.parseLegacyDocument(allocator, document, smaller));
     try testing.expectError(error.CanonicalMalformed, canonical.parseLegacyDocument(allocator, "\"\\ud800\xed\xa0\x80\"", profile));
 }
+
+test "bounded legacy structure admits isolated code units and refuses excess depth or tokens" {
+    const input = "{\"a\":[\"\\ud800\"],\"b\":1e400}";
+    const parsed = try canonical.parseLegacyDocument(allocator, input, .{
+        .max_bytes = input.len,
+        .max_depth = 2,
+        .max_tokens = 8,
+    });
+    defer parsed.deinit();
+    try testing.expectEqualStrings("\xed\xa0\x80", parsed.value.object.get("a").?.array.items[0].string);
+    try testing.expectEqualStrings("1e400", parsed.value.object.get("b").?.number_string);
+    try testing.expectError(error.CanonicalDocumentTooLarge, canonical.parseLegacyDocument(allocator, input, .{
+        .max_bytes = input.len,
+        .max_depth = 1,
+    }));
+    try testing.expectError(error.CanonicalDocumentTooLarge, canonical.parseLegacyDocument(allocator, input, .{
+        .max_bytes = input.len,
+        .max_tokens = 7,
+    }));
+}

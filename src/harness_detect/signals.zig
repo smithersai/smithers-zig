@@ -3,16 +3,17 @@ const std = @import("std");
 const detect = @import("../harness_detect.zig");
 const json = @import("../rpc/json.zig");
 const display = @import("display.zig");
+const object_order = @import("../bounded_json/object_order.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
 
-const Signal = struct { status: detect.Status = .@"binary-only", account: ?detect.Account = null };
+pub const Signal = struct { status: detect.Status = .@"binary-only", account: ?detect.Account = null };
 
-pub fn readSignal(owned: Allocator, allocator: Allocator, io: Io, host: detect.HarnessHost, id: detect.Id) detect.Error!Signal {
+pub fn readSignal(owned: Allocator, allocator: Allocator, io: Io, host: detect.HarnessHost, id: detect.Id, account_files: bool) detect.Error!Signal {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const reader: Reader = .{ .scratch = arena.allocator(), .owned = owned, .host = host, .io = io };
+    const reader: Reader = .{ .scratch = arena.allocator(), .owned = owned, .host = host, .io = io, .account_files = account_files };
     return switch (id) {
         .claude => reader.claude(),
         .codex => reader.codex(),
@@ -34,6 +35,7 @@ const Reader = struct {
     owned: Allocator,
     host: detect.HarnessHost,
     io: Io,
+    account_files: bool,
 
     fn join(reader: Reader, parts: []const []const u8) Allocator.Error![]const u8 {
         return detect.path(reader.scratch, reader.host.pathKind(), parts);
@@ -51,7 +53,7 @@ const Reader = struct {
     }
 
     fn exists(reader: Reader, path: []const u8) detect.Error!bool {
-        if (!detect.absolute(reader.host.pathKind(), reader.host.home)) return false;
+        if (!reader.account_files) return false;
         const is_account = reader.host.account_is_file orelse reader.host.is_file;
         return is_account(reader.host.context, reader.io, path) catch |err| switch (err) {
             error.HostUnavailable => false,
@@ -60,7 +62,7 @@ const Reader = struct {
     }
 
     fn read(reader: Reader, path: []const u8) detect.Error!Json {
-        if (!detect.absolute(reader.host.pathKind(), reader.host.home)) return .null;
+        if (!reader.account_files) return .null;
         const text = reader.host.read_text(reader.host.context, reader.scratch, reader.io, path, detect.credential_max_bytes) catch |err| switch (err) {
             error.HostUnavailable => return .null,
             error.OutOfMemory, error.Canceled => |host_error| return host_error,
@@ -85,9 +87,12 @@ const Reader = struct {
         const auth = try reader.read(try reader.join(&.{ root, "auth.json" }));
         const tokens = field(auth, "tokens");
         const id_token = string(field(tokens, "id_token"));
-        const claims = try decodeJwt(reader.scratch, id_token);
-        const email = string(field(claims, "email"));
-        if (nonEmpty(email)) return reader.signed(email, "");
+        if (try detect.decodeJwtClaims(reader.scratch, id_token)) |decoded| {
+            var claims = decoded;
+            defer claims.deinit();
+            const email = string(claims.object.get("email") orelse .null);
+            if (nonEmpty(email)) return reader.signed(email, "");
+        }
         if (nonEmpty(id_token) or nonEmpty(string(field(tokens, "access_token")))) return .{ .status = .@"signed-in" };
         if (nonEmpty(string(field(auth, "OPENAI_API_KEY")))) return key("auth.json OPENAI_API_KEY");
         return reader.envKey(&.{"OPENAI_API_KEY"}) orelse .{};
@@ -118,12 +123,14 @@ const Reader = struct {
         }
         if (auth == .object) {
             var providers: std.ArrayList([]const u8) = .empty;
-            var iterator = auth.object.iterator();
             var signed_in = false;
-            while (iterator.next()) |entry| {
-                if (!deep(entry.value_ptr.*, 0)) continue;
+            const order = try object_order.indices(reader.scratch, auth.object.keys());
+            defer if (order) |indices| reader.scratch.free(indices);
+            for (0..auth.object.count()) |n| {
+                const i = if (order) |indices| indices[n] else n;
+                if (!deep(auth.object.values()[i], 0)) continue;
                 signed_in = true;
-                const label = try display.sanitize(reader.scratch, entry.key_ptr.*);
+                const label = try display.sanitize(reader.scratch, auth.object.keys()[i]);
                 if (label.len != 0) try providers.append(reader.scratch, label);
             }
             if (signed_in) return reader.signed("", try std.mem.join(reader.scratch, ", ", providers.items));
@@ -232,30 +239,4 @@ fn parse(allocator: Allocator, text: []const u8) Allocator.Error!Json {
         error.OutOfMemory => error.OutOfMemory,
         else => .null,
     };
-}
-
-/// Only use the unverified payload as a display hint. It confers no authority.
-fn decodeJwt(allocator: Allocator, token: []const u8) Allocator.Error!Json {
-    var pieces = std.mem.splitScalar(u8, token, '.');
-    _ = pieces.next() orelse return .null;
-    const payload = pieces.next() orelse return .null;
-    if (payload.len == 0 or payload.len > detect.credential_max_bytes) return .null;
-    const normalized = try allocator.alloc(u8, payload.len);
-    var length: usize = 0;
-    for (payload) |byte| {
-        if (std.mem.findScalar(u8, " \t\n\r\x0c", byte) != null) continue;
-        normalized[length] = switch (byte) {
-            '-' => '+',
-            '_' => '/',
-            else => byte,
-        };
-        length += 1;
-    }
-    const data = normalized[0..length];
-    const decoder = if (std.mem.endsWith(u8, data, "=")) std.base64.standard.Decoder else std.base64.standard_no_pad.Decoder;
-    const size = decoder.calcSizeForSlice(data) catch return .null;
-    const bytes = try allocator.alloc(u8, size);
-    decoder.decode(bytes, data) catch return .null;
-    const claims = try parse(allocator, bytes);
-    return if (claims == .object) claims else .null;
 }

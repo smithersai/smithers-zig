@@ -1,6 +1,8 @@
 //! Sanitizes untrusted version and account labels using ECMAScript whitespace.
 const std = @import("std");
+const text_decode = @import("../text_decode.zig");
 const Allocator = std.mem.Allocator;
+pub const version_max_length = 64;
 
 pub fn sanitize(allocator: Allocator, value: []const u8) Allocator.Error![]const u8 {
     if (!std.unicode.utf8ValidateSlice(value)) return "";
@@ -53,26 +55,7 @@ fn control(point: u21) bool {
     };
 }
 
-fn whitespace(point: u21) bool {
-    return switch (point) {
-        9...13, 0x20, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => true,
-        else => false,
-    };
-}
-
-pub fn trim(value: []const u8) []const u8 {
-    const view = std.unicode.Utf8View.init(value) catch return value;
-    var iterator = view.iterator();
-    var start: ?usize = null;
-    var end: usize = 0;
-    while (iterator.nextCodepointSlice()) |part| {
-        const point = std.unicode.utf8Decode(part) catch unreachable;
-        if (whitespace(point)) continue;
-        if (start == null) start = iterator.i - part.len;
-        end = iterator.i;
-    }
-    return value[(start orelse end)..end];
-}
+pub const trim = text_decode.trimWhitespace;
 
 pub fn limit(value: []const u8, max_units: usize) []const u8 {
     const view = std.unicode.Utf8View.init(value) catch return "";
@@ -94,7 +77,7 @@ pub fn version(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const u
         const owned = std.unicode.utf8ValidateSlice(line);
         defer if (owned) allocator.free(clean);
         if (clean.len == 0) continue;
-        return try allocator.dupe(u8, limit(versionSpan(clean) orelse clean, 64));
+        return try allocator.dupe(u8, limit(versionSpan(clean) orelse clean, version_max_length));
     }
     return null;
 }

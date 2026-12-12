@@ -1,6 +1,7 @@
 //! Host-injected detection of the pinned Smithers harness table.
 const std = @import("std");
 const display = @import("harness_detect/display.zig");
+const jwt_claims = @import("harness_detect/jwt_claims.zig");
 const native = @import("harness_detect/native.zig");
 const signals = @import("harness_detect/signals.zig");
 const contract = @import("rpc/local_app.zig");
@@ -10,10 +11,13 @@ const Io = std.Io;
 pub const Error = Allocator.Error || Io.Cancelable;
 pub const HostError = Error || error{HostUnavailable};
 pub const version_timeout_ms = 3000;
+pub const version_max_length = display.version_max_length;
 pub const version_max_output = 8192;
 pub const credential_max_bytes = 256 * 1024;
 pub const parseVersionLine = display.version;
 pub const sanitizeDisplayText = display.sanitize;
+pub const decodeJwtClaims = jwt_claims.decode;
+pub const JwtClaims = jwt_claims.Claims;
 pub const NativeHost = native.Host;
 pub const NativeAccounts = native.AccountReads;
 pub const NativeVersionProcess = native.VersionProcess;
@@ -60,6 +64,16 @@ pub const Account = struct {
         try stream.endObject();
     }
 };
+pub const Signal = signals.Signal;
+pub const OwnedSignal = struct {
+    arena: std.heap.ArenaAllocator,
+    value: Signal,
+
+    pub fn deinit(owned: *OwnedSignal) void {
+        owned.arena.deinit();
+        owned.* = undefined;
+    }
+};
 pub const Models = struct {
     flag: []const []const u8,
     suggestions: []const []const u8 = &.{},
@@ -72,6 +86,13 @@ pub const Detector = struct {
     binary: []const u8,
     launch: []const []const u8,
     models: ?Models = null,
+
+    pub fn signal(detector: Detector, allocator: Allocator, io: Io, host: HarnessHost) Error!OwnedSignal {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const value = try signals.readSignal(arena.allocator(), allocator, io, host, detector.id, true);
+        return .{ .arena = arena, .value = value };
+    }
 };
 pub const kimi_model = "kimi-for-coding/k3";
 pub const cerebras_model = "cerebras/qwen-3.8-27b";
@@ -169,9 +190,10 @@ pub fn detectHarnessesWith(allocator: Allocator, io: Io, host: HarnessHost) Erro
         group.async(io, readVersion, .{ host, io, binary, env, probe });
     }
     try group.await(io);
+    const account_files = absolute(host.pathKind(), host.home);
     for (rows, results) |*row, probe| {
         if (row.binary == null) continue;
-        const outcome = try signals.readSignal(owned, allocator, io, host, row.detector.id);
+        const outcome = try signals.readSignal(owned, allocator, io, host, row.detector.id, account_files);
         row.status = outcome.status;
         row.account = outcome.account;
         if (probe.length) |length| row.version = try display.version(owned, probe.buffer[0..length]);
@@ -262,7 +284,7 @@ fn search(allocator: Allocator, io: Io, host: HarnessHost, inputs: Search, name:
     return null;
 }
 
-const probe_keys = [_][]const u8{
+pub const probe_env_keys = [_][]const u8{
     "HOME", "PATH", "TMPDIR", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_CONFIG",
 };
 
@@ -275,7 +297,7 @@ pub fn probeEnv(allocator: Allocator, source: []const Env, platform: Platform) A
 fn probeEnvironment(allocator: Allocator, source: []const Env, platform: Platform, model_credentials: []const []const u8) Allocator.Error![]const Env {
     var output: std.ArrayList(Env) = .empty;
     try output.append(allocator, .{ .name = "NO_COLOR", .value = "1" });
-    for (probe_keys) |name| {
+    for (probe_env_keys) |name| {
         const is_path = std.mem.eql(u8, name, "PATH");
         const value = lookup(source, name, is_path and platform == .win32) orelse continue;
         if (value.len == 0) continue;
@@ -379,6 +401,7 @@ fn newerVersion(_: void, left: VersionDir, right: VersionDir) bool {
 }
 
 test {
+    _ = jwt_claims;
     _ = @import("harness_detect/conformance.zig");
     _ = @import("harness_detect/native_conformance.zig");
 }

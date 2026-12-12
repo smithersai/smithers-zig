@@ -1,12 +1,12 @@
 //! Provider reset windows and their bounded diagnostic source paths.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const calendar = @import("../triggers/calendar.zig");
 const endpoint = @import("endpoint.zig");
 const framing = @import("framing.zig");
 const object_order = @import("../bounded_json/object_order.zig");
 const route = @import("route.zig");
 const retry = @import("retry.zig");
-const rpc_json = @import("../rpc/json.zig");
 const Json = std.json.Value;
 
 pub const max_body_bytes = 65_536;
@@ -81,11 +81,7 @@ fn parseBody(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.E
     if (text.len == 0 or text.len > max_decoded_bytes) return null;
     // Validate structure before the dynamic parser walks it. The reset walk
     // uses a separate, smaller depth limit so shallow fields can still win.
-    rpc_json.preflight(allocator, text, .{ .max_frame = max_decoded_bytes, .max_depth = 128, .max_tokens = max_body_bytes, .finite_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    return std.json.parseFromSlice(Json, allocator, text, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+    return canonical.parseLegacyDocument(allocator, text, .{ .max_bytes = max_decoded_bytes, .max_depth = 128, .max_tokens = max_body_bytes }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };

@@ -8,6 +8,8 @@ pub const Error = Allocator.Error || error{CanonicalMalformed};
 pub const ProfileError = Error || error{ CanonicalDuplicateMember, CanonicalDocumentTooLarge };
 pub const Profile = struct {
     max_bytes: usize,
+    max_depth: ?usize = null,
+    max_tokens: ?usize = null,
     duplicate_members: enum { use_last, reject } = .use_last,
     preserve_number_lexemes: bool = false,
 };
@@ -32,14 +34,34 @@ pub fn parseLegacyWith(allocator: Allocator, document: []const u8, profile: Prof
 
     var escaped = try Escaped.init(allocator, document);
     defer escaped.deinit(allocator);
-    const rewritten = escaped.document orelse
-        return std.json.parseFromSlice(std.json.Value, allocator, document, options) catch |err| profileError(allocator, document, err);
+    const rewritten = escaped.document orelse document;
+    try checkProfile(allocator, rewritten, profile);
+    if (escaped.document == null) return std.json.parseFromSlice(std.json.Value, allocator, document, options) catch |err| profileError(allocator, document, err);
     var source: LegacyScanner = .{
         .scanner = Scanner.initCompleteInput(allocator, rewritten),
         .remaining = escaped.patches.items,
     };
     defer source.scanner.deinit();
     return std.json.parseFromTokenSource(std.json.Value, allocator, &source, options) catch |err| profileError(allocator, rewritten, err);
+}
+
+fn checkProfile(allocator: Allocator, input: []const u8, profile: Profile) ProfileError!void {
+    if (profile.max_depth == null and profile.max_tokens == null) return;
+    const depth = profile.max_depth orelse std.math.maxInt(usize);
+    const limit = profile.max_tokens orelse std.math.maxInt(usize);
+    var scanner = Scanner.initCompleteInput(allocator, input);
+    defer scanner.deinit();
+    var count: usize = 0;
+    while (true) {
+        const token = scanner.next() catch |err| return convertError(err);
+        switch (token) {
+            .end_of_document => return,
+            .partial_number, .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => continue,
+            else => {},
+        }
+        if (count == limit or scanner.stackHeight() > depth) return error.CanonicalDocumentTooLarge;
+        count += 1;
+    }
 }
 
 fn profileError(allocator: Allocator, document: []const u8, err: anyerror) ProfileError {
