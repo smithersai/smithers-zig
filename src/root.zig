@@ -23,6 +23,7 @@ pub const disaster_recovery_cli = @import("disaster_recovery_cli.zig");
 pub const project_gc = @import("project_gc.zig");
 pub const project_gc_cli = @import("project_gc_cli.zig");
 pub const sqlite = @import("database_sqlite.zig");
+pub const sqlite_file_scope = @import("sqlite_file_scope.zig");
 pub const sqlite_state = @import("sqlite_state.zig");
 pub const postgres = @import("database_postgres.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
@@ -107,6 +108,7 @@ pub const testing = @import("testing.zig");
 pub const time_travel = @import("time_travel.zig");
 pub const trampoline = @import("trampoline.zig");
 pub const triggers = @import("triggers.zig");
+pub const calendar = @import("triggers/calendar.zig");
 pub const tui_headless = @import("tui_headless.zig");
 pub const vibelang_headless = @import("vibelang_headless.zig");
 

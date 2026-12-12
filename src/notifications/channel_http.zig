@@ -26,6 +26,7 @@ pub const Transport = struct {
 
 pub const Native = struct {
     client: *std.http.Client,
+    pin_loopback: bool = false,
 
     pub fn service(native: *Native) Transport {
         return .{ .context = native, .send = send };
@@ -66,12 +67,19 @@ pub const Native = struct {
             if (!headerName(provided.name) or !headerValue(provided.value.reveal())) return error.Unreachable;
             header.* = .{ .name = provided.name, .value = provided.value.reveal() };
         }
+        var unused = if (native.pin_loopback) try native.connectLoopback(io, uri) else null;
+        defer if (unused) |connection| {
+            connection.closing = true;
+            native.client.connection_pool.release(connection, io);
+        };
         var channel = native.client.request(.POST, uri, .{
+            .connection = unused,
             .keep_alive = false,
             .redirect_behavior = .unhandled,
             .headers = .{ .authorization = .omit, .user_agent = .omit, .content_type = .omit, .accept_encoding = .{ .override = "identity" } },
             .extra_headers = headers,
         }) catch |err| return transportError(err);
+        unused = null;
         defer channel.deinit();
         channel.transfer_encoding = .{ .content_length = request.body.len };
         var content: [4096]u8 = undefined;
@@ -100,6 +108,45 @@ pub const Native = struct {
             },
         };
         return response;
+    }
+
+    fn connectLoopback(native: *const Native, io: Io, uri: std.Uri) Error!?*std.http.Client.Connection {
+        const component = uri.host orelse return error.Unreachable;
+        const host = switch (component) {
+            .raw, .percent_encoded => |name| name,
+        };
+        const named = std.ascii.eqlIgnoreCase(host, "localhost");
+        const ipv6 = std.mem.eql(u8, host, "[::1]");
+        if (!named and !ipv6 and !std.mem.eql(u8, host, "127.0.0.1")) return null;
+        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.Unreachable;
+        if (protocol == .tls) try native.loadRoots(io);
+        var options: std.http.Client.ConnectTcpOptions = .{
+            .host = .{ .bytes = if (ipv6) "::1" else "127.0.0.1" },
+            .port = uri.port orelse if (protocol == .tls) @as(u16, 443) else 80,
+            .protocol = protocol,
+            .proxied_host = .{ .bytes = if (ipv6) "::1" else host },
+        };
+        return native.client.connectTcpOptions(options) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |cause| return cause,
+            else => fallback: {
+                if (!named) return error.Unreachable;
+                options.host = .{ .bytes = "::1" };
+                break :fallback native.client.connectTcpOptions(options) catch |cause| return transportError(cause);
+            },
+        };
+    }
+
+    fn loadRoots(native: *const Native, io: Io) Error!void {
+        const client = native.client;
+        try client.ca_bundle_lock.lock(io);
+        defer client.ca_bundle_lock.unlock(io);
+        if (client.now != null) return;
+        const now = Io.Clock.real.now(io);
+        var roots: std.crypto.Certificate.Bundle = .empty;
+        defer roots.deinit(client.allocator);
+        roots.rescan(client.allocator, io, now) catch |err| return transportError(err);
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &roots);
+        client.now = now;
     }
 };
 
