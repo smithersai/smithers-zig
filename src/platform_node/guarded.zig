@@ -10,6 +10,7 @@ const mutation = @import("metadata_mutation.zig");
 const publication = @import("publication.zig");
 const removal = @import("removal.zig");
 const directory_rename = @import("directory_rename.zig");
+const directory_create = @import("directory_create.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -61,11 +62,38 @@ pub const GuardedFileSystem = struct {
     mutator: mutation.Port = .native,
     renamer: Rename = .native,
     remover: removal.Remover = .native,
+    directory_creator: DirectoryCreator = .native,
     directory_sync: publication.DirectorySync = .native,
     observer: ?publication.Observer = null,
 
     pub const DirectoryRenameAuthority = directory_rename.Authority;
     pub const DirectoryRenamePolicy = directory_rename.PolicySource;
+    pub const MakeDirectoryOptions = directory_create.Options;
+    pub const DirectoryCreator = directory_create.Creator;
+    pub const DirectoryCreationIsolation = directory_create.Isolation;
+    pub const DirectoryCreation = directory_create.Report;
+    pub const DirectoryCreationError = directory_create.Error;
+    pub const DirectoryRecovery = directory_create.Recovery;
+
+    pub fn makeDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8, options: MakeDirectoryOptions) DirectoryCreationError!DirectoryCreation {
+        return service.creation().make(allocator, io, name, options);
+    }
+
+    pub fn recoverDirectory(service: GuardedFileSystem, allocator: Allocator, io: Io, evidence: *const DirectoryRecovery) DirectoryCreationError!void {
+        return service.creation().recover(allocator, io, evidence);
+    }
+
+    fn creation(service: GuardedFileSystem) directory_create.Service {
+        return .{
+            .root = service.root,
+            .ceiling = service.ceiling,
+            .grants = service.grants,
+            .probe = service.probe,
+            .creator = service.directory_creator,
+            .directory_sync = service.directory_sync,
+            .observer = service.observer,
+        };
+    }
 
     pub fn stat(service: GuardedFileSystem, allocator: Allocator, io: Io, name: []const u8) Error!metadata.Info {
         const path = try service.absolute(allocator, name);
