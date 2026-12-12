@@ -74,6 +74,21 @@ pub const State = struct {
     retryOf: ?RetryOrigin = null,
     retryDigest: ?[]const u8 = null,
 
+    /// Checks inherited outputs before they feed a dispatch or another retry.
+    pub fn verifyRetryPrefix(state: State, allocator: Allocator, digest: crypto.Digest, id: []const u8, compiled: plan.Plan) RuntimeError!void {
+        const origin = state.retryOf orelse {
+            if (state.retryDigest != null) return error.InvalidRunState;
+            return;
+        };
+        const length = for (compiled.nodes, 0..) |node, index| {
+            if (same(node.id, origin.step)) break index;
+        } else return error.InvalidRunState;
+        if (state.settled.len < length or same(origin.runId, id)) return error.InvalidRunState;
+        const seed: RetrySeed = .{ .origin = origin, .settled = state.settled[0..length] };
+        const fingerprint = try seed.fingerprint(allocator, digest);
+        if (!same(state.retryDigest orelse return error.InvalidRunState, &fingerprint)) return error.InvalidRunState;
+    }
+
     pub fn jsonStringify(state: State, writer: *std.json.Stringify) std.Io.Writer.Error!void {
         try writer.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |field| {
@@ -295,15 +310,7 @@ pub const Runtime = struct {
         }
         if (terminal(state.status)) return state.status;
         if (state.settled.len > compiled.nodes.len or runtime.lease_ms <= 0) return error.InvalidRunState;
-        if (state.retryOf) |origin| {
-            const length = for (compiled.nodes, 0..) |node, index| {
-                if (same(node.id, origin.step)) break index;
-            } else return error.InvalidRunState;
-            if (state.settled.len < length or same(origin.runId, id)) return error.InvalidRunState;
-            const seed: RetrySeed = .{ .origin = origin, .settled = state.settled[0..length] };
-            const fingerprint = try seed.fingerprint(runtime.allocator, runtime.digest);
-            if (!same(state.retryDigest orelse return error.InvalidRunState, &fingerprint)) return error.InvalidRunState;
-        }
+        try state.verifyRetryPrefix(runtime.allocator, runtime.digest, id, compiled);
         const now = try runtime.clock.now(runtime.io);
         if (state.waiting) |waiting| {
             const due = waiting.wakeAt orelse return .suspended;

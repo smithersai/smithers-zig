@@ -430,6 +430,8 @@ const Operation = struct {
         if (!std.mem.eql(u8, &plan.digest.text(), state.planDigest) or !std.mem.eql(u8, plan.flow, state.flowName) or
             !std.mem.eql(u8, &payload_digest, state.payloadDigest) or state.settled.len > plan.nodes.len)
             return op.reject(error.LaunchFailed, requested.run_id);
+        state.verifyRetryPrefix(op.arena, op.store.digest, requested.run_id, plan) catch |err|
+            return op.reject(admissionError(err), requested.run_id);
         const ceiling = state.capabilityCeilings orelse return op.reject(error.LaunchFailed, requested.run_id);
         const index = findRetryNode(plan.nodes, state, requested.step) catch |err| {
             op.result = .{ .fail = .{ .InvalidInput = switch (err) {
