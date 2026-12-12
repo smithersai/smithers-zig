@@ -5,6 +5,8 @@ const effects = @import("action_implementations.zig");
 const action_plan = @import("action_plan.zig");
 const action_payload = @import("action_payload.zig");
 pub const Key = @import("action_key.zig");
+pub const AttemptBounds = @import("action_bounds.zig");
+pub const AttemptTimedOut = AttemptBounds.AttemptTimedOut;
 const engine = @import("engine.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
@@ -37,6 +39,7 @@ pub const Declaration = struct {
     has_idempotency_key: bool = false,
     idempotency_key: ?Key.IdempotencyKey = null,
     retry_policy: ?retry_policy.RetryPolicy = null,
+    bounds: AttemptBounds.Bounds = .{},
     nondeterministic: bool = false,
     payload: Codec,
     success: Codec,
@@ -97,6 +100,7 @@ pub const Declaration = struct {
     fn validate(declaration: Declaration) Error!void {
         if (declaration.name.len == 0 or !std.unicode.utf8ValidateSlice(declaration.name)) return error.InvalidActionDeclaration;
         if (declaration.retry_policy) |policy| policy.validate() catch return error.InvalidActionDeclaration;
+        declaration.bounds.validate() catch return error.InvalidActionDeclaration;
         if (declaration.implementation_version) |version| {
             if (version.len == 0 or !std.unicode.utf8ValidateSlice(version)) return error.InvalidActionDeclaration;
         }
@@ -156,6 +160,7 @@ pub const Catalog = struct {
             .action_name = selected.name,
             .idempotency_key = selected.keyed(),
             .configured_policy = selected.retry_policy,
+            .bounds = selected.bounds,
             .invocation = if (selected.idempotency_key != null or !selected.has_idempotency_key) selected.identity() else null,
             .outcome_codec = if (selected.success.validate_recorded) |validate| .{ .context = selected.success.context, .validate = validate } else null,
             .writes = if (selected.has_effect_envelope) writes else null,

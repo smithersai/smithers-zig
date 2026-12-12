@@ -9,6 +9,7 @@ const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
 pub const action_retry = @import("engine_retry.zig");
 pub const action_replay = @import("action_replay.zig");
+const action_bounds = @import("action_bounds.zig");
 const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,6 +74,7 @@ pub const State = struct {
     result: ?Json = null,
     failure: ?Json = null,
     defect: ?Json = null,
+    lastAttemptTimeout: ?Json = null,
     attempt: u64 = 1,
     firstAttemptAt: ?i64 = null,
     leaseUntil: ?i64 = null,
@@ -113,7 +115,7 @@ pub const State = struct {
             } else if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
                 std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest") or
                 std.mem.eql(u8, field, "environmentDigest") or std.mem.eql(u8, field, "defect") or
-                std.mem.eql(u8, field, "actionInvocationKey"))
+                std.mem.eql(u8, field, "actionInvocationKey") or std.mem.eql(u8, field, "lastAttemptTimeout"))
             {
                 if (value != null) {
                     try writer.objectField(field);
@@ -173,6 +175,7 @@ pub const ActionRequest = struct {
     fence: ?DispatchFence = null,
     dispatch: ?plan_dispatch.Dispatch = null,
     invocation_key: ?keys.StoredKey = null,
+    heartbeat: action_bounds.Heartbeat = .{},
 };
 
 pub const DispatchFence = struct { owner: ownership.OwnerId, revision: u64 };
@@ -484,7 +487,7 @@ pub const Runtime = struct {
         state.waiting = null;
         state.leaseUntil = lease;
         const revision = try runtime.persist(id, execution.revision, state.*);
-        const outcome = try runtime.actions.run(runtime.actions.context, arena, runtime.io, .{
+        const request: ActionRequest = .{
             .execution_id = id,
             .step = node,
             .attempt = state.attempt,
@@ -495,10 +498,20 @@ pub const Runtime = struct {
             .authority = authority,
             .dispatch = dispatch_identity,
             .invocation_key = invocation_key,
-        });
-        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, declaration.choice, reusable);
+        };
+        const bounded = try action_bounds.run(runtime.io, declaration.bounds, runAction, .{ runtime.actions, arena, runtime.io, request });
+        switch (bounded) {
+            .complete => |outcome| try runtime.recordOutcome(arena, state, try outcome, compiled.nodes.len, declaration.choice, reusable),
+            .expired => |expiry| try runtime.recordTimeout(arena, state, node, declaration, expiry),
+        }
         _ = try runtime.persist(id, revision, state.*);
         return state.status;
+    }
+
+    fn runAction(actions: Actions, arena: Allocator, io: std.Io, incoming: ActionRequest, heartbeat: action_bounds.Heartbeat) RuntimeError!ActionOutcome {
+        var request = incoming;
+        request.heartbeat = heartbeat;
+        return actions.run(actions.context, arena, io, request);
     }
 
     fn pinInvocation(runtime: Runtime, arena: Allocator, id: []const u8, node: *const plan.PlanNode, state: *State, selection: action_retry.Selection) RuntimeError!?keys.StoredKey {
@@ -529,10 +542,7 @@ pub const Runtime = struct {
     }
 
     fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize, retries: action_retry.Choice, reusable: ?keys.StoredKey) RuntimeError!void {
-        state.leaseUntil = null;
-        state.waiting = null;
-        state.resumeValue = null;
-        state.hasResumeValue = false;
+        clearAttemptWait(state);
         switch (outcome) {
             .success => |value| {
                 try validateJson(runtime.allocator, value);
@@ -544,27 +554,16 @@ pub const Runtime = struct {
                 state.attempt = 1;
                 state.firstAttemptAt = null;
                 state.actionInvocationKey = null;
+                state.lastAttemptTimeout = null;
                 state.status = if (settled.len == count) .completed else .pending;
                 if (state.status == .completed) state.result = value;
             },
             .failure => |failure| {
                 try validateJson(runtime.allocator, failure);
-                const now = try runtime.clock.now(runtime.io);
-                const elapsed = now -| (state.firstAttemptAt orelse now);
-                switch (try retries.decide(state.attempt, failure, @floatFromInt(@max(elapsed, 0)), runtime.random)) {
-                    .give_up => {
-                        state.status = .failed;
-                        state.failure = failure;
-                    },
-                    .retry_after => |delay| {
-                        const next = std.math.add(u64, state.attempt, 1) catch return error.InvalidRunState;
-                        if (retries.refusal(next)) |refusal| return recordRetryRefusal(arena, state, refusal);
-                        if (delay >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) return error.InvalidClock;
-                        const wake_at = std.math.add(i64, now, @intFromFloat(@ceil(delay))) catch return error.InvalidClock;
-                        state.status = .suspended;
-                        state.waiting = .{ .reason = "retry", .wakeAt = wake_at };
-                        state.attempt = next;
-                    },
+                state.lastAttemptTimeout = null;
+                if (!try runtime.reschedule(arena, state, retries, failure)) {
+                    state.status = .failed;
+                    state.failure = failure;
                 }
             },
             .park => |wait| {
@@ -575,6 +574,53 @@ pub const Runtime = struct {
         }
     }
 
+    fn recordTimeout(runtime: Runtime, arena: Allocator, state: *State, node: *const plan.PlanNode, declaration: action_retry.Selection, expiry: @FieldType(action_bounds.Result(RuntimeError!ActionOutcome), "expired")) RuntimeError!void {
+        const ms = switch (expiry.bound) {
+            .attempt => declaration.bounds.attempt_ms,
+            .heartbeat => declaration.bounds.heartbeat_ms,
+        } orelse return error.InvalidRunState;
+        const timeout: action_bounds.AttemptTimedOut = .{
+            .action_name = declaration.name orelse node.id,
+            .attempt = std.math.cast(u53, state.attempt) orelse return error.InvalidRunState,
+            .bound = expiry.bound,
+            .timeout_ms = std.math.cast(u53, ms) orelse return error.InvalidRunState,
+        };
+        const defect = try timeout.wire(arena);
+        const cleanup: ?TimeoutCleanup = if (expiry.body) |outcome|
+            if (outcome == .failure) .{ .failure = outcome.failure } else null
+        else |err| if (err == error.Canceled) null else .{ .defect = @errorName(err) };
+        if (cleanup) |reason| {
+            if (reason == .failure) try validateJson(runtime.allocator, reason.failure);
+            applyActionDefect(state, try timeoutCause(arena, defect, reason));
+            return;
+        }
+        clearAttemptWait(state);
+        if (!try runtime.reschedule(arena, state, declaration.choice, defect)) {
+            applyActionDefect(state, defect);
+        } else if (state.status == .suspended) {
+            state.lastAttemptTimeout = defect;
+        }
+    }
+
+    fn reschedule(runtime: Runtime, arena: Allocator, state: *State, retries: action_retry.Choice, failure: Json) RuntimeError!bool {
+        const now = try runtime.clock.now(runtime.io);
+        const elapsed = now -| (state.firstAttemptAt orelse now);
+        const decision = try retries.decide(state.attempt, failure, @floatFromInt(@max(elapsed, 0)), runtime.random);
+        if (decision == .give_up) return false;
+        const next = std.math.add(u64, state.attempt, 1) catch return error.InvalidRunState;
+        if (retries.refusal(next)) |refusal| {
+            try recordRetryRefusal(arena, state, refusal);
+            return true;
+        }
+        const delay = decision.retry_after;
+        if (delay >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) return error.InvalidClock;
+        const wake_at = std.math.add(i64, now, @intFromFloat(@ceil(delay))) catch return error.InvalidClock;
+        state.status = .suspended;
+        state.waiting = .{ .reason = "retry", .wakeAt = wake_at };
+        state.attempt = next;
+        return true;
+    }
+
     fn persist(runtime: Runtime, id: []const u8, expected: ?u64, state: State) RuntimeError!u64 {
         const bytes = std.json.Stringify.valueAlloc(runtime.allocator, state, .{}) catch return error.OutOfMemory;
         defer runtime.allocator.free(bytes);
@@ -583,6 +629,28 @@ pub const Runtime = struct {
         return revision;
     }
 };
+
+const TimeoutCleanup = union(enum) { failure: Json, defect: []const u8 };
+
+fn timeoutCause(arena: Allocator, timeout: Json, cleanup: TimeoutCleanup) Allocator.Error!Json {
+    const wire = @import("plan/wire.zig");
+    const reasons = try wire.array(arena, 2);
+    reasons.array.items[0] = try wire.object(arena, &.{
+        .{ .name = "_tag", .value = wire.str("Die") },
+        .{ .name = "defect", .value = timeout },
+    });
+    reasons.array.items[1] = switch (cleanup) {
+        .failure => |value| try wire.object(arena, &.{
+            .{ .name = "_tag", .value = wire.str("Fail") },
+            .{ .name = "error", .value = value },
+        }),
+        .defect => |name| try wire.object(arena, &.{
+            .{ .name = "_tag", .value = wire.str("Die") },
+            .{ .name = "defect", .value = wire.str(name) },
+        }),
+    };
+    return wire.object(arena, &.{.{ .name = "reasons", .value = reasons }});
+}
 
 fn actionIdentityError(err: @import("action_key.zig").Error) RuntimeError {
     return switch (err) {
@@ -597,7 +665,12 @@ fn recordRetryRefusal(arena: Allocator, state: *State, refusal: action_retry.Irr
 
 fn applyActionDefect(state: *State, defect: Json) void {
     state.defect = defect;
+    state.lastAttemptTimeout = null;
     state.status = .failed;
+    clearAttemptWait(state);
+}
+
+fn clearAttemptWait(state: *State) void {
     state.leaseUntil = null;
     state.waiting = null;
     state.resumeValue = null;

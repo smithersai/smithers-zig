@@ -287,3 +287,121 @@ test "configured retry policy overrides the transient default and refuses a seco
         }
     }
 }
+
+test "durable attempt bounds retry a clean timeout only when policy allows it" {
+    const Fixture = struct {
+        now: i64 = 500,
+        calls: usize = 0,
+        mode: enum { recover, expire, cleanup } = .recover,
+
+        fn dispatch(pointer: ?*anyopaque, _: Allocator, io: Io, invocation: engine.ActionRequest) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(pointer.?));
+            fixture.calls += 1;
+            if (fixture.mode == .recover and invocation.attempt == 2) return .{ .success = .{ .integer = 10 } };
+            var never: Io.Event = .unset;
+            never.wait(io) catch |err| switch (err) {
+                error.Canceled => return if (fixture.mode == .cleanup) error.ActionDispatchFailed else error.Canceled,
+            };
+            return error.ActionDispatchFailed;
+        }
+
+        fn encode(_: ?*anyopaque, _: Allocator, _: Io, value: Json) engine.RuntimeError!Json {
+            return value;
+        }
+
+        fn nowMillis(pointer: ?*anyopaque, _: Io) i64 {
+            const fixture: *const @This() = @ptrCast(@alignCast(pointer.?));
+            return fixture.now;
+        }
+
+        fn observe(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var fixture: Fixture = .{};
+    const codec: action.Codec = .{ .identity = .null, .context = null, .apply = Fixture.encode };
+    const timeout = action.AttemptTimedOut.tag;
+    const declaration: action.Declaration = .{
+        .name = "Timeout/native",
+        .implementation_version = "1",
+        .idempotency_key = .{ .string = "work" },
+        .bounds = .{ .attempt_ms = 80 },
+        .retry_policy = .{
+            .initial_ms = 7,
+            .factor = 1,
+            .max_ms = 7,
+            .max_attempts = 2,
+            .retryable = &.{.{ .tag = timeout }},
+        },
+        .payload = codec,
+        .success = codec,
+        .failure = codec,
+    };
+    var declared = [1]action.Declaration{declaration};
+    var catalog: action.Catalog = .{ .items = &declared };
+    var draft: std.heap.ArenaAllocator = .init(allocator);
+    defer draft.deinit();
+    const node = try declaration.call(draft.allocator(), "bound", .null);
+    var compiled = try plan.compile(allocator, .standard, .{ .plan_id = "timeout", .flow = "Timeout/host", .nodes = &.{node} });
+    defer compiled.deinit();
+    var faults = try fault.Registry.initFlow(allocator, io);
+    defer faults.deinit();
+    var random = std.Random.DefaultPrng.init(0);
+    const runtime: engine.Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = store.service(),
+        .actions = .{ .context = &fixture, .run = Fixture.dispatch },
+        .clock = .{ .context = &fixture, .now_ms = Fixture.nowMillis },
+        .digest = .standard,
+        .random = random.random(),
+        .policy = .{ .initial_ms = 1, .factor = 1, .max_ms = 1, .max_attempts = 1 },
+        .observer = .{ .context = null, .transition = Fixture.observe },
+        .transient_retries = catalog.transientRetries(&faults),
+    };
+    try std.testing.expectEqual(.pending, try runtime.admit("timeout-recover", compiled, .null));
+    try std.testing.expectEqual(.suspended, try runtime.advance("timeout-recover", compiled));
+    var scheduled = try runtime.poll("timeout-recover");
+    defer scheduled.deinit();
+    try std.testing.expectEqual(507, scheduled.state.waiting.?.wakeAt.?);
+    try std.testing.expectEqualStrings(timeout, scheduled.state.lastAttemptTimeout.?.object.get("_tag").?.string);
+    try std.testing.expectEqual(1, scheduled.state.lastAttemptTimeout.?.object.get("attempt").?.integer);
+    try std.testing.expect(scheduled.state.failure == null and scheduled.state.defect == null);
+    fixture.now = 507;
+    try std.testing.expectEqual(.completed, try runtime.advance("timeout-recover", compiled));
+    try std.testing.expectEqual(2, fixture.calls);
+
+    fixture.mode = .expire;
+    try std.testing.expectEqual(.pending, try runtime.admit("timeout-exhaust", compiled, .null));
+    try std.testing.expectEqual(.suspended, try runtime.advance("timeout-exhaust", compiled));
+    fixture.now += 7;
+    try std.testing.expectEqual(.failed, try runtime.advance("timeout-exhaust", compiled));
+    var expired = try runtime.poll("timeout-exhaust");
+    defer expired.deinit();
+    const terminal = expired.state.defect.?.object;
+    try std.testing.expectEqualStrings(timeout, terminal.get("_tag").?.string);
+    try std.testing.expectEqualStrings("Action \"Timeout/native\" attempt 2 ran past 80ms", terminal.get("message").?.string);
+    try std.testing.expectEqual(80, terminal.get("timeoutMs").?.integer);
+    try std.testing.expectEqual(4, fixture.calls);
+
+    fixture.mode = .cleanup;
+    try std.testing.expectEqual(.pending, try runtime.admit("timeout-cleanup", compiled, .null));
+    try std.testing.expectEqual(.failed, try runtime.advance("timeout-cleanup", compiled));
+    var refused = try runtime.poll("timeout-cleanup");
+    defer refused.deinit();
+    const reasons = refused.state.defect.?.object.get("reasons").?.array.items;
+    try std.testing.expectEqual(2, reasons.len);
+    try std.testing.expectEqualStrings(timeout, reasons[0].object.get("defect").?.object.get("_tag").?.string);
+    try std.testing.expectEqualStrings("ActionDispatchFailed", reasons[1].object.get("defect").?.string);
+    try std.testing.expectEqual(5, fixture.calls);
+
+    fixture.mode = .expire;
+    declared[0].retry_policy = null;
+    try std.testing.expectEqual(.pending, try runtime.admit("timeout-default", compiled, .null));
+    try std.testing.expectEqual(.failed, try runtime.advance("timeout-default", compiled));
+    try std.testing.expectEqual(6, fixture.calls);
+}

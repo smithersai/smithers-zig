@@ -1,5 +1,6 @@
 //! Durable retry policy selection for the pinned FlowEngine dispatcher.
 const std = @import("std");
+const bounds = @import("action_bounds.zig");
 const action_key = @import("action_key.zig");
 const replay = @import("action_replay.zig");
 const fault = @import("flow_fault.zig");
@@ -8,7 +9,7 @@ const retry = @import("retry_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-pub const Error = Allocator.Error || Io.Cancelable || error{InvalidRetryDeclaration};
+pub const Error = Allocator.Error || bounds.Error || error{InvalidRetryDeclaration};
 
 pub const IrreversibleRetryRequiresIdempotencyKey = struct {
     pub const tag = "@smthrs/flow/IrreversibleRetryRequiresIdempotencyKey";
@@ -33,6 +34,7 @@ pub const Declaration = struct {
     action_name: ?[]const u8 = null,
     idempotency_key: bool = false,
     configured_policy: ?retry.RetryPolicy = null,
+    bounds: bounds.Bounds = .{},
     invocation: ?action_key.ActionIdentity = null,
     outcome_codec: ?replay.Codec = null,
     /// Null means the action did not declare an effect envelope.
@@ -58,8 +60,11 @@ pub const Defaults = struct {
     pub fn resolve(defaults: Defaults, allocator: Allocator, io: Io, node: *const plan.PlanNode) Error!Selection {
         const declared = try defaults.declaration(defaults.context, allocator, io, node) orelse return .{ .choice = .disabled };
         if (declared.configured_policy) |policy| policy.validate() catch return error.InvalidRetryDeclaration;
+        try declared.bounds.validate();
         return .{
             .choice = defaults.policyFor(declared, node),
+            .name = declared.action_name,
+            .bounds = declared.bounds,
             .invocation = declared.invocation,
             .outcome_codec = declared.outcome_codec,
         };
@@ -80,6 +85,8 @@ pub const Defaults = struct {
 
 pub const Selection = struct {
     choice: Choice,
+    name: ?[]const u8 = null,
+    bounds: bounds.Bounds = .{},
     invocation: ?action_key.ActionIdentity = null,
     outcome_codec: ?replay.Codec = null,
 };
