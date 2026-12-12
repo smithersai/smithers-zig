@@ -132,7 +132,12 @@ const Viewer = struct {
                 .again => continue,
                 .end => {
                     if (try viewer.mayRead(io) == .ended) return .{ .ended = .closed };
-                    return error.DriverFailed;
+                    if (!viewer.existing.drain_after_end) return error.DriverFailed;
+                    // Last-slave close is observable before the owned child
+                    // has an exit receipt. Keep the terminal scope live.
+                    const remaining = until.durationFromNow(io).raw.nanoseconds;
+                    if (remaining <= 0) return .pending;
+                    try io.sleep(.fromNanoseconds(@min(remaining, std.time.ns_per_ms)), .awake);
                 },
                 .bytes => |count| {
                     errdefer @memset(buffer[0..count], 0);

@@ -159,8 +159,16 @@ pub const Session = struct {
         if (session.result != null or (session.child.observe(io, false) catch |err| return mapProof(err)) != null) return .ended;
         if (session.phase == .stopped) return error.ChildIdentityMismatch;
         session.child.verifyTerminal(master) catch |err| {
-            // Terminal disassociation may race the exit observation.
-            if ((session.child.observe(io, false) catch |failure| return mapProof(failure)) != null) return .ended;
+            // A Linux session leader can lose the tty during exit before it
+            // becomes waitable. Only a receipt from the exact pidfd permits
+            // replay after that disassociation.
+            const until: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(50) });
+            while (true) {
+                if ((session.child.observe(io, false) catch |failure| return mapProof(failure)) != null) return .ended;
+                const remaining = until.durationFromNow(io).raw.nanoseconds;
+                if (remaining <= 0) break;
+                try io.sleep(.fromNanoseconds(@min(remaining, std.time.ns_per_ms)), .awake);
+            }
             return mapProof(err);
         };
         return .active;

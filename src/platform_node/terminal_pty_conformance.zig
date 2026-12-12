@@ -274,3 +274,54 @@ test "existing POSIX PTY attaches to its owned child, reads and writes bytes, re
     try std.testing.expect(!existing.in_use.load(.acquire));
     try std.testing.expect((try owner.check(owner.context, io, id, identity, pair.master)) == .active);
 }
+
+test "terminal multiplexer keeps one attached POSIX PTY and independent viewer offsets" {
+    if (comptime !native.supported) return error.SkipZigTest;
+    const mux = terminal.multiplexer;
+    const pair = try Pair.init();
+    defer pair.close();
+    var child = try Child.start(pair);
+    defer child.stop() catch |err| std.log.err("stopping fixture PTY child: {t}", .{err});
+    const identity: terminal.Identity = .{ .pid = @intCast(child.pid), .birth = @splat(7) };
+    const request: terminal.Request = .{ .id = id, .child = identity, .size = .{ .cols = 80, .rows = 24 } };
+    var policy: Policy = .{ .owner = &child };
+    const authorizer: terminal.Authorizer = .{ .context = &policy, .check = Policy.grant };
+    var existing: pty.Existing = .{
+        .master = pair.master,
+        .id = id,
+        .child = identity,
+        .owner = .{ .context = &policy, .check = Policy.prove },
+        .authorizer = authorizer,
+    };
+    const principal: mux.Principal = @splat(0x53);
+    var hub = try mux.Session.init(allocator, io, existing.driver(), authorizer, request, .{ .principal = principal, .incarnation = @splat(0x50) }, .{ .capacity = 8 });
+    defer _ = hub.deinit(io) catch unreachable;
+    const first = try hub.attach(io, id, .{ .principal = principal, .authorizer = authorizer }, .beginning);
+    defer hub.detach(io, first);
+    const second = try hub.attach(io, id, .{ .principal = @splat(0x23), .authorizer = authorizer }, .beginning);
+    defer hub.detach(io, second);
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqual(.write, (try hub.next(io, first, &buffer)).ready.access);
+    try std.testing.expectEqual(.read, (try hub.next(io, second, &buffer)).ready.access);
+    try std.testing.expectEqual(6, (try native.write(pair.slave.handle, "shared")).bytes);
+    try std.testing.expectEqual(6, (try hub.pump(io, &buffer, .none)).output);
+    const one = (try hub.next(io, first, buffer[0..2])).output;
+    try std.testing.expectEqualStrings("sh", one.bytes);
+    const checkpoint = try hub.acknowledge(io, first, one.next);
+    hub.detach(io, first);
+    try std.testing.expect(existing.in_use.load(.acquire));
+    const two = (try hub.next(io, second, &buffer)).output;
+    try std.testing.expectEqualStrings("shared", two.bytes);
+    _ = try hub.acknowledge(io, second, two.next);
+    const resumed = try hub.attach(io, id, .{ .principal = principal, .authorizer = authorizer }, .{ .resume_at = checkpoint });
+    defer hub.detach(io, resumed);
+    try std.testing.expectEqual(.write, (try hub.next(io, resumed, &buffer)).ready.access);
+    const tail = (try hub.next(io, resumed, &buffer)).output;
+    try std.testing.expectEqualStrings("ared", tail.bytes);
+    _ = try hub.acknowledge(io, resumed, tail.next);
+    hub.end(io, .slept);
+    try std.testing.expectEqual(.slept, (try hub.next(io, resumed, &buffer)).ended.reason);
+    try std.testing.expectEqual(.slept, (try hub.next(io, second, &buffer)).ended.reason);
+    try std.testing.expect(!existing.in_use.load(.acquire));
+    try std.testing.expect(policy.owner.finish != null);
+}

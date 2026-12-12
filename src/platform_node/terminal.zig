@@ -6,6 +6,7 @@ const transcript_module = @import("terminal_transcript.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const protocol = @import("terminal_protocol.zig");
+pub const multiplexer = @import("terminal_multiplexer.zig");
 pub const Access = protocol.Access;
 pub const Size = protocol.Size;
 pub const EndReason = protocol.EndReason;
@@ -90,6 +91,21 @@ pub const Event = union(enum) {
 
 pub const Frame = union(enum) { binary: []const u8, text: []const u8, unsupported };
 pub const InputResult = enum { accepted, dropped, closed };
+pub const DecodedInput = union(enum) { bytes: []const u8, resize: Size };
+
+pub fn decodeInput(allocator: Allocator, frame: Frame) Error!DecodedInput {
+    return switch (frame) {
+        .unsupported => error.UnsupportedControl,
+        .binary => |bytes| if (bytes.len <= protocol.max_frame_bytes) .{ .bytes = bytes } else error.FrameTooBig,
+        .text => |text| .{ .resize = try protocol.decodeResize(allocator, text) },
+    };
+}
+
+pub const InputGuard = struct {
+    context: *anyopaque,
+    /// Recheck the transport viewer and its ingress lease at delivery.
+    check: *const fn (*anyopaque, Io) Error!bool,
+};
 
 pub const Report = struct {
     bytes_in: u64 = 0,
@@ -199,30 +215,43 @@ pub const Attachment = struct {
             attachment.finish(io, .revoked, .no_access);
             return .closed;
         }
-        const resize: ?Size = switch (frame) {
-            .unsupported => return attachment.refuseFrame(io, .unsupported),
-            .binary => |blob| size: {
-                if (blob.len > protocol.max_frame_bytes) return attachment.refuseFrame(io, .too_big);
-                break :size null;
-            },
-            .text => |text| protocol.decodeResize(allocator, text) catch |err| switch (err) {
-                error.FrameTooBig => return attachment.refuseFrame(io, .too_big),
-                error.UnsupportedControl => return attachment.refuseFrame(io, .unsupported),
-                else => return attachment.fail(io, err),
-            },
+        const decoded = decodeInput(allocator, frame) catch |err| switch (err) {
+            error.FrameTooBig => return attachment.refuseFrame(io, .too_big),
+            error.UnsupportedControl => return attachment.refuseFrame(io, .unsupported),
+            else => return attachment.fail(io, err),
         };
+        return attachment.deliverInput(io, decoded, timeout, permit, null);
+    }
+
+    /// Send validated input for a separately authorized transport viewer. A
+    /// stale viewer lease drops the frame without closing the owner bridge.
+    pub fn guardedInput(attachment: *Attachment, io: Io, decoded: DecodedInput, timeout: Io.Timeout, guard: InputGuard) Error!InputResult {
+        if (attachment.phase == .ready) return .dropped;
+        if (attachment.phase != .active) return .closed;
+        switch (decoded) {
+            .bytes => |bytes| if (bytes.len > protocol.max_frame_bytes) return error.FrameTooBig,
+            .resize => |size| if (!size.valid()) return error.UnsupportedControl,
+        }
+        return attachment.deliverInput(io, decoded, timeout, try attachment.current(io), guard);
+    }
+
+    fn deliverInput(attachment: *Attachment, io: Io, decoded: DecodedInput, timeout: Io.Timeout, permit: Grant, guard: ?InputGuard) Error!InputResult {
         const confirmed = try attachment.checkReadable(io);
         if (confirmed == .deny) return .closed;
         if (permit != .write or confirmed != .write or !std.mem.eql(u8, &permit.write, &confirmed.write)) {
-            if (frame == .binary) attachment.report.bytes_dropped +|= frame.binary.len;
+            if (decoded == .bytes) attachment.report.bytes_dropped +|= decoded.bytes.len;
             return .dropped;
         }
+        if (guard) |current_guard| {
+            if (!try current_guard.check(current_guard.context, io)) return .dropped;
+        }
         const target = attachment.handle orelse return error.DriverFailed;
-        if (resize) |size| {
-            target.resize(target.context, io, confirmed.write, size, timeout) catch |err| return attachment.fail(io, err);
-        } else {
-            target.write(target.context, io, confirmed.write, frame.binary, timeout) catch |err| return attachment.fail(io, err);
-            attachment.report.bytes_in +|= frame.binary.len;
+        switch (decoded) {
+            .resize => |size| target.resize(target.context, io, confirmed.write, size, timeout) catch |err| return attachment.fail(io, err),
+            .bytes => |bytes| {
+                target.write(target.context, io, confirmed.write, bytes, timeout) catch |err| return attachment.fail(io, err);
+                attachment.report.bytes_in +|= bytes.len;
+            },
         }
         return .accepted;
     }
@@ -239,7 +268,7 @@ pub const Attachment = struct {
         attachment.phase = .closed;
     }
 
-    fn current(attachment: Attachment, io: Io) Error!Grant {
+    pub fn current(attachment: Attachment, io: Io) Error!Grant {
         try io.checkCancel();
         const grant = try attachment.authorizer.check(attachment.authorizer.context, io, attachment.request.id, attachment.request.child);
         return if (grant == .write and attachment.access == .read) .read else grant;

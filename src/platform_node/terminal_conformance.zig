@@ -7,6 +7,10 @@ const allocator = std.testing.allocator;
 const io = std.testing.io;
 const Io = std.Io;
 
+test {
+    _ = @import("terminal_multiplexer_conformance.zig");
+}
+
 const session_id = "93fb25d8-da5a-47f1-b212-2fd245a27d5a".*;
 const identity: terminal.Identity = .{ .pid = 823, .birth = @splat(5) };
 const request: terminal.Request = .{ .id = session_id, .child = identity, .size = .{ .cols = 80, .rows = 24 } };
