@@ -15,6 +15,7 @@ const human_turn = @import("human_turn_conformance.zig");
 const action_attempt = @import("action_attempt_conformance.zig");
 const action_boundary = @import("action_boundary_conformance.zig");
 const step_boundary_native = @import("step_boundary_native_conformance.zig");
+const step_boundary_replay = @import("step_boundary_native_replay_conformance.zig");
 const action_compensation = @import("action_compensation_conformance.zig");
 const step_cache_fold = @import("step_cache_fold_conformance.zig");
 const step_cache_publish = @import("step_cache_publish_conformance.zig");
@@ -66,6 +67,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try step_boundary_native.verify(&writer, tmp.dir);
+        try step_boundary_replay.verify(&writer, tmp.dir);
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/approval-race.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
         defer allocator.free(path);
         try approval.runSqliteContention(allocator, io, &dynamic, path);
@@ -129,6 +131,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try step_boundary_native.verify(&writer, tmp.dir);
+        try step_boundary_replay.verify(&writer, tmp.dir);
     }
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
