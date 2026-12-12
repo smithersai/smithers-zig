@@ -10,6 +10,7 @@ const retry = @import("retry_policy.zig");
 pub const action_retry = @import("engine_retry.zig");
 pub const action_replay = @import("action_replay.zig");
 const action_bounds = @import("action_bounds.zig");
+const action_key = @import("action_key.zig");
 const storage = @import("engine_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -448,7 +449,14 @@ pub const Runtime = struct {
             try defaults.resolve(arena, runtime.io, node)
         else
             action_retry.Selection{ .choice = .{ .configured = runtime.policy } };
-        const invocation_key = try runtime.pinInvocation(arena, id, node, state, declaration);
+        const invocation_key = switch (try runtime.pinInvocation(arena, id, node, state, declaration)) {
+            .key => |key| key,
+            .refused => |refusal| {
+                applyActionDefect(state, try refusal.document(arena));
+                _ = try runtime.persist(id, execution.revision, state.*);
+                return state.status;
+            },
+        };
         if (declaration.choice.refusal(state.attempt)) |refusal| {
             try recordRetryRefusal(arena, state, refusal);
             _ = try runtime.persist(id, execution.revision, state.*);
@@ -514,23 +522,37 @@ pub const Runtime = struct {
         return actions.run(actions.context, arena, io, request);
     }
 
-    fn pinInvocation(runtime: Runtime, arena: Allocator, id: []const u8, node: *const plan.PlanNode, state: *State, selection: action_retry.Selection) RuntimeError!?keys.StoredKey {
+    const InvocationAdmission = union(enum) {
+        key: ?keys.StoredKey,
+        refused: action_key.UncanonicalIdempotencyKey,
+    };
+
+    fn pinInvocation(runtime: Runtime, arena: Allocator, id: []const u8, node: *const plan.PlanNode, state: *State, selection: action_retry.Selection) RuntimeError!InvocationAdmission {
         const action = selection.invocation orelse {
             if (state.actionInvocationKey != null) return error.ExecutionIdentityConflict;
-            return null;
+            return .{ .key = null };
         };
-        const scope = action.ordinalScope(arena, runtime.digest, node.id) catch |err| return actionIdentityError(err);
+        var issue: ?keys.KeyDerivationFailure = null;
+        const scope = action.ordinalScopeDiagnosed(arena, runtime.digest, node.id, &issue) catch |err| return actionIdentityRefusal(action.name, err, issue);
         defer arena.free(scope);
         // A static-plan node owns its structural scope and dispatches once
         // within it. Retries and durable wake-ups occupy that same position.
-        const key = action.invocationKey(arena, runtime.digest, id, scope, 1, .v4) catch |err| return actionIdentityError(err);
+        const key = action.invocationKey(arena, runtime.digest, id, scope, 1, .v4) catch |err| return actionIdentityRefusal(action.name, err, null);
         const text = key.text();
         if (state.actionInvocationKey) |saved| {
             if (!same(saved, &text)) return error.ExecutionIdentityConflict;
         } else {
             state.actionInvocationKey = try arena.dupe(u8, &text);
         }
-        return key;
+        return .{ .key = key };
+    }
+
+    fn actionIdentityRefusal(name: []const u8, err: action_key.Error, issue: ?keys.KeyDerivationFailure) RuntimeError!InvocationAdmission {
+        if (action_key.UncanonicalIdempotencyKey.fromDerivation(name, err, issue)) |failure| return .{ .refused = failure };
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.KeyUncomputable,
+        };
     }
 
     fn refuseReplay(runtime: Runtime, arena: Allocator, id: []const u8, execution: *Execution, action: []const u8) RuntimeError!Status {
@@ -650,13 +672,6 @@ fn timeoutCause(arena: Allocator, timeout: Json, cleanup: TimeoutCleanup) Alloca
         }),
     };
     return wire.object(arena, &.{.{ .name = "reasons", .value = reasons }});
-}
-
-fn actionIdentityError(err: @import("action_key.zig").Error) RuntimeError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.KeyUncomputable,
-    };
 }
 
 fn recordRetryRefusal(arena: Allocator, state: *State, refusal: action_retry.IrreversibleRetryRequiresIdempotencyKey) RuntimeError!void {

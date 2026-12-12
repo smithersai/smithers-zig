@@ -1,6 +1,7 @@
 const std = @import("std");
 const action = @import("action_declaration.zig");
 const actions = @import("action_implementations.zig");
+const crypto = @import("crypto.zig");
 const action_plan = @import("action_plan.zig");
 const engine = @import("engine.zig");
 const fault = @import("flow_fault.zig");
@@ -404,4 +405,102 @@ test "durable attempt bounds retry a clean timeout only when policy allows it" {
     try std.testing.expectEqual(.pending, try runtime.admit("timeout-default", compiled, .null));
     try std.testing.expectEqual(.failed, try runtime.advance("timeout-default", compiled));
     try std.testing.expectEqual(6, fixture.calls);
+}
+
+test "authored key refusals settle the pinned defect without exposing input or executing the body" {
+    const Fixture = struct {
+        calls: usize = 0,
+        allocation_hashes: usize = 0,
+        invocation_hashes: usize = 0,
+
+        fn dispatch(pointer: ?*anyopaque, _: Allocator, _: Io, _: engine.ActionRequest) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(pointer.?));
+            fixture.calls += 1;
+            return .{ .success = .null };
+        }
+
+        fn digest(pointer: ?*anyopaque, bytes: []const u8) crypto.DigestError![32]u8 {
+            const fixture: *@This() = @ptrCast(@alignCast(pointer.?));
+            if (std.mem.find(u8, bytes, "\"kind\":\"declaration\"") != null) fixture.allocation_hashes += 1;
+            if (std.mem.find(u8, bytes, "\"kind\":\"invocation\"") != null) {
+                fixture.invocation_hashes += 1;
+                return error.DigestFailed;
+            }
+            return crypto.Digest.standard.hash(bytes);
+        }
+
+        fn encode(_: ?*anyopaque, _: Allocator, _: Io, value: Json) engine.RuntimeError!Json {
+            return value;
+        }
+
+        fn now(_: ?*anyopaque, _: Io) i64 {
+            return 100;
+        }
+
+        fn observe(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    var fixture: Fixture = .{};
+    const codec: action.Codec = .{ .identity = .null, .context = null, .apply = Fixture.encode };
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(allocator);
+    try input.put(allocator, "private_fixture_key", .{ .float = std.math.inf(f64) });
+    var declared = [1]action.Declaration{.{
+        .name = "Uncanonical/native",
+        .tier = .irreversible,
+        .idempotency_key = .{ .object = input },
+        .payload = codec,
+        .success = codec,
+        .failure = codec,
+    }};
+    var catalog: action.Catalog = .{ .items = &declared };
+    var draft: std.heap.ArenaAllocator = .init(allocator);
+    defer draft.deinit();
+    const node = try declared[0].call(draft.allocator(), "derive", .null);
+    var compiled = try plan.compile(allocator, .standard, .{ .plan_id = "refused-key", .flow = "Uncanonical/host", .nodes = &.{node} });
+    defer compiled.deinit();
+    var faults = try fault.Registry.initFlow(allocator, io);
+    defer faults.deinit();
+    var random = std.Random.DefaultPrng.init(0);
+    var digest = crypto.Digest.standard;
+    digest.context = &fixture;
+    digest.sha256_fn = Fixture.digest;
+    const runtime: engine.Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .store = store.service(),
+        .actions = .{ .context = &fixture, .run = Fixture.dispatch },
+        .clock = .{ .context = null, .now_ms = Fixture.now },
+        .digest = digest,
+        .random = random.random(),
+        .policy = .{ .initial_ms = 1, .factor = 1, .max_ms = 1, .max_attempts = 2 },
+        .observer = .{ .context = null, .transition = Fixture.observe },
+        .transient_retries = catalog.transientRetries(&faults),
+    };
+    const ids = [_][]const u8{ "bad-value", "bad-digest" };
+    const messages = [_][]const u8{ "[canonicalization_failed] Infinity cannot be keyed", "[digest_failed] Canonical key material could not be hashed" };
+    for (ids, messages, 0..) |id, message, index| {
+        if (index == 1) input.getPtr("private_fixture_key").?.* = .{ .integer = 1 };
+        try std.testing.expectEqual(.pending, try runtime.admit(id, compiled, .null));
+        try std.testing.expectEqual(.failed, try runtime.advance(id, compiled));
+        try std.testing.expectEqual(.failed, try runtime.advance(id, compiled));
+        var execution = try runtime.poll(id);
+        defer execution.deinit();
+        const state = execution.state;
+        try std.testing.expect(state.failure == null and state.waiting == null and state.actionInvocationKey == null);
+        const refused = state.defect.?.object;
+        try std.testing.expectEqualStrings(action.UncanonicalIdempotencyKey.tag, refused.get("_tag").?.string);
+        try std.testing.expectEqualStrings(action.UncanonicalIdempotencyKey.code, refused.get("code").?.string);
+        try std.testing.expectEqualStrings("Uncanonical/native", refused.get("actionName").?.string);
+        try std.testing.expectEqualStrings("canonicalize_failed", refused.get("reason").?.string);
+        try std.testing.expectEqualStrings("$", refused.get("path").?.string);
+        try std.testing.expectEqualStrings(message, refused.get("message").?.string);
+        try std.testing.expectEqual(0, fixture.calls);
+        try std.testing.expectEqual(index, fixture.allocation_hashes);
+        try std.testing.expectEqual(index, fixture.invocation_hashes);
+    }
 }

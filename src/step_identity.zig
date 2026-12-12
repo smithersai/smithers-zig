@@ -66,6 +66,16 @@ pub fn allocationScope(
     digest: crypto.Digest,
     identity: AllocationIdentity,
 ) IdentityError![]u8 {
+    return allocationScopeDiagnosed(allocator, digest, identity, null);
+}
+
+pub fn allocationScopeDiagnosed(
+    allocator: std.mem.Allocator,
+    digest: crypto.Digest,
+    identity: AllocationIdentity,
+    issue: ?*?keys.KeyDerivationFailure,
+) IdentityError![]u8 {
+    if (issue) |out| out.* = null;
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     const name_len = std.unicode.calcUtf16LeLen(identity.name) catch return error.InvalidIdentity;
@@ -83,7 +93,17 @@ pub fn allocationScope(
             defer fields.deinit(allocator);
             try fields.put(allocator, "kind", .{ .string = "declaration" });
             try fields.put(allocator, "input", .{ .object = object });
-            const key = try keys.deriveKey(allocator, digest, .{ .object = fields });
+            const material: std.json.Value = .{ .object = fields };
+            const key = if (issue) |out| switch (try keys.deriveDetailed(allocator, digest, material)) {
+                .key => |value_key| value_key,
+                .refused => |failure| {
+                    out.* = failure;
+                    return switch (failure.code) {
+                        .digest_failed => error.DigestFailed,
+                        .canonicalization_failed => error.CanonicalizationFailed,
+                    };
+                },
+            } else try keys.deriveKey(allocator, digest, material);
             output.writer.print("/c:{s}", .{&key.text()}) catch return error.OutOfMemory;
         },
     };

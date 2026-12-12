@@ -5,6 +5,7 @@ const crypto = @import("crypto.zig");
 const identity = @import("step_identity.zig");
 const keys = @import("keys.zig");
 const plan = @import("plan/model.zig");
+const wire = @import("plan/wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
@@ -14,6 +15,38 @@ pub const IdempotencyKey = identity.AllocationIdentity.Idempotency;
 pub const CacheEnvironment = local.CacheEnvironment;
 pub const CacheContext = local.CacheContext;
 pub const encodings: [4]Encoding = .{ .v4, .v3, .v2, .v1 };
+
+pub const UncanonicalIdempotencyKey = struct {
+    pub const tag = "@smthrs/flow/UncanonicalIdempotencyKey";
+    pub const code = "uncanonical_idempotency_key";
+
+    action_name: []const u8,
+    key_code: keys.KeyDerivationErrorCode,
+    detail: []const u8,
+
+    pub fn document(failure: UncanonicalIdempotencyKey, arena: Allocator) Allocator.Error!Json {
+        const message = try std.fmt.allocPrint(arena, "[{t}] {s}", .{ failure.key_code, failure.detail });
+        errdefer arena.free(message);
+        return wire.object(arena, &.{
+            .{ .name = "_tag", .value = wire.str(tag) },
+            .{ .name = "code", .value = wire.str(code) },
+            .{ .name = "actionName", .value = wire.str(failure.action_name) },
+            .{ .name = "reason", .value = wire.str("canonicalize_failed") },
+            // DerivedKey wraps the failure in a root InvalidValue issue.
+            .{ .name = "path", .value = wire.str("$") },
+            .{ .name = "message", .value = wire.str(message) },
+        });
+    }
+
+    pub fn fromDerivation(name: []const u8, err: Error, failure: ?keys.KeyDerivationFailure) ?UncanonicalIdempotencyKey {
+        if (failure) |reported| return .{ .action_name = name, .key_code = reported.code, .detail = reported.message };
+        return switch (err) {
+            error.DigestFailed => .{ .action_name = name, .key_code = .digest_failed, .detail = "Canonical key material could not be hashed" },
+            error.CanonicalizationFailed => .{ .action_name = name, .key_code = .canonicalization_failed, .detail = "Key input could not be canonicalized" },
+            else => null,
+        };
+    }
+};
 
 pub const Schemas = struct {
     success: Json,
@@ -66,12 +99,16 @@ pub const ActionIdentity = struct {
     boundary_digest: ?keys.StoredKey = null,
 
     pub fn ordinalScope(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, site: ?[]const u8) Error![]u8 {
-        const scope = try identity.allocationScope(allocator, digest, .{
+        return action.ordinalScopeDiagnosed(allocator, digest, site, null);
+    }
+
+    pub fn ordinalScopeDiagnosed(action: ActionIdentity, allocator: Allocator, digest: crypto.Digest, site: ?[]const u8, issue: ?*?keys.KeyDerivationFailure) Error![]u8 {
+        const scope = try identity.allocationScopeDiagnosed(allocator, digest, .{
             .kind = .action,
             .name = action.name,
             .idempotency = action.idempotency_key,
             .site = site,
-        });
+        }, issue);
         const version = action.implementation_version orelse return scope;
         defer allocator.free(scope);
         const length = std.unicode.calcUtf16LeLen(version) catch return error.InvalidIdentity;
