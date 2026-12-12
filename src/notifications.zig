@@ -31,6 +31,7 @@ pub const Thinking = @import("notifications/steer_payload.zig").Thinking;
 
 pub const DurableQueue = @import("notifications/durable.zig").DurableQueue;
 pub const SqliteJournalStore = @import("notifications/sqlite.zig").SqliteJournalStore;
+pub const PostgresJournalStore = @import("notifications/postgres.zig").PostgresJournalStore;
 pub const Store = store.Store;
 pub const Session = store.Session;
 
@@ -38,6 +39,7 @@ pub const admitted_event_type = wire.admitted_type;
 pub const promoted_event_type = wire.promoted_type;
 
 pub const testing = @import("notifications/sqlite_conformance.zig");
+pub const postgres_testing = @import("notifications/postgres_conformance.zig");
 
 test {
     _ = inbox;
