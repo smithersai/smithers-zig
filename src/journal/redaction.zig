@@ -2,6 +2,7 @@ const std = @import("std");
 const canonical = @import("../canonical.zig");
 const model = @import("model.zig");
 const tokens = @import("redaction_tokens.zig");
+const arguments = @import("redaction_arguments.zig");
 
 pub const placeholder = tokens.placeholder;
 pub const RedactionMode = tokens.Mode;
@@ -223,15 +224,27 @@ const Traversal = struct {
 
     fn protectText(walk: *Traversal, text: []const u8) model.JournalError![]const u8 {
         if (sensitiveText(text)) return placeholder;
-        const replacement = tokens.rewrite(walk.allocator, text, text.len +| walk.budget, .durable) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.RedactionLimitExceeded => return error.InvalidEvent,
-        };
-        if (replacement) |edited| {
+        if (try walk.rewriteText(text)) |edited| {
             try walk.spend(edited.len -| text.len);
             return edited;
         }
         return text;
+    }
+
+    fn rewriteText(walk: *Traversal, text: []const u8) model.JournalError!?[]const u8 {
+        return tokens.rewrite(walk.allocator, text, text.len +| walk.budget, .durable) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.RedactionLimitExceeded => return error.InvalidEvent,
+        };
+    }
+
+    fn protectKey(walk: *Traversal, key: []const u8) model.JournalError![]const u8 {
+        if (sensitiveText(key)) return placeholder;
+        if (try walk.rewriteText(key)) |edited| {
+            defer walk.allocator.free(edited);
+            return placeholder;
+        }
+        return key;
     }
 
     fn arrayValue(walk: *Traversal, value: std.json.Array, depth: usize) model.JournalError!std.json.Value {
@@ -239,19 +252,20 @@ const Traversal = struct {
         if (value.items.len > walk.budget) return error.InvalidEvent;
         if (walk.seen(@intFromPtr(value.items.ptr), depth)) return .{ .string = "[Circular]" };
         var array = try std.json.Array.initCapacity(walk.allocator, value.items.len);
-        var before: ?[]const u8 = null;
-        for (value.items) |item| {
-            const previous = before;
-            before = if (item == .string) item.string else null;
-            const output: std.json.Value = blk: {
-                if (previous) |flag| {
-                    if (item == .string and isFlag(flag) and isSensitiveKey(flag) and !tokenCount(flag, item)) {
-                        break :blk .{ .string = placeholder };
-                    }
-                }
-                break :blk try walk.visit(item, depth + 1);
-            };
-            array.appendAssumeCapacity(output);
+        for (value.items) |item| array.appendAssumeCapacity(try walk.visit(item, depth + 1));
+        for (value.items[0 .. value.items.len - 1], value.items[1..], 0..) |flag, item, index| {
+            if (flag != .string or item != .string or !arguments.isFlag(flag.string)) continue;
+            const name = std.mem.trimStart(u8, flag.string, "-");
+            const lexical = isSensitiveKey(name) and !arguments.numericTokenCount(name, item.string);
+            var context: [3][]const u8 = undefined;
+            var count: usize = 0;
+            for (value.items[index -| 3..index]) |previous| {
+                if (previous != .string) continue;
+                context[count] = previous.string;
+                count += 1;
+            }
+            if (lexical or arguments.separateValue(context[0..count], flag.string, item.string, .durable))
+                array.items[index + 1] = .{ .string = placeholder };
         }
         return .{ .array = array };
     }
@@ -264,7 +278,7 @@ const Traversal = struct {
         var object: std.json.ObjectMap = .{};
         for (keys, value.values()) |key, item| {
             try walk.spend(key.len +| 1);
-            const transformed = try walk.protectText(key);
+            const transformed = try walk.protectKey(key);
             const output: std.json.Value = if (isSensitiveKey(key) and !tokenCount(key, item))
                 .{ .string = placeholder }
             else
@@ -274,10 +288,6 @@ const Traversal = struct {
         return .{ .object = object };
     }
 };
-
-fn isFlag(flag: []const u8) bool {
-    return flag.len > 1 and flag[0] == '-' and std.mem.indexOfAny(u8, flag, "= \t\r\n") == null;
-}
 
 fn applyStructural(
     _: ?*anyopaque,
@@ -375,4 +385,34 @@ test "journal redaction also removes standalone durable tokens missed by field n
             "\"message\":\"fetch https://example.test/resource?signedKey=[REDACTED]&lang=en\"}",
         rendered,
     );
+}
+
+test "journal argv redaction uses command context and keeps numeric token counts" {
+    const allocator = std.testing.allocator;
+    const groups = [_]struct { before: []const u8, after: []const u8 }{
+        .{ .before = "[\"mysql\",\"-p\",\"sample,tail\",\"query\"]", .after = "[\"mysql\",\"-p\",\"[REDACTED]\",\"query\"]" },
+        .{ .before = "[\"sshpass\",\"-p\",\"--sample\"]", .after = "[\"sshpass\",\"-p\",\"[REDACTED]\"]" },
+        .{ .before = "[\"mysql\",\"-p\",\"--database\",\"schema\"]", .after = "[\"mysql\",\"-p\",\"--database\",\"schema\"]" },
+        .{ .before = "[\"ssh\",\"-p\",\"29400\"]", .after = "[\"ssh\",\"-p\",\"29400\"]" },
+        .{ .before = "[\"tool\",\"--max-tokens\",\"50\",\"--token\",\"50\"]", .after = "[\"tool\",\"--max-tokens\",\"50\",\"--token\",\"[REDACTED]\"]" },
+        .{ .before = "[\"curl\",\"-u\",\"user:sample\"]", .after = "[\"curl\",\"-u\",\"[REDACTED]\"]" },
+        .{ .before = "[\"zip\",\"-P\",\"example\"]", .after = "[\"zip\",\"-P\",\"[REDACTED]\"]" },
+        .{ .before = "[\"redis-cli\",\"-a\",\"example\"]", .after = "[\"redis-cli\",\"-a\",\"[REDACTED]\"]" },
+    };
+    for (groups) |group| {
+        const rendered = try redactJsonString(allocator, .structural, group.before, .{});
+        defer allocator.free(rendered);
+        try std.testing.expectEqualStrings(group.after, rendered);
+    }
+}
+
+test "journal redaction replaces credential-bearing keys as whole names" {
+    const allocator = std.testing.allocator;
+    const input = "{\"header npm_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ suffix\":1,\"https://example.test/?auth=sample\":2,\"other\":3}";
+    const redacted = try redactJsonString(allocator, .structural, input, .{});
+    defer allocator.free(redacted);
+    try std.testing.expectEqualStrings("{\"[REDACTED]\":2,\"other\":3}", redacted);
+    const replayed = try redactJsonString(allocator, .structural, redacted, .{});
+    defer allocator.free(replayed);
+    try std.testing.expectEqualStrings(redacted, replayed);
 }
