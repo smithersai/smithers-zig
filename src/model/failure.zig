@@ -1,5 +1,6 @@
 //! Stable provider error vocabulary and classification at the HTTP boundary.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const flow_fault = @import("../flow_fault.zig");
 
 pub const ModelErrorCode = enum {
@@ -21,17 +22,18 @@ pub const ModelErrorCode = enum {
 pub const QuotaScope = enum { model, account };
 pub const Fault = flow_fault.Class;
 
-pub fn registerFaults(registry: *flow_fault.Registry) flow_fault.Error!void {
-    const rows = comptime rows: {
-        const names = @typeInfo(ModelErrorCode).@"enum".field_names;
-        var rows: [names.len]flow_fault.Code = undefined;
-        for (names, 0..) |name, i| rows[i] = .{
-            .name = name,
-            .class = faultClass(@field(ModelErrorCode, name)),
-        };
-        break :rows rows;
+pub const fault_rows: [@typeInfo(ModelErrorCode).@"enum".field_names.len]flow_fault.Code = rows: {
+    const names = @typeInfo(ModelErrorCode).@"enum".field_names;
+    var rows: [names.len]flow_fault.Code = undefined;
+    for (names, 0..) |name, i| rows[i] = .{
+        .name = name,
+        .class = faultClass(@field(ModelErrorCode, name)),
     };
-    try registry.register(.{ .tag = ModelError.tag, .table = .{ .codes = &rows } });
+    break :rows rows;
+};
+
+pub fn registerFaults(registry: *flow_fault.Registry) flow_fault.Error!void {
+    try registry.register(.{ .tag = ModelError.tag, .table = .{ .codes = &fault_rows } });
 }
 
 fn faultClass(code: ModelErrorCode) Fault {
@@ -47,8 +49,8 @@ pub const ModelError = struct {
     code: ModelErrorCode,
     message: []const u8,
     path: ?[]const u8 = null,
-    retryAfterMillis: ?u64 = null,
-    resetAtEpochMillis: ?u64 = null,
+    retryAfterMillis: ?f64 = null,
+    resetAtEpochMillis: ?f64 = null,
     resetSource: ?[]const u8 = null,
     quotaScope: ?QuotaScope = null,
     providerCode: ?[]const u8 = null,
@@ -84,7 +86,13 @@ pub const ModelError = struct {
             if (@typeInfo(@TypeOf(value)) == .optional) {
                 if (value) |some| {
                     try writer.objectField(name);
-                    try writer.write(some);
+                    if (@TypeOf(some) == f64 and std.math.isFinite(some)) {
+                        try writer.beginWriteRaw();
+                        canonical.writeNumber(writer.writer, some) catch return error.WriteFailed;
+                        writer.endWriteRaw();
+                    } else if (@TypeOf(some) == f64) {
+                        try writer.write(null);
+                    } else try writer.write(some);
                 }
             } else {
                 try writer.objectField(name);

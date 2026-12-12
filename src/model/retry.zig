@@ -63,8 +63,8 @@ pub fn delay(policy: Policy, io: std.Io, started: i64, retries: usize, refusal: 
     const elapsed = @max(@as(i64, 0), now -| started);
     if (elapsed >= retry_budget_ms) return null;
     if (refusal.retryAfterMillis) |milliseconds| {
-        if (milliseconds > @as(u64, @intCast(retry_budget_ms - elapsed))) return null;
-        return @intCast(milliseconds);
+        if (!std.math.isFinite(milliseconds) or milliseconds < 0 or milliseconds > @as(f64, @floatFromInt(retry_budget_ms - elapsed))) return null;
+        return @intFromFloat(@ceil(milliseconds));
     }
     const random = policy.clock.random(policy.clock.context, io);
     const fraction = if (std.math.isFinite(random)) std.math.clamp(random, 0, 1) else 0.5;

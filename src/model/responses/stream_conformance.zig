@@ -172,8 +172,8 @@ test "ChatGPT route refuses an output cap before signing and classifies a timed 
     try std.testing.expectEqual(@TypeOf(failed.code).rate_limited, failed.code);
     try std.testing.expectEqualStrings("usage_limit_reached", failed.providerCode.?);
     try std.testing.expectEqualStrings("OpenAI Responses stream failed", failed.message);
-    try std.testing.expectEqual(@as(?u64, 732_000), failed.resetAtEpochMillis);
-    try std.testing.expectEqual(@as(?u64, 12_000), failed.retryAfterMillis);
+    try std.testing.expectEqual(@as(?f64, 732_000), failed.resetAtEpochMillis);
+    try std.testing.expectEqual(@as(?f64, 12_000), failed.retryAfterMillis);
     try std.testing.expectEqual(@as(u8, 1), fixture.signs);
     try std.testing.expectEqual(@as(u8, 1), fixture.reads);
     try std.testing.expectEqual(@as(u8, 1), fixture.closes);

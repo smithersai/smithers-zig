@@ -32,8 +32,8 @@ pub const ErrorLine = struct {
         return .{
             .code = err.code,
             .message = failure_copy.modelHeadline(err.code),
-            .retryAfterMillis = if (err.retryAfterMillis) |number| @floatFromInt(number) else null,
-            .resetAtEpochMillis = if (err.resetAtEpochMillis) |number| @floatFromInt(number) else null,
+            .retryAfterMillis = err.retryAfterMillis,
+            .resetAtEpochMillis = if (err.resetAtEpochMillis) |reset| if (std.math.isFinite(reset)) reset else null else null,
             .resetSource = err.resetSource,
             .quotaScope = err.quotaScope,
         };

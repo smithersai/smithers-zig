@@ -56,17 +56,17 @@ pub fn streamedFailure(allocator: std.mem.Allocator, value: json.Json, now: i64)
     const epoch_now: u64 = @intCast(@max(now, 0));
     if (number(detail, "resets_at")) |stamp| {
         if (millis(if (stamp < 1e12) stamp * 1000 else stamp)) |epoch| {
-            fault.resetAtEpochMillis = epoch;
+            fault.resetAtEpochMillis = @floatFromInt(epoch);
             fault.resetSource = "stream.error.resets_at";
-            fault.retryAfterMillis = epoch -| epoch_now;
+            fault.retryAfterMillis = @floatFromInt(epoch -| epoch_now);
             return fault;
         }
     }
     if (number(detail, "resets_in_seconds")) |seconds| {
         if (millis(seconds * 1000)) |delay| {
-            fault.resetAtEpochMillis = epoch_now +| delay;
+            fault.resetAtEpochMillis = @floatFromInt(epoch_now +| delay);
             fault.resetSource = "stream.error.resets_in_seconds";
-            fault.retryAfterMillis = delay;
+            fault.retryAfterMillis = @floatFromInt(delay);
         }
     }
     return fault;

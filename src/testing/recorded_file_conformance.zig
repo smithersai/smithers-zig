@@ -64,8 +64,8 @@ test "pinned file fixture retains exact projection and replays ordered events an
     try testing.expectEqual(@as(usize, 5), receiver.next);
     try testing.expectEqual(.quota_exceeded, failure.code);
     try testing.expectEqual(@as(?u16, 429), failure.httpStatus);
-    try testing.expectEqual(@as(?u64, 42), failure.resetAtEpochMillis);
-    try testing.expectEqual(@as(?u64, 100), failure.retryAfterMillis);
+    try testing.expectEqual(@as(?f64, 42), failure.resetAtEpochMillis);
+    try testing.expectEqual(@as(?f64, 100), failure.retryAfterMillis);
     try testing.expectEqualStrings("$/messages", failure.path.?);
     try testing.expectError(error.UnscriptedModelError, service.stream(service.context, allocator, io, parsed.value, sink, null));
 }
@@ -129,13 +129,20 @@ test "fixture decode rejects unrepresentable model events and unsuitable numbers
         .{ prefix ++ "\"events\":[{\"type\":\"retry\",\"attempt\":9007199254740992,\"code\":\"transport\",\"delayMillis\":1}]}]}", error.UnsupportedFixtureNumber },
         .{ prefix ++ "\"events\":[{\"type\":\"usage\",\"inputTokens\":\"5\"}]}]}", error.InvalidFixture },
         .{ prefix ++ "\"events\":[{\"type\":\"settle\",\"stopReason\":\"stop\",\"responseId\":null}]}]}", error.InvalidFixture },
-        .{ prefix ++ "\"events\":[],\"failure\":{\"code\":\"unknown\",\"message\":\"synthetic\",\"retryAfterMillis\":18446744073709551616}}]}", error.UnsupportedFixtureNumber },
+        .{ prefix ++ "\"events\":[],\"failure\":{\"code\":\"unknown\",\"message\":\"synthetic\",\"retryAfterMillis\":1e400}}]}", error.UnsupportedFixtureNumber },
         .{ prefix ++ "\"events\":[],\"failure\":{\"code\":\"unknown\",\"message\":\"synthetic\",\"httpStatus\":42.5}}]}", error.UnsupportedFixtureNumber },
     };
     for (cases) |case| {
         try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = case[0] });
         try testing.expectError(case[1], file.load(allocator, io, tmp.dir, "f", .{}));
     }
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = prefix ++
+        "\"events\":[],\"failure\":{\"code\":\"unknown\",\"message\":\"synthetic\",\"retryAfterMillis\":3.25,\"resetAtEpochMillis\":-1.5}}]}" });
+    var snapshot = (try file.load(allocator, io, tmp.dir, "f", .{})) orelse return error.MissingFixture;
+    defer snapshot.deinit();
+    const failure = snapshot.calls[0].failure orelse return error.MissingFailure;
+    try testing.expectEqual(@as(f64, 3.25), failure.retryAfterMillis.?);
+    try testing.expectEqual(@as(f64, -1.5), failure.resetAtEpochMillis.?);
 }
 
 test "pinned fixture reopens retry defaults and wire timings as detached typed events" {

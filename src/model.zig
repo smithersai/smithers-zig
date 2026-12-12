@@ -16,6 +16,8 @@ pub const gemini = @import("model/gemini.zig");
 pub const openai_chat = @import("model/openai_chat.zig");
 pub const openai_responses = @import("model/openai_responses.zig");
 pub const pricing = @import("model/pricing.zig");
+pub const proxy = @import("model/proxy.zig");
+pub const proxy_server = @import("model/proxy_server.zig");
 pub const proxy_wire = @import("model/proxy_wire.zig");
 pub const request = @import("model/request.zig");
 pub const retry = @import("model/retry.zig");
@@ -43,6 +45,8 @@ test {
     _ = openai_chat;
     _ = openai_responses;
     _ = pricing;
+    _ = proxy;
+    _ = proxy_server;
     _ = proxy_wire;
     _ = request;
     _ = retry;

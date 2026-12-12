@@ -90,7 +90,7 @@ test "provider transport streams an owned response and closes authenticated redi
         .body = "null",
         .publicHeaders = &.{.{ .name = "content-type", .value = "application/json" }},
     };
-    const request: route.Request = .{ .public = &prepared, .signed = &.{.{ .name = "X-Api-Key", .value = "synthetic-provider-key" }} };
+    const request: route.Request = .{ .public = prepared.wire(), .signed = &.{.{ .name = "X-Api-Key", .value = "synthetic-provider-key" }} };
     const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
     http.allow_loopback_http = false;
     try std.testing.expectError(error.Transport, service.send(service.context, io, request, deadline));

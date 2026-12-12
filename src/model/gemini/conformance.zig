@@ -265,8 +265,8 @@ test "Gemini classifies the Google array error envelope without retaining its pr
     const result = (try model.stream(model.context, alloc, std.testing.io, input.value, .{ .context = null, .receive = Fixture.noEvent }, null)).?;
     try std.testing.expectEqual(.context_overflow, result.code);
     try std.testing.expectEqual(@as(?u16, 400), result.httpStatus);
-    try std.testing.expectEqual(@as(?u64, 1500), result.retryAfterMillis);
-    try std.testing.expectEqual(@as(?u64, 1600), result.resetAtEpochMillis);
+    try std.testing.expectEqual(@as(?f64, 1500), result.retryAfterMillis);
+    try std.testing.expectEqual(@as(?f64, 1600), result.resetAtEpochMillis);
     try std.testing.expectEqualStrings("Provider request failed", result.message);
     try std.testing.expectEqual(@as(usize, 1), fixture.closes);
 }

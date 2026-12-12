@@ -178,13 +178,13 @@ fn modelError(arena: Allocator, refusal: failure.ModelError, now: i64, usage: ?e
     if (refusal.code == .authentication) return .{ .code = .unconfigured, .message = evaluator.unconfigured_message, .usage = usage };
     if (refusal.code != .rate_limited and refusal.code != .quota_exceeded) return unavailable(usage).failure;
     const reset = if (refusal.resetAtEpochMillis) |absolute|
-        std.math.cast(i64, absolute)
+        absolute
     else if (refusal.retryAfterMillis) |wait|
-        std.math.cast(i64, @as(i128, now) + wait)
+        @as(f64, @floatFromInt(now)) + wait
     else
         null;
     const checked = if (reset) |millis|
-        if (millis >= -max_date_ms and millis <= max_date_ms) millis else null
+        if (millis >= -max_date_ms and millis <= max_date_ms) @as(i64, @intFromFloat(millis)) else null
     else
         null;
     var result: evaluator.EvaluatorError = .{ .code = .refused, .status = 429, .resetAtEpochMillis = checked, .message = "", .usage = usage };

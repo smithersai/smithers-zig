@@ -99,9 +99,7 @@ pub const Gateway = struct {
         };
         // The transport borrows this view. The enclosing delivery arena owns
         // it and every signed byte until the response has closed.
-        const prepared: route.PreparedRequest = .{
-            .arena = &delivery,
-            .request = .{ .ok = .{ .arena = &delivery, .value = material, .bytes = bytes.len } },
+        const prepared: route.PublicRequest = .{
             .routeId = "vercel-evaluator",
             .protocolId = "vercel-evaluation-v4",
             .modelId = gateway.model_id,
@@ -111,7 +109,7 @@ pub const Gateway = struct {
         };
         watch.sent(gateway.now(io));
         const response = gateway.transport.send(gateway.transport.context, io, .{
-            .public = &prepared,
+            .public = prepared,
             .signed = &.{.{ .name = "authorization", .value = token }},
         }, deadline) catch |err| return gateway.transportFailure(output, err);
         defer response.close(response.context, io);

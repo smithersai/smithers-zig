@@ -122,6 +122,18 @@ pub const PreparedRequest = struct {
     publicHeaders: []const Header,
     body: []const u8,
 
+    pub fn wire(prepared: *const PreparedRequest) PublicRequest {
+        return .{
+            .routeId = prepared.routeId,
+            .protocolId = prepared.protocolId,
+            .method = prepared.method,
+            .modelId = prepared.modelId,
+            .url = prepared.url,
+            .publicHeaders = prepared.publicHeaders,
+            .body = prepared.body,
+        };
+    }
+
     pub fn deinit(prepared: *PreparedRequest) void {
         prepared.request.deinit();
         const owner = prepared.arena.child_allocator;
@@ -182,7 +194,17 @@ pub const Permission = struct {
     check: *const fn (?*anyopaque, std.Io, []const u8, []const u8) RuntimeError!void,
 };
 
-pub const Request = struct { public: *const PreparedRequest, signed: []const Header };
+pub const PublicRequest = struct {
+    routeId: []const u8,
+    protocolId: []const u8,
+    method: std.http.Method = .POST,
+    modelId: []const u8,
+    url: []const u8,
+    publicHeaders: []const Header,
+    body: []const u8,
+};
+
+pub const Request = struct { public: PublicRequest, signed: []const Header };
 pub const Response = struct {
     context: ?*anyopaque,
     status: u16,
@@ -298,7 +320,7 @@ pub const Route = struct {
                 }
             }
 
-            switch (try route.open(allocator, io, .{ .public = &prepared, .signed = delivery }, &watch)) {
+            switch (try route.open(allocator, io, .{ .public = prepared.wire(), .signed = delivery }, &watch)) {
                 .response => |response| {
                     defer response.close(response.context, io);
                     watch.headers();
@@ -398,8 +420,8 @@ pub const Route = struct {
             .message = "Provider request failed",
             .providerCode = detail.provider_code,
             .quotaScope = detail.quota_scope,
-            .retryAfterMillis = if (reset) |value| value.delay else null,
-            .resetAtEpochMillis = detail.reset_at_ms orelse if (reset) |value| value.epoch else null,
+            .retryAfterMillis = if (reset) |value| @floatFromInt(value.delay) else null,
+            .resetAtEpochMillis = if (detail.reset_at_ms) |epoch| @floatFromInt(epoch) else if (reset) |value| @floatFromInt(value.epoch) else null,
             .resetSource = if (detail.reset_at_ms != null) null else if (reset) |value| value.source else null,
         };
     }
@@ -861,10 +883,10 @@ test "executor closes each failed response and spends only remaining retry budge
     defer prepared.deinit();
     var watch = timing.Watch.start(allocator, std.testing.io, .{ .context = clock.context, .now = clock.now });
     defer watch.deinit();
-    const result = try route.open(allocator, std.testing.io, .{ .public = &prepared, .signed = &.{} }, &watch);
+    const result = try route.open(allocator, std.testing.io, .{ .public = prepared.wire(), .signed = &.{} }, &watch);
     try std.testing.expect(result == .failure);
     try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, result.failure.code);
-    try std.testing.expectEqual(@as(?u64, 45_000), result.failure.retryAfterMillis);
+    try std.testing.expectEqual(@as(?f64, 45_000), result.failure.retryAfterMillis);
     try std.testing.expectEqual(@as(usize, 2), harness.sends);
     try std.testing.expectEqual(@as(usize, 2), harness.closes);
     try std.testing.expectEqual(@as(usize, 4), harness.events);

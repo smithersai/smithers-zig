@@ -1,0 +1,117 @@
+//! std.http delivery for the model proxy. The listener owns each connection.
+const std = @import("std");
+const proxy = @import("../model/proxy_server.zig");
+const wire = @import("../model/proxy_wire.zig");
+
+const Io = std.Io;
+const Http = std.http;
+const Request = Http.Server.Request;
+
+/// Serves the parsed request and makes the response connection-close. The
+/// caller closes the stream on exit, including cancellation or a partial body.
+pub fn serve(options: proxy.Options, allocator: std.mem.Allocator, io: Io, request: *Request) proxy.Error!u16 {
+    var connection: Connection = .{ .request = request };
+    var request_id: ?[]const u8 = null;
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, wire.request_id_header)) {
+            if (request_id == null) {
+                request_id = header.value;
+            } else {
+                // Repeated correlation headers are not a single opaque token.
+                request_id = null;
+                break;
+            }
+        }
+    }
+    return proxy.serve(options, allocator, io, .{
+        .context = &connection,
+        .method = request.head.method,
+        .request_id = request_id,
+        .content_length = request.head.content_length,
+        .read = Connection.read,
+    }, .{
+        .context = &connection,
+        .begin = Connection.begin,
+        .write = Connection.write,
+        .heartbeat = Connection.heartbeat,
+        .finish = Connection.finish,
+    });
+}
+
+const Connection = struct {
+    request: *Request,
+    input: ?*Io.Reader = null,
+    input_buffer: [8192]u8 = undefined,
+    output: ?Http.BodyWriter = null,
+
+    fn read(pointer: ?*anyopaque, io: Io, buffer: []u8) (Io.Cancelable || error{ModelProxyRead})!usize {
+        const connection: *Connection = @ptrCast(@alignCast(pointer.?));
+        const input = connection.input orelse started: {
+            const reader = connection.request.readerExpectContinue(&connection.input_buffer) catch {
+                try io.checkCancel();
+                return error.ModelProxyRead;
+            };
+            connection.input = reader;
+            break :started reader;
+        };
+        const data = input.peekGreedy(1) catch |err| {
+            try io.checkCancel();
+            if (err == error.EndOfStream and connection.request.server.reader.state == .ready) return 0;
+            return error.ModelProxyRead;
+        };
+        const count = @min(buffer.len, data.len);
+        @memcpy(buffer[0..count], data[0..count]);
+        input.toss(count);
+        return count;
+    }
+
+    fn begin(pointer: ?*anyopaque, io: Io, head: proxy.Head) proxy.Error!void {
+        const connection: *Connection = @ptrCast(@alignCast(pointer.?));
+        if (connection.output != null or head.status < 200 or head.status > 599) return error.ModelProxyWrite;
+        var headers: [4]Http.Header = undefined;
+        if (head.headers.len > headers.len) return error.ModelProxyWrite;
+        for (head.headers, headers[0..head.headers.len]) |header, *out| out.* = .{ .name = header.name, .value = header.value };
+        // A rejected request must not solicit a body that will be discarded.
+        connection.request.head.expect = null;
+        const version = connection.request.head.version;
+        connection.output = connection.request.respondStreaming(&.{}, .{ .respond_options = .{
+            .version = version,
+            .status = @fromBackingInt(@as(u10, @intCast(head.status))),
+            .keep_alive = false,
+            .extra_headers = headers[0..head.headers.len],
+            .transfer_encoding = if (version == .@"HTTP/1.0") .none else null,
+        } }) catch return writeFailure(io);
+        try flush(&connection.output.?, io);
+    }
+
+    fn write(pointer: ?*anyopaque, io: Io, bytes: []const u8) proxy.Error!void {
+        const connection: *Connection = @ptrCast(@alignCast(pointer.?));
+        const output = if (connection.output) |*body| body else return error.ModelProxyWrite;
+        output.writer.writeAll(bytes) catch return writeFailure(io);
+        try flush(output, io);
+    }
+
+    fn heartbeat(pointer: ?*anyopaque, io: Io) proxy.Error!void {
+        return write(pointer, io, "\n");
+    }
+
+    fn finish(pointer: ?*anyopaque, io: Io) proxy.Error!void {
+        const connection: *Connection = @ptrCast(@alignCast(pointer.?));
+        const output = if (connection.output) |*body| body else return error.ModelProxyWrite;
+        output.end() catch return writeFailure(io);
+    }
+
+    fn flush(output: *Http.BodyWriter, io: Io) proxy.Error!void {
+        output.flush() catch return writeFailure(io);
+    }
+};
+
+fn writeFailure(io: Io) proxy.Error {
+    io.checkCancel() catch return error.Canceled;
+    return error.ModelProxyWrite;
+}
+
+test {
+    _ = @import("proxy_http_conformance.zig");
+}
