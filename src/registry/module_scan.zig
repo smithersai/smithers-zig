@@ -97,7 +97,7 @@ const Pass = struct {
             try pass.io.checkCancel();
             if (token.kind == .string) {
                 if (index > 0 and is(pass.tokens[index - 1], "[") and is(pass.at(index + 1), "]")) {
-                    if (try literal(pass.allocator, token)) |word| {
+                    if (try stringLiteral(pass.allocator, token)) |word| {
                         if (lex.any(word, &.{ "require", "createRequire" })) pass.computed += 1;
                     }
                 }
@@ -141,7 +141,7 @@ const Pass = struct {
 
     fn call(pass: *Pass, head: Token, index: usize) Error!void {
         const argument = pass.at(index + 2);
-        const word = if (argument) |token| try literal(pass.allocator, token) else null;
+        const word = if (argument) |token| try stringLiteral(pass.allocator, token) else null;
         if (is(head, "import") and pass.erased.contains(head.start)) {
             if (word) |found| {
                 try pass.record(found, .pin);
@@ -156,7 +156,7 @@ const Pass = struct {
     }
 
     fn static(pass: *Pass, token: Token) Error!void {
-        const word = (try literal(pass.allocator, token)) orelse {
+        const word = (try stringLiteral(pass.allocator, token)) orelse {
             pass.unparsed = true;
             return;
         };
@@ -230,7 +230,7 @@ fn unionSites(allocator: Allocator, initial: std.ArrayList(closure.Site), altern
     return result.items;
 }
 
-fn literal(a: Allocator, token: Token) Error!?[]const u8 {
+pub fn stringLiteral(a: Allocator, token: Token) lex.Error!?[]const u8 {
     if (token.kind != .string or token.value.len < 2) return null;
     const quote = token.value[0];
     if (quote != token.value[token.value.len - 1] or !lex.any(token.value[0..1], &.{ "'", "\"", "`" })) return null;
