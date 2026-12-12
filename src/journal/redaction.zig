@@ -232,10 +232,16 @@ const Traversal = struct {
     }
 
     fn rewriteText(walk: *Traversal, text: []const u8) model.JournalError!?[]const u8 {
-        return tokens.rewrite(walk.allocator, text, text.len +| walk.budget, .durable) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.RedactionLimitExceeded => return error.InvalidEvent,
-        };
+        const budget = text.len +| walk.budget;
+        const contextual = tokens.rewrite(walk.allocator, text, budget, .durable) catch |err| return rewriteError(err);
+        errdefer if (contextual) |edited| walk.allocator.free(edited);
+        const arguments_result = arguments.rewrite(walk.allocator, contextual orelse text, budget, .durable, isSensitiveKey) catch |err|
+            return rewriteError(err);
+        if (arguments_result) |result| {
+            if (contextual) |edited| walk.allocator.free(edited);
+            return result;
+        }
+        return contextual;
     }
 
     fn protectKey(walk: *Traversal, key: []const u8) model.JournalError![]const u8 {
@@ -288,6 +294,13 @@ const Traversal = struct {
         return .{ .object = object };
     }
 };
+
+fn rewriteError(err: tokens.Error) model.JournalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.RedactionLimitExceeded => error.InvalidEvent,
+    };
+}
 
 fn applyStructural(
     _: ?*anyopaque,
@@ -415,4 +428,38 @@ test "journal redaction replaces credential-bearing keys as whole names" {
     const replayed = try redactJsonString(allocator, .structural, redacted, .{});
     defer allocator.free(replayed);
     try std.testing.expectEqualStrings(redacted, replayed);
+}
+
+test "journal redaction consumes quoted and attached credential arguments in text" {
+    const allocator = std.testing.allocator;
+    const fixtures = [_]struct { source: []const u8, expected: []const u8 }{
+        .{ .source = "mysql -p sample,tail query", .expected = "mysql -p [REDACTED] query" },
+        .{ .source = "mysql -psample,tail query", .expected = "mysql -p[REDACTED] query" },
+        .{ .source = "mkdir -p folder", .expected = "mkdir -p folder" },
+        .{ .source = "tool --password \"synthetic value\" done", .expected = "tool --password [REDACTED] done" },
+        .{ .source = "tool --max-tokens 900 --token 900", .expected = "tool --max-tokens 900 --token [REDACTED]" },
+        .{ .source = "curl -usample:phrase -v", .expected = "curl -u[REDACTED] -v" },
+        .{ .source = "curl --user='sample:phrase' -v", .expected = "curl --user=[REDACTED] -v" },
+        .{ .source = "tool ['--password', 'synthetic', '--quiet']", .expected = "tool ['--password', '[REDACTED]', '--quiet']" },
+        .{ .source = "sshpass -p --sample echo", .expected = "sshpass -p [REDACTED] echo" },
+        .{ .source = "tool --key 'partial", .expected = "tool --key [REDACTED]" },
+    };
+    const source = "tool ['--password', 'synthetic words', '--quiet']";
+    const whole = (try arguments.rewrite(allocator, source, 1024, .durable, isSensitiveKey)).?;
+    defer allocator.free(whole);
+    try std.testing.expectEqualStrings("tool ['--password', '[REDACTED]', '--quiet']", whole);
+    const malformed = "tool ['--password', " ++ "\\\\\\'" ++ "x'";
+    const cut = (try arguments.rewrite(allocator, malformed, 1024, .durable, isSensitiveKey)).?;
+    defer allocator.free(cut);
+    try std.testing.expectEqualStrings("tool ['--password', " ++ "\\\\\\'" ++ "[REDACTED]", cut);
+    for (fixtures) |fixture| {
+        var memory: std.heap.ArenaAllocator = .init(allocator);
+        defer memory.deinit();
+        const value = try Redactor.structural.apply(memory.allocator(), .{ .string = fixture.source }, 1024);
+        try std.testing.expectEqualStrings(fixture.expected, value.string);
+        if (try arguments.rewrite(allocator, fixture.expected, 1024, .durable, isSensitiveKey)) |changed| {
+            defer allocator.free(changed);
+            try std.testing.expectEqualStrings(fixture.expected, changed);
+        }
+    }
 }
