@@ -174,11 +174,11 @@ pub const Dispatch = struct {
         defer scratch.deinit();
         const selector = dispatch.selector;
         const reference = try selector.select(selector.context, scratch.allocator(), io, request);
-        var lease = dispatch.registry.acquire(reference.action) orelse return error.ActionDispatchFailed;
+        var lease = dispatch.registry.acquire(reference.action) orelse return error.UnresolvedAction;
         defer lease.release();
         if (reference.version) |expected| {
-            const live = lease.version() orelse return error.ExecutionIdentityConflict;
-            if (!std.mem.eql(u8, expected, live)) return error.ExecutionIdentityConflict;
+            const live = lease.version() orelse return error.ImplementationVersionMismatch;
+            if (!std.mem.eql(u8, expected, live)) return error.ImplementationVersionMismatch;
         }
         return lease.run(allocator, io, request);
     }
@@ -290,7 +290,7 @@ test "implementation dispatch resolves the requested tag and checks a pinned ver
     const first = try adapter.run(adapter.context, allocator, io, request);
     try std.testing.expect(first.success.bool);
     fixture.version = "another";
-    try std.testing.expectError(error.ExecutionIdentityConflict, adapter.run(adapter.context, allocator, io, request));
+    try std.testing.expectError(error.ImplementationVersionMismatch, adapter.run(adapter.context, allocator, io, request));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
