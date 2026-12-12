@@ -14,6 +14,7 @@ pub const recall = @import("memory/recall.zig");
 pub const embedding = @import("memory/embedding.zig");
 pub const vectors = @import("memory/vectors.zig");
 pub const semantic = @import("memory/semantic.zig");
+pub const semantic_projection = @import("memory/semantic_projection.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -97,6 +98,10 @@ pub const MemoryStore = struct {
         };
     }
 
+    pub fn withSemanticProjection(store: MemoryStore, projector: *semantic_projection.Projector) semantic_projection.Store {
+        return .{ .base = store.search_service, .projector = projector };
+    }
+
     fn readFullText(context: ?*const anyopaque, allocator: std.mem.Allocator, io: std.Io, input: fts_search.Input) Error!fts_search.Output {
         try io.checkCancel();
         const store: *const MemoryStore = @ptrCast(@alignCast(context orelse return error.Store));
@@ -111,5 +116,6 @@ test {
     _ = recall;
     _ = fts_search;
     _ = embedding;
+    _ = semantic_projection;
     _ = @import("memory/vector_bytes.zig");
 }

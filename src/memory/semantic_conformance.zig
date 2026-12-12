@@ -90,6 +90,68 @@ pub fn verify(writer: *db.DurableWriter) !void {
     try std.testing.expectError(error.InvalidArgument, store.vectors_service.upsert(allocator, rejected));
 
     try verifyScan(store.vectors_service, writer);
+    try verifyRepair(store, namespace, source, writer);
+}
+
+fn verifyRepair(store: memory.MemoryStore, namespace: memory.NamespaceInput, source: memory.facts.PutFactInput, writer: *db.DurableWriter) !void {
+    const Projection = memory.semantic_projection;
+    const Fixture = struct {
+        failing: bool = true,
+        attempts: usize = 0,
+        failures: usize = 0,
+
+        fn embed(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, input: []const []const u8) memory.Error![]const []const f64 {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, input[0], "c")) {
+                fixture.attempts += 1;
+                if (fixture.failing) return error.EmbeddingUnavailable;
+            }
+            return memory.embedding.Service.in_process.provide(null, allocator, io, input);
+        }
+
+        fn observe(context: ?*anyopaque, failure: Projection.Failure) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            switch (failure) {
+                .projection => |reason| if (reason == error.EmbeddingUnavailable) {
+                    fixture.failures += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    const allocator = writer.allocator;
+    const io = writer.io;
+    var fixture: Fixture = .{};
+    const service = store.semanticRecall(.{ .context = &fixture, .provide = Fixture.embed, .model = memory.embedding.in_process_model }, .standard);
+    var projector = try Projection.Projector.init(allocator, io, service, .{ .context = &fixture, .report = Fixture.observe }, memory.semantic.default_projection_timeout_ms);
+    defer projector.deinit() catch |err| std.log.err("semantic fixture teardown: {t}", .{err});
+    const decorated = store.withSemanticProjection(&projector);
+    var update = source;
+    update.value = .{ .string = "c" };
+    try decorated.putFact(allocator, update);
+    var retained = (try store.search_service.facts.getFact(allocator, .{ .namespace = namespace, .key = source.key })) orelse return error.TestUnexpectedResult;
+    defer retained.deinit();
+    try std.testing.expectEqualStrings("c", retained.value.value.string);
+    try std.testing.expectEqual(@as(usize, 2), fixture.attempts);
+    try std.testing.expectEqual(@as(usize, 1), fixture.failures);
+    var note = try decorated.putNote(allocator, .{ .namespace = namespace, .id = "projected-note", .text = "d", .tags = &.{} });
+    defer note.deinit();
+    try std.testing.expectEqualStrings("d", note.value.text);
+    const banks: []const []const u8 = &.{ "vector-fixture", "flow-vector-fixture" };
+    const failed = try projector.reconcile(allocator, banks);
+    try std.testing.expectEqual(Projection.ReconcileResult{ .examined = 2, .failed = 1 }, failed);
+    try std.testing.expectEqual(@as(usize, 3), fixture.attempts);
+    try std.testing.expectEqual(@as(usize, 2), fixture.failures);
+    fixture.failing = false;
+    const repaired = try projector.reconcile(allocator, banks);
+    try std.testing.expectEqual(Projection.ReconcileResult{ .examined = 2, .repaired = 1 }, repaired);
+    const steady = try projector.reconcile(allocator, banks);
+    try std.testing.expectEqual(Projection.ReconcileResult{ .examined = 2 }, steady);
+    try std.testing.expectEqual(@as(usize, 4), fixture.attempts);
+    var recalled = try service.recall(allocator, io, .{ .banks = banks, .query = "c" });
+    defer recalled.deinit();
+    try std.testing.expectEqual(@as(usize, 1), recalled.value.len);
+    try std.testing.expectEqualStrings("c", recalled.value[0].text);
 }
 
 fn verifyScan(vectors: memory.vectors.Store, writer: *db.DurableWriter) !void {
