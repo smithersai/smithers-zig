@@ -127,6 +127,15 @@ pub const Store = struct {
         return page.read(store.writer, allocator, options, store.max_entry_bytes, store.max_page_bytes, detail);
     }
 
+    /// Reads the page in the caller's snapshot without reacquiring the writer.
+    pub fn entriesInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, options: model.EntriesOptions, detail: ?*model.ErrorDetail) TransactionError!model.EntriesPage {
+        if (detail) |out| out.* = .{};
+        try store.validateScope(tx);
+        try store.validateLimits();
+        try options.validate();
+        return page.readInTransaction(tx, allocator, options, store.max_entry_bytes, store.max_page_bytes, detail);
+    }
+
     /// Opens an ascending follower owned by the caller. Close it when finished.
     pub fn follow(store: Store, registry: *ReaderRegistry, options: model.StreamOptions, wait: FollowerWait) Error!Follower {
         try store.validateLimits();

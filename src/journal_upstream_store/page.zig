@@ -9,6 +9,14 @@ const Value = database.Value;
 const fields = [_][]const u8{ "run_id", "source_id", "event_id", "event_type" };
 
 pub fn read(writer: *database.DurableWriter, allocator: Allocator, options: model.EntriesOptions, max_entry_bytes: usize, max_page_bytes: usize, detail: ?*model.ErrorDetail) Error!model.EntriesPage {
+    return readScope(writer, null, allocator, options, max_entry_bytes, max_page_bytes, detail);
+}
+
+pub fn readInTransaction(tx: *database.Transaction, allocator: Allocator, options: model.EntriesOptions, max_entry_bytes: usize, max_page_bytes: usize, detail: ?*model.ErrorDetail) Error!model.EntriesPage {
+    return readScope(tx.writer, tx, allocator, options, max_entry_bytes, max_page_bytes, detail);
+}
+
+fn readScope(writer: *database.DurableWriter, transaction: ?*database.Transaction, allocator: Allocator, options: model.EntriesOptions, max_entry_bytes: usize, max_page_bytes: usize, detail: ?*model.ErrorDetail) Error!model.EntriesPage {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
     const scratch = arena.allocator();
@@ -28,7 +36,12 @@ pub fn read(writer: *database.DurableWriter, allocator: Allocator, options: mode
     for (types, args[6 .. 6 + types.len]) |event_type, *argument| argument.* = .{ .text = event_type };
 
     var projection: Projection = .{ .allocator = scratch, .options = options };
-    writer.query(statement.written(), args[0 .. 6 + types.len], .{ .context = &projection, .row = Projection.accept }) catch |err| return switch (err) {
+    const sink: database.RowSink = .{ .context = &projection, .row = Projection.accept };
+    const parameters = args[0 .. 6 + types.len];
+    const query: DbError!void = if (transaction) |tx| scoped: {
+        _ = tx.execute(statement.written(), parameters, sink) catch |err| break :scoped err;
+    } else writer.query(statement.written(), parameters, sink);
+    query catch |err| return switch (err) {
         error.OutOfMemory, error.Canceled => |cause| cause,
         else => error.ReadFailed,
     };

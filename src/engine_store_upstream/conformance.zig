@@ -13,6 +13,8 @@ const human_attempt = @import("human_attempt_conformance.zig");
 const sealed_rejection = @import("sealed_rejection_conformance.zig");
 const human_turn = @import("human_turn_conformance.zig");
 const action_attempt = @import("action_attempt_conformance.zig");
+const step_cache_fold = @import("step_cache_fold_conformance.zig");
+const migrations = @import("../migrations.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -50,6 +52,9 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         const attempt_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/action-attempt.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
         defer allocator.free(attempt_path);
         try action_attempt.verifySqliteFile(allocator, io, &dynamic, attempt_path);
+        const cache_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/step-cache-fold.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+        defer allocator.free(cache_path);
+        try step_cache_fold.verifySqliteRestart(allocator, io, &dynamic, cache_path);
     }
 }
 
@@ -81,20 +86,25 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     try human_turn.verifyReopen(&writer, &other);
     var reader: db.DurableWriter = .{ .client = inspector.service(), .allocator = allocator, .io = io, .observer = observer };
     try action_attempt.verifyReader(&reader);
+    try step_cache_fold.verifyPostgresConcurrency(&writer, other.client, inspector.service());
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }
 
 fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
-    var migrated = try native.migrations.run(allocator, writer, .{});
+    var migrated = try native.migrations.run(allocator, writer, .{ .additional_sets = &.{native.step_cache_fold.migrations} });
     defer migrated.deinit();
-    try native.migrations.testing.checkFresh(writer, migrated.entries);
+    try testing.expectEqual(@as(usize, 24), migrated.entries.len);
+    const core = try std.mem.concat(allocator, migrations.Entry, &.{ migrated.entries[0..11], migrated.entries[13..] });
+    defer allocator.free(core);
+    try native.migrations.testing.checkFresh(writer, core);
     try native.waits.testing.run(writer);
     try approval.run(writer);
     try human_attempt.run(writer);
     try sealed_rejection.verify(writer);
     try human_turn.verify(writer);
     try action_attempt.verify(writer);
+    try step_cache_fold.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
