@@ -65,6 +65,7 @@ pub const Settlement = struct {
     outcome: runtime.Outcome,
     attempts: u32,
     rebases: u32 = 0,
+    action: ?[]const u8 = null,
 };
 
 pub const Event = union(enum) {
@@ -77,6 +78,7 @@ pub const Event = union(enum) {
         attempt: u32,
         priority: i64,
         waited: usize,
+        action: ?[]const u8,
     },
     settled: Settlement,
 };
@@ -326,6 +328,7 @@ const Scheduler = struct {
             .attempt = attempt,
             .priority = node.priority,
             .waited = slot.waited,
+            .action = actionName(node),
         } });
         try scheduler.graph.start(node.id);
         try scheduler.graph.progress(node.id, attempt, 0, key.key);
@@ -352,6 +355,7 @@ const Scheduler = struct {
             .dispatch_key = dispatch_key,
             .outcome = outcome,
             .attempts = attempt,
+            .action = actionName(node),
         };
         try scheduler.record(.{ .settled = entry });
         try scheduler.graph.stage(node.id, outcome);
@@ -372,6 +376,16 @@ const Scheduler = struct {
 
 fn execute(executor: Executor, allocator: Allocator, io: Io, index: usize, invocation: Invocation) @FieldType(Completion, "node") {
     return .{ .index = index, .outcome = executor.run(executor.context, allocator, io, invocation) };
+}
+
+fn actionName(node: *const plan.PlanNode) ?[]const u8 {
+    const body = node.material.body;
+    if (body != .object) return null;
+    if (body.object.get("action")) |action| {
+        if (action == .string) return if (action.string.len != 0) action.string else null;
+    }
+    const flow = body.object.get("flow") orelse return null;
+    return if (flow == .string and flow.string.len != 0) flow.string else null;
 }
 
 test "the native scheduler overlaps ready work, projects refs and skips only the failed cone" {

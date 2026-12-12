@@ -1,0 +1,101 @@
+//! Owner-fenced scheduler receipts in the pinned engine journal envelope.
+const std = @import("std");
+const journal = @import("../journal.zig");
+const store = @import("../journal_upstream_store.zig");
+const provenance = @import("provenance.zig");
+const scheduler = @import("plan_scheduler.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Json = std.json.Value;
+
+pub const AdmissionObserver = struct {
+    context: ?*anyopaque,
+    admitted: *const fn (?*anyopaque, Io, scheduler.RunIdentity, @FieldType(scheduler.Event, "admission")) void,
+};
+
+pub const Journal = struct {
+    journal_store: store.Store,
+    services: store.AppendServices,
+    lineage_id: ?[]const u8 = null,
+    observer: ?AdmissionObserver = null,
+
+    pub fn recorder(journal_port: *const Journal) scheduler.Recorder {
+        return .{ .context = @constCast(journal_port), .record = record };
+    }
+
+    fn record(context: ?*anyopaque, allocator: Allocator, io: Io, run: scheduler.RunIdentity, event: scheduler.Event) scheduler.Error!void {
+        const journal_port: *const Journal = @ptrCast(@alignCast(context orelse return error.ScheduleRecordFailed));
+        try io.checkCancel();
+        if (event == .admission) {
+            if (journal_port.observer) |observer| observer.admitted(observer.context, io, run, event.admission);
+            return;
+        }
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const meta = try provenance.object(arena, &.{.{
+            "lineageId",
+            .{ .string = journal_port.lineage_id orelse try provenance.journalLineage(arena, run.run_id) },
+        }});
+        const input = try encode(arena, run, event, meta);
+        _ = journal_port.journal_store.append(arena, input, .{ .owned = run.owner }, journal_port.services) catch |err| switch (err) {
+            error.FenceLost, error.Canceled => return error.Canceled,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ScheduleRecordFailed,
+        };
+    }
+};
+
+fn encode(arena: Allocator, run: scheduler.RunIdentity, event: scheduler.Event, meta: Json) scheduler.Error!journal.Input {
+    return switch (event) {
+        .admission => error.InvalidSettlement,
+        .scheduled => |row| scheduled: {
+            const step = row.plan_key.text();
+            const dispatch = row.dispatch_key.text();
+            var payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "nodeId", .{ .string = row.node_id } },
+                .{ "kind", .{ .string = @tagName(row.kind) } },
+                .{ "planKey", .{ .string = try arena.dupe(u8, &step) } },
+                .{ "dispatchKey", .{ .string = try arena.dupe(u8, &dispatch) } },
+                .{ "attempt", .{ .integer = row.attempt } },
+                .{ "priority", .{ .integer = row.priority } },
+                .{ "waited", .{ .integer = std.math.cast(i64, row.waited) orelse return error.InvalidSettlement } },
+            });
+            if (row.action) |action| try payload.object.put(arena, "action", .{ .string = action });
+            break :scheduled .{
+                .run_id = run.run_id,
+                .source_id = try std.fmt.allocPrint(arena, "{s}/node/{s}/{d}", .{ run.source_id, row.node_id, row.attempt }),
+                .source_seq = 0,
+                .event_type = "flows.engine.node-scheduled",
+                .payload = payload,
+                .meta = meta,
+            };
+        },
+        .settled => |row| settled: {
+            const key = row.plan_key.text();
+            var payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "nodeId", .{ .string = row.node_id } },
+                .{ "planKey", .{ .string = try arena.dupe(u8, &key) } },
+                .{ "dispatchKey", .{ .string = if (row.dispatch_key) |step| try arena.dupe(u8, &step.text()) else "" } },
+                .{ "outcome", .{ .string = @tagName(row.outcome) } },
+                .{ "attempts", .{ .integer = row.attempts } },
+                .{ "rebases", .{ .integer = row.rebases } },
+            });
+            if (row.action) |action| try payload.object.put(arena, "action", .{ .string = action });
+            break :settled .{
+                .run_id = run.run_id,
+                .source_id = try std.fmt.allocPrint(arena, "{s}/node/{s}/settled", .{ run.source_id, row.node_id }),
+                .source_seq = 0,
+                // Replay can report the same completed action as clean after
+                // the original worker observed its successful execution.
+                .dedupe = if (row.outcome == .clean) .identity else .content,
+                .event_type = "flows.engine.node-settled",
+                .payload = payload,
+                .meta = meta,
+            };
+        },
+    };
+}
