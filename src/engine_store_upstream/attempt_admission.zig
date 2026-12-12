@@ -27,8 +27,7 @@ pub const Gate = struct {
     }
 
     pub fn acquire(gate: *Gate, allocator: Allocator, run: []const u8, key: keys.StoredKey) Error!Lease {
-        const encoded = key.text();
-        const address = try std.json.Stringify.valueAlloc(allocator, .{ run, @as([]const u8, &encoded) }, .{});
+        const address = try encodeAddress(allocator, run, key);
         errdefer allocator.free(address);
         try gate.mutex.lock(gate.io);
         defer gate.mutex.unlock(gate.io);
@@ -50,6 +49,17 @@ pub const Lease = struct {
     address: []const u8,
     active: bool = true,
 
+    /// The caller borrows the live lease while its acquiring scope owns it.
+    pub fn matches(lease: *const Lease, allocator: Allocator, gate: *Gate, run: []const u8, key: keys.StoredKey) (Allocator.Error || Io.Cancelable)!bool {
+        if (!lease.active or lease.gate != gate) return false;
+        const address = try encodeAddress(allocator, run, key);
+        defer allocator.free(address);
+        try gate.mutex.lock(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        const held = gate.active.getKey(address) orelse return false;
+        return held.ptr == lease.address.ptr and held.len == lease.address.len;
+    }
+
     pub fn release(lease: *Lease) void {
         if (!lease.active) return;
         const gate = lease.gate;
@@ -63,3 +73,8 @@ pub const Lease = struct {
         lease.active = false;
     }
 };
+
+fn encodeAddress(allocator: Allocator, run: []const u8, key: keys.StoredKey) Allocator.Error![]u8 {
+    const encoded = key.text();
+    return std.json.Stringify.valueAlloc(allocator, .{ run, @as([]const u8, &encoded) }, .{});
+}

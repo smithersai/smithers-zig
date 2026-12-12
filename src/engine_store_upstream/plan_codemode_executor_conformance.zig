@@ -42,6 +42,7 @@ const seed_bytes = "synthetic seed";
 const previous = "existing host output";
 const written = "new output";
 const actor: runs.OwnerId = .{ .host_id = "placed-test", .pid = 12, .nonce = "owner" };
+const successor: runs.OwnerId = .{ .host_id = "placed-test", .pid = 13, .nonce = "successor" };
 const fixture_reference = "{\"value\":17}";
 const inert: linux.Sandbox = .{ .zig_root = "", .bubblewrap = "", .scratch = "", .digester = hash, .observer = .{ .context = null, .event_fn = noObserve } };
 
@@ -73,7 +74,7 @@ const failure_source =
     \\}
 ;
 
-const Case = enum { legacy, missing_grant, denied_grant, unavailable_placement, wrong_profile, extra_seed, forged_result, successful, successful_unbound, guest_failure, interrupted_install, bind_ack_lost };
+const Case = enum { legacy, compensable, recovery_missing, missing_grant, denied_grant, unavailable_placement, wrong_profile, extra_seed, forged_result, successful, successful_unbound, guest_failure, interrupted_install, bind_ack_lost, legacy_ticket, changed_owner };
 
 pub fn verify(writer: *db.DurableWriter, private: Dir, sandbox: ?*const linux.Sandbox) !void {
     try writer.write(.{ .context = null, .run = archive.initialize });
@@ -82,11 +83,11 @@ pub fn verify(writer: *db.DurableWriter, private: Dir, sandbox: ?*const linux.Sa
     const root = try fresh(io, private, label);
     defer private.deleteTree(io, label) catch |err| std.log.err("placed Code Mode fixture cleanup: {s}", .{@errorName(err)});
     defer root.close(io);
-    const portable = [_]Case{ .legacy, .missing_grant, .denied_grant, .unavailable_placement, .wrong_profile, .extra_seed, .forged_result };
+    const portable = [_]Case{ .legacy, .compensable, .recovery_missing, .missing_grant, .denied_grant, .unavailable_placement, .wrong_profile, .extra_seed, .forged_result };
     for (portable) |scenario| try testCase(writer, root, &inert, scenario);
     if (sandbox) |actual| {
         try actual.preflight(writer.allocator, io);
-        for ([_]Case{ .successful, .successful_unbound, .guest_failure, .interrupted_install, .bind_ack_lost }) |scenario| {
+        for ([_]Case{ .successful, .successful_unbound, .guest_failure, .interrupted_install, .bind_ack_lost, .legacy_ticket, .changed_owner }) |scenario| {
             testCase(writer, root, actual, scenario) catch |err| {
                 std.log.err("native placed Code Mode fixture {t} failed with {t}", .{ scenario, err });
                 return err;
@@ -148,6 +149,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
         .steps = .init(allocator, io),
         .cache_addresses = .init(allocator, io),
         .pin = try hash.digest(seed_bytes),
+        .recover_bound = scenario == .recovery_missing or scenario == .compensable,
     };
     defer fixture.steps.deinit() catch |err| std.log.err("placed fixture admission cleanup: {s}", .{@errorName(err)});
     defer fixture.cache_addresses.deinit() catch |err| std.log.err("placed fixture cache cleanup: {s}", .{@errorName(err)});
@@ -165,7 +167,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
         .operations = [_][]const u8{ "read", "write" },
     }, .{});
     const authored_placement: placement.Placement = .{ .sandbox = .{ .profile = profile } };
-    const legacy = scenario == .legacy;
+    const legacy = scenario == .legacy or scenario == .compensable;
     const capabilities = &[_][]const u8{ "fs:read:seed.txt", "fs:write:sub/out.txt" };
     var compiled = try plans.compile(allocator, hash, .{
         .flow = flow,
@@ -173,6 +175,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
         .nodes = &.{.{
             .id = "compose",
             .material = .{
+                .kind = if (scenario == .compensable) .compensable else .sealed,
                 .body = if (legacy) .{ .string = "unplaced legacy action" } else try std.json.parseFromSliceLeaky(JSON, arena, body, .{}),
                 .placement = if (legacy) null else try authored_placement.toValue(arena),
                 .capabilities = if (legacy) &.{} else capabilities,
@@ -220,6 +223,17 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
             try expectFile(arena, io, dest, "sub/out.txt", written);
             return;
         },
+        .recovery_missing => {
+            try testing.expectError(error.AttemptAdmissionRejected, result);
+            try testing.expectError(error.ReplayRequired, fixture.run(compiled, run, environment, ceiling, true));
+            try fixture.countAttempts(run, 0);
+            try testing.expectEqual(@as(usize, 0), fixture.authorizations);
+            try testing.expectEqual(@as(usize, 0), fixture.seeds);
+            try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
+            try expectEmpty(io, vault.root);
+            try expectFile(arena, io, dest, "sub/out.txt", previous);
+            return;
+        },
         .interrupted_install => {
             try testing.expectError(error.AttemptAdmissionRejected, result);
             try testing.expectEqual(@as(usize, 1), fixture.seeds);
@@ -229,6 +243,7 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
             try testing.expectEqual(@as(usize, 1), fixture.seeds);
             try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
             try fixture.count(run, "flows_step_cache", 0);
+            try fixture.verifyRecovery(compiled, run, environment, ceiling);
             return;
         },
         .bind_ack_lost => {
@@ -241,13 +256,62 @@ fn testCase(writer: *db.DurableWriter, private: Dir, sandbox: *const linux.Sandb
             try testing.expectEqual(@as(usize, 1), fixture.seeds);
             try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls);
             try fixture.count(run, "flows_step_cache", 0);
+            fixture.recover_bound = true;
+            const original_pin = fixture.pin;
+            fixture.pin = try hash.digest("synthetic replacement pin");
+            try testing.expectError(error.ScheduleRecordFailed, fixture.run(compiled, run, environment, ceiling, false));
+            fixture.skip_record = true;
+            try testing.expectError(error.AttemptAdmissionRejected, fixture.run(compiled, run, environment, ceiling, false));
+            fixture.skip_record = false;
+            fixture.pin = original_pin;
+            try fixture.countAttempts(run, 1);
+            try expectFile(arena, io, dest, "sub/out.txt", previous);
+            try testing.expectEqual(@as(usize, 1), fixture.authorizations);
+            try fixture.setAttemptState(run, "suspended");
+            try testing.expectError(error.AttemptSuspended, fixture.run(compiled, run, environment, ceiling, false));
+            try testing.expectEqual(@as(usize, 1), fixture.authorizations);
+            try fixture.setAttemptState(run, "running");
+            fixture.deny_authorization = true;
+            try testing.expectError(error.BoundaryUnavailable, fixture.run(compiled, run, environment, ceiling, false));
+            fixture.deny_authorization = false;
+            try expectFile(arena, io, dest, "sub/out.txt", previous);
+            try fixture.verifyRecovery(compiled, run, environment, ceiling);
+            return;
+        },
+        .legacy_ticket => {
+            try testing.expectError(error.AttemptAdmissionRejected, result);
+            try fixture.countAttempts(run, 1);
+            try fixture.countBound(run, 0);
+            fixture.recover_bound = true;
+            try testing.expectError(error.AttemptAdmissionRejected, fixture.run(compiled, run, environment, ceiling, false));
+            try testing.expectEqual(@as(usize, 1), fixture.authorizations);
+            try testing.expectEqual(@as(usize, 1), fixture.seeds);
+            try expectFile(arena, io, dest, "sub/out.txt", written);
+            return;
+        },
+        .changed_owner => {
+            try testing.expectError(error.AttemptAdmissionRejected, result);
+            try fixture.countBound(run, 1);
+            fixture.recover_bound = true;
+            const run_store = fixture.runStore();
+            const released = try run_store.apply(run, .{ .release = .{ .to = .suspended, .owner = actor } });
+            try testing.expectEqual(.transitioned, released.release);
+            try testing.expectError(error.Canceled, fixture.run(compiled, run, environment, ceiling, false));
+            try testing.expectEqual(@as(usize, 1), fixture.authorizations);
+            try fixture.activate(run, successor);
+            fixture.owner = successor;
+            try testing.expectError(error.Canceled, fixture.run(compiled, run, environment, ceiling, false));
+            try testing.expectEqual(@as(usize, 2), fixture.authorizations);
+            try testing.expectEqual(@as(usize, 1), fixture.seeds);
+            try expectFile(arena, io, dest, "sub/out.txt", previous);
+            try fixture.countBound(run, 1);
             return;
         },
         else => {},
     }
     var first = try result;
     defer first.deinit();
-    if (scenario == .legacy) {
+    if (legacy) {
         try testing.expectEqual(@as(usize, 1), fixture.ordinary_calls);
         try testing.expectEqual(@as(usize, 0), fixture.resolutions);
         try expectEmpty(io, vault.root);
@@ -301,6 +365,11 @@ const Fixture = struct {
     operations: usize = 0,
     interrupt_sync: bool = false,
     lost_acknowledgement: bool = false,
+    authorizations: usize = 0,
+    owner: runs.OwnerId = actor,
+    recover_bound: bool = false,
+    deny_authorization: bool = false,
+    skip_record: bool = false,
 
     fn run(fix: *Fixture, compiled: plans.Plan, id: []const u8, env: dispatch.Policy.Environment, grant: ?*const capability.CapabilitySet, replay_only: bool) !scheduler.Report {
         const publish = fix.publisherStore();
@@ -335,12 +404,12 @@ const Fixture = struct {
         const ordinary_services: scheduler.Services = .{
             .digest = hash,
             .executor = lane.service(),
-            .recorder = history.recorder(),
+            .recorder = if (fix.skip_record) .{ .context = null, .record = skipRecord } else history.recorder(),
             .boundary = measurement,
         };
         const driver = fix.writer.client;
         var ack: LostAcknowledgement = .{ .driver = driver };
-        if (fix.scenario == .bind_ack_lost and !fix.lost_acknowledgement) fix.writer.client = ack.client();
+        if ((fix.scenario == .bind_ack_lost or fix.scenario == .changed_owner) and !fix.lost_acknowledgement) fix.writer.client = ack.client();
         defer {
             fix.writer.client = driver;
             fix.lost_acknowledgement = fix.lost_acknowledgement or ack.lost;
@@ -348,10 +417,48 @@ const Fixture = struct {
         return scheduler.run(fix.writer.allocator, fix.writer.io, compiled, .{
             .run_id = id,
             .source_id = "placed-fixture",
-            .owner = actor,
+            .owner = fix.owner,
             .steps = 1,
             .authority = grant,
         }, if (fix.scenario == .forged_result) ordinary_services else placed.services(ordinary_services));
+    }
+
+    fn verifyRecovery(fix: *Fixture, compiled: plans.Plan, id: []const u8, env: dispatch.Policy.Environment, grant: ?*const capability.CapabilitySet) !void {
+        fix.recover_bound = true;
+        const authorizations = fix.authorizations;
+        try testing.expectError(error.ReplayRequired, fix.run(compiled, id, env, grant, true));
+        try testing.expectEqual(authorizations, fix.authorizations);
+        var recovered = try fix.run(compiled, id, env, grant, false);
+        defer recovered.deinit();
+        try testing.expectEqual(.clean, recovered.settlements[0].outcome);
+        try testing.expectEqual(@as(i64, 17), recovered.values[0].?.object.get("value").?.integer);
+        try testing.expectEqual(authorizations + 1, fix.authorizations);
+        try testing.expectEqual(@as(usize, 1), fix.seeds);
+        try testing.expectEqual(@as(usize, 0), fix.ordinary_calls);
+        try fix.countBound(id, 0);
+        try fix.countAttempts(id, 1);
+        try fix.count(id, "flows_step_cache", 1);
+        try expectFile(fix.writer.allocator, fix.writer.io, fix.dest, "sub/out.txt", written);
+
+        var replay = try fix.run(compiled, id, env, grant, true);
+        defer replay.deinit();
+        try testing.expectEqual(.clean, replay.settlements[0].outcome);
+        try testing.expectEqual(authorizations + 1, fix.authorizations);
+        try testing.expectEqual(@as(usize, 1), fix.seeds);
+        const ordered = [_][]const u8{
+            "flows.engine.node-scheduled",
+            "flows.engine.diff-bundle-captured",
+            "flows.engine.copy-back-settled",
+            "flows.engine.node-settled",
+        };
+        var page = try fix.publisherStore().journal_store.entries(fix.writer.allocator, .{
+            .run_id = id,
+            .limit = ordered.len + 1,
+            .event_types = &ordered,
+        }, null);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, ordered.len), page.entries.len);
+        for (page.entries, ordered) |entry, name| try testing.expectEqualStrings(name, entry.event_type);
     }
 
     fn publisherStore(fix: *const Fixture) publisher.Publisher {
@@ -363,17 +470,26 @@ const Fixture = struct {
         };
     }
 
-    fn claim(fix: *const Fixture, id: []const u8) !void {
-        const run_store: runs.Store = .{
+    fn runStore(fix: *const Fixture) runs.Store {
+        return .{
             .writer = fix.writer,
             .clock = fix.publisherStore().clock,
             .consensus = .sql,
             .transitions = .none,
         };
+    }
+
+    fn claim(fix: *const Fixture, id: []const u8) !void {
+        const run_store = fix.runStore();
         try testing.expectEqual(.created, try run_store.apply(id, .{ .create = "{\"version\":1,\"flowName\":\"" ++ flow ++ "\",\"payload\":null}" }));
+        try fix.activate(id, actor);
+    }
+
+    fn activate(fix: *const Fixture, id: []const u8, owner: runs.OwnerId) !void {
+        const run_store = fix.runStore();
         var initial = try run_store.get(fix.writer.allocator, id);
         defer initial.deinit();
-        const claimed = try run_store.apply(id, .{ .claim_and_own = .{ .claim = .{ .expected = initial.row.snapshot, .claimant = actor, .now_ms = clock } } });
+        const claimed = try run_store.apply(id, .{ .claim_and_own = .{ .claim = .{ .expected = initial.row.snapshot, .claimant = owner, .now_ms = clock } } });
         try testing.expectEqual(.activated, claimed.claim_and_own);
     }
 
@@ -407,10 +523,11 @@ const Fixture = struct {
             .ledger = fix.ledger,
             .staging = fix.staging,
             .checkpoint = fix.checkpoint,
-            .escrow = switch (fix.scenario) {
-                .successful, .guest_failure, .interrupted_install, .bind_ack_lost => .{ .root = fix.escrow, .ledger = fix.ledger },
+            .escrow = if (fix.recover_bound) .{ .root = fix.escrow, .ledger = fix.ledger } else switch (fix.scenario) {
+                .successful, .guest_failure, .interrupted_install, .bind_ack_lost, .changed_owner => .{ .root = fix.escrow, .ledger = fix.ledger },
                 else => null,
             },
+            .recover_bound = fix.recover_bound,
             .cache_policy = fix.cachePolicy(),
             .rename = .{ .context = fix, .rename = rename },
             .sync = .{ .context = fix, .sync = sync },
@@ -434,7 +551,9 @@ const Fixture = struct {
     fn approve(context: ?*anyopaque, io: Io, approval: code.Authorization) (Io.Cancelable || error{ ToolDenied, ApprovalRequired, AuthorizeUnavailable })!void {
         const fix = data(context) orelse return error.AuthorizeUnavailable;
         try io.checkCancel();
-        if (!actor.eql(approval.binding.request.fence.scope.owner) or !std.mem.eql(u8, &approval.script_digest, &fix.script.digest) or
+        fix.authorizations += 1;
+        if (fix.deny_authorization) return error.ApprovalRequired;
+        if (!fix.owner.eql(approval.binding.request.fence.scope.owner) or !std.mem.eql(u8, &approval.script_digest, &fix.script.digest) or
             !approval.capabilities.contains(.read) or !approval.capabilities.contains(.write) or approval.capabilities.count() != 2)
             return error.ToolDenied;
     }
@@ -530,7 +649,8 @@ const Fixture = struct {
         const fix = data(context) orelse return error.RenameFailed;
         const real: checkout.Rename = .{};
         try real.rename(real.context, io, from, name, to, target, kind);
-        if (fix.scenario == .interrupted_install and kind == .exchange and std.mem.eql(u8, target, "out.txt")) fix.interrupt_sync = true;
+        if ((fix.scenario == .interrupted_install or fix.scenario == .legacy_ticket) and kind == .exchange and std.mem.eql(u8, target, "out.txt"))
+            fix.interrupt_sync = true;
     }
 
     fn sync(context: ?*anyopaque, io: Io, dir: Dir) checkout.Error!void {
@@ -565,8 +685,31 @@ const Fixture = struct {
         try testing.expectEqual(@as(?i64, expected), actual);
     }
 
+    fn countAttempts(fix: *const Fixture, execution: []const u8, expected: i64) !void {
+        const query = db.bindSql("SELECT count(*) FROM flows_attempts WHERE run_id=?1", fix.writer.client.dialect);
+        var actual: ?i64 = null;
+        try fix.writer.query(query, &.{.{ .text = execution }}, .{ .context = &actual, .row = countRow });
+        try testing.expectEqual(@as(?i64, expected), actual);
+    }
+
+    fn setAttemptState(fix: *Fixture, execution: []const u8, state: []const u8) !void {
+        var row: AttemptState = .{ .run = execution, .state = state };
+        try fix.writer.write(.{ .context = &row, .run = AttemptState.update });
+    }
+
     fn data(context: ?*anyopaque) ?*Fixture {
         return @ptrCast(@alignCast(context orelse return null));
+    }
+};
+
+const AttemptState = struct {
+    run: []const u8,
+    state: []const u8,
+
+    fn update(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+        const row: *const AttemptState = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        const query = db.bindSql("UPDATE flows_attempts SET state=?2 WHERE run_id=?1", tx.writer.client.dialect);
+        if (try tx.execute(query, &.{ .{ .text = row.run }, .{ .text = row.state } }, null) != 1) return error.InvalidStatement;
     }
 };
 
@@ -619,6 +762,8 @@ fn eventTime(_: ?*anyopaque, _: Io) journal.JournalError!u64 {
 }
 
 fn noObserve(_: ?*anyopaque, _: [64]u8, _: linux.Phase) void {}
+
+fn skipRecord(_: ?*anyopaque, _: Allocator, _: Io, _: scheduler.RunIdentity, _: scheduler.Event) scheduler.Error!void {}
 
 fn noPreflight(_: ?*anyopaque, _: Allocator, _: Io, _: []const u8) receipt.VerifyError!receipt.commitments.Preflight {
     return error.ReceiptUnavailable;

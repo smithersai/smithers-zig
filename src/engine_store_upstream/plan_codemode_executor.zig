@@ -7,6 +7,7 @@ const plans = @import("../plan.zig");
 const runner = @import("../codemode/runner.zig");
 const linux = @import("../codemode/linux.zig");
 const attempt = @import("action_attempt.zig");
+const admission = @import("attempt_admission.zig");
 const model = @import("plan_codemode_admission.zig");
 const plan = @import("plan_boundary_executor.zig");
 const scheduler = @import("plan_scheduler.zig");
@@ -22,6 +23,7 @@ const receipt = @import("step_boundary_tree_receipt.zig");
 const code = @import("step_boundary_codemode.zig");
 const copy_back = @import("step_boundary_copy_back.zig");
 const copy_back_escrow = @import("step_boundary_copy_back_escrow.zig");
+const recovery = @import("plan_codemode_recovery.zig");
 const checkout = @import("../jj_wasm/simple/checkout_apply.zig");
 
 const Allocator = std.mem.Allocator;
@@ -58,6 +60,8 @@ pub const Runtime = struct {
     staging: Dir,
     checkpoint: *artifacts.filesystem.FileStore,
     escrow: ?copy_back_escrow.Store = null,
+    /// Selects recovery of an existing bound ticket in place of guest entry.
+    recover_bound: bool = false,
     reserved_paths: []const []const u8 = &.{},
     rename: checkout.Rename = .{},
     sync: checkout.SyncDirectory = .{},
@@ -123,19 +127,21 @@ pub const Executor = struct {
             return error.BoundaryUnavailable;
         if (runtime.restore) |restore| if (restore.capture != runtime.destination) return error.BoundaryUnavailable;
         if (runtime.escrow) |escrow| if (escrow.ledger != runtime.ledger) return error.BoundaryUnavailable;
+        if (runtime.recover_bound and runtime.escrow == null) return error.BoundaryUnavailable;
 
-        var scoped: Scoped = .{ .selection = selected, .runtime = runtime, .ordinary = executor.measured.host };
+        var scoped: Scoped = .{ .selection = selected, .runtime = runtime, .ordinary = executor.measured.host, .gate = executor.measured.attempt_gate };
         var measured = executor.measured;
         measured.host = .{
             .context = &scoped,
             .boundary_host = Scoped.bind,
             .run = Scoped.ordinaryHost,
-            .run_receipted = Scoped.run,
-            .restore_missing = if (runtime.restore == null) null else Scoped.restore,
+            .run_receipted = if (runtime.recover_bound) null else Scoped.run,
+            .recover_receipted = if (runtime.recover_bound) Scoped.recover else null,
+            .restore_missing = if (runtime.recover_bound or runtime.restore == null) null else Scoped.restore,
         };
         measured.cache = runtime.cache_policy;
-        // A running orphan can still hold a physical copy-back ticket. This
-        // lane has no authority to adopt it or to launch a replacement guest.
+        // Generic adoption may relaunch an orphan's body. The scoped
+        // recovery callback owns the only placed re-drive path.
         measured.recover = null;
         const lane = measured.service();
         return lane.run(lane.context, arena, io, invocation);
@@ -150,6 +156,7 @@ const Scoped = struct {
     selection: model.Selection,
     runtime: Runtime,
     ordinary: plan.Host,
+    gate: *admission.Gate,
 
     fn bind(context: ?*anyopaque, _: Allocator, _: plan.Work) Error!boundary.Host {
         return (try get(context)).runtime.destination.service();
@@ -157,7 +164,50 @@ const Scoped = struct {
 
     fn ordinaryHost(context: ?*anyopaque, arena: Allocator, io: Io, work: plan.Work, prepared: boundary.Prepared) Error!attempt.Settlement {
         const scoped = try get(context);
+        if (scoped.runtime.recover_bound) return error.AttemptAdmissionRejected;
         return scoped.ordinary.run(scoped.ordinary.context, arena, io, work, prepared);
+    }
+
+    fn recover(context: ?*anyopaque, arena: Allocator, io: Io, work: plan.Work, attempt_store: boundary.Store, admission_proof: plan.Recovery) Error!plan.Receipt {
+        const scoped = try get(context);
+        const live = scoped.runtime;
+        const escrow_store = live.escrow orelse return error.AttemptAdmissionRejected;
+        const request = work.boundary_request;
+        const prepared = admission_proof.record.preparation orelse return error.InvalidSettlement;
+        const reference = admission_proof.record.copy_back orelse return error.AttemptAdmissionRejected;
+        const destination = live.destination.workspace.identity(io) catch |err| return map(err);
+        const authorizer = live.authorizer;
+        authorizer.check(authorizer.context, io, .{
+            .binding = .{ .request = request, .prepared = prepared, .destination = destination },
+            .script_digest = live.script.digest,
+            .capabilities = scoped.selection.capabilities,
+        }) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            else => error.BoundaryUnavailable,
+        };
+        const store: recovery.Store = .{
+            .gate = scoped.gate,
+            .owner = request.fence.scope.owner,
+            .placement = .{ .profile = live.profile, .script_digest = live.script.digest, .environment = live.environment },
+            .escrow_store = escrow_store,
+            .controller = controller(live, attempt_store),
+        };
+        const decision = store.driveAdmitted(arena, .{
+            .boundary_request = request,
+            .reference = .{ .ticket = .{ .id = reference.ticket }, .capsule_digest = reference.capsule_digest },
+        }, admission_proof.lease) catch |err| return map(err);
+        return switch (decision) {
+            .held => |reason| switch (reason) {
+                .fence_changed => error.Canceled,
+                else => error.AttemptAdmissionRejected,
+            },
+            .completed => |completed| .{
+                .destination = completed.destination,
+                .dispatch = completed.dispatch,
+                .manifest = completed.manifest,
+                .result = completed.result,
+            },
+        };
     }
 
     fn restore(context: ?*anyopaque, arena: Allocator, io: Io, work: plan.Work, approved: evidence.Approved) Error!cache.Materialization {
@@ -187,11 +237,8 @@ const Scoped = struct {
             .descriptor = request.descriptor,
             .scope = .{ .dispatch_digest = step, .generation = request.fence.generation, .attempt = request.invocation.number },
         };
-        var settlement: receipt.Store = .{
-            .boundary_store = attempt_store,
-            .capture = live.destination,
-            .verifiers = .{ .context = @constCast(live.ledger), .mediation = mediation.Ledger.verify, .preflight = beforeCopy, .copy_back = beforeSettlement },
-        };
+        const physical = controller(live, attempt_store);
+        var settlement = physical.settlement;
         const options: code.Options = .{
             .mediator = .{
                 .workspace = seed.workspace,
@@ -223,14 +270,6 @@ const Scoped = struct {
         const evidence_input = guest.sealed.input;
         const mediation_ref = &guest.sealed.reference;
         const claims = settlement.describe(arena, io, evidence_input) catch |err| return map(err);
-        const physical: copy_back.Controller = .{
-            .settlement = settlement,
-            .staging = live.staging,
-            .checkpoint = live.checkpoint,
-            .reserved_paths = live.reserved_paths,
-            .rename = live.rename,
-            .sync = live.sync,
-        };
         const reference: ?copy_back_escrow.Reference = if (live.escrow) |escrow| retained: {
             const reference = escrow.retain(arena, settlement, evidence_input, mediation_ref, .{
                 .profile = live.profile,
@@ -269,6 +308,21 @@ const Scoped = struct {
             .manifest = claims.manifest,
             .result = claims.mediation.result,
         } };
+    }
+
+    fn controller(live: Runtime, attempt_store: boundary.Store) copy_back.Controller {
+        return .{
+            .settlement = .{
+                .boundary_store = attempt_store,
+                .capture = live.destination,
+                .verifiers = .{ .context = @constCast(live.ledger), .mediation = mediation.Ledger.verify, .preflight = beforeCopy, .copy_back = beforeSettlement },
+            },
+            .staging = live.staging,
+            .checkpoint = live.checkpoint,
+            .reserved_paths = live.reserved_paths,
+            .rename = live.rename,
+            .sync = live.sync,
+        };
     }
 
     fn get(context: ?*anyopaque) Error!*const Scoped {

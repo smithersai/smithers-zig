@@ -169,6 +169,20 @@ fn scenario(writer: *db.DurableWriter, private: Dir, which: cases) !void {
     if (which == .bound_only) {
         try expectBytes(allocator, io, dest, original_bytes);
         try testing.expectError(error.FileNotFound, stage.statFile(io, "intent", .{}));
+        {
+            var other = try gate.acquire(allocator, run, .{ .hash = @splat('b') });
+            defer other.release();
+            try testing.expectEqualDeep(recovery.Decision{ .held = .admission_unavailable }, try service.driveAdmitted(allocator, command, &other));
+            other.release();
+            try testing.expectEqualDeep(recovery.Decision{ .held = .admission_unavailable }, try service.driveAdmitted(allocator, command, &other));
+            var exact = try gate.acquire(allocator, run, request.invocation.key);
+            defer exact.release();
+            const separate_address = try allocator.dupe(u8, exact.address);
+            defer allocator.free(separate_address);
+            var unrelated = exact;
+            unrelated.address = separate_address;
+            try testing.expectEqualDeep(recovery.Decision{ .held = .admission_unavailable }, try service.driveAdmitted(allocator, command, &unrelated));
+        }
         var unavailable = service;
         unavailable.escrow_store.root = empty;
         try testing.expectEqualDeep(recovery.Decision{ .held = .evidence_unavailable }, try unavailable.drive(allocator, command));
@@ -214,7 +228,12 @@ fn scenario(writer: *db.DurableWriter, private: Dir, which: cases) !void {
         writer.client = failure.client();
         defer writer.client = failure.base;
         var locate = command;
-        if (which == .partial) locate.reference = null;
+        if (which == .partial) {
+            locate.reference = null;
+            var lease = try gate.acquire(allocator, run, request.invocation.key);
+            defer lease.release();
+            break :turned try service.driveAdmitted(allocator, locate, &lease);
+        }
         break :turned try service.drive(allocator, locate);
     };
     try testing.expect(failure.triggered);

@@ -25,6 +25,7 @@ pub const Request = struct {
 };
 
 pub const Hold = enum {
+    admission_unavailable,
     missing_attempt,
     legacy_unbound,
     terminal_without_reference,
@@ -63,12 +64,31 @@ pub const Store = struct {
     /// launches a runner and has no authority to claim or adopt another owner.
     pub fn drive(store: Store, allocator: Allocator, command: Request) Error!Decision {
         const request = command.boundary_request;
-        if (!store.owner.eql(request.fence.scope.owner)) return .{ .held = .fence_changed };
-        if (!same(request.invocation.run, request.fence.scope.execution) or !same(request.invocation.flow, request.fence.scope.flow) or
-            request.invocation.tier != .sealed or request.descriptor.mode != .hard) return .{ .held = .evidence_mismatch };
+        if (store.invalidRequest(request)) |reason| return .{ .held = reason };
         var lease = try store.gate.acquire(allocator, request.invocation.run, request.invocation.key);
         defer lease.release();
+        return store.driveHeld(allocator, command);
+    }
 
+    /// Reuses the scheduler's live permit for the exact original attempt.
+    /// Neither this function nor the recovery service releases the borrow.
+    pub fn driveAdmitted(store: Store, allocator: Allocator, command: Request, lease: *const admission.Lease) Error!Decision {
+        const request = command.boundary_request;
+        if (store.invalidRequest(request)) |reason| return .{ .held = reason };
+        if (!try lease.matches(allocator, store.gate, request.invocation.run, request.invocation.key))
+            return .{ .held = .admission_unavailable };
+        return store.driveHeld(allocator, command);
+    }
+
+    fn invalidRequest(store: Store, request: boundary.Request) ?Hold {
+        if (!store.owner.eql(request.fence.scope.owner)) return .fence_changed;
+        if (!same(request.invocation.run, request.fence.scope.execution) or !same(request.invocation.flow, request.fence.scope.flow) or
+            request.invocation.tier != .sealed or request.descriptor.mode != .hard) return .evidence_mismatch;
+        return null;
+    }
+
+    fn driveHeld(store: Store, allocator: Allocator, command: Request) Error!Decision {
+        const request = command.boundary_request;
         const settlement = store.controller.settlement;
         const attempts = settlement.boundary_store.attempts;
         const io = attempts.history.store.writer.io;

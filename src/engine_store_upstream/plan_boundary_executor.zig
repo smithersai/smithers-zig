@@ -1,6 +1,7 @@
 //! Opt-in measured filesystem dispatch for the native plan scheduler.
 const std = @import("std");
 const rpc = @import("../rpc/json.zig");
+const admission = @import("attempt_admission.zig");
 const attempts = @import("action_attempt.zig");
 const boundary = @import("action_boundary.zig");
 const publisher = @import("step_cache_publish.zig");
@@ -37,6 +38,11 @@ pub const ReceiptedRun = union(enum) {
     completed: Receipt,
 };
 
+pub const Recovery = struct {
+    record: attempts.Record,
+    lease: *const admission.Lease,
+};
+
 pub const Host = struct {
     context: ?*anyopaque,
     /// Binds trusted measurement and capture to this invocation's authority.
@@ -56,6 +62,9 @@ pub const Host = struct {
     /// A second settlement path for a verified private workspace. A receipt
     /// is returned only after the independently fenced durable finish.
     run_receipted: ?*const fn (?*anyopaque, Allocator, Io, Work, boundary.Store, boundary.Prepared) Error!ReceiptedRun = null,
+    /// Configures this lane for recovery of a live bound attempt. The held
+    /// lease stays with the scheduler. Absent or unbound attempts cannot run.
+    recover_receipted: ?*const fn (?*anyopaque, Allocator, Io, Work, boundary.Store, Recovery) Error!Receipt = null,
 };
 
 pub const CacheSelection = struct {
@@ -121,7 +130,7 @@ pub const Executor = struct {
             .number = request.attempt,
             .nondeterministic = request.node.material.nondeterministic,
         };
-        var shared_lock: ?@import("attempt_admission.zig").Lease = null;
+        var shared_lock: ?admission.Lease = null;
         defer if (shared_lock) |*lease| lease.release();
         var selected: ?CacheSelection = null;
         if (descriptor.mode == .hard) {
@@ -140,10 +149,10 @@ pub const Executor = struct {
         const work: Work = .{ .scheduled = request, .boundary_request = .{ .fence = fence, .invocation = invocation, .descriptor = descriptor } };
         var store = self.store;
         store.history.source = try std.fmt.allocPrint(arena, "{s}/node/{s}", .{ request.run.source_id, request.node.id });
-        return self.drive(arena, io, store, work, selected);
+        return self.drive(arena, io, store, work, selected, &attempt_lock);
     }
 
-    fn drive(self: *const Executor, arena: Allocator, io: Io, store: attempts.Store, work: Work, selected: ?CacheSelection) Error!scheduler.Outcome {
+    fn drive(self: *const Executor, arena: Allocator, io: Io, store: attempts.Store, work: Work, selected: ?CacheSelection, lease: *const admission.Lease) Error!scheduler.Outcome {
         const request = work.boundary_request;
         var saved = store.apply(arena, request.invocation, .observe) catch |err| return map(err);
         defer saved.deinit();
@@ -153,6 +162,21 @@ pub const Executor = struct {
                 .suspended => return error.AttemptSuspended,
                 .running => {
                     if (self.replay_only) return error.ReplayRequired;
+                    if (self.host.recover_receipted) |recover| {
+                        if (previous.copy_back == null) return error.AttemptAdmissionRejected;
+                        const prepared = previous.preparation orelse return error.InvalidSettlement;
+                        const measured = try self.bind(arena, store, work);
+                        const receipt = try recover(self.host.context, arena, io, work, measured, .{ .record = previous, .lease = lease });
+                        var committed = try readReceipt(arena, measured, request, prepared, receipt);
+                        defer committed.deinit();
+                        const completed = boundary.recordOf(committed.value) orelse return error.InvalidSettlement;
+                        if (selected) |settings| {
+                            if (!try self.publish(arena, measured, work, completed, settings.artifacts)) return .failed;
+                        }
+                        try io.checkCancel();
+                        return .{ .clean = try decodeOptional(arena, completed.state.succeeded) };
+                    }
+                    if (previous.copy_back != null) return error.AttemptAdmissionRejected;
                     const permit = self.recover orelse return error.AttemptAdmissionRejected;
                     const adopt_host = self.host.adopt orelse return error.AttemptAdmissionRejected;
                     var adopted = store.apply(arena, request.invocation, .{ .recover = .{
@@ -171,6 +195,8 @@ pub const Executor = struct {
                     }
                 },
             }
+        } else if (self.host.recover_receipted != null) {
+            return if (self.replay_only) error.ReplayRequired else error.AttemptAdmissionRejected;
         } else if (selected) |settings| {
             const shared: replay.Store = .{
                 .publisher = self.publisher,
@@ -321,7 +347,7 @@ fn readReceipt(arena: Allocator, store: boundary.Store, request: boundary.Reques
     }) catch |err| return map(err);
     errdefer committed.deinit();
     const record = boundary.recordOf(committed.value) orelse return error.InvalidSettlement;
-    if (record.state != .succeeded or record.number != request.invocation.number or record.finished_at_ms == null or record.preparation != null)
+    if (record.state != .succeeded or record.number != request.invocation.number or record.finished_at_ms == null or record.preparation != null or record.copy_back != null)
         return error.InvalidSettlement;
     const descriptor = store.descriptorDigest(arena, request.descriptor) catch |err| return map(err);
     const hash = store.attempts.history.services.digest;
