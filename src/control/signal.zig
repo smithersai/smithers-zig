@@ -2,7 +2,6 @@
 const std = @import("std");
 const canonical = @import("../canonical.zig");
 const database = @import("../database.zig");
-const engine_store = @import("../engine_store_sql.zig");
 const journal = @import("../journal.zig");
 const json = @import("../rpc/json.zig");
 const runs = @import("../run_store.zig");
@@ -376,27 +375,13 @@ const Operation = struct {
         op.pending = false;
         op.refusal = null;
         op.result = null;
-        const backing: engine_store.TransactionStore = .{ .transaction = tx };
-        var store = op.service.store;
-        store.allocator = op.arena;
-        store.io = op.io;
-        store.backend = backing.service();
         const id = op.input.run_id;
-        var current = store.get(id) catch |err| switch (err) {
-            error.NotFoundRow => {
-                op.result = .{ .fail = .{ .RunNotFound = id } };
-                return;
-            },
-            else => return sql.sqlError(err),
+        var current = (try sql.scopedRun(tx, op.arena, op.io, op.service.store, op.access, id)) orelse {
+            op.result = .{ .fail = .{ .RunNotFound = id } };
+            return;
         };
         defer current.deinit();
         const row = current.row();
-        const actor = op.access.principal.actor;
-        const launcher: protocol.Launcher = .{ .id = actor.id, .kind = actor.kind };
-        if (!op.access.sees_all_runs and !launcher.admits(if (row.launch) |launch| launch.actor else null)) {
-            op.result = .{ .fail = .{ .RunNotFound = id } };
-            return;
-        }
         const terminal = switch (row.snapshot.status) {
             .completed, .failed, .cancelled => row.snapshot.status,
             else => null,

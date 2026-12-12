@@ -1,7 +1,6 @@
 //! Authenticated admission into the native turn-boundary notification queue.
 const std = @import("std");
 const database = @import("../database.zig");
-const engine_store = @import("../engine_store_sql.zig");
 const journal = @import("../journal.zig");
 const json = @import("../rpc/json.zig");
 const notifications = @import("../notifications.zig");
@@ -141,29 +140,14 @@ const Operation = struct {
         op.result = null;
         op.refusal = null;
         op.wake = false;
-        const backing: engine_store.TransactionStore = .{ .transaction = tx };
         const arena = op.arena;
-        var store = op.service.store;
-        store.backend = backing.service();
-        store.allocator = arena;
-        store.io = op.io;
         const input = op.input;
-        var observed = store.get(input.run_id) catch |err| switch (err) {
-            error.NotFoundRow => {
-                op.result = .{ .fail = .{ .RunNotFound = input.run_id } };
-                return;
-            },
-            else => return sql.sqlError(err),
+        var observed = (try sql.scopedRun(tx, arena, op.io, op.service.store, op.access, input.run_id)) orelse {
+            op.result = .{ .fail = .{ .RunNotFound = input.run_id } };
+            return;
         };
         defer observed.deinit();
         const row = observed.row();
-        const actor = op.access.principal.actor;
-        const launcher: protocol.Launcher = .{ .id = actor.id, .kind = actor.kind };
-        const attributed = if (row.launch) |identity| identity.actor else null;
-        if (!op.access.sees_all_runs and !launcher.admits(attributed)) {
-            op.result = .{ .fail = .{ .RunNotFound = input.run_id } };
-            return;
-        }
         if (!std.mem.eql(u8, input.run_id, input.message_run_id)) {
             const outer = try std.json.Stringify.valueAlloc(arena, input.run_id, .{});
             const inner = try std.json.Stringify.valueAlloc(arena, input.message_run_id, .{});

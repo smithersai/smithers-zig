@@ -1,6 +1,8 @@
 //! Shared SQLite cursors and bounded JSON reads for Control mutations.
 const std = @import("std");
 const database = @import("../database.zig");
+const engine_store = @import("../engine_store_sql.zig");
+const runs = @import("../run_store.zig");
 const json = @import("../rpc/json.zig");
 const protocol = @import("protocol.zig");
 
@@ -63,4 +65,25 @@ pub fn sqlError(err: anyerror) SqlError {
         error.Canceled => error.Canceled,
         else => error.Schema,
     };
+}
+
+pub fn scopedRun(tx: *database.Transaction, arena: Allocator, io: std.Io, configured: runs.RunStore, access: protocol.Access, id: []const u8) SqlError!?runs.Read {
+    const backend: engine_store.TransactionStore = .{ .transaction = tx };
+    var store = configured;
+    store.backend = backend.service();
+    store.allocator = arena;
+    store.io = io;
+    var current = store.get(id) catch |err| switch (err) {
+        error.NotFoundRow => return null,
+        else => return sqlError(err),
+    };
+    if (!access.sees_all_runs) {
+        const actor = access.principal.actor;
+        const launcher: protocol.Launcher = .{ .id = actor.id, .kind = actor.kind };
+        if (!launcher.admits(if (current.row().launch) |launch| launch.actor else null)) {
+            current.deinit();
+            return null;
+        }
+    }
+    return current;
 }

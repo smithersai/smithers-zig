@@ -227,6 +227,8 @@ pub const ControlError = union(enum) {
     Unauthorized: void,
     RunNotFound: []const u8,
     FlowNotFound: []const u8,
+    ClaimLost: []const u8,
+    CodeDrift: Drift,
     PlanNotFound: []const u8,
     PlanDenied: []const u8,
     LaunchFailed: []const u8,
@@ -245,6 +247,12 @@ pub const ControlError = union(enum) {
         message: []const u8,
         path: ?[]const u8 = null,
     };
+    pub const Drift = struct {
+        runId: []const u8,
+        flowId: []const u8,
+        recorded: []const u8,
+        current: ?[]const u8,
+    };
     pub const PlanMismatch = struct { planId: []const u8, expected: []const u8, actual: []const u8 };
 
     pub fn encode(fault: ControlError, allocator: std.mem.Allocator) !json.Json {
@@ -258,6 +266,15 @@ pub const ControlError = union(enum) {
             .NoMatchingWait => |wait| objectFrom(allocator, .{ ._tag = "/control/NoMatchingWait", .code = "no_matching_wait", .runId = wait.runId, .waitName = wait.waitName }),
             .RunNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/RunNotFound", .code = "run_not_found", .runId = id }),
             .FlowNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/FlowNotFound", .code = "flow_not_found", .flowId = id }),
+            .ClaimLost => |id| objectFrom(allocator, .{ ._tag = "/control/ClaimLost", .code = "claim_lost", .runId = id }),
+            .CodeDrift => |pin| objectFrom(allocator, .{
+                ._tag = "/control/CodeDrift",
+                .code = "code_drift",
+                .runId = pin.runId,
+                .flowId = pin.flowId,
+                .recorded = pin.recorded,
+                .current = pin.current,
+            }),
             .PlanNotFound => |id| objectFrom(allocator, .{ ._tag = "/control/PlanNotFound", .code = "plan_not_found", .planId = id }),
             .PlanDenied => |id| objectFrom(allocator, .{ ._tag = "/control/PlanDenied", .code = "plan_denied", .planId = id }),
             .LaunchFailed => |id| objectFrom(allocator, .{ ._tag = "/control/LaunchFailed", .code = "launch_failed", .runId = id, .message = "The host could not admit the approved execution" }),

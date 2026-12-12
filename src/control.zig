@@ -15,6 +15,7 @@ pub const cancel = @import("control/cancel.zig");
 pub const steer = @import("control/steer.zig");
 pub const signal = @import("control/signal.zig");
 pub const signal_delivery = @import("control/signal_delivery.zig");
+pub const resume_run = @import("control/resume.zig");
 pub const flow_list = @import("control/flow_list.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
@@ -41,6 +42,7 @@ pub const Mount = struct {
     cancel_service: ?cancel.Port = null,
     steer_service: ?steer.Port = null,
     signal_service: ?signal.Port = null,
+    resume_service: ?resume_run.Port = null,
     flow_source: ?flow_list.Source = null,
     trigger_store: ?trigger_list.Store = null,
     execution_source: ?execution_list.Source = null,
@@ -199,6 +201,16 @@ pub const Mount = struct {
         return true;
     }
 
+    fn resumeRequest(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request, reasoned: bool) !wire.Exit {
+        const port = mount.resume_service orelse return failed(arena, .{ .Unavailable = "Resume" });
+        var input = resume_run.Input.decode(request.payload) catch return died(arena);
+        if (!reasoned) input.reason = null;
+        return switch (try port.request(port.context, arena, io, access, input)) {
+            .receipt => |value| .{ .success = if (request.discard) .null else value },
+            .fail => |fault| failed(arena, fault),
+        };
+    }
+
     fn unary(mount: Mount, arena: std.mem.Allocator, io: std.Io, access: protocol.Access, request: wire.Request) !wire.Exit {
         const decision: ?approval_authority.Decision = if (std.mem.eql(u8, request.tag, "Approve")) .approved else if (std.mem.eql(u8, request.tag, "Deny")) .denied else null;
         if (decision) |value| {
@@ -223,13 +235,16 @@ pub const Mount = struct {
                 .fail => |fault| failed(arena, fault),
             };
         }
+        if (std.mem.eql(u8, request.tag, "Resume"))
+            return mount.resumeRequest(arena, io, access, request, true);
         if (std.mem.eql(u8, request.tag, "Run")) {
-            const port = mount.run_admission orelse return failed(arena, .{ .Unavailable = "Run" });
             const fields = rpc_json.object(request.payload) catch return died(arena);
             const tag = rpc_json.field(fields, "_tag") catch return died(arena);
-            if (std.mem.eql(u8, tag, "Resume") or std.mem.eql(u8, tag, "Retry"))
-                return failed(arena, .{ .Unavailable = tag });
+            if (std.mem.eql(u8, tag, "Resume"))
+                return mount.resumeRequest(arena, io, access, request, false);
+            if (std.mem.eql(u8, tag, "Retry")) return failed(arena, .{ .Unavailable = "Retry" });
             if (!std.mem.eql(u8, tag, "Plan")) return died(arena);
+            const port = mount.run_admission orelse return failed(arena, .{ .Unavailable = "Run" });
             const input = launch.Input.decode(arena, fields) catch |err| switch (err) {
                 error.InvalidPayload => return died(arena),
                 error.OutOfMemory => return error.OutOfMemory,
@@ -267,7 +282,7 @@ pub const Mount = struct {
             };
         }
         if (!std.mem.eql(u8, request.tag, "List")) {
-            if (otherProcedure(request.tag)) return failed(arena, .{ .Unavailable = request.tag });
+            if (std.mem.eql(u8, request.tag, "Pause")) return failed(arena, .{ .Unavailable = request.tag });
             if (mount.flows) |flows| {
                 const principal: rpc_service.Principal = .{ .id = access.principal.actor.id, .kind = access.principal.actor.kind };
                 const result = flows.rpcRequest(arena, io, principal, request) catch |err| switch (err) {
@@ -346,13 +361,6 @@ pub const Mount = struct {
 
 fn respond(arena: std.mem.Allocator, writer: *std.Io.Writer, request: wire.Request, exit: wire.Exit) !void {
     if (!request.notification) try wire.writeServer(arena, writer, .{ .exit = .{ .id = request.id, .exit = exit } });
-}
-
-fn otherProcedure(tag: []const u8) bool {
-    for ([_][]const u8{ "Pause", "Resume" }) |known| {
-        if (std.mem.eql(u8, tag, known)) return true;
-    }
-    return false;
 }
 
 fn failed(arena: std.mem.Allocator, failure: protocol.ControlError) !wire.Exit {
