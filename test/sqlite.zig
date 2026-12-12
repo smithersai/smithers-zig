@@ -52,6 +52,10 @@ test "upstream engine linked-child admission shares its SQLite provenance transa
     try smithers.engine_store_upstream.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "Electric commits eager rows and wake cursors together on SQLite" {
+    try smithers.effect_electric.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "control authorizes native SQLite run pages and binds pagination to the principal" {
     try smithers.control.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

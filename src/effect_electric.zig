@@ -5,6 +5,8 @@ pub const retry = @import("effect_electric/retry.zig");
 pub const batch = @import("effect_electric/batch.zig");
 pub const proxy = @import("effect_electric/proxy.zig");
 pub const client = @import("effect_electric/client.zig");
+pub const sqlite = @import("effect_electric/sqlite.zig");
+pub const sqlite_testing = @import("effect_electric/sqlite_conformance.zig");
 
 test {
     _ = @import("effect_electric/conformance.zig");

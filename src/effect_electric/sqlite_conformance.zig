@@ -1,0 +1,264 @@
+//! Disposable SQLite fixtures for Electric's row and resume transaction.
+const std = @import("std");
+const database = @import("../database.zig");
+const sqlite = @import("../database_sqlite.zig");
+const local = @import("sqlite.zig");
+const batch = @import("batch.zig");
+const driver = @import("client.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Json = batch.Json;
+const shape_id = "notes:fixture";
+const schema: local.Schema = .{ .readonly = validateRow, .key = keyOf };
+const observer: database.WriteObserver = .{ .context = null, .event = observe };
+const initial = driver.Position{ .handle = "fixture-shape", .offset = "10_1", .cursor = "resume-a" };
+const later = driver.Position{ .handle = "fixture-shape", .offset = "10_2", .cursor = "resume-b" };
+
+pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    try durable(allocator, io, library_path);
+    try limitsAndOrdering(allocator, io, library_path);
+}
+
+pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+
+    {
+        var a = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&a);
+        var b = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&b);
+        var writer_a: database.DurableWriter = .{ .client = a.service(), .io = io, .allocator = allocator, .observer = observer };
+        var writer_b: database.DurableWriter = .{ .client = b.service(), .io = io, .allocator = allocator, .observer = observer };
+        const store_a = try local.Store.init(&writer_a, shape_id, 1, schema, .{});
+        const store_b = try local.Store.init(&writer_b, shape_id, 1, schema, .{});
+        try store_a.initialize(io);
+        try store_b.initialize(io);
+        try expectState(&store_b, allocator, io, 0, null, &.{});
+        try apply(
+            &store_a,
+            allocator,
+            io,
+            0,
+            initial,
+            true,
+            "[{\"key\":\"wire/b\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"b\",\"n\":2}}," ++
+                "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":1,\"text\":\"preserve\"}}]",
+        );
+        try expectState(&store_b, allocator, io, 1, initial, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1,\"text\":\"preserve\"}" },
+            .{ .key = "s:b", .wire_key = "wire/b", .json = "{\"id\":\"b\",\"n\":2}" },
+        });
+        const stale = store_b.store();
+        try std.testing.expect(!try stale.commit(stale.context, io, 0, .reset));
+
+        const changes = "[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"a\",\"n\":3}}," ++
+            "{\"key\":\"wire/b\",\"headers\":{\"operation\":\"delete\"},\"value\":{\"id\":\"b\"}}]";
+        // Failure after row statements succeed must roll back the entire receipt.
+        try execute(&writer_a, "CREATE TRIGGER fixture_cursor BEFORE UPDATE ON smithers_electric_shape " ++
+            "WHEN NEW.offset='10_2' BEGIN SELECT RAISE(ABORT,'synthetic cursor failure'); END");
+        try std.testing.expectError(error.Constraint, apply(&store_a, allocator, io, 1, later, false, changes));
+        try expectState(&store_b, allocator, io, 1, initial, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1,\"text\":\"preserve\"}" },
+            .{ .key = "s:b", .wire_key = "wire/b", .json = "{\"id\":\"b\",\"n\":2}" },
+        });
+        try execute(&writer_a, "DROP TRIGGER fixture_cursor");
+        try apply(&store_a, allocator, io, 1, later, false, changes);
+        try expectState(&store_b, allocator, io, 2, later, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3,\"text\":\"preserve\"}" },
+        });
+        try std.testing.expect(!try stale.commit(stale.context, io, 1, .reset));
+
+        const first = try local.Store.init(&writer_a, "notes:race", 1, schema, .{});
+        const second = try local.Store.init(&writer_b, "notes:race", 1, schema, .{});
+        try first.initialize(io);
+        const winning_receipts: [2]driver.Update = .{
+            .{ .apply = .{ .position = initial, .info = .{ .up_to_date = true }, .first = true, .messages = &.{} } },
+            .{ .apply = .{ .position = later, .info = .{ .up_to_date = true }, .first = true, .messages = &.{} } },
+        };
+        var racing = try io.concurrent(local.Store.commit, .{ &first, io, 0, winning_receipts[0] });
+        defer if (racing.any_future != null) {
+            if (racing.cancel(io)) |_| {} else |err| switch (err) {
+                error.Canceled => {},
+                else => std.log.err("Electric competing commit: {t}", .{err}),
+            }
+        };
+        const second_won = try second.commit(io, 0, winning_receipts[1]);
+        const first_won = try racing.await(io);
+        try std.testing.expect(first_won != second_won);
+        try expectState(&first, allocator, io, 1, if (first_won) initial else later, &.{});
+    }
+
+    {
+        var reopened = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+        defer close(&reopened);
+        var writer: database.DurableWriter = .{ .client = reopened.service(), .io = io, .allocator = allocator, .observer = observer };
+        const original = try local.Store.init(&writer, shape_id, 1, schema, .{});
+        try original.initialize(io);
+        try expectState(&original, allocator, io, 2, later, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3,\"text\":\"preserve\"}" },
+        });
+        const upgraded = try local.Store.init(&writer, shape_id, 2, schema, .{});
+        try execute(&writer, "CREATE TRIGGER fixture_upgrade BEFORE UPDATE ON smithers_electric_shape " ++
+            "WHEN NEW.schema_version=2 BEGIN SELECT RAISE(ABORT,'synthetic upgrade failure'); END");
+        try std.testing.expectError(error.Constraint, upgraded.initialize(io));
+        try expectState(&original, allocator, io, 2, later, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3,\"text\":\"preserve\"}" },
+        });
+        try execute(&writer, "DROP TRIGGER fixture_upgrade");
+        try upgraded.initialize(io);
+        try expectState(&upgraded, allocator, io, 3, null, &.{});
+        try std.testing.expectError(error.SchemaVersionMismatch, original.initialize(io));
+        try std.testing.expect(!try original.commit(io, 3, .reset));
+
+        try apply(
+            &upgraded,
+            allocator,
+            io,
+            3,
+            initial,
+            true,
+            "[{\"key\":\"wire/c\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"c\",\"n\":6}}]",
+        );
+        const facade = upgraded.store();
+        var state: std.heap.ArenaAllocator = .init(allocator);
+        defer state.deinit();
+        const snapshot = try facade.load(facade.context, state.allocator(), io);
+        try std.testing.expectEqual(@as(u64, 4), snapshot.revision);
+        try std.testing.expectEqualDeep(initial, snapshot.position.?);
+        const empty = driver.Update{ .apply = .{ .position = later, .first = false, .messages = &.{}, .info = .{ .up_to_date = true } } };
+        try std.testing.expect(try facade.commit(facade.context, io, 4, empty));
+        try std.testing.expect(try facade.commit(facade.context, io, 5, .reset));
+        try expectState(&upgraded, allocator, io, 6, null, &.{});
+    }
+
+    var reopened = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer close(&reopened);
+    var writer: database.DurableWriter = .{ .client = reopened.service(), .io = io, .allocator = allocator, .observer = observer };
+    const reset = try local.Store.init(&writer, shape_id, 2, schema, .{});
+    try reset.initialize(io);
+    try expectState(&reset, allocator, io, 6, null, &.{});
+}
+
+pub fn limitsAndOrdering(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const local_store = try local.Store.init(&writer, shape_id, 1, schema, .{
+        .messages = 6,
+        .key_bytes = 20,
+        .batch_key_bytes = 60,
+        .collection_rows = 2,
+    });
+    const independent = try local.Store.init(&writer, "notes:other-host", 1, schema, .{});
+    try local_store.initialize(io);
+    try independent.initialize(io);
+
+    const good = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":1,\"text\":\"before\"}}";
+    const patch = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"a\",\"n\":2}}";
+    const remove = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"delete\"},\"value\":{\"id\":\"a\"}}";
+    const replace = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":3}}";
+    try apply(&local_store, allocator, io, 0, initial, true, "[" ++ good ++ "," ++ patch ++ "," ++ remove ++ "," ++ replace ++ "]");
+    try expectState(&local_store, allocator, io, 1, initial, &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3}" },
+    });
+    try expectState(&independent, allocator, io, 0, null, &.{});
+    const unknown = "{\"key\":\"wire/b\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"b\",\"n\":6}}";
+    const invalid = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"a\",\"n\":\"bad\"}}";
+    const overlong = "{\"key\":\"wire/234567890123456789\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"z\",\"n\":1}}";
+    const crowded = "{\"key\":\"wire/123456789abcd\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"123456789abcd\",\"n\":1}}";
+    const tag = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"tags\":[\"x\"]},\"value\":{\"id\":\"a\",\"n\":3}}";
+    const move = "{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":0,\"value\":\"tag\"}]}}";
+    for ([_]struct { error_expected: local.Error, messages: []const u8 }{
+        .{ .error_expected = error.MissingRow, .messages = "[" ++ patch ++ "," ++ unknown ++ "]" },
+        .{ .error_expected = error.InvalidRow, .messages = "[" ++ patch ++ "," ++ invalid ++ "]" },
+        .{ .error_expected = error.ReceiptTooLarge, .messages = "[" ++ patch ++ "," ++ overlong ++ "]" },
+        .{ .error_expected = error.ReceiptTooLarge, .messages = "[" ++ crowded ++ "," ++ crowded ++ "]" },
+        .{ .error_expected = error.UnsupportedShape, .messages = "[" ++ patch ++ "," ++ tag ++ "]" },
+        .{ .error_expected = error.UnsupportedShape, .messages = "[" ++ patch ++ "," ++ move ++ "]" },
+    }) |fixture| {
+        try std.testing.expectError(fixture.error_expected, apply(&local_store, allocator, io, 1, later, false, fixture.messages));
+        try expectState(&local_store, allocator, io, 1, initial, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3}" },
+        });
+    }
+
+    const stale = driver.Update{ .apply = .{ .position = later, .first = false, .messages = &.{.null}, .info = .{} } };
+    try std.testing.expect(!try local_store.commit(io, 0, stale));
+
+    // A failure while installing a reset preserves the last accepted rows too.
+    try execute(&writer, "CREATE TRIGGER fixture_reset BEFORE UPDATE ON smithers_electric_shape " ++
+        "WHEN NEW.handle IS NULL BEGIN SELECT RAISE(ABORT,'synthetic reset failure'); END");
+    try std.testing.expectError(error.Constraint, local_store.commit(io, 1, .reset));
+    try expectState(&local_store, allocator, io, 1, initial, &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3}" },
+    });
+    try execute(&writer, "UPDATE smithers_electric_row SET row_json='{\"id\":\"b\",\"n\":3}' WHERE shape_id='notes:fixture'");
+    try std.testing.expectError(error.Schema, local_store.loadRows(allocator, io));
+}
+
+fn fixturePath(allocator: Allocator, io: Io, directory: Io.Dir) ![:0]u8 {
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try directory.realPath(io, &path);
+    return std.fmt.allocPrintSentinel(allocator, "{s}/electric.sqlite", .{path[0..length]}, 0);
+}
+
+fn close(connection: *sqlite.Connection) void {
+    connection.close() catch |err| std.log.err("closing Electric fixture connection: {t}", .{err});
+}
+
+fn observe(_: ?*anyopaque, _: database.WriteObserver.Event, _: database.DatabaseError) void {}
+
+fn apply(store: *const local.Store, allocator: Allocator, io: Io, revision: u64, position: driver.Position, first: bool, payload: []const u8) !void {
+    var parsed = try batch.parse(allocator, payload, 8192);
+    defer parsed.deinit();
+    try std.testing.expect(try store.commit(io, revision, .{ .apply = .{
+        .first = first,
+        .position = position,
+        .messages = parsed.messages(),
+        .info = parsed.info,
+    } }));
+}
+
+fn expectState(store: *const local.Store, allocator: Allocator, io: Io, revision: u64, position: ?driver.Position, rows: []const local.Row) !void {
+    var state = try store.loadRows(allocator, io);
+    defer state.deinit();
+    try std.testing.expectEqualDeep(driver.Snapshot{ .revision = revision, .position = position }, state.snapshot);
+    try std.testing.expectEqualDeep(rows, state.items);
+}
+
+fn validateRow(_: ?*const anyopaque, _: Allocator, _: Io, value: Json, mode: local.Validation) local.SchemaError!void {
+    if (value != .object or batch.string(value, "id") == null) return error.InvalidRow;
+    if (batch.field(value, "n")) |number| {
+        if (number != .integer) return error.InvalidRow;
+    } else if (mode == .row) return error.InvalidRow;
+    if (batch.field(value, "text")) |text| if (text != .string) return error.InvalidRow;
+}
+
+fn keyOf(_: ?*const anyopaque, _: Allocator, _: Io, value: Json) local.SchemaError!local.Key {
+    return .{ .string = batch.string(value, "id") orelse return error.InvalidRow };
+}
+
+fn execute(writer: *database.DurableWriter, sql: []const u8) database.DatabaseError!void {
+    const Body = struct {
+        sql: []const u8,
+
+        fn run(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+            const query: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            _ = try tx.execute(query.sql, &.{}, null);
+        }
+    };
+    var query: Body = .{ .sql = sql };
+    return writer.write(.{ .context = &query, .run = Body.run });
+}

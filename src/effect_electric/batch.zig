@@ -71,7 +71,7 @@ pub fn string(value: Json, key: Text) ?Text {
 const Operation = enum { insert, update, delete };
 const Control = enum { @"up-to-date", @"must-refetch", @"snapshot-end", @"subset-end" };
 
-fn inspect(info: *Info, message: Json) Error!void {
+pub fn inspect(info: *Info, message: Json) Error!void {
     if (message != .object) return error.Unreadable;
     const headers = field(message, "headers") orelse return error.Unreadable;
     if (headers != .object) return error.Unreadable;
