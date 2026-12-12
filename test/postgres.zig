@@ -14,6 +14,10 @@ test "native Chain journal publication confirms immutable scoped evidence on Pos
     try smithers.chain.journal_projection.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "native Chain outbox verifies the published prefix before reclaiming on PostgreSQL" {
+    try smithers.chain.outbox.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "native PostgreSQL notification queue serializes capacity and reopens committed decisions" {
     try smithers.notifications.postgres_testing.verify(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
     try smithers.notifications.postgres_testing.verifyReopened(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);

@@ -116,6 +116,10 @@ test "native Chain journal publication confirms immutable scoped evidence on SQL
     try smithers.chain.journal_projection.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native Chain outbox verifies the published prefix before reclaiming on SQLite" {
+    try smithers.chain.outbox.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

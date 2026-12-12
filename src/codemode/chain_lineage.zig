@@ -8,6 +8,8 @@ const storage = @import("../engine_store.zig");
 const trampoline = @import("../trampoline.zig");
 const json = @import("../rpc/json.zig");
 const fields = @import("../journal/action_fact_wire.zig");
+const events = @import("chain_events.zig");
+const commit_port = @import("chain_commit.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -80,7 +82,10 @@ pub const Runtime = struct {
             .fuel = options.fuel,
             .authored = seed,
         };
-        runtime.persist(scratch, io, null, state) catch |err| switch (err) {
+        var captured: EventBatch = .{};
+        try captured.add(state.id, .{ .ChainStarted = .{ .goal = options.goal, .envelope = options.envelope } });
+        if (seed) |program| try captured.add(state.id, .{ .LinkAuthored = .{ .link = 0, .script = eventScript(program) } });
+        runtime.persist(scratch, io, null, state, captured.items()) catch |err| switch (err) {
             error.LineageConflict => {
                 var existing = try runtime.poll(allocator, io, options.id);
                 defer existing.deinit();
@@ -109,20 +114,34 @@ pub const Runtime = struct {
         if (state.status == .done or state.status == .parked) return progress(state.*);
         const was_waiting = state.status == .approval_wait;
         const previous_open = state.open_calls;
+        const previous_link = state.link;
         const scratch = read.parsed.arena.allocator();
         const total = try state.fuel.tree();
+        var captured: EventBatch = .{};
 
         if (state.link >= state.fuel.links) {
             const message = try std.fmt.allocPrint(scratch, "the chain reached its budget of {d} links", .{state.fuel.links});
             park(state, .{ .code = .quota, .message = message });
         } else if (state.authored) |program| {
-            try runtime.runScript(allocator, scratch, io, state, program, total);
+            try runtime.runScript(allocator, scratch, io, state, program, total, &captured);
         } else {
-            try runtime.bootstrap(scratch, io, state, total);
+            try runtime.bootstrap(scratch, io, state, total, &captured);
         }
 
+        if (state.link != previous_link) {
+            const successor = eventScript(state.authored orelse return error.InvalidJournal);
+            try captured.add(state.id, .{ .LinkAuthored = .{ .link = state.link, .script = successor } });
+            try captured.add(state.id, .{ .LinkEnded = .{ .link = previous_link, .outcome = .{ .To = successor } } });
+        } else switch (state.status) {
+            .done => try captured.add(state.id, .{ .LinkEnded = .{ .link = previous_link, .outcome = .{ .Done = state.result } } }),
+            .parked => {
+                const reason = state.reason orelse return error.InvalidJournal;
+                try captured.add(state.id, .{ .LinkEnded = .{ .link = previous_link, .outcome = .{ .Park = .{ .code = reason.code, .message = reason.message } } } });
+            },
+            else => {},
+        }
         if (!(was_waiting and state.status == .approval_wait and state.open_calls == previous_open))
-            try runtime.persist(scratch, io, read.revision, state.*);
+            try runtime.persist(scratch, io, read.revision, state.*, captured.items());
         return progress(state.*);
     }
 
@@ -142,7 +161,7 @@ pub const Runtime = struct {
         return result;
     }
 
-    fn runScript(runtime: Runtime, allocator: Allocator, arena: Allocator, io: Io, state: *State, program: wire.Program, total: u64) Error!void {
+    fn runScript(runtime: Runtime, allocator: Allocator, arena: Allocator, io: Io, state: *State, program: wire.Program, total: u64, captured: *EventBatch) Error!void {
         var measured: chain.LinkProgress = .{};
         var outcome = runtime.driver.runLinkMeasured(allocator, io, state.id, state.link, try program.script(runtime.driver.digest), .{
             .per_link = state.fuel.per_link,
@@ -153,7 +172,7 @@ pub const Runtime = struct {
             if (err == error.ApprovalRequired) {
                 waitApproval(state);
             } else {
-                try noFuel(arena, state, total, measured.fuel.? == .link);
+                try noFuel(arena, state, total, measured.fuel.? == .link, captured);
             }
             return;
         };
@@ -174,10 +193,10 @@ pub const Runtime = struct {
         }
     }
 
-    fn bootstrap(runtime: Runtime, arena: Allocator, io: Io, state: *State, total: u64) Error!void {
+    fn bootstrap(runtime: Runtime, arena: Allocator, io: Io, state: *State, total: u64, captured: *EventBatch) Error!void {
         const ordinal = state.open_calls;
         if (ordinal >= state.fuel.per_link or ordinal >= total - state.closed_calls)
-            return noFuel(arena, state, total, ordinal >= state.fuel.per_link);
+            return noFuel(arena, state, total, ordinal >= state.fuel.per_link, captured);
         const declaration = author.declaration.digest(runtime.driver.digest) catch return error.InvalidJournal;
         const claim: chain.catalog.CallSlot = .{ .chain = state.id, .key = .{
             .link = state.link,
@@ -204,23 +223,47 @@ pub const Runtime = struct {
                 else => |failure| return failure,
             };
             var writing: AuthorReceipt = .{ .chain = state.id, .key = claim.key, .payload_digest = &payload_digest };
-            const revision = try runtime.writeAuthor(arena, io, &key, null, writing);
+            const revision = try runtime.writeAuthor(arena, io, &key, null, writing, .{ .reserve_event = true });
             const selected = try entry.selectAt(arena, io, request, claim);
+            var settled: EventBatch = .{};
             switch (selected) {
                 .script => |value| {
                     writing.status = .authored;
                     writing.program = try wire.Program.make(arena, runtime.driver.digest, value.text);
+                    if (runtime.driver.event_commit != null) {
+                        const program = writing.program.?;
+                        const result = try fields.record(arena, &.{ .{ "text", fields.text(program.text) }, .{ "digest", fields.text(program.digest) } });
+                        try settled.add(state.id, .{ .CallSettled = .{
+                            .link = state.link,
+                            .key = .{
+                                .link = state.link,
+                                .ordinal = ordinal,
+                                .scriptDigest = "",
+                                .entryDigest = &declaration,
+                            },
+                            .name = author.declaration.name,
+                            .payload = request,
+                            .result = result,
+                        } });
+                    }
                 },
                 .shape => |value| {
                     writing.status = .shape;
                     writing.message = try shapeMessage(arena, value);
+                    const prefix = "[shape] ";
+                    const message = if (std.mem.startsWith(u8, writing.message, prefix)) writing.message[prefix.len..] else writing.message;
+                    try settled.add(state.id, .{ .GateRejected = .{
+                        .link = state.link,
+                        .ordinal = ordinal,
+                        .observation = .{ .kind = .shape, .message = message },
+                    } });
                 },
                 .failure => |failure| {
                     writing.status = if (failure.code == .exhausted) .exhausted else .unavailable;
                     writing.message = "";
                 },
             }
-            _ = try runtime.writeAuthor(arena, io, &key, revision, writing);
+            _ = try runtime.writeAuthor(arena, io, &key, revision, writing, .{ .events = settled.items() });
             break :pending writing;
         };
         // Start from the checkpoint ordinal, so a replayed receipt is counted
@@ -256,20 +299,20 @@ pub const Runtime = struct {
         return "chain-author/v1/".* ++ hash;
     }
 
-    fn persist(runtime: Runtime, arena: Allocator, io: Io, revision: ?u64, state: State) Error!void {
+    fn persist(runtime: Runtime, arena: Allocator, io: Io, revision: ?u64, state: State, evidence: []const events.Event) Error!void {
         try state.validate(runtime.driver.digest, state.id);
         const key = try runtime.headKey(state.id);
         const bytes = try std.json.Stringify.valueAlloc(arena, state, .{});
         if (bytes.len > wire.max_checkpoint_bytes) return error.ResourceLimit;
-        _ = runtime.driver.store.commit(arena, io, &key, revision, bytes) catch |err| switch (err) {
+        _ = runtime.driver.commitState(arena, io, state.id, &key, revision, bytes, .{ .events = evidence }) catch |err| switch (err) {
             error.RevisionConflict => return error.LineageConflict,
             else => return err,
         };
     }
 
-    fn writeAuthor(runtime: Runtime, arena: Allocator, io: Io, address: []const u8, revision: ?u64, receipt: AuthorReceipt) Error!u64 {
+    fn writeAuthor(runtime: Runtime, arena: Allocator, io: Io, address: []const u8, revision: ?u64, receipt: AuthorReceipt, batch: commit_port.Batch) Error!u64 {
         const bytes = try std.json.Stringify.valueAlloc(arena, receipt, .{});
-        return runtime.driver.store.commit(arena, io, address, revision, bytes) catch |err| switch (err) {
+        return runtime.driver.commitState(arena, io, receipt.chain, address, revision, bytes, batch) catch |err| switch (err) {
             error.RevisionConflict => error.CallUncertain,
             else => err,
         };
@@ -323,12 +366,36 @@ fn waitApproval(state: *State) void {
     state.reason = .{ .code = .approval, .message = "the current call requires approval" };
 }
 
-fn noFuel(arena: Allocator, state: *State, total: u64, per_link: bool) Error!void {
+fn noFuel(arena: Allocator, state: *State, total: u64, per_link: bool, captured: *EventBatch) Error!void {
     const message = if (per_link)
         try std.fmt.allocPrint(arena, "link {d} exceeded its budget of {d} calls", .{ state.link, state.fuel.per_link })
     else
         try std.fmt.allocPrint(arena, "the chain tree exhausted its budget of {d} calls", .{total});
+    try captured.add(state.id, .{ .GateRejected = .{
+        .link = state.link,
+        .ordinal = state.open_calls,
+        .observation = .{ .kind = .fuel, .message = message },
+    } });
     park(state, .{ .code = .quota, .message = message });
+}
+
+const EventBatch = struct {
+    values: [3]events.Event = undefined,
+    count: usize = 0,
+
+    fn add(batch: *EventBatch, id: []const u8, data: events.Data) Error!void {
+        if (batch.count == batch.values.len) return error.InvalidJournal;
+        batch.values[batch.count] = .{ .chain = if (id.len == 0) null else id, .data = data };
+        batch.count += 1;
+    }
+
+    fn items(batch: *const EventBatch) []const events.Event {
+        return batch.values[0..batch.count];
+    }
+};
+
+fn eventScript(program: wire.Program) events.Script {
+    return .{ .text = program.text, .digest = program.digest };
 }
 
 fn finish(state: *State, status: Status, reason: ?wire.Reason) void {

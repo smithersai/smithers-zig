@@ -4,12 +4,14 @@ const canonical = @import("../canonical.zig");
 const crypto = @import("../crypto.zig");
 const storage = @import("../engine_store.zig");
 const runner = @import("runner.zig");
+const chain_commit = @import("chain_commit.zig");
 
 pub const catalog = @import("catalog.zig");
 pub const author = @import("author.zig");
 pub const lineage = @import("chain_lineage.zig");
 pub const events = @import("chain_events.zig");
 pub const journal_projection = @import("chain_journal_projection.zig");
+pub const outbox = @import("chain_outbox.zig");
 pub const ChainError = error{ ReplayDivergence, InvalidJournal, CallUncertain };
 
 pub const AuthorizeError = error{ Denied, ApprovalRequired, AuthorizeUnavailable };
@@ -43,6 +45,15 @@ pub const Chain = struct {
     catalog: *const catalog.Catalog,
     authorize: Authorize,
     digest: crypto.Digest,
+    event_commit: ?chain_commit.Port = null,
+
+    pub fn commitState(chain: *const Chain, arena: std.mem.Allocator, io: std.Io, scope: []const u8, key: []const u8, expected: ?u64, bytes: []const u8, batch: chain_commit.Batch) storage.StoreError!u64 {
+        if (chain.event_commit) |port| {
+            if (!port.binds(chain.store, scope)) return error.IntegrityMismatch;
+            return port.commit(port.context, arena, io, key, expected, bytes, batch);
+        }
+        return chain.store.commit(arena, io, key, expected, bytes);
+    }
 
     /// Replays settled calls and checks that the script consumed their entire prefix.
     /// The store must be dedicated to this chain service and use atomic CAS.
@@ -69,6 +80,7 @@ pub const Chain = struct {
         progress: *LinkProgress,
     ) runner.ScriptFailure!runner.OwnedOutcome {
         progress.* = .{};
+        if (chain.event_commit) |port| if (!port.binds(chain.store, id)) return error.InvalidJournal;
         const expected = try runner.Script.make(chain.digest, script.text);
         if (!same(&script.digest, &expected.digest)) return error.ReplayDivergence;
         var session: Link = .{ .chain = chain, .id = id, .link = link, .script = &expected.digest, .budget = budget, .progress = progress };
@@ -155,19 +167,42 @@ fn dispatch(
         error.Denied => {
             record.value = try observation(arena, "permission_denied", .{ .message = "The host denied this call" });
             record.settled = true;
-            _ = try commit(run.chain.store, arena, io, &id, null, record);
+            _ = try commit(run, arena, io, &id, null, record, .{});
             run.progress.calls += 1;
             return record.value;
         },
         else => |other| return other,
     };
-    const revision = try commit(run.chain.store, arena, io, &id, null, record);
-    record.value = switch (try entry.invoke(entry.context, arena, io, request.payload, slot)) {
+    const event_payload = if (run.chain.event_commit != null)
+        std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidFrame,
+        }
+    else
+        request.payload;
+    const revision = try commit(run, arena, io, &id, null, record, .{ .reserve_event = true });
+    const invoked = try entry.invoke(entry.context, arena, io, request.payload, slot);
+    record.value = switch (invoked) {
         .value => |value| value,
         .failure => |failure| try observation(arena, "call_failed", failure),
     };
     record.settled = true;
-    _ = try commit(run.chain.store, arena, io, &id, revision, record);
+    const event: events.Event = .{
+        .chain = if (run.id.len == 0) null else run.id,
+        .data = .{ .CallSettled = .{
+            .link = record.key.link,
+            .key = .{
+                .link = record.key.link,
+                .scriptDigest = record.key.scriptDigest,
+                .ordinal = record.key.ordinal,
+                .entryDigest = record.key.entryDigest,
+            },
+            .name = record.name,
+            .payload = event_payload,
+            .result = record.value,
+        } },
+    };
+    _ = try commit(run, arena, io, &id, revision, record, .{ .events = if (invoked == .value) &.{event} else &.{} });
     run.progress.calls += 1;
     return record.value;
 }
@@ -180,18 +215,19 @@ fn encode(allocator: std.mem.Allocator, value: std.json.Value) runner.ScriptFail
 }
 
 fn commit(
-    store: storage.Store,
+    run: *const Link,
     allocator: std.mem.Allocator,
     io: std.Io,
     id: []const u8,
     expected: ?u64,
     record: Record,
+    batch: chain_commit.Batch,
 ) runner.ScriptFailure!u64 {
     const verified = try encode(allocator, record.value);
     defer allocator.free(verified);
     const bytes = try std.json.Stringify.valueAlloc(allocator, record, .{});
     defer allocator.free(bytes);
-    return store.commit(allocator, io, id, expected, bytes) catch |err| return storeError(err);
+    return run.chain.commitState(allocator, io, run.id, id, expected, bytes, batch) catch |err| return storeError(err);
 }
 
 fn replay(allocator: std.mem.Allocator, bytes: []const u8, proposed: Record) runner.ScriptFailure!std.json.Value {
@@ -234,6 +270,7 @@ test {
     _ = author.testing;
     _ = lineage.testing;
     _ = journal_projection.testing;
+    _ = outbox.testing;
 }
 
 test "chain replays a settled host call once and reevaluates an unjournaled approval" {
