@@ -10,6 +10,7 @@ pub const SqliteStore = @import("journal/sqlite_store.zig").SqliteStore;
 pub const NativeConsensus = @import("journal/sqlite_consensus.zig").NativeConsensus;
 pub const sqlite_testing = if (@import("builtin").is_test) @import("journal/sqlite_conformance.zig") else void;
 pub const engine_event = @import("journal/engine_event.zig");
+pub const engine_projection = @import("journal/engine_projection.zig");
 pub const execution_fact = @import("journal/execution_fact.zig");
 pub const step_fact = @import("journal/step_fact.zig");
 pub const call_fact = @import("journal/call_fact.zig");
@@ -247,5 +248,6 @@ fn hashEvent(
 test {
     _ = @import("journal/conformance.zig");
     _ = engine_event;
+    _ = engine_projection.testing;
     _ = execution_fact;
 }

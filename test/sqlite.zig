@@ -92,6 +92,10 @@ test "SQLite journal atomically fences writes, compacts and follows across conne
     try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "native engine journal projects one authorized root into a separate Control catalog" {
+    try smithers.journal.engine_projection.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }
