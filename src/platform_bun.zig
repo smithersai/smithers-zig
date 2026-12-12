@@ -15,6 +15,7 @@ pub const directory_watch = node.directory_watch;
 pub const mutation_batch = node.mutation_batch;
 pub const mutation_checkpoint = node.mutation_checkpoint;
 pub const mutation_reconcile = node.mutation_reconcile;
+pub const scoped_temp = node.scoped_temp;
 pub const TrustedProcess = node.TrustedProcess;
 pub const ProcessProgram = node.ProcessProgram;
 pub const ProcessPort = node.ProcessPort;

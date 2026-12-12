@@ -43,6 +43,7 @@ pub const directory_watch = @import("platform_node/directory_watch.zig");
 pub const mutation_batch = @import("platform_node/mutation_batch.zig");
 pub const mutation_checkpoint = @import("platform_node/mutation_checkpoint.zig");
 pub const mutation_reconcile = @import("platform_node/mutation_reconcile.zig");
+pub const scoped_temp = @import("platform_node/scoped_temp.zig");
 pub const TrustedProcess = trusted_process.TrustedProcess;
 pub const ProcessProgram = trusted_process.Program;
 pub const ProcessPort = trusted_process.Port;
@@ -65,6 +66,7 @@ test {
     _ = @import("platform_node/directory_watch_conformance.zig");
     _ = @import("platform_node/mutation_batch_conformance.zig");
     _ = @import("platform_node/mutation_checkpoint_conformance.zig");
+    _ = @import("platform_node/scoped_temp_conformance.zig");
     _ = @import("platform_node/trusted_process_conformance.zig");
     _ = @import("platform_node/process_ledger_conformance.zig");
     _ = @import("platform_node/terminal_conformance.zig");
