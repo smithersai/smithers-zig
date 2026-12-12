@@ -20,6 +20,7 @@ pub const database_dialect = @import("database_dialect.zig");
 pub const debugger = @import("debugger.zig");
 pub const deprecation = @import("deprecation.zig");
 pub const sqlite = @import("database_sqlite.zig");
+pub const sqlite_state = @import("sqlite_state.zig");
 pub const postgres = @import("database_postgres.zig");
 pub const durable_deferred = @import("durable_deferred.zig");
 pub const effect_code_storage = @import("effect_code_storage.zig");

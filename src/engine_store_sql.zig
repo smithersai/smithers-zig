@@ -16,13 +16,7 @@ pub const SqlStore = struct {
     pub fn initialize(store: *const SqlStore) storage.StoreError!void {
         const Init = struct {
             fn create(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
-                const sql = switch (tx.writer.client.dialect) {
-                    .sqlite => "CREATE TABLE IF NOT EXISTS smithers_native_state (" ++
-                        "id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), payload BLOB NOT NULL)",
-                    .postgres => "CREATE TABLE IF NOT EXISTS smithers_native_state (" ++
-                        "id TEXT PRIMARY KEY, revision BIGINT NOT NULL CHECK (revision > 0), payload BYTEA NOT NULL)",
-                };
-                _ = try tx.execute(sql, &.{}, null);
+                try initializeInTransaction(tx);
             }
         };
         store.writer.write(.{ .context = null, .run = Init.create }) catch |err| return mapError(err);
@@ -45,6 +39,16 @@ pub const SqlStore = struct {
         return commitTo(.{ .writer = store.writer }, store.max_bytes, id, expected, bytes);
     }
 };
+
+pub fn initializeInTransaction(tx: *database.Transaction) database.DatabaseError!void {
+    const sql = switch (tx.writer.client.dialect) {
+        .sqlite => "CREATE TABLE IF NOT EXISTS smithers_native_state (" ++
+            "id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), payload BLOB NOT NULL)",
+        .postgres => "CREATE TABLE IF NOT EXISTS smithers_native_state (" ++
+            "id TEXT PRIMARY KEY, revision BIGINT NOT NULL CHECK (revision > 0), payload BYTEA NOT NULL)",
+    };
+    _ = try tx.execute(sql, &.{}, null);
+}
 
 /// Borrows a transaction for the duration of its write callback.
 pub const TransactionStore = struct {

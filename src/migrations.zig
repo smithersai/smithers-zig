@@ -35,12 +35,17 @@ pub const Applied = struct {
 
 /// A completed result owns its immutable list of migrations applied by this call.
 pub fn run(allocator: std.mem.Allocator, writer: *db.DurableWriter, sets: []const MigrationSet) MigrationError!Applied {
+    return runWithSetup(allocator, writer, sets, null);
+}
+
+/// Runs the caller's prerequisite schema creation alongside the migration receipts.
+pub fn runWithSetup(allocator: std.mem.Allocator, writer: *db.DurableWriter, sets: []const MigrationSet, setup: ?db.Body) MigrationError!Applied {
     var storage = std.heap.ArenaAllocator.init(allocator);
     errdefer storage.deinit();
     const arena = storage.allocator();
     const resolved = try resolve(arena, sets);
     const applied = try arena.alloc(Entry, resolved.len);
-    var pass: Pass = .{ .entries = resolved, .applied = applied };
+    var pass: Pass = .{ .entries = resolved, .applied = applied, .setup = setup };
     writer.write(.{ .context = &pass, .run = Pass.apply }) catch |err| {
         if (err == error.Schema) {
             if (pass.issue) |issue| return issue;
@@ -120,6 +125,7 @@ const Ledger = struct {
 const Pass = struct {
     entries: []const Resolved,
     applied: []Entry,
+    setup: ?db.Body = null,
     count: usize = 0,
     issue: ?MigrationError = null,
 
@@ -139,6 +145,7 @@ const Pass = struct {
         _ = try tx.execute(create, &.{}, null);
         _ = try tx.execute("SELECT migration_id, name FROM flows_migrations", &.{}, .{ .context = &ledger, .row = Ledger.read });
         for (pass.entries) |migration| try pass.validate(&ledger, migration);
+        if (pass.setup) |setup| try setup.run(setup.context, tx);
         for (pass.entries) |migration| {
             if (ledger.recorded.contains(migration.entry.id)) continue;
             try migration.body.run(migration.body.context, tx);

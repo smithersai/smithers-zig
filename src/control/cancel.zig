@@ -105,7 +105,7 @@ pub const Service = struct {
     }
 };
 
-fn initializeSchema(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+pub fn initializeSchema(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
     _ = try tx.execute(
         "CREATE TABLE IF NOT EXISTS smithers_native_cancel_receipts (" ++
             "mutation_key BLOB PRIMARY KEY NOT NULL CHECK(length(mutation_key)=32), " ++

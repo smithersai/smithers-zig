@@ -33,25 +33,6 @@ pub fn main(init: std.process.Init) !void {
 PARK_SOURCE = SOURCE.replace('try client.done(.{ .value = 17 });', 'try client.park(.event, "Synthetic wait");')
 APPROVAL_SOURCE = PARK_SOURCE.replace('.event, "Synthetic wait"', '.approval, "Synthetic confirmation"')
 
-SCHEMA = """
-CREATE TABLE smithers_native_state(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload BLOB NOT NULL);
-CREATE TABLE flows_journal_events(run_id TEXT, seq INTEGER, event_id TEXT UNIQUE, source_id TEXT, source_seq INTEGER,
-emitted_at_ms INTEGER, event_type TEXT, payload_json TEXT, meta_json TEXT, PRIMARY KEY(run_id,seq), UNIQUE(run_id,source_id,source_seq));
-CREATE TABLE flows_journal_checkpoints(run_id TEXT, seq INTEGER, state_json TEXT, created_at_ms INTEGER,
-compacted_at_ms INTEGER, PRIMARY KEY(run_id,seq));
-CREATE TABLE flows_journal_dedup(run_id TEXT, source_id TEXT, source_seq INTEGER, event_id TEXT UNIQUE,
-seq INTEGER, content_hash TEXT, PRIMARY KEY(run_id,source_id,source_seq));
-CREATE TABLE control_signal_commands(seq INTEGER PRIMARY KEY AUTOINCREMENT,command_id TEXT UNIQUE,run_id TEXT,payload_json TEXT,principal_json TEXT,wait_token TEXT,state TEXT DEFAULT 'pending',rejection TEXT);
-CREATE UNIQUE INDEX control_signal_commands_wait ON control_signal_commands(wait_token) WHERE wait_token IS NOT NULL;
-CREATE TABLE control_plans(plan_id TEXT PRIMARY KEY,card_json TEXT NOT NULL,decoded_input_json TEXT NOT NULL,decision TEXT NOT NULL);
-CREATE TABLE control_plan_keys(idempotency_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,plan_id TEXT NOT NULL);
-CREATE TABLE control_sequences(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE control_tokens(target_tag TEXT NOT NULL,run_id TEXT NOT NULL,target_id TEXT NOT NULL,token_id TEXT NOT NULL,target_json TEXT NOT NULL,resolved INTEGER NOT NULL,decision_principal_json TEXT,decision_json TEXT,PRIMARY KEY(target_tag,run_id,target_id));
-CREATE TABLE control_mutations(mutation_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,receipt_json TEXT NOT NULL);
-CREATE TABLE control_run_resumes(run_id TEXT PRIMARY KEY, requested_seq INTEGER NOT NULL, requested_at_ms INTEGER NOT NULL, consent_seq INTEGER);
-"""
-
-
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -177,8 +158,15 @@ def exercise(args, server):
     with tempfile.TemporaryDirectory(prefix="smithers-markdown-") as tmp:
         root = pathlib.Path(tmp)
         workspace = root / "state.sqlite"
-        with sqlite3.connect(workspace) as sql:
-            sql.executescript(SCHEMA)
+        create = [args.binary, "init-state", "--state", str(workspace), "--sqlite-library", args.sqlite]
+        initialized = subprocess.run(create, capture_output=True, text=True, timeout=10)
+        assert initialized.returncode == 0, initialized.stderr
+        assert workspace.stat().st_mode & 0o777 == 0o600
+        original = workspace.read_bytes()
+        repeated = subprocess.run(create, capture_output=True, text=True, timeout=10)
+        assert repeated.returncode != 0 and "PathAlreadyExists" in repeated.stderr
+        assert workspace.read_bytes() == original
+        assert sorted(entry.name for entry in root.iterdir()) == ["state.sqlite"]
         flows = root / "flows"
         folder = flows / FLOW_ID
         folder.mkdir(parents=True)

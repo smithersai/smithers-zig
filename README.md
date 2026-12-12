@@ -56,9 +56,11 @@ To expose the same read-only `index` and `graph` commands to an MCP client, laun
 
 ## Control gateway
 
-From the workspace root, serve an existing database produced by the native Smithers runtime. Pass the absolute path to the trusted system SQLite library.
+Use `init-state` to create a native workspace database in an existing directory. It installs the journal, Control ledger and native engine schema, then publishes a mode-`0600` database at the requested path. An existing destination is preserved. Pass the absolute path to a trusted SQLite library.
 
 ```sh
+zig-out/bin/smithers-zig init-state --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so
 zig-out/bin/smithers-zig serve --state /path/to/workspace.sqlite \
   --sqlite-library /path/to/libsqlite3.so --port 3000
 curl http://127.0.0.1:3000/health
