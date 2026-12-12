@@ -21,6 +21,22 @@ pub fn nextSequence(tx: *database.Transaction, name: []const u8) SqlError!u64 {
     return sequence.value orelse error.Constraint;
 }
 
+pub fn recordResume(tx: *database.Transaction, id: []const u8, sequence: u64, stamp: i64, consent: ?u64) SqlError!void {
+    const count = try tx.execute(
+        "INSERT INTO control_run_resumes(run_id,requested_seq,requested_at_ms,consent_seq) VALUES(?1,?2,?3,?4) " ++
+            "ON CONFLICT(run_id) DO UPDATE SET requested_seq=excluded.requested_seq, requested_at_ms=excluded.requested_at_ms, " ++
+            "consent_seq=COALESCE(excluded.consent_seq,control_run_resumes.consent_seq)",
+        &.{
+            .{ .text = id },
+            .{ .integer = @intCast(sequence) },
+            .{ .integer = stamp },
+            if (consent) |value| .{ .integer = @intCast(value) } else .null,
+        },
+        null,
+    );
+    if (count != 1) return error.Constraint;
+}
+
 const Sequence = struct {
     value: ?u64 = null,
 
@@ -68,15 +84,7 @@ pub fn sqlError(err: anyerror) SqlError {
 }
 
 pub fn scopedRun(tx: *database.Transaction, arena: Allocator, io: std.Io, configured: runs.RunStore, access: protocol.Access, id: []const u8) SqlError!?runs.Read {
-    const backend: engine_store.TransactionStore = .{ .transaction = tx };
-    var store = configured;
-    store.backend = backend.service();
-    store.allocator = arena;
-    store.io = io;
-    var current = store.get(id) catch |err| switch (err) {
-        error.NotFoundRow => return null,
-        else => return sqlError(err),
-    };
+    var current = (try runInTransaction(tx, arena, io, configured, id)) orelse return null;
     if (!access.sees_all_runs) {
         const actor = access.principal.actor;
         const launcher: protocol.Launcher = .{ .id = actor.id, .kind = actor.kind };
@@ -86,4 +94,25 @@ pub fn scopedRun(tx: *database.Transaction, arena: Allocator, io: std.Io, config
         }
     }
     return current;
+}
+
+pub fn runInTransaction(tx: *database.Transaction, arena: Allocator, io: std.Io, configured: runs.RunStore, id: []const u8) SqlError!?runs.Read {
+    const backend: engine_store.TransactionStore = .{ .transaction = tx };
+    var store = configured;
+    store.backend = backend.service();
+    store.allocator = arena;
+    store.io = io;
+    return store.get(id) catch |err| switch (err) {
+        error.NotFoundRow => null,
+        else => sqlError(err),
+    };
+}
+
+pub fn flowName(arena: Allocator, row: *const runs.RunRow) SqlError![]const u8 {
+    const State = struct { flowName: ?[]const u8 = null, flowId: ?[]const u8 = null };
+    const state = std.json.parseFromSliceLeaky(State, arena, row.stateJson, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| return sqlError(err);
+    return state.flowName orelse state.flowId orelse error.Schema;
 }

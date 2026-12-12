@@ -154,8 +154,7 @@ const Operation = struct {
 
     fn checkPin(op: *Operation, row: *const runs.RunRow, recorded: []const u8) SqlError!bool {
         const arena = op.arena;
-        const state = std.json.parseFromSliceLeaky(struct { flowName: ?[]const u8 = null, flowId: ?[]const u8 = null }, arena, row.stateJson, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| return sql.sqlError(err);
-        const flow = state.flowName orelse state.flowId orelse return error.Schema;
+        const flow = try sql.flowName(arena, row);
         const pins = op.service.pins;
         const current = pins.current(pins.context, arena, op.io, flow) catch |err| return sql.sqlError(err);
         if (current != null and std.mem.eql(u8, current.?, recorded)) return true;
@@ -177,19 +176,7 @@ const Operation = struct {
         const clock = op.stamp;
         const serial = try sql.nextSequence(tx, "resume");
         const journal_sequence = try op.emit(tx, row);
-        const updated = try tx.execute(
-            "INSERT INTO control_run_resumes(run_id,requested_seq,requested_at_ms,consent_seq) VALUES(?1,?2,?3,?4) " ++
-                "ON CONFLICT(run_id) DO UPDATE SET requested_seq=excluded.requested_seq, requested_at_ms=excluded.requested_at_ms, " ++
-                "consent_seq=COALESCE(excluded.consent_seq,control_run_resumes.consent_seq)",
-            &.{
-                .{ .text = id },
-                .{ .integer = @intCast(serial) },
-                .{ .integer = clock },
-                if (background) .null else .{ .integer = @intCast(journal_sequence) },
-            },
-            null,
-        );
-        if (updated != 1) return error.Constraint;
+        try sql.recordResume(tx, id, serial, clock, if (background) null else journal_sequence);
         const receipt = try project(op.arena, .{ ._tag = "Accepted", .runId = id, .receiptId = op.input.key });
         const count = try tx.execute("INSERT INTO control_mutations (mutation_key,fingerprint,receipt_json) VALUES(?1,?2,?3)", &.{
             .{ .text = op.identity.key },

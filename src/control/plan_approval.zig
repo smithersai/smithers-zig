@@ -1,4 +1,4 @@
-//! Transactional Plan approval decisions over the migrated Control schema.
+//! Transactional approval decisions over the migrated Control schema.
 const std = @import("std");
 const database = @import("../database.zig");
 const canonical = @import("../canonical.zig");
@@ -10,6 +10,8 @@ const authority = @import("approval_authority.zig");
 const plans = @import("plan_list.zig");
 const protocol = @import("protocol.zig");
 const MutationIdentity = @import("mutation_identity.zig").Identity;
+const resume_run = @import("resume.zig");
+const sql = @import("mutation_sql.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -63,24 +65,85 @@ pub const Port = struct {
     decide: *const fn (*const anyopaque, Allocator, Io, Input) Error!Result,
 };
 
+pub const Node = struct {
+    store: run_store.RunStore,
+    pins: resume_run.Pins,
+    context: ?*anyopaque = null,
+    /// The host binds the request and digest to the exact persisted wait attempt.
+    matches: *const fn (?*anyopaque, Allocator, Io, run_store.Waiting, authority.NodeTarget) authority.Error!bool,
+};
+
 pub const SqliteService = struct {
     history: *journal.SqliteStore,
     policy: authority.Service,
     clock: run_store.Clock,
     digest: crypto.Digest,
     redactor: journal.Redactor,
+    node: ?Node = null,
 
     pub fn service(store: *const SqliteService) Port {
         return .{ .context = store, .decide = decide };
     }
 
+    pub const Registration = union(enum) { pending, resolved: json.Json, fail: protocol.ControlError };
+
+    /// Registers an approval from a trusted executor after its parked wait is
+    /// visible in this transaction. Retries preserve the stored decision.
+    pub fn registerNode(store: *const SqliteService, tx: *database.Transaction, arena: Allocator, io: Io, submitted: authority.NodeTarget) SqlError!Registration {
+        const node = store.node orelse return .{ .fail = .{ .Unavailable = "node approval" } };
+        if (tx.writer != store.history.writer or tx.writer.client.dialect != .sqlite) return error.InvalidTransaction;
+        if (!identifier(submitted.run_id, 1024) or !identifier(submitted.request_id, 1024) or !identifier(submitted.digest, 4096))
+            return .{ .fail = .{ .InvalidInput = "node approval: expected a bounded target" } };
+        try io.checkCancel();
+        const envelope = plans.envelope(arena, submitted.envelope) catch |err| switch (err) {
+            error.InvalidPayload => return .{ .fail = .{ .InvalidInput = "node approval: invalid envelope" } },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        var target = submitted;
+        target.envelope = .{ .object = envelope };
+        const address = Address.of(.{ .Node = target });
+        var current = (try sql.runInTransaction(tx, arena, io, node.store, target.run_id)) orelse return .{ .fail = address.missing() };
+        defer current.deinit();
+        const prior = try Token.load(arena, tx, address);
+        if (prior.target != null) {
+            const registration = try registered(prior, arena, address, target);
+            if (registration != .pending) return registration;
+        }
+        const waiting = pendingApproval(current.row());
+        if (waiting == null or !(node.matches(node.context, arena, io, waiting.?, target) catch |err| return sqlError(err)))
+            return .{ .fail = .{ .NoMatchingWait = .{ .runId = target.run_id, .waitName = target.request_id } } };
+        if (prior.target != null) return .pending;
+        const bytes = try std.json.Stringify.valueAlloc(arena, .{
+            ._tag = "Node",
+            .runId = target.run_id,
+            .requestId = target.request_id,
+            .digest = target.digest,
+            .envelope = target.envelope,
+        }, .{});
+        if (bytes.len > 256 * 1024) return error.InvalidStatement;
+        const added = try tx.execute(
+            "INSERT INTO control_tokens(target_tag,run_id,target_id,token_id,target_json,resolved) " ++
+                "VALUES('Node',?1,?2,?2,?3,0) ON CONFLICT(target_tag,run_id,target_id) DO NOTHING",
+            &.{ .{ .text = target.run_id }, .{ .text = target.request_id }, .{ .text = bytes } },
+            null,
+        );
+        if (added > 1) return error.Constraint;
+        return registered(try Token.load(arena, tx, address), arena, address, target);
+    }
+
+    fn registered(token: Token, arena: Allocator, address: Address, target: authority.NodeTarget) SqlError!Registration {
+        if (try token.mismatch(arena, address, .{ .Node = target })) |fault| return .{ .fail = fault };
+        if (try token.answer(arena)) |answer| return .{ .resolved = answer };
+        return .pending;
+    }
+
     fn decide(context: *const anyopaque, arena: Allocator, io: Io, input: Input) Error!Result {
         const store: *const SqliteService = @ptrCast(@alignCast(context));
         try io.checkCancel();
-        if (input.request.target != .Plan) return .{ .fail = .{ .Unavailable = "node approval" } };
+        if (input.request.target == .Node and store.node == null) return .{ .fail = .{ .Unavailable = "node approval" } };
         const writer = store.history.writer;
         if (writer.client.dialect != .sqlite or writer.client.read_only)
-            return .{ .fail = .{ .Unavailable = "plan approval" } };
+            return .{ .fail = .{ .Unavailable = "approval" } };
         var scratch: std.heap.ArenaAllocator = .init(writer.allocator);
         defer scratch.deinit();
         const temp = scratch.allocator();
@@ -100,7 +163,7 @@ pub const SqliteService = struct {
             .key = identity.key,
             .fingerprint = identity.fingerprint,
         };
-        writer.write(.{ .context = &change, .run = Operation.run }) catch |err| return hostOrPersistence(err);
+        writer.write(.{ .context = &change, .run = Operation.apply }) catch |err| return hostOrPersistence(err);
         return change.result orelse persistence();
     }
 };
@@ -115,83 +178,114 @@ const Operation = struct {
     fingerprint: []const u8,
     result: ?Result = null,
 
-    fn run(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
+    fn apply(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const change: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         change.result = null;
-        const id = change.request.target.Plan.plan_id;
-        var flow: Flow = .{ .tx = tx, .plan = id };
+        const address = Address.of(change.request.target);
+        var flow: Flow = .{ .tx = tx, .address = address, .node = change.store.node };
         const lookup: authority.FlowLookup = .{ .context = &flow, .flow = Flow.find };
-        if (!try change.authorize(tx, lookup)) return;
+        if (!try change.authorize(tx, lookup, address)) return;
+
         const arena = change.arena;
-        var prior: Prior = .{ .arena = arena };
-        _ = try tx.execute("SELECT fingerprint, receipt_json FROM control_mutations WHERE mutation_key=?1", &.{.{ .text = change.key }}, .{
-            .context = &prior,
-            .row = Prior.read,
-        });
-        if (prior.fingerprint) |fingerprint| {
-            if (!std.mem.eql(u8, fingerprint, change.fingerprint)) {
-                const message = try std.fmt.allocPrint(arena, "idempotency key {s} was used for another mutation", .{change.key});
-                change.result = .{ .receipt = try project(arena, .{ ._tag = "Conflict", .message = message }) };
+        var observed: ?run_store.Read = null;
+        defer if (observed) |*current| current.deinit();
+        if (address.run) |run| {
+            const node = change.store.node orelse return error.Schema;
+            observed = try sql.runInTransaction(tx, arena, change.io, node.store, run);
+            const current = if (observed) |*row| row.row() else {
+                change.result = .{ .fail = address.missing() };
+                return;
+            };
+            if (run_store.terminal(current.snapshot.status)) {
+                change.result = .{ .receipt = try project(arena, .{ ._tag = "Terminal", .runId = run, .status = current.snapshot.status }) };
                 return;
             }
-            const stored = try decode(arena, prior.receipt orelse return error.Schema);
-            const fields = json.object(stored) catch return error.Schema;
-            const tag = json.field(fields, "_tag") catch return error.Schema;
-            if (!std.mem.eql(u8, tag, "Accepted") and !std.mem.eql(u8, tag, "AlreadyApplied"))
-                return error.Schema;
-            _ = json.field(fields, "receiptId") catch return error.Schema;
-            change.result = .{ .receipt = try project(arena, .{ ._tag = "AlreadyApplied", .receiptId = change.input.key }) };
+        }
+        if (try sql.readTextRow(2, tx, arena, "SELECT fingerprint, receipt_json FROM control_mutations WHERE mutation_key=?1", change.key)) |prior| {
+            try change.replay(address, prior);
             return;
         }
-
-        var token: Token = .{ .arena = arena };
-        _ = try tx.execute(
-            "SELECT token_id, target_json, resolved, decision_json FROM control_tokens WHERE target_tag='Plan' AND run_id='' AND target_id=?1",
-            &.{.{ .text = id }},
-            .{ .context = &token, .row = Token.read },
-        );
-        const stored = token.target orelse {
-            change.result = .{ .fail = .{ .PlanNotFound = id } };
-            return;
-        };
-        const decoded = plans.approvalTarget(arena, try decode(arena, stored)) catch |err| return sqlError(err);
-        if (!std.mem.eql(u8, json.field(decoded, "_tag") catch return error.Schema, "Plan") or
-            !std.mem.eql(u8, json.field(decoded, "planId") catch return error.Schema, id) or
-            !std.mem.eql(u8, token.id orelse return error.Schema, id)) return error.Schema;
-        const requested = change.request.target.Plan;
-        const expected_digest = json.field(decoded, "digest") catch return error.Schema;
-        if (!std.mem.eql(u8, expected_digest, requested.digest)) {
-            change.result = .{ .fail = .{ .PlanDigestMismatch = .{ .planId = id, .expected = expected_digest, .actual = requested.digest } } };
+        if (observed) |*current| {
+            if (!try change.checkPin(current.row())) return;
+        }
+        const token = try Token.load(arena, tx, address);
+        if (token.target == null) {
+            change.result = .{ .fail = address.missing() };
             return;
         }
-        const expected = canonical.serialize(arena, json.require(decoded, "envelope") catch return error.Schema) catch |err| return sqlError(err);
-        const actual = canonical.serialize(arena, requested.envelope) catch |err| return sqlError(err);
-        if (!std.mem.eql(u8, expected, actual)) {
-            change.result = .{ .fail = .{ .EnvelopeMismatch = .{ .planId = id, .expected = expected, .actual = actual } } };
+        if (try token.mismatch(arena, address, change.request.target)) |fault| {
+            change.result = .{ .fail = fault };
             return;
         }
-        if (token.resolved) {
-            const answer = try decode(arena, token.decision orelse return error.Schema);
-            const fields = json.object(answer) catch return error.Schema;
-            const tag = json.field(fields, "_tag") catch return error.Schema;
-            if (!std.mem.eql(u8, tag, "Approved") and !std.mem.eql(u8, tag, "Denied")) return error.Schema;
-            change.result = .{ .fail = .{ .AlreadyResolved = id } };
+        if (try token.answer(arena) != null) {
+            change.result = .{ .fail = .{ .AlreadyResolved = address.id } };
             return;
         }
-        if (token.decision != null) return error.Schema;
-        if (!try change.authorize(tx, lookup)) return;
-        try change.resolve(tx, id);
+        if (observed) |*current| {
+            const node = change.store.node orelse return error.Schema;
+            const target = change.request.target.Node;
+            const waiting = pendingApproval(current.row());
+            if (waiting == null or !(node.matches(node.context, arena, change.io, waiting.?, target) catch |err| return sqlError(err))) {
+                change.result = .{ .fail = .{ .NoMatchingWait = .{ .runId = target.run_id, .waitName = target.request_id } } };
+                return;
+            }
+        }
+        if (!try change.authorize(tx, lookup, address)) return;
+        try change.resolve(tx, address);
     }
 
-    fn authorize(change: *Operation, tx: *database.Transaction, lookup: authority.FlowLookup) SqlError!bool {
+    fn replay(change: *Operation, address: Address, prior: [2][]const u8) SqlError!void {
+        const arena = change.arena;
+        if (!std.mem.eql(u8, prior[0], change.fingerprint)) {
+            const message = try std.fmt.allocPrint(arena, "idempotency key {s} was used for another mutation", .{change.key});
+            change.result = .{ .receipt = try project(arena, .{ ._tag = "Conflict", .message = message }) };
+            return;
+        }
+        const fields = json.object(try decode(arena, prior[1])) catch return error.Schema;
+        const tag = json.field(fields, "_tag") catch return error.Schema;
+        if (!std.mem.eql(u8, tag, "Accepted") and !std.mem.eql(u8, tag, "AlreadyApplied")) return error.Schema;
+        const key = json.field(fields, "receiptId") catch return error.Schema;
+        const run = json.optional(fields, "runId") catch return error.Schema;
+        if (!std.mem.eql(u8, key, change.input.key) or !sameOptional(run, address.run)) return error.Schema;
+        change.result = .{ .receipt = try project(arena, .{ ._tag = "AlreadyApplied", .receiptId = key, .runId = run }) };
+    }
+
+    fn checkPin(change: *Operation, row: *const run_store.RunRow) SqlError!bool {
+        const node = change.store.node orelse return error.Schema;
+        const arena = change.arena;
+        const flow = try sql.flowName(arena, row);
+        const launch = row.launch orelse {
+            change.result = .{ .fail = .{ .ClaimLost = try arena.dupe(u8, row.runId) } };
+            return false;
+        };
+        const recorded = if (launch.review) |review| review.executionDigest else null;
+        const pin = recorded orelse {
+            change.result = .{ .fail = .{ .ClaimLost = try arena.dupe(u8, row.runId) } };
+            return false;
+        };
+        const pins = node.pins;
+        const current = pins.current(pins.context, arena, change.io, flow) catch |err| return sqlError(err);
+        if (current != null and std.mem.eql(u8, current.?, pin)) return true;
+        change.result = .{ .fail = .{ .CodeDrift = .{
+            .runId = change.request.target.Node.run_id,
+            .flowId = flow,
+            .recorded = try arena.dupe(u8, pin),
+            .current = if (current) |value| try arena.dupe(u8, value) else null,
+        } } };
+        return false;
+    }
+
+    fn authorize(change: *Operation, tx: *database.Transaction, lookup: authority.FlowLookup, address: Address) SqlError!bool {
         const policy = change.store.policy;
         policy.authorize(policy.context, change.arena, change.io, change.request, lookup) catch |err| switch (err) {
             error.Unauthorized => {
                 const known = lookup.flow(lookup.context, change.arena, change.io) catch |failure| return sqlError(failure);
-                const target = if (known != null)
-                    try project(change.arena, .{ .planId = change.request.target.Plan.plan_id })
+                const target = if (known == null)
+                    try project(change.arena, .{ .unknown = true })
+                else if (address.run) |run|
+                    try project(change.arena, .{ .runId = run })
                 else
-                    try project(change.arena, .{ .unknown = true });
+                    try project(change.arena, .{ .planId = address.id });
                 try change.emit(tx, "audit:approval", "control.approval.refused", try project(change.arena, .{
                     .decision = change.request.decision,
                     .principal = try change.principal(),
@@ -211,7 +305,7 @@ const Operation = struct {
         return project(change.arena, .{ .id = stamped.actor.id, .kind = stamped.actor.kind, .stampedAt = stamped.stamped_at });
     }
 
-    fn resolve(change: *Operation, tx: *database.Transaction, id: []const u8) SqlError!void {
+    fn resolve(change: *Operation, tx: *database.Transaction, address: Address) SqlError!void {
         const arena = change.arena;
         const stamp = try change.principal();
         const approved = change.request.decision == .approved;
@@ -222,32 +316,41 @@ const Operation = struct {
             .scope = if (approved) change.request.scope else null,
         });
         const changed = try tx.execute(
-            "UPDATE control_tokens SET resolved=1, decision_principal_json=?2, decision_json=?3 " ++
-                "WHERE target_tag='Plan' AND run_id='' AND target_id=?1 AND resolved=0",
+            "UPDATE control_tokens SET resolved=1, decision_principal_json=?4, decision_json=?5 " ++
+                "WHERE target_tag=?1 AND run_id=?2 AND target_id=?3 AND resolved=0",
             &.{
-                .{ .text = id },
+                .{ .text = address.tag() },
+                .{ .text = address.run orelse "" },
+                .{ .text = address.id },
                 .{ .text = try std.json.Stringify.valueAlloc(arena, stamp, .{}) },
                 .{ .text = try std.json.Stringify.valueAlloc(arena, answer, .{}) },
             },
             null,
         );
         if (changed != 1) return error.Constraint;
-        const plans_changed = try tx.execute("UPDATE control_plans SET decision=?2 WHERE plan_id=?1 AND decision='pending'", &.{
-            .{ .text = id },
-            .{ .text = @tagName(change.request.decision) },
-        }, null);
-        if (plans_changed != 1) return error.Constraint;
-        const partition = try std.fmt.allocPrint(arena, "plan:{s}", .{id});
+        if (address.run == null) {
+            const plans_changed = try tx.execute("UPDATE control_plans SET decision=?2 WHERE plan_id=?1 AND decision='pending'", &.{
+                .{ .text = address.id },
+                .{ .text = @tagName(change.request.decision) },
+            }, null);
+            if (plans_changed != 1) return error.Constraint;
+        }
+        const partition = address.run orelse try std.fmt.allocPrint(arena, "plan:{s}", .{address.id});
         try change.emit(tx, partition, if (approved) "control.approval.approved" else "control.approval.denied", try project(arena, .{
             .factVersion = @as(u8, 1),
-            .tokenId = id,
+            .tokenId = address.id,
             .approvalTarget = change.input.target,
-            .target = "Plan",
+            .target = address.tag(),
             .scope = change.request.scope,
-            .envelope = change.request.target.Plan.envelope,
+            .envelope = targetEnvelope(change.request.target),
             .principal = stamp,
         }));
-        const receipt = try project(arena, .{ ._tag = "Accepted", .receiptId = change.input.key });
+        if (address.run) |run| {
+            const sequence = try sql.nextSequence(tx, "resume");
+            try sql.recordResume(tx, run, sequence, change.request.principal.stamped_at, null);
+            try change.emit(tx, run, "control.run.resumed", try project(arena, .{ .runId = run, .delegationSequence = sequence }));
+        }
+        const receipt = try project(arena, .{ ._tag = "Accepted", .receiptId = change.input.key, .runId = address.run });
         const count = try tx.execute(
             "INSERT INTO control_mutations VALUES (?1,?2,?3)",
             &.{
@@ -280,11 +383,18 @@ const Operation = struct {
 
 const Flow = struct {
     tx: *database.Transaction,
-    plan: []const u8,
+    address: Address,
+    node: ?Node,
 
     fn find(context: ?*anyopaque, arena: Allocator, io: Io) authority.Error!?[]const u8 {
         try io.checkCancel();
         const flow: *Flow = @ptrCast(@alignCast(context orelse return error.PersistenceError));
+        if (flow.address.run) |run| {
+            const node = flow.node orelse return error.PersistenceError;
+            var observed = (sql.runInTransaction(flow.tx, arena, io, node.store, run) catch |err| return authorityError(err)) orelse return null;
+            defer observed.deinit();
+            return sql.flowName(arena, observed.row()) catch |err| return authorityError(err);
+        }
         const Row = struct {
             arena: Allocator,
             name: ?[]const u8 = null,
@@ -296,7 +406,7 @@ const Flow = struct {
             }
         };
         var row: Row = .{ .arena = arena };
-        _ = flow.tx.execute("SELECT json_extract(card_json,'$.flowId') FROM control_plans WHERE plan_id=?1", &.{.{ .text = flow.plan }}, .{
+        _ = flow.tx.execute("SELECT json_extract(card_json,'$.flowId') FROM control_plans WHERE plan_id=?1", &.{.{ .text = flow.address.id }}, .{
             .context = &row,
             .row = Row.read,
         }) catch |err| return switch (err) {
@@ -315,6 +425,48 @@ const Token = struct {
     decision: ?[]const u8 = null,
     resolved: bool = false,
 
+    fn load(arena: Allocator, tx: *database.Transaction, address: Address) SqlError!Token {
+        var token: Token = .{ .arena = arena };
+        _ = try tx.execute(
+            "SELECT token_id, target_json, resolved, decision_json FROM control_tokens WHERE target_tag=?1 AND run_id=?2 AND target_id=?3",
+            &.{ .{ .text = address.tag() }, .{ .text = address.run orelse "" }, .{ .text = address.id } },
+            .{ .context = &token, .row = Token.read },
+        );
+        return token;
+    }
+
+    fn mismatch(token: Token, arena: Allocator, address: Address, requested: authority.Target) SqlError!?protocol.ControlError {
+        const stored = token.target orelse return error.Schema;
+        const decoded = plans.approvalTarget(arena, try decode(arena, stored)) catch |err| return sqlError(err);
+        const field = if (address.run == null) "planId" else "requestId";
+        const recorded_run = json.optional(decoded, "runId") catch return error.Schema;
+        if (!std.mem.eql(u8, json.field(decoded, "_tag") catch return error.Schema, address.tag()) or
+            !std.mem.eql(u8, json.field(decoded, field) catch return error.Schema, address.id) or
+            !std.mem.eql(u8, token.id orelse return error.Schema, address.id) or
+            !sameOptional(recorded_run, address.run)) return error.Schema;
+        const expected_digest = json.field(decoded, "digest") catch return error.Schema;
+        const digest = targetDigest(requested);
+        if (!std.mem.eql(u8, expected_digest, digest))
+            return .{ .PlanDigestMismatch = .{ .planId = address.id, .expected = expected_digest, .actual = digest } };
+        const expected = canonical.serialize(arena, json.require(decoded, "envelope") catch return error.Schema) catch |err| return sqlError(err);
+        const actual = canonical.serialize(arena, targetEnvelope(requested)) catch |err| return sqlError(err);
+        if (!std.mem.eql(u8, expected, actual))
+            return .{ .EnvelopeMismatch = .{ .planId = address.id, .expected = expected, .actual = actual } };
+        return null;
+    }
+
+    fn answer(token: Token, arena: Allocator) SqlError!?json.Json {
+        if (!token.resolved) {
+            if (token.decision != null) return error.Schema;
+            return null;
+        }
+        const value = try decode(arena, token.decision orelse return error.Schema);
+        const fields = json.object(value) catch return error.Schema;
+        const tag = json.field(fields, "_tag") catch return error.Schema;
+        if (!std.mem.eql(u8, tag, "Approved") and !std.mem.eql(u8, tag, "Denied")) return error.Schema;
+        return value;
+    }
+
     fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
         const token: *Token = @ptrCast(@alignCast(context orelse return error.Schema));
         if (fields.len != 4 or token.id != null or fields[2].value != .integer) return error.Schema;
@@ -327,18 +479,57 @@ const Token = struct {
     }
 };
 
-const Prior = struct {
-    arena: Allocator,
-    fingerprint: ?[]const u8 = null,
-    receipt: ?[]const u8 = null,
+const Address = struct {
+    id: []const u8,
+    run: ?[]const u8 = null,
 
-    fn read(context: ?*anyopaque, fields: []const database.Field) SqlError!void {
-        const prior: *Prior = @ptrCast(@alignCast(context orelse return error.Schema));
-        if (fields.len != 2 or prior.fingerprint != null) return error.Schema;
-        prior.fingerprint = try prior.arena.dupe(u8, try string(fields[0].value));
-        prior.receipt = try prior.arena.dupe(u8, try string(fields[1].value));
+    fn of(target: authority.Target) Address {
+        return switch (target) {
+            .Plan => |plan| .{ .id = plan.plan_id },
+            .Node => |node| .{ .id = node.request_id, .run = node.run_id },
+        };
+    }
+
+    fn tag(address: Address) []const u8 {
+        return if (address.run == null) "Plan" else "Node";
+    }
+
+    fn missing(address: Address) protocol.ControlError {
+        return if (address.run) |run| .{ .RunNotFound = run } else .{ .PlanNotFound = address.id };
     }
 };
+
+fn pendingApproval(row: *const run_store.RunRow) ?run_store.Waiting {
+    if (row.snapshot.status != .suspended or row.cancelRequestedAtMs != null or row.rewindAuditId != null or row.controlPaused) return null;
+    const waiting = row.waiting orelse return null;
+    if (!std.mem.eql(u8, waiting.reason, "approval")) return null;
+    return waiting;
+}
+
+fn targetDigest(target: authority.Target) []const u8 {
+    return switch (target) {
+        inline else => |value| value.digest,
+    };
+}
+
+fn targetEnvelope(target: authority.Target) json.Json {
+    return switch (target) {
+        inline else => |value| value.envelope,
+    };
+}
+
+fn sameOptional(left: ?[]const u8, right: ?[]const u8) bool {
+    if (left) |value| return std.mem.eql(u8, value, right orelse return false);
+    return right == null;
+}
+
+fn authorityError(err: anyerror) authority.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => error.PersistenceError,
+    };
+}
 
 fn string(value: Value) SqlError![]const u8 {
     if (value != .text or value.text.len == 0 or value.text.len > 256 * 1024 or !std.unicode.utf8ValidateSlice(value.text)) return error.Schema;

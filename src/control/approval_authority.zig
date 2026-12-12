@@ -11,9 +11,10 @@ pub const ConfigError = Allocator.Error || error{InvalidInput};
 
 pub const Scope = plan_store.Scope;
 pub const Decision = enum { approved, denied };
+pub const NodeTarget = struct { run_id: []const u8, request_id: []const u8, digest: []const u8, envelope: json.Json };
 pub const Target = union(enum) {
     Plan: struct { plan_id: []const u8, digest: []const u8, envelope: json.Json },
-    Node: struct { run_id: []const u8, request_id: []const u8, digest: []const u8, envelope: json.Json },
+    Node: NodeTarget,
 };
 
 pub const Request = struct {

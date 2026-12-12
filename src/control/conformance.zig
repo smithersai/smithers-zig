@@ -457,6 +457,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     try @import("steer_conformance.zig").verify(allocator, io, store, &decision_history);
     try @import("signal_conformance.zig").verify(allocator, io, store, &decision_history);
     try @import("signal_delivery_conformance.zig").verify(allocator, io, store, &decision_history);
+    try @import("node_approval_conformance.zig").verify(allocator, io, store, &decision_history);
     const launched = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-1" } })).ok.items[0];
     try std.testing.expectEqualStrings("launch-fixture", launched.planId.?);
     _ = try @import("../crypto.zig").parseDigest(launched.planDigest.?);
