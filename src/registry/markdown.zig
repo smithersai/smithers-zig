@@ -43,6 +43,22 @@ pub const Projector = struct {
 /// A YAML adapter can supply the same parser contract for existing sources.
 pub const json_frontmatter: skill.FrontmatterParser = .{ .context = null, .parse = parseJson };
 
+pub const yaml_frontmatter: skill.FrontmatterParser = @import("yaml_frontmatter.zig").parser;
+/// Discovery also accepts native JSON mapping documents with typed scalars.
+pub const local_frontmatter: skill.FrontmatterParser = .{ .context = null, .parse = parseLocal };
+
+fn parseLocal(_: ?*anyopaque, allocator: Allocator, io: Io, source: []const u8) skill.ParserError!Json {
+    try io.checkCancel();
+    if (std.mem.startsWith(u8, trim(source), "{")) {
+        if (parseJson(null, allocator, io, source)) |value| {
+            return value;
+        } else |err| {
+            if (err != error.InvalidFrontmatter) return err;
+        }
+    }
+    return yaml_frontmatter.parse(yaml_frontmatter.context, allocator, io, source);
+}
+
 fn parseJson(_: ?*anyopaque, allocator: Allocator, _: Io, source: []const u8) skill.ParserError!Json {
     json.preflight(allocator, source, .{ .max_frame = 64 * 1024, .max_depth = 32, .max_tokens = 4096 }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -534,4 +550,8 @@ test "Markdown projects bounded metadata and conservative authority without eval
     const no_deadline = try service.project(service.context, memory.allocator(), std.testing.io, invalid);
     try std.testing.expect(no_deadline.descriptor == null);
     try std.testing.expectEqual(registry.WarningCode.invalid_deadline, no_deadline.warnings[1].code);
+}
+
+test {
+    _ = @import("yaml_frontmatter.zig");
 }

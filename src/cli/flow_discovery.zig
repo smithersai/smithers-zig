@@ -28,7 +28,7 @@ pub const FlowDiscovery = struct {
             .ceiling = &discovery.ceiling,
             .grants = .{ .context = null, .check = authorizeRead },
         };
-        discovery.projector = .{ .frontmatter = smithers.registry.markdown.json_frontmatter };
+        discovery.projector = .{ .frontmatter = smithers.registry.markdown.local_frontmatter };
         discovery.walker = .{ .files = discovery.local.service(), .projector = discovery.projector.service(), .digest = digest };
         discovery.registry = try smithers.registry.Registry.init(allocator, io, digest, discovery.walker.service(), discovery.local.bodyReader(), &.{.{
             .name = "project",
