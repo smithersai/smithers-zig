@@ -80,10 +80,14 @@ test "native code mode settles tools and enforces filesystem and socket restrict
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch_dir = try tmp.dir.openDir(io, "scratch", .{ .iterate = true, .follow_symlinks = false });
+    defer scratch_dir.close(io);
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(io, &path);
+    const len = try scratch_dir.realPath(io, &path);
     var harness: Harness = .{ .allow = true };
     const sandbox = harness.sandbox(path[0..len]);
+    try sandbox.preflight(allocator, io);
     const service = sandbox.runnerService();
     var first = try service.run(allocator, io, try runner.Script.make(.standard, echo), harness.handler());
     defer first.deinit();
@@ -93,6 +97,8 @@ test "native code mode settles tools and enforces filesystem and socket restrict
     try std.testing.expect(second.value.done.bool);
     try std.testing.expectEqual(@as(u32, 1), harness.calls);
     try std.testing.expectEqual(@as(u32, 2), harness.complete);
+    var entries = scratch_dir.iterateAssumeFirstIteration();
+    try std.testing.expectEqual(null, try entries.next(io));
 }
 
 test "native code mode refuses compiler failures, unauthorized calls and exhausted execution" {
@@ -100,8 +106,11 @@ test "native code mode refuses compiler failures, unauthorized calls and exhaust
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch_dir = try tmp.dir.openDir(io, "scratch", .{ .follow_symlinks = false });
+    defer scratch_dir.close(io);
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(io, &path);
+    const len = try scratch_dir.realPath(io, &path);
     var harness: Harness = .{ .allow = false };
     const sandbox = harness.sandbox(path[0..len]);
     const service = sandbox.runnerService();
@@ -215,7 +224,10 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(io, &path);
+    try tmp.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch_dir = try tmp.dir.openDir(io, "scratch", .{ .follow_symlinks = false });
+    defer scratch_dir.close(io);
+    const len = try scratch_dir.realPath(io, &path);
     var sandbox_fixture: Harness = .{ .allow = true };
     const sandbox = sandbox_fixture.sandbox(path[0..len]);
     const files: smithers.engine_store.FileStore = .{ .directory = tmp.dir, .digest = .standard };

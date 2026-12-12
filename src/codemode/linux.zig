@@ -2,6 +2,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crypto = @import("../crypto.zig");
+const host = @import("linux_host.zig");
+const metadata = @import("../platform_node/metadata.zig");
 const runner = @import("runner.zig");
 const seccomp = @import("seccomp.zig");
 const wire = @import("wire.zig");
@@ -54,6 +56,34 @@ pub const Sandbox = struct {
         return .{ .context = sandbox, .run_fn = run };
     }
 
+    /// Verifies the configured identities and runs a trusted, source-free
+    /// namespace probe. Each actual run acquires fresh pins before preparing
+    /// its input. A successful probe does not grant future access.
+    pub fn preflight(sandbox: *const Sandbox, allocator: std.mem.Allocator, io: std.Io) runner.ScriptFailure!void {
+        if (comptime builtin.os.tag != .linux or (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64))
+            return error.RunnerUnavailable;
+        const pins = try host.Prerequisites.acquire(allocator, io, sandbox.paths());
+        defer pins.release(io);
+        const fd = try std.fmt.allocPrint(allocator, "{d}", .{pins.zig_exe.file.handle});
+        defer allocator.free(fd);
+        const lib = try std.fmt.allocPrint(allocator, "{d}", .{pins.zig_lib.dir.handle});
+        defer allocator.free(lib);
+        const argv = [_][]const u8{
+            sandbox.timeout,    "--signal=KILL", "--kill-after=1s", "5s", sandbox.prlimit, "--core=0", "--nofile=64", "--",
+            sandbox.bubblewrap,
+        } ++ isolation ++ [_][]const u8{ "--ro-bind-fd", fd, "/zig/zig", "--ro-bind-fd", lib, "/zig/lib", "--remount-ro", "/", "/zig/zig", "version" };
+        try pins.verify(allocator, io, sandbox.paths());
+        const result = try runBounded(allocator, io, pins, &argv, &.{pins.zig_lib.dir}, &.{pins.zig_exe.file}, .fromSeconds(7));
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (!result.term.success()) return error.RunnerUnavailable;
+        _ = std.SemanticVersion.parse(std.mem.trim(u8, result.stdout, " \r\n\t")) catch return error.RunnerUnavailable;
+    }
+
+    fn paths(sandbox: *const Sandbox) host.Paths {
+        return .{ .zig = sandbox.zig_root, .bubblewrap = sandbox.bubblewrap, .timeout = sandbox.timeout, .prlimit = sandbox.prlimit, .scratch = sandbox.scratch };
+    }
+
     fn run(
         context: *const anyopaque,
         allocator: std.mem.Allocator,
@@ -61,7 +91,7 @@ pub const Sandbox = struct {
         script: runner.Script,
         handler: runner.Handler,
     ) runner.ScriptFailure!runner.OwnedOutcome {
-        if (builtin.os.tag != .linux) return error.RunnerUnavailable;
+        if (comptime builtin.os.tag != .linux) return error.RunnerUnavailable;
         const target = switch (builtin.cpu.arch) {
             .x86_64 => [_][]const u8{ "-target", "x86_64-linux-musl", "-fno-llvm" },
             .aarch64 => [_][]const u8{ "-target", "aarch64-linux-musl", "-fllvm" },
@@ -71,34 +101,34 @@ pub const Sandbox = struct {
         sandbox.observer.emit(script, .validate);
         if (script.text.len > source_limit) return error.ResourceLimit;
         if (!std.unicode.utf8ValidateSlice(script.text)) return error.Compile;
-        for ([_][]const u8{ sandbox.zig_root, sandbox.bubblewrap, sandbox.timeout, sandbox.prlimit, sandbox.scratch }) |p| {
-            if (!std.fs.path.isAbsolute(p)) return error.RunnerUnavailable;
-        }
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var token: [16]u8 = undefined;
-        io.randomSecure(&token) catch |err| return translate(err);
-        const name = "cell-" ++ std.fmt.bytesToHex(token, .lower);
-        const path = try std.fs.path.join(arena, &.{ sandbox.scratch, name });
+        const validate_started = std.Io.Clock.awake.now(io);
+        const pins = host.Prerequisites.acquire(arena, io, sandbox.paths()) catch |err| {
+            sandbox.observer.fail(io, script, .validate, validate_started, err);
+            return err;
+        };
+        defer pins.release(io);
         sandbox.observer.emit(script, .prepare);
-        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| return translate(err);
-        defer std.Io.Dir.cwd().deleteTree(io, path) catch |err| {
+        var cell = try host.Cell.create(arena, io, pins.scratch, sandbox.scratch);
+        defer cell.dir.close(io);
+        defer cell.cleanup(io, pins.scratch, sandbox.scratch) catch |err| {
             sandbox.observer.emit(script, .cleanup);
             std.log.warn("Code Mode scratch cleanup failed: {s}", .{@errorName(err)});
         };
-        const dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch |err| return translate(err);
-        defer dir.close(io);
-        try prepare(io, dir, script);
+        const prepared = try Prepared.create(io, &cell, script);
+        defer prepared.release(io);
         sandbox.observer.emit(script, .compile);
         const compile_started = std.Io.Clock.awake.now(io);
-        sandbox.compile(arena, io, dir, path, target) catch |err| {
+        const program = sandbox.compile(arena, io, pins, cell, prepared, target) catch |err| {
             sandbox.observer.fail(io, script, .compile, compile_started, err);
             return err;
         };
+        defer program.file.close(io);
         sandbox.observer.emit(script, .execute);
         const execution_started = std.Io.Clock.awake.now(io);
-        const result = sandbox.execute(allocator, arena, io, dir, path, handler) catch |err| {
+        const result = sandbox.execute(allocator, arena, io, pins, cell, prepared, program, handler) catch |err| {
             sandbox.observer.fail(io, script, .execute, execution_started, err);
             return err;
         };
@@ -110,40 +140,42 @@ pub const Sandbox = struct {
         sandbox: *const Sandbox,
         arena: std.mem.Allocator,
         io: std.Io,
-        dir: std.Io.Dir,
-        path: []const u8,
+        pins: host.Prerequisites,
+        cell: host.Cell,
+        prepared: Prepared,
         target: [3][]const u8,
-    ) runner.ScriptFailure!void {
-        const source = try std.fs.path.join(arena, &.{ path, "input" });
-        const output = try std.fs.path.join(arena, &.{ path, "out" });
+    ) runner.ScriptFailure!Program {
+        const zig = try std.fmt.allocPrint(arena, "{d}", .{pins.zig_exe.file.handle});
+        const lib = try std.fmt.allocPrint(arena, "{d}", .{pins.zig_lib.dir.handle});
+        const source = try std.fmt.allocPrint(arena, "{d}", .{prepared.input.dir.handle});
+        const output = try std.fmt.allocPrint(arena, "{d}", .{prepared.output.dir.handle});
         const argv = [_][]const u8{
             sandbox.timeout,    "--signal=KILL",   "--kill-after=1s",   "45s",          sandbox.prlimit,
             "--core=0",         "--as=3221225472", "--fsize=134217728", "--nofile=256", "--",
             sandbox.bubblewrap,
         } ++ isolation ++ [_][]const u8{
-            "--ro-bind", sandbox.zig_root, "/zig",         "--ro-bind",   source,         "/input",             "--bind",      output,                    "/out",
-            "--size",    "268435456",      "--tmpfs",      "/tmp",        "--setenv",     "HOME",               "/tmp",        "--chdir",                 "/input",
-            "--proc",    "/proc",          "--remount-ro", "/proc",       "--remount-ro", "/",                  "/zig/zig",    "build-exe",               "-ODebug",
-            "-fstrip",   "-mcpu",          "baseline",     "--cache-dir", "/tmp/local",   "--global-cache-dir", "/tmp/global", "-femit-bin=/out/program",
+            "--ro-bind-fd", zig,                       "/zig/zig", "--ro-bind-fd", lib,          "/zig/lib",
+            "--ro-bind-fd", source,                    "/input",   "--bind-fd",    output,       "/out",
+            "--size",       "268435456",               "--tmpfs",  "/tmp",         "--setenv",   "HOME",
+            "/tmp",         "--chdir",                 "/input",   "--proc",       "/proc",      "--remount-ro",
+            "/proc",        "--remount-ro",            "/",        "/zig/zig",     "build-exe",  "-ODebug",
+            "-fstrip",      "-mcpu",                   "baseline", "--cache-dir",  "/tmp/local", "--global-cache-dir",
+            "/tmp/global",  "-femit-bin=/out/program",
         } ++ target ++ [_][]const u8{
             "-j2", "--dep", "smithers", "-Mroot=/input/program.zig", "-Msmithers=/input/guest.zig",
         };
-        var env = std.process.Environ.Map.init(arena);
-        defer env.deinit();
-        const result = std.process.run(arena, io, .{
-            .argv = &argv,
-            .environ_map = &env,
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(64 * 1024),
-            .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(47) } },
-        }) catch |err| return translate(err);
+        try pins.verify(arena, io, sandbox.paths());
+        try cell.verify(io, pins.scratch, sandbox.scratch);
+        try prepared.verify(io, cell.dir);
+        const result = try runBounded(arena, io, pins, &argv, &.{ pins.zig_lib.dir, prepared.input.dir, prepared.output.dir }, &.{pins.zig_exe.file}, .fromSeconds(47));
         if (!result.term.success()) {
             if (std.mem.startsWith(u8, result.stderr, "bwrap:")) return missing_file;
             if (guestFailure(result.term) == error.ResourceLimit) return error.ResourceLimit;
             return error.Compile;
         }
-        const stat = dir.statFile(io, "out/program", .{ .follow_symlinks = false }) catch |err| return translate(err);
-        if (stat.kind != .file or stat.size > compiler_limit) return error.Compile;
+        try cell.verify(io, pins.scratch, sandbox.scratch);
+        try prepared.verify(io, cell.dir);
+        return Program.open(io, prepared.output.dir);
     }
 
     fn execute(
@@ -151,27 +183,32 @@ pub const Sandbox = struct {
         allocator: std.mem.Allocator,
         arena: std.mem.Allocator,
         io: std.Io,
-        dir: std.Io.Dir,
-        path: []const u8,
+        pins: host.Prerequisites,
+        cell: host.Cell,
+        prepared: Prepared,
+        program: Program,
         handler: runner.Handler,
     ) runner.ScriptFailure!runner.OwnedOutcome {
-        const filter = dir.openFile(io, "seccomp", .{}) catch |err| return translate(err);
-        defer filter.close(io);
-        const fd = try std.fmt.allocPrint(arena, "{d}", .{filter.handle});
-        const program = try std.fs.path.join(arena, &.{ path, "out", "program" });
+        const fd = try std.fmt.allocPrint(arena, "{d}", .{prepared.filter.handle});
+        const executable = try std.fmt.allocPrint(arena, "{d}", .{program.file.handle});
         const argv = [_][]const u8{
             sandbox.timeout, "--signal=KILL",    "--kill-after=1s", "5s",        sandbox.prlimit,
             "--core=0",      "--as=268435456",   "--cpu=3",         "--fsize=0", "--nofile=64",
             "--",            sandbox.bubblewrap,
         } ++ isolation ++ [_][]const u8{
-            "--ro-bind", program, "/program", "--chdir", "/", "--remount-ro", "/", "--seccomp", fd, "/program",
+            "--ro-bind-fd", executable, "/program", "--chdir", "/", "--remount-ro", "/", "--seccomp", fd, "/program",
         };
         var env = std.process.Environ.Map.init(arena);
         defer env.deinit();
+        try pins.verify(arena, io, sandbox.paths());
+        try cell.verify(io, pins.scratch, sandbox.scratch);
+        try prepared.verify(io, cell.dir);
+        try program.verify(io, prepared.output.dir);
         var child = std.process.spawn(io, .{
+            .exe = .{ .file = pins.timeout.file },
             .argv = &argv,
             .environ_map = &env,
-            .inherit_files = &.{filter},
+            .inherit_files = &.{ prepared.filter, program.file },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -195,12 +232,126 @@ pub const Sandbox = struct {
     }
 };
 
-fn prepare(io: std.Io, dir: std.Io.Dir, script: runner.Script) runner.ScriptFailure!void {
-    dir.createDir(io, "input", .fromMode(0o700)) catch |err| return translate(err);
-    dir.createDir(io, "out", .fromMode(0o700)) catch |err| return translate(err);
-    dir.writeFile(io, .{ .sub_path = "input/program.zig", .data = script.text }) catch |err| return translate(err);
-    dir.writeFile(io, .{ .sub_path = "input/guest.zig", .data = guest_source }) catch |err| return translate(err);
-    dir.writeFile(io, .{ .sub_path = "seccomp", .data = seccomp.bytes() }) catch |err| return translate(err);
+const Prepared = struct {
+    input: WorkspaceDir,
+    output: WorkspaceDir,
+    filter: std.Io.File,
+    filter_info: metadata.Info,
+
+    fn create(io: std.Io, cell: *host.Cell, script: runner.Script) runner.ScriptFailure!Prepared {
+        const dir = cell.dir;
+        const input = try WorkspaceDir.create(io, dir, "input");
+        errdefer input.dir.close(io);
+        cell.input = input.identity;
+        const output = try WorkspaceDir.create(io, dir, "out");
+        errdefer output.dir.close(io);
+        cell.output = output.identity;
+        const options: std.Io.Dir.CreateFileOptions = .{ .exclusive = true, .permissions = .fromMode(0o600) };
+        input.dir.writeFile(io, .{ .sub_path = "program.zig", .data = script.text, .flags = options }) catch |err| return translate(err);
+        input.dir.writeFile(io, .{ .sub_path = "guest.zig", .data = guest_source, .flags = options }) catch |err| return translate(err);
+        const filter = dir.createFile(io, "seccomp", .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) }) catch |err|
+            return translate(err);
+        errdefer filter.close(io);
+        const uninitialized = metadata.describeFile(io, filter) catch |err| return translate(err);
+        if (uninitialized.kind != .file or uninitialized.nlink != 1) return error.RunnerUnavailable;
+        cell.filter = uninitialized.identity;
+        filter.writePositionalAll(io, seccomp.bytes(), 0) catch |err| return translate(err);
+        const info = metadata.describeFile(io, filter) catch |err| return translate(err);
+        if (info.kind != .file or info.nlink != 1) return error.RunnerUnavailable;
+        return .{ .input = input, .output = output, .filter = filter, .filter_info = info };
+    }
+
+    fn release(prepared: Prepared, io: std.Io) void {
+        std.Io.Dir.closeMany(io, &.{ prepared.input.dir, prepared.output.dir });
+        prepared.filter.close(io);
+    }
+
+    fn verify(prepared: Prepared, io: std.Io, dir: std.Io.Dir) runner.ScriptFailure!void {
+        try host.verifyChildDirectory(io, dir, "input", prepared.input.dir, prepared.input.identity);
+        try host.verifyChildDirectory(io, dir, "out", prepared.output.dir, prepared.output.identity);
+        const info = try host.stat(io, dir, "seccomp") orelse return error.RunnerUnavailable;
+        if (!host.sameFile(prepared.filter_info, info)) return error.RunnerUnavailable;
+    }
+};
+
+const WorkspaceDir = struct {
+    dir: std.Io.Dir,
+    identity: metadata.Identity,
+
+    fn create(io: std.Io, parent: std.Io.Dir, leaf: [:0]const u8) runner.ScriptFailure!WorkspaceDir {
+        parent.createDir(io, leaf, .fromMode(0o700)) catch |err| return translate(err);
+        const dir = parent.openDir(io, leaf, .{ .follow_symlinks = false }) catch |err| return translate(err);
+        errdefer dir.close(io);
+        const info = try host.directoryInfo(io, dir, .private);
+        if (info.identity.device != (try host.directoryInfo(io, parent, .private)).identity.device)
+            return error.RunnerUnavailable;
+        try host.verifyChildDirectory(io, parent, leaf, dir, info.identity);
+        return .{ .dir = dir, .identity = info.identity };
+    }
+};
+
+const Program = struct {
+    file: std.Io.File,
+    info: metadata.Info,
+
+    fn open(io: std.Io, dir: std.Io.Dir) runner.ScriptFailure!Program {
+        const file = try host.openFile(io, dir, "program");
+        errdefer file.close(io);
+        const info = metadata.describeFile(io, file) catch |err| return translate(err);
+        if (info.kind != .file or info.nlink != 1 or info.size > compiler_limit) return error.Compile;
+        const program: Program = .{ .file = file, .info = info };
+        try program.verify(io, dir);
+        return program;
+    }
+
+    fn verify(program: Program, io: std.Io, dir: std.Io.Dir) runner.ScriptFailure!void {
+        const info = try host.stat(io, dir, "program") orelse return error.RunnerUnavailable;
+        if (!host.sameFile(program.info, info)) return error.RunnerUnavailable;
+    }
+};
+
+fn runBounded(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pins: host.Prerequisites,
+    argv: []const []const u8,
+    dirs: []const std.Io.Dir,
+    files: []const std.Io.File,
+    duration: std.Io.Duration,
+) runner.ScriptFailure!std.process.RunResult {
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var child = std.process.spawn(io, .{
+        .exe = .{ .file = pins.timeout.file },
+        .argv = argv,
+        .environ_map = &env,
+        .inherit_dirs = dirs,
+        .inherit_files = files,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| return translate(err);
+    defer child.kill(io);
+    const output = child.stdout orelse return error.RunnerUnavailable;
+    const diagnostics = child.stderr orelse return error.RunnerUnavailable;
+    var buffers: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var readers: std.Io.File.MultiReader = undefined;
+    readers.init(allocator, io, buffers.toStreams(), &.{ output, diagnostics });
+    defer readers.deinit();
+    const deadline: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = duration } }).toDeadline(io);
+    while (readers.fill(64, deadline)) |_| {
+        if (readers.reader(0).buffered().len > 64 * 1024 or readers.reader(1).buffered().len > 64 * 1024)
+            return error.ResourceLimit;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return translate(err),
+    }
+    readers.checkAnyError() catch |err| return translate(err);
+    const term = child.wait(io) catch |err| return translate(err);
+    const stdout = readers.toOwnedSlice(0) catch |err| return translate(err);
+    errdefer allocator.free(stdout);
+    const stderr = readers.toOwnedSlice(1) catch |err| return translate(err);
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
 }
 
 fn translate(err: anyerror) runner.ScriptFailure {
