@@ -201,14 +201,15 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .{ .writer = &native.writer }
     else
         null;
+    const watch_service: smithers.control.watch.Service = .{
+        .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest },
+        .catalog = native.catalog.service(),
+        .plans = native.catalog.plans(),
+    };
     var control: smithers.control.Mount = .{
         .service = service,
         .authenticator = if (bearer) |*auth| auth.service() else .{ .context = null, .authenticate = anonymous },
-        .watch_service = .{
-            .source = .{ .io = io, .store = history.service(), .redactor = .structural, .digest = digest },
-            .catalog = native.catalog.service(),
-            .plans = native.catalog.plans(),
-        },
+        .watch_service = watch_service,
         .cancel_service = if (arguments.writable) cancel.port() else null,
         .steer_service = if (steer) |*admission| admission.service() else null,
         .signal_service = if (signal) |*admission| admission.service() else null,
@@ -219,6 +220,12 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .planner = if (planner) |*configured| configured.service() else null,
         .plan_decisions = if (decisions) |*configured| configured.service() else null,
     };
+    var projections: smithers.gateway.action_fact_watch.http.Mount = .{
+        .service = .{ .source = watch_service },
+        .authenticator = control.authenticator,
+        .clock = clock,
+    };
+    control.fallback = projections.mounts();
     var markdown: markdown_host.Host = undefined;
     if (arguments.run_markdown) {
         if (planner == null or !try native.hasTable("control_run_resumes")) return error.ControlPlanLedgerRequired;
