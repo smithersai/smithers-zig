@@ -10,6 +10,7 @@ const events = @import("provenance.zig");
 const journal = @import("../journal.zig");
 const approval = @import("approval_conformance.zig");
 const human_attempt = @import("human_attempt_conformance.zig");
+const sealed_rejection = @import("sealed_rejection_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -80,6 +81,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try native.waits.testing.run(writer);
     try approval.run(writer);
     try human_attempt.run(writer);
+    try sealed_rejection.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
