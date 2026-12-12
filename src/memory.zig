@@ -11,6 +11,9 @@ pub const fts_search = @import("memory/fts_search.zig");
 pub const threads = @import("memory/threads.zig");
 pub const search = @import("memory/search.zig");
 pub const recall = @import("memory/recall.zig");
+pub const embedding = @import("memory/embedding.zig");
+pub const vectors = @import("memory/vectors.zig");
+pub const semantic = @import("memory/semantic.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -37,6 +40,7 @@ pub const testing = @import("memory/conformance.zig");
 pub const MemoryStore = struct {
     search_service: search.Store,
     threads: threads.Store,
+    vectors_service: vectors.Store,
 
     pub const Services = struct {
         writer: *db.DurableWriter,
@@ -54,6 +58,7 @@ pub const MemoryStore = struct {
                 .facts = .{ .writer = services.writer, .clock = services.clock, .authority = services.authority, .administration = services.administration },
             },
             .threads = .{ .writer = services.writer, .clock = services.clock, .random = services.random, .authority = services.authority, .administration = services.administration },
+            .vectors_service = .{ .writer = services.writer, .authority = services.authority },
         };
     }
 
@@ -82,6 +87,16 @@ pub const MemoryStore = struct {
         return service.searchFts(allocator, input);
     }
 
+    pub fn semanticRecall(store: *const MemoryStore, provider: embedding.Service, digest: crypto.Digest) semantic.Service {
+        return .{
+            .rows = store.search_service.service(),
+            .vectors = store.vectors_service.service(),
+            .embedding = provider,
+            .clock = store.search_service.facts.clock,
+            .digest = digest,
+        };
+    }
+
     fn readFullText(context: ?*const anyopaque, allocator: std.mem.Allocator, io: std.Io, input: fts_search.Input) Error!fts_search.Output {
         try io.checkCancel();
         const store: *const MemoryStore = @ptrCast(@alignCast(context orelse return error.Store));
@@ -95,4 +110,6 @@ test {
     _ = schema;
     _ = recall;
     _ = fts_search;
+    _ = embedding;
+    _ = @import("memory/vector_bytes.zig");
 }

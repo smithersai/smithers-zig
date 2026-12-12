@@ -73,6 +73,10 @@ const searchable_postgres =
     "WHEN jsonb_typeof(value_json::jsonb -> 'content')='string' THEN value_json::jsonb ->> 'content' " ++
     "ELSE value_json END";
 
+pub fn searchableExpression(comptime dialect: db.Dialect) []const u8 {
+    return if (dialect == .sqlite) searchable_sqlite else searchable_postgres;
+}
+
 pub fn enabled(tx: *Tx, kind: scope.Kind) Error!bool {
     const Result = struct {
         fn read(context: ?*anyopaque, fields: []const db.Field) Error!void {

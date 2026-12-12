@@ -185,7 +185,7 @@ pub const FullText = struct {
     }
 };
 
-fn validate(input: Input) Error!usize {
+pub fn validate(input: Input) Error!usize {
     const limit = input.max_tokens orelse default_max_tokens;
     if (limit > max_tokens or input.banks.len > max_banks or input.query.len > max_query_bytes or input.tag_groups.len > max_tag_groups)
         return error.InvalidArgument;
