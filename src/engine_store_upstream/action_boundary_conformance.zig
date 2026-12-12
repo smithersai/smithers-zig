@@ -41,6 +41,7 @@ pub fn verify(writer: *db.DurableWriter) !void {
     try partialCompletion(&harness);
     try refusals(&harness);
     try fencing(&harness);
+    try expectedMode(&harness);
 }
 
 fn fullCompletion(harness: *Harness) !void {
@@ -200,6 +201,139 @@ fn fencing(harness: *Harness) !void {
     try testing.expectEqual(@as(u53, 1), native.recordOf(refreshed.value).?.preparation.?.generation);
 }
 
+fn expectedMode(harness: *Harness) !void {
+    const allocator = harness.writer.allocator;
+    var store = harness.store();
+    var request = try harness.request("boundary-expected-outside", @splat('8'));
+    request.descriptor.mode = .expected;
+    harness.mode = .unexpected_write;
+    try testing.expectError(error.UnsupportedBoundary, store.prepare(allocator, request));
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='boundary-expected-outside'", 0);
+
+    store.allow_expected = true;
+    var prepared = try store.prepare(allocator, request);
+    defer prepared.deinit();
+    const marker = native.recordOf(prepared.value).?.preparation.?;
+    try testing.expectEqual(.expected, marker.mode);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='boundary-expected-outside' AND meta_json LIKE '%boundaryMode%expected%'", 1);
+    var failing = store;
+    failing.attempts.history.services.redactor = .{ .context = null, .apply_fn = rejectFinish };
+    try testing.expectError(error.InvalidEvent, failing.settle(allocator, request, marker, .{ .succeeded = normal_result }));
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='boundary-expected-outside' AND event_type='flows.engine.expected-set-deviation'", 0);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='boundary-expected-outside' AND state='running'", 1);
+
+    var done = try store.settle(allocator, request, marker, .{ .succeeded = normal_result });
+    defer done.deinit();
+    try testing.expect(done.value == .finished and done.value.finished.state == .succeeded);
+    try testing.expectEqualStrings(normal_result, done.value.finished.state.succeeded.?);
+    try verifyDeviation(store, request, done.value.finished, "ExpectedSetDeviation", "isolated-bundle", &.{ "extra.txt", "another.txt" });
+    try testing.expect((try store.publishCompletion(allocator, request, .{ .context = harness, .verify = Harness.artifacts })) == null);
+
+    const before = harness.settled;
+    harness.mode = .normal;
+    var replayed = try store.settle(allocator, request, marker, .{ .succeeded = normal_result });
+    defer replayed.deinit();
+    try testing.expect(replayed.value == .observed and replayed.value.observed.state == .succeeded);
+    try testing.expectEqual(before, harness.settled);
+    try verifyDeviation(store, request, replayed.value.observed, "ExpectedSetDeviation", "isolated-bundle", &.{ "extra.txt", "another.txt" });
+
+    // A legacy completion may already hold its finished receipt while the
+    // deviation is missing. Rebuild it from the first saved proof.
+    _ = try harness.writer.client.execute(allocator, harness.writer.io, "DELETE FROM flows_journal_events WHERE run_id='boundary-expected-outside' AND event_type='flows.engine.expected-set-deviation'", &.{}, null);
+    var repaired = try store.prepare(allocator, request);
+    defer repaired.deinit();
+    try testing.expect(repaired.value == .observed and repaired.value.observed.state == .succeeded);
+    try testing.expectEqual(before, harness.settled);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='boundary-expected-outside' AND event_type='flows.engine.expected-set-deviation' AND source_seq=0 AND payload_json LIKE '%isolated-bundle%'", 1);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='boundary-expected-outside' AND event_type='flows.engine.attempt-finished'", 1);
+
+    harness.mode = .missing_output;
+    request = try harness.request("boundary-expected-missing", @splat('9'));
+    request.descriptor.mode = .expected;
+    try settleDeviation(store, allocator, request, "MissingDeclaredOutput", &.{"out.txt"});
+
+    harness.mode = .surviving_removal;
+    request = try harness.request("boundary-expected-removal", @splat('a'));
+    request.descriptor.mode = .expected;
+    request.descriptor.removes = &.{"stale.txt"};
+    try settleDeviation(store, allocator, request, "SurvivingDeclaredRemoval", &.{"stale.txt"});
+
+    harness.mode = .stale_reads;
+    request = try harness.request("boundary-expected-clean", @splat('d'));
+    request.descriptor.mode = .expected;
+    var clean = try store.prepare(allocator, request);
+    defer clean.deinit();
+    var complete = try store.settle(allocator, request, native.recordOf(clean.value).?.preparation.?, .{ .succeeded = normal_result });
+    defer complete.deinit();
+    try testing.expect(complete.value == .finished and complete.value.finished.state == .succeeded);
+    try testing.expect((try store.publishCompletion(allocator, request, .{ .context = harness, .verify = Harness.artifacts })) == null);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_step_cache WHERE recorded_run_id LIKE 'boundary-expected-%'", 0);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id LIKE 'boundary-expected-%' AND payload_json LIKE '%unverified_read_set%'", 0);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id LIKE 'boundary-expected-%' AND event_type='flows.engine.hard-violation'", 0);
+
+    request = try harness.request("boundary-hard-reject-soft", @splat('e'));
+    harness.mode = .unexpected_write;
+    var hard = try store.prepare(allocator, request);
+    defer hard.deinit();
+    const hard_marker = native.recordOf(hard.value).?.preparation.?;
+    try testing.expectEqual(.hard, hard_marker.mode);
+    try testing.expectError(error.InvalidBoundaryEvidence, store.settle(allocator, request, hard_marker, .{ .succeeded = normal_result }));
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='boundary-hard-reject-soft' AND state='running'", 1);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='boundary-hard-reject-soft' AND event_type='flows.engine.expected-set-deviation'", 0);
+    harness.mode = .normal;
+}
+
+fn settleDeviation(store: native.Store, allocator: Allocator, request: native.Request, tag: []const u8, paths: []const []const u8) !void {
+    var ready = try store.prepare(allocator, request);
+    defer ready.deinit();
+    var done = try store.settle(allocator, request, native.recordOf(ready.value).?.preparation.?, .{ .succeeded = normal_result });
+    defer done.deinit();
+    try testing.expect(done.value == .finished and done.value.finished.state == .succeeded);
+    try verifyDeviation(store, request, done.value.finished, tag, "test-diff", paths);
+}
+
+fn verifyDeviation(store: native.Store, request: native.Request, record: attempt.Record, tag: []const u8, diff: []const u8, paths: []const []const u8) !void {
+    const allocator = store.attempts.history.store.writer.allocator;
+    const run = request.fence.scope.execution;
+    var document = try attempt.cause.parseJson(allocator, record.metadata_json, false);
+    defer document.deinit();
+    const boundary_meta = document.value.object.get("boundary").?.object;
+    try testing.expectEqualStrings("test-diff", boundary_meta.get("diffIdentity").?.string);
+    const nested = boundary_meta.get("deviation").?.object;
+    try testing.expectEqualStrings(tag, nested.get("_tag").?.string);
+    try testing.expectEqualStrings(diff, nested.get("diffIdentity").?.string);
+
+    var page = try store.attempts.history.store.entries(allocator, .{ .run_id = run, .limit = 8 }, null);
+    defer page.deinit();
+    try testing.expectEqual(@as(usize, 4), page.entries.len);
+    const evidence = page.entries[2];
+    try testing.expectEqualStrings("flows.engine.expected-set-deviation", evidence.event_type);
+    try testing.expectEqualStrings("flows.engine.attempt-finished", page.entries[3].event_type);
+    try testing.expectEqual(@as(u64, 0), evidence.source_seq);
+    const source = try std.fmt.allocPrint(allocator, "boundary-fixture:attempt:{s}:1:deviation", .{&record.step_key_digest});
+    defer allocator.free(source);
+    try testing.expectEqualStrings(source, evidence.source_id);
+    const typed = try std.json.parseFromSlice(struct {
+        _tag: []const u8,
+        attempt: u32,
+        diffIdentity: []const u8,
+        paths: []const []const u8,
+        runId: []const u8,
+        stepKeyDigest: []const u8,
+    }, allocator, evidence.payload_json, .{});
+    defer typed.deinit();
+    try testing.expectEqualStrings(tag, typed.value._tag);
+    try testing.expectEqual(@as(u32, 1), typed.value.attempt);
+    try testing.expectEqualStrings(diff, typed.value.diffIdentity);
+    try testing.expectEqualDeep(paths, typed.value.paths);
+    try testing.expectEqualStrings(run, typed.value.runId);
+    try testing.expectEqualStrings(&record.step_key_digest, typed.value.stepKeyDigest);
+    const cache_key = request.invocation.cache_key.?;
+    const meta = try std.fmt.allocPrint(allocator, "{{\"cacheKey\":\"{s}\",\"lineageId\":\"smithers-journal-lineage/v1:[\\\"{s}\\\"]\"}}", .{ &cache_key, run });
+    defer allocator.free(meta);
+    try testing.expectEqualStrings(meta, evidence.meta_json);
+}
+
 pub const Reopen = struct {
     request: native.Request,
     descriptor_digest: [64]u8,
@@ -241,7 +375,7 @@ const Harness = struct {
     settled: usize = 0,
     proofs: usize = 0,
     expect_mask: bool = false,
-    mode: enum { normal, partial, stale_reads, prepare_refused, hard_refusal, rewind } = .normal,
+    mode: enum { normal, partial, stale_reads, prepare_refused, hard_refusal, rewind, unexpected_write, missing_output, surviving_removal } = .normal,
 
     fn store(harness: *Harness) native.Store {
         const writer = harness.writer;
@@ -309,11 +443,28 @@ const Harness = struct {
                 else => return .{ .refused = .{ .cause_json = unsupported } },
             };
         }
-        const outputs = std.json.parseFromSliceLeaky(JSON, allocator, "{\"outputs\":[{\"path\":\"out.txt\",\"digest\":\"" ++ output ++ "\"}]}", .{}) catch |err| switch (err) {
+        const normal = "{\"path\":\"out.txt\",\"digest\":\"" ++ output ++ "\"}";
+        const manifest = switch (harness.mode) {
+            .missing_output => "{\"outputs\":[{\"path\":\"out.txt\",\"digest\":null}]}",
+            .surviving_removal => "{\"outputs\":[" ++ normal ++ ",{\"path\":\"stale.txt\",\"digest\":\"" ++ output ++ "\"}]}",
+            else => "{\"outputs\":[" ++ normal ++ "]}",
+        };
+        const outputs = std.json.parseFromSliceLeaky(JSON, allocator, manifest, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .refused = .{ .cause_json = unsupported } },
         };
-        return .{ .settled = .{ .declared_outputs = outputs, .diff_identity = "test-diff", .proof = if (harness.mode == .partial) .partial else .complete } };
+        const deviation: ?native.Deviation = switch (harness.mode) {
+            .unexpected_write => .{ .kind = .expected_set_deviation, .paths = &.{ "extra.txt", "another.txt" }, .diff_identity = "isolated-bundle" },
+            .missing_output => .{ .kind = .missing_declared_output, .paths = &.{"out.txt"}, .diff_identity = "test-diff" },
+            .surviving_removal => .{ .kind = .surviving_declared_removal, .paths = &.{"stale.txt"}, .diff_identity = "test-diff" },
+            else => null,
+        };
+        return .{ .settled = .{
+            .declared_outputs = outputs,
+            .diff_identity = "test-diff",
+            .proof = if (harness.mode == .partial) .partial else .complete,
+            .deviation = deviation,
+        } };
     }
 
     fn artifacts(context: ?*anyopaque, _: Allocator, _: Io, candidate: publication.Candidate) (Allocator.Error || Io.Cancelable)!bool {

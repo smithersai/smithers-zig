@@ -2,6 +2,7 @@
 const std = @import("std");
 const crypto = @import("../crypto.zig");
 const rpc = @import("../rpc/json.zig");
+const files = @import("../plan/file_set.zig");
 const cache = @import("../step_cache/model.zig");
 const runs = @import("../run_store_upstream.zig");
 const cause = @import("action_cause.zig");
@@ -21,9 +22,10 @@ pub const Prepared = struct {
     descriptor_digest: [64]u8,
     handle: []const u8,
     read_set_verified: bool,
+    mode: files.BoundaryMode = .hard,
 
     pub fn eql(left: Prepared, right: Prepared) bool {
-        return left.generation == right.generation and left.read_set_verified == right.read_set_verified and
+        return left.generation == right.generation and left.mode == right.mode and left.read_set_verified == right.read_set_verified and
             same(&left.descriptor_digest, &right.descriptor_digest) and same(left.handle, right.handle);
     }
 
@@ -41,19 +43,28 @@ pub const Prepared = struct {
 
     pub fn encode(value: *const Prepared, allocator: Allocator) Error!JSON {
         if (!value.valid()) return error.InvalidBoundaryEvidence;
-        return provenance.object(allocator, &.{
+        var document = try provenance.object(allocator, &.{
             .{ "generation", .{ .integer = value.generation } },
             .{ "descriptorDigest", str(&value.descriptor_digest) },
             .{ "handle", str(value.handle) },
             .{ "readSetVerified", .{ .bool = value.read_set_verified } },
         });
+        errdefer document.object.deinit(allocator);
+        if (value.mode == .expected) try document.object.put(allocator, "boundaryMode", str("expected"));
+        return document;
     }
 
     pub fn fromMeta(meta: JSON) Error!?Prepared {
         if (meta != .object) return error.InvalidBoundaryEvidence;
         const raw = meta.object.get(preparation_member) orelse return null;
-        if (raw != .object or raw.object.count() != 4) return error.InvalidBoundaryEvidence;
+        if (raw != .object) return error.InvalidBoundaryEvidence;
         const data = raw.object;
+        const encoded_mode = data.get("boundaryMode");
+        if (data.count() != @as(usize, if (encoded_mode == null) 4 else 5)) return error.InvalidBoundaryEvidence;
+        const mode = if (encoded_mode) |value|
+            std.meta.stringToEnum(files.BoundaryMode, text(value) orelse return error.InvalidBoundaryEvidence) orelse return error.InvalidBoundaryEvidence
+        else
+            .hard;
         const generation = rpc.integer(data.get("generation") orelse return error.InvalidBoundaryEvidence) catch return error.InvalidBoundaryEvidence;
         const descriptor = crypto.parseDigest(text(data.get("descriptorDigest")) orelse return error.InvalidBoundaryEvidence) catch return error.InvalidBoundaryEvidence;
         const verified = data.get("readSetVerified") orelse return error.InvalidBoundaryEvidence;
@@ -63,6 +74,7 @@ pub const Prepared = struct {
             .descriptor_digest = descriptor,
             .handle = text(data.get("handle")) orelse return error.InvalidBoundaryEvidence,
             .read_set_verified = verified.bool,
+            .mode = mode,
         };
         if (!value.valid()) return error.InvalidBoundaryEvidence;
         return value;
@@ -71,16 +83,84 @@ pub const Prepared = struct {
 
 pub const Plan = struct { authority: Authority, prepared: Prepared };
 
+pub const deviation_event = "flows.engine.expected-set-deviation";
+
+pub const Deviation = struct {
+    kind: Kind,
+    paths: []const []const u8,
+    /// A sandbox's isolated bundle can have a different identity from the
+    /// settled boundary evidence that accompanies it.
+    diff_identity: []const u8,
+
+    pub const Kind = enum {
+        expected_set_deviation,
+        missing_declared_output,
+        surviving_declared_removal,
+
+        fn wire(kind: Kind) []const u8 {
+            return switch (kind) {
+                .expected_set_deviation => "ExpectedSetDeviation",
+                .missing_declared_output => "MissingDeclaredOutput",
+                .surviving_declared_removal => "SurvivingDeclaredRemoval",
+            };
+        }
+    };
+
+    pub fn encode(value: Deviation, allocator: Allocator) Error!JSON {
+        if (!identity(value.diff_identity) or value.paths.len > 4096) return error.InvalidBoundaryEvidence;
+        var paths: std.json.Array = .init(allocator);
+        errdefer paths.deinit();
+        for (value.paths) |path| {
+            if (!validPathText(path)) return error.InvalidBoundaryEvidence;
+            try paths.append(str(path));
+        }
+        return provenance.object(allocator, &.{
+            .{ "_tag", str(value.kind.wire()) },
+            .{ "paths", .{ .array = paths } },
+            .{ "diffIdentity", str(value.diff_identity) },
+        });
+    }
+
+    /// The returned path slice is owned by the scratch allocator. Strings
+    /// borrow the input JSON, which must survive through the append.
+    pub fn decode(value: JSON, allocator: Allocator) Error!Deviation {
+        if (value != .object) return error.InvalidBoundaryEvidence;
+        const tag = text(value.object.get("_tag")) orelse return error.InvalidBoundaryEvidence;
+        const diff = text(value.object.get("diffIdentity")) orelse return error.InvalidBoundaryEvidence;
+        if (!identity(diff)) return error.InvalidBoundaryEvidence;
+        const list = value.object.get("paths") orelse return error.InvalidBoundaryEvidence;
+        if (list != .array or list.array.items.len > 4096) return error.InvalidBoundaryEvidence;
+        const kind: Kind = blk: {
+            inline for (@typeInfo(Kind).@"enum".field_values) |number| {
+                const candidate: Kind = @fromBackingInt(@intCast(number));
+                if (same(tag, candidate.wire())) break :blk candidate;
+            }
+            return error.InvalidBoundaryEvidence;
+        };
+        const paths = try allocator.alloc([]const u8, list.array.items.len);
+        errdefer allocator.free(paths);
+        for (list.array.items, paths) |entry, *path| {
+            path.* = text(entry) orelse return error.InvalidBoundaryEvidence;
+            if (!validPathText(path.*)) return error.InvalidBoundaryEvidence;
+        }
+        return .{ .kind = kind, .paths = paths, .diff_identity = diff };
+    }
+
+    fn validPathText(path: []const u8) bool {
+        return path.len <= 4096 and std.unicode.utf8ValidateSlice(path);
+    }
+};
+
 pub const Evidence = struct {
     declared_outputs: JSON,
     diff_identity: []const u8,
     /// Missing flags are meaningful. They preserve an authoritative outcome
     /// with incomplete evidence and prevent shared-cache publication.
     proof: enum { partial, whole_tree, hermetic_reads, complete },
+    deviation: ?Deviation = null,
 
     pub fn encode(value: Evidence, allocator: Allocator) Error!JSON {
-        if (value.diff_identity.len == 0 or value.diff_identity.len > 16 * 1024 or
-            !std.unicode.utf8ValidateSlice(value.diff_identity)) return error.InvalidBoundaryEvidence;
+        if (!identity(value.diff_identity)) return error.InvalidBoundaryEvidence;
         cache.validateJson(allocator, value.declared_outputs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidBoundaryEvidence,
@@ -94,6 +174,8 @@ pub const Evidence = struct {
             try document.object.put(allocator, "wholeTreeWritesVerified", .{ .bool = true });
         if (value.proof == .hermetic_reads or value.proof == .complete)
             try document.object.put(allocator, "hermeticReadsVerified", .{ .bool = true });
+        if (value.deviation) |deviation|
+            try document.object.put(allocator, "deviation", try deviation.encode(allocator));
         return document;
     }
 };
@@ -145,6 +227,10 @@ pub fn fault(reason: cause.Reason) ?Fault {
         .missing_artifact => "@smthrs/engine-store/MissingArtifact",
     };
     return if (same(text(fields.get("_tag")) orelse return null, tag)) code else null;
+}
+
+fn identity(value: []const u8) bool {
+    return value.len != 0 and value.len <= 16 * 1024 and std.unicode.utf8ValidateSlice(value);
 }
 
 fn text(value: ?JSON) ?[]const u8 {

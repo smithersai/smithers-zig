@@ -59,6 +59,7 @@ pub fn verify(writer: *db.DurableWriter) !void {
     try verifyConflict(&harness, compiled);
     try verifyScalar(&harness, allocator);
     try verifyMissingPins(&harness, allocator);
+    try verifyExpected(&harness, allocator);
 }
 
 fn verifyCache(harness: *Harness, compiled: plan.Plan) !void {
@@ -197,12 +198,63 @@ fn verifyMissingPins(harness: *Harness, allocator: Allocator) !void {
     try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='plan-boundary-missing-pins'", 0);
 }
 
+fn verifyExpected(harness: *Harness, allocator: Allocator) !void {
+    const run_id = "plan-boundary-expected";
+    try harness.create(run_id);
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "expected-boundary-fixture",
+        .flow = flow,
+        .nodes = &.{.{
+            .id = "physical",
+            .material = .{ .body = .{ .string = "fixture expected boundary" } },
+            .effects = .{
+                .boundary_mode = .expected,
+                .reads = &.{.{ .path = "in.txt" }},
+                .writes = &.{.{ .path = "out.txt" }},
+            },
+        }},
+    });
+    defer compiled.deinit();
+    harness.mode = .expected_deviation;
+    harness.cache_enabled = true;
+    harness.expected_allowed = null;
+    const bodies = harness.bodies;
+    const prepared = harness.prepared;
+    const cache_selections = harness.cache_selections;
+    try testing.expectError(error.BoundaryUnavailable, harness.run(compiled, run_id, false));
+    harness.expected_allowed = false;
+    try testing.expectError(error.BoundaryUnavailable, harness.run(compiled, run_id, false));
+    try testing.expectEqual(bodies, harness.bodies);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='plan-boundary-expected'", 0);
+
+    harness.expected_allowed = true;
+    var built = try harness.run(compiled, run_id, false);
+    defer built.deinit();
+    try testing.expectEqual(.built, built.settlements[0].outcome);
+    try checkValue(built.values[0], 1);
+    try testing.expectEqual(bodies + 1, harness.bodies);
+    try testing.expectEqual(prepared + 1, harness.prepared);
+    try testing.expectEqual(cache_selections, harness.cache_selections);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_step_cache WHERE recorded_run_id='plan-boundary-expected'", 0);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_attempts WHERE run_id='plan-boundary-expected' AND state='succeeded' AND meta_json LIKE '%ExpectedSetDeviation%'", 1);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='plan-boundary-expected' AND event_type='flows.engine.expected-set-deviation' AND source_seq=0 AND source_id LIKE 'plan-boundary-fixture/node/physical:attempt:%:1:deviation'", 1);
+
+    var replayed = try harness.run(compiled, run_id, true);
+    defer replayed.deinit();
+    try testing.expectEqual(.clean, replayed.settlements[0].outcome);
+    try testing.expectEqual(bodies + 1, harness.bodies);
+    try testing.expectEqual(prepared + 1, harness.prepared);
+    try expectCount(harness.writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='plan-boundary-expected' AND event_type='flows.engine.expected-set-deviation'", 1);
+}
+
 const Harness = struct {
     writer: *db.DurableWriter,
     steps: scalar.AdmissionGate,
     cache_addresses: scalar.AdmissionGate,
-    mode: enum { normal, divergent, park, rebase, invalid_conflict, missing_pins } = .normal,
+    mode: enum { normal, divergent, park, rebase, invalid_conflict, missing_pins, expected_deviation } = .normal,
     cache_enabled: bool = true,
+    expected_allowed: ?bool = null,
+    cache_selections: usize = 0,
     allow_recover: bool = false,
     moved: bool = false,
     bodies: usize = 0,
@@ -232,6 +284,7 @@ const Harness = struct {
             .attempt_gate = &harness.steps,
             .host = .{ .context = harness, .boundary_host = bind, .run = body, .adopt = adopt, .restore_missing = restoreMissing },
             .cache = .{ .gate = &harness.cache_addresses, .context = harness, .select = selectCache },
+            .expected = if (harness.expected_allowed != null) .{ .context = harness, .admit = admitExpected } else null,
             .recover = if (harness.allow_recover) .{ .context = harness, .verify = verifyRecoveryPermit } else null,
             .replay_only = replay_only,
         };
@@ -296,12 +349,22 @@ const Harness = struct {
         return .{ .measured = .{ .handle = "plan-boundary-fixture-handle", .reads = pins } };
     }
 
-    fn capture(_: ?*anyopaque, alloc: Allocator, _: Io, _: boundary.Request, _: boundary.Prepared) (Allocator.Error || Io.Cancelable)!boundary.Settlement {
+    fn capture(context: ?*anyopaque, alloc: Allocator, _: Io, _: boundary.Request, _: boundary.Prepared) (Allocator.Error || Io.Cancelable)!boundary.Settlement {
+        const harness: *Harness = @ptrCast(@alignCast(context orelse return error.Canceled));
         const declared = std.json.parseFromSliceLeaky(JSON, alloc, "{\"outputs\":[{\"path\":\"out.txt\",\"digest\":\"" ++ artifact_digest ++ "\"}]}", .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Canceled,
         };
-        return .{ .settled = .{ .declared_outputs = declared, .diff_identity = "fixture-tree", .proof = .complete } };
+        const deviation: ?boundary.Deviation = if (harness.mode == .expected_deviation)
+            .{ .kind = .expected_set_deviation, .paths = &.{"observed-extra.txt"}, .diff_identity = "fixture-bundle" }
+        else
+            null;
+        return .{ .settled = .{
+            .declared_outputs = declared,
+            .diff_identity = "fixture-tree",
+            .proof = .complete,
+            .deviation = deviation,
+        } };
     }
 
     fn body(context: ?*anyopaque, _: Allocator, io: Io, work: native.Work, marker: boundary.Prepared) scheduler.Error!attempts.Settlement {
@@ -310,7 +373,7 @@ const Harness = struct {
         if (!marker.read_set_verified or !std.mem.eql(u8, marker.handle, "plan-boundary-fixture-handle")) return error.InvalidBoundary;
         harness.bodies += 1;
         return switch (harness.mode) {
-            .normal => .{ .succeeded = result },
+            .normal, .expected_deviation => .{ .succeeded = result },
             .divergent => .{ .succeeded = changed_result },
             .park => .{ .interrupted = .{ .disposition = .parked, .cause_json = interruption } },
             .invalid_conflict => .{ .failed = malformed_conflict },
@@ -341,8 +404,15 @@ const Harness = struct {
         harness.adopted += 1;
     }
 
+    fn admitExpected(context: ?*anyopaque, _: Allocator, _: Io, invocation: scheduler.Invocation) scheduler.Error!bool {
+        const harness: *Harness = @ptrCast(@alignCast(context orelse return error.DispatchFailed));
+        return invocation.run.owner.eql(actor) and invocation.dispatch.boundary.boundary_mode == .expected and
+            (harness.expected_allowed orelse false);
+    }
+
     fn selectCache(context: ?*anyopaque, _: Allocator, _: scheduler.Invocation) scheduler.Error!?native.CacheSelection {
         const harness: *Harness = @ptrCast(@alignCast(context orelse return error.DispatchFailed));
+        harness.cache_selections += 1;
         if (!harness.cache_enabled) return null;
         return .{
             .policy = .{ .scope = .flow, .ttl_ms = 100 },

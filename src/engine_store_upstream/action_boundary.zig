@@ -16,6 +16,7 @@ pub const Descriptor = output_policy.Descriptor;
 pub const Read = output_policy.Read;
 pub const Prepared = attempt.boundary.Prepared;
 pub const Evidence = attempt.boundary.Evidence;
+pub const Deviation = attempt.boundary.Deviation;
 pub const Refusal = attempt.boundary.Refusal;
 pub const Owned = waits.Owned(attempt.Outcome);
 
@@ -44,6 +45,7 @@ pub const Store = struct {
     publisher: publication.Publisher,
     host: Host,
     canonical_path: output_policy.CanonicalPath = .ascii,
+    allow_expected: bool = false,
 
     /// Call with the dispatcher holding its attempt and workspace admission.
     /// A running returned row carries the preparation required to enter the
@@ -81,6 +83,7 @@ pub const Store = struct {
                     .descriptor_digest = key,
                     .handle = measured.handle,
                     .read_set_verified = output_policy.readSetMatches(request.descriptor.reads, measured.reads),
+                    .mode = request.descriptor.mode,
                 };
                 return store.attempts.apply(allocator, request.invocation, .{ .boundary_prepare = .{ .authority = owner, .prepared = prepared } });
             },
@@ -117,7 +120,11 @@ pub const Store = struct {
             .result = switch (outcome) {
                 .succeeded => |raw| switch (try store.host.settle(store.host.context, scratch, io, request, prepared)) {
                     .settled => |proof| blk: {
-                        if (proof.proof == .complete) try store.checkOutputs(scratch, request.descriptor, proof);
+                        if (proof.deviation != null) {
+                            if (request.descriptor.mode != .expected) return error.InvalidBoundaryEvidence;
+                        } else if (proof.proof == .complete) {
+                            try store.checkOutputs(scratch, request.descriptor, proof);
+                        }
                         break :blk .{ .success = .{ .result_json = raw, .evidence = proof } };
                     },
                     .refused => |refusal| .{ .refusal = refusal },
@@ -140,6 +147,7 @@ pub const Store = struct {
     /// retry can use its first completion without repeating host settlement.
     pub fn publishCompletion(store: Store, allocator: Allocator, request: Request, artifacts: publication.ArtifactEvidence) Error!?publication.Published {
         try store.validate(request);
+        if (request.descriptor.mode != .hard) return null;
         const digester = store.attempts.history.services.digest;
         const key = request.invocation.key.encode() catch return error.InvalidBoundaryEvidence;
         const cache_key = request.invocation.cache_key orelse try digester.digest(&key);
@@ -157,7 +165,9 @@ pub const Store = struct {
 
     fn validate(store: Store, request: Request) Error!void {
         if (store.attempts.history.store.writer != store.publisher.journal_store.writer) return error.InvalidTransaction;
-        if (request.invocation.tier != .sealed or !output_policy.validDescriptor(request.descriptor, store.canonical_path)) return error.UnsupportedBoundary;
+        if (request.invocation.tier != .sealed or
+            (request.descriptor.mode == .expected and !store.allow_expected) or
+            !validDescriptor(request.descriptor, store.canonical_path)) return error.UnsupportedBoundary;
         const scope = request.fence.scope;
         if (!equal(scope.execution, request.invocation.run) or !equal(scope.flow, request.invocation.flow)) return error.InvalidBoundaryEvidence;
     }
@@ -202,6 +212,14 @@ pub const Store = struct {
         return (try keys.deriveKey(scratch, store.attempts.history.services.digest, material)).hash;
     }
 };
+
+pub fn validDescriptor(descriptor: Descriptor, paths: output_policy.CanonicalPath) bool {
+    // Shape and path validation are the same for both modes. Cache policy
+    // owns the additional hard-mode eligibility gate.
+    var shape = descriptor;
+    shape.mode = .hard;
+    return output_policy.validDescriptor(shape, paths);
+}
 
 pub fn recordOf(outcome: attempt.Outcome) ?attempt.Record {
     return switch (outcome) {

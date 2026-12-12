@@ -50,6 +50,11 @@ pub const Cache = struct {
     select: *const fn (?*anyopaque, Allocator, scheduler.Invocation) Error!?CacheSelection,
 };
 
+pub const ExpectedPolicy = struct {
+    context: ?*anyopaque,
+    admit: *const fn (?*anyopaque, Allocator, Io, scheduler.Invocation) Error!bool,
+};
+
 pub const Executor = struct {
     scalars: scheduler.Executor,
     store: attempts.Store,
@@ -57,6 +62,7 @@ pub const Executor = struct {
     attempt_gate: *scalar.AdmissionGate,
     host: Host,
     cache: ?Cache = null,
+    expected: ?ExpectedPolicy = null,
     recover: ?attempts.RecoveryPermit = null,
     canonical_path: evidence.CanonicalPath = .ascii,
     replay_only: bool = false,
@@ -69,19 +75,24 @@ pub const Executor = struct {
         const self: *const Executor = @ptrCast(@alignCast(context orelse return error.DispatchFailed));
         const measured = request.dispatch.boundary;
         const removals: []const []const u8 = measured.removes orelse &.{};
-        if (request.node.material.kind != .sealed or measured.boundary_mode != .hard or
-            (request.node.effects.reads.len == 0 and measured.read_set.len == 0 and measured.write_set.len == 0 and removals.len == 0))
+        if (request.node.material.kind != .sealed or
+            (measured.boundary_mode == .hard and request.node.effects.reads.len == 0 and
+                measured.read_set.len == 0 and measured.write_set.len == 0 and removals.len == 0))
         {
             return self.scalars.run(self.scalars.context, arena, io, request);
         }
         if (self.store.history.store.writer != self.publisher.journal_store.writer) return error.DispatchFailed;
+        if (measured.boundary_mode == .expected) {
+            const policy = self.expected orelse return error.BoundaryUnavailable;
+            if (!try policy.admit(policy.context, arena, io, request)) return error.BoundaryUnavailable;
+        }
         var attempt_lock = self.attempt_gate.acquire(arena, request.run.run_id, request.dispatch.key) catch |err| return admissionError(err);
         defer attempt_lock.release();
 
         const reads = try arena.alloc(boundary.Read, measured.read_set.len);
         for (reads, measured.read_set) |*read, pin| read.* = .{ .path = pin.path, .digest = pin.digest };
-        const descriptor: boundary.Descriptor = .{ .mode = .hard, .reads = reads, .writes = measured.write_set, .removes = removals };
-        if (!evidence.validDescriptor(descriptor, self.canonical_path) or !try exactPinsPresent(arena, request, reads)) return error.InvalidBoundary;
+        const descriptor: boundary.Descriptor = .{ .mode = measured.boundary_mode, .reads = reads, .writes = measured.write_set, .removes = removals };
+        if (!boundary.validDescriptor(descriptor, self.canonical_path) or !try exactPinsPresent(arena, request, reads)) return error.InvalidBoundary;
         var invocation: attempts.Invocation = .{
             .run = request.run.run_id,
             .flow = request.run.flow,
@@ -93,13 +104,15 @@ pub const Executor = struct {
         var shared_lock: ?@import("attempt_admission.zig").Lease = null;
         defer if (shared_lock) |*lease| lease.release();
         var selected: ?CacheSelection = null;
-        if (self.cache) |cache| {
-            if (cache.gate == self.attempt_gate) return error.InvalidBoundary;
-            selected = try cache.select(cache.context, arena, request);
-            if (selected) |settings| {
-                invocation.cache_key = try scalar.scopedCacheKey(arena, self.publisher.journal_services.digest, request, settings.policy.scope);
-                const key = try cacheDigest(self.publisher, invocation);
-                shared_lock = cache.gate.acquire(arena, "engine-cache", .{ .hash = key }) catch |err| return admissionError(err);
+        if (descriptor.mode == .hard) {
+            if (self.cache) |cache| {
+                if (cache.gate == self.attempt_gate) return error.InvalidBoundary;
+                selected = try cache.select(cache.context, arena, request);
+                if (selected) |settings| {
+                    invocation.cache_key = try scalar.scopedCacheKey(arena, self.publisher.journal_services.digest, request, settings.policy.scope);
+                    const key = try cacheDigest(self.publisher, invocation);
+                    shared_lock = cache.gate.acquire(arena, "engine-cache", .{ .hash = key }) catch |err| return admissionError(err);
+                }
             }
         }
         try io.checkCancel();
@@ -195,6 +208,15 @@ pub const Executor = struct {
             .suspended => return error.AttemptSuspended,
             .failed => |raw| return failedOutcome(arena, raw),
             .succeeded => |raw| {
+                const input = work.boundary_request;
+                if (input.descriptor.mode == .expected) {
+                    var converged = store.apply(arena, input.invocation, .{ .boundary_converge = .{
+                        .owner = input.fence.scope.owner,
+                        .generation = input.fence.generation,
+                    } }) catch |err| return map(err);
+                    defer converged.deinit();
+                    if (converged.value != .observed or converged.value.observed.state != .succeeded) return error.InvalidSettlement;
+                }
                 var meta = attempts.cause.parseJson(arena, previous.metadata_json, false) catch |err| return map(err);
                 defer meta.deinit();
                 const decision = try evidence.admit(arena, work.boundary_request.descriptor, self.canonical_path, meta.value);
@@ -231,6 +253,7 @@ pub const Executor = struct {
             .publisher = self.publisher,
             .host = try self.host.boundary_host(self.host.context, arena, work),
             .canonical_path = self.canonical_path,
+            .allow_expected = work.boundary_request.descriptor.mode == .expected,
         };
     }
 

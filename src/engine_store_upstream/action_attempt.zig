@@ -71,6 +71,7 @@ pub const Command = union(enum) {
     recover: struct { owner: runs.OwnerId, permit: RecoveryPermit },
     finish: struct { owner: runs.OwnerId, result: Settlement },
     boundary_open: boundary.Authority,
+    boundary_converge: boundary.Authority,
     boundary_prepare: boundary.Plan,
     boundary_check: boundary.Plan,
     boundary_finish: boundary.Completion,
@@ -175,14 +176,17 @@ const Operation = struct {
             .begin, .converge => |value| value,
             .recover => |value| value.owner,
             .finish => |value| value.owner,
-            .boundary_open => |value| value.owner,
+            .boundary_open, .boundary_converge => |value| value.owner,
             .boundary_prepare, .boundary_check => |value| value.authority.owner,
             .boundary_finish => |value| value.authority.owner,
         };
         if (owner) |current| {
             try op.authorize(tx, current);
         } else if (!try hasExecution(tx, op.invocation)) return .missing;
-        if (op.command == .boundary_open) try op.checkBoundaryGeneration(tx, op.command.boundary_open);
+        switch (op.command) {
+            .boundary_open, .boundary_converge => |current| try op.checkBoundaryGeneration(tx, current),
+            else => {},
+        }
         const found = try rows.get(tx, scratch, op.address, owner != null);
         const held = found orelse {
             if (op.command != .begin and op.command != .boundary_open) return .missing;
@@ -208,7 +212,7 @@ const Operation = struct {
                 if (!try recovery.permit.verify(recovery.permit.context, tx, op.invocation, previous, recovery.owner)) return error.AttemptAdmissionRejected;
                 if (meta.crossing == .succeeded) {
                     // Its outcome was committed with its crossing already; keep the first bytes.
-                    try op.settle(tx, scratch, recovery.owner, .succeeded, null, null, null);
+                    try op.settle(tx, scratch, recovery.owner, .succeeded, null, null, null, null);
                     return .{ .finished = try op.read(tx, scratch) };
                 }
                 if (op.invocation.tier == .compensable or meta.external_evidence or held.success != null or held.failure != null) return error.UnsupportedBoundary;
@@ -223,7 +227,13 @@ const Operation = struct {
             },
             .finish => |request| return op.finish(tx, scratch, request.owner, request.result, held, meta, record),
             .boundary_open => |current| {
-                if (terminal(record) == null) try verifyRunningBoundary(meta, record, current.owner);
+                if (terminal(record) != null) {
+                    try op.convergeDeviation(tx, scratch, current.owner, record, document.value);
+                } else try verifyRunningBoundary(meta, record, current.owner);
+                return .{ .observed = record };
+            },
+            .boundary_converge => |current| {
+                try op.convergeDeviation(tx, scratch, current.owner, record, document.value);
                 return .{ .observed = record };
             },
             .boundary_check, .boundary_prepare => |request| return op.prepareBoundary(tx, scratch, request, record, meta, document.value, op.command == .boundary_prepare),
@@ -243,7 +253,10 @@ const Operation = struct {
     ) Error!Outcome {
         try op.checkBoundaryGeneration(tx, request.authority);
         if (!request.prepared.valid() or request.prepared.generation != request.authority.generation) return error.InvalidBoundaryEvidence;
-        if (terminal(record) != null and !persist) return .{ .observed = record };
+        if (terminal(record) != null and !persist) {
+            try op.convergeDeviation(tx, scratch, request.authority.owner, record, original);
+            return .{ .observed = record };
+        }
         try verifyRunningBoundary(meta, record, request.authority.owner);
         if (meta.preparation) |saved| {
             if (!saved.eql(request.prepared)) return error.BoundaryPreparationChanged;
@@ -265,12 +278,15 @@ const Operation = struct {
         var violation: ?std.json.Parsed(Json) = null;
         defer if (violation) |*document| document.deinit();
         var unverified = false;
+        var deviation: ?boundary.Deviation = null;
         const final = switch (request.result) {
             .success => |success| blk: {
                 const prepared = request.prepared orelse return error.InvalidBoundaryEvidence;
+                deviation = success.evidence.deviation;
+                if (deviation != null and prepared.mode != .expected) return error.InvalidBoundaryEvidence;
                 try final_meta.object.put(scratch, "boundary", try success.evidence.encode(scratch));
                 if (prepared.read_set_verified) try final_meta.object.put(scratch, "readSetVerified", .{ .bool = true });
-                unverified = !prepared.read_set_verified and success.evidence.proof == .complete;
+                unverified = prepared.mode == .hard and !prepared.read_set_verified and success.evidence.proof == .complete;
                 break :blk try admitSettlement(scratch, .{ .succeeded = success.result_json });
             },
             .refusal => |refused| blk: {
@@ -322,7 +338,7 @@ const Operation = struct {
         } else if (request.prepared != null) return error.BoundaryPreparationChanged;
         const completed = final orelse return .{ .preserved = record };
         if (violation) |failure| try op.hardViolation(tx, scratch, request.authority.owner, failure.value);
-        try op.settle(tx, scratch, request.authority.owner, completed.state, completed.success, completed.failure, encoded);
+        try op.settle(tx, scratch, request.authority.owner, completed.state, completed.success, completed.failure, encoded, deviation);
         if (unverified) try op.unverifiedReads(tx, scratch, request.authority.owner);
         return .{ .finished = try op.read(tx, scratch) };
     }
@@ -332,6 +348,26 @@ const Operation = struct {
         if (tx.writer.client.dialect == .postgres)
             _ = try tx.execute("LOCK TABLE flows_journal_events, flows_journal_checkpoints, flows_journal_generations IN SHARE ROW EXCLUSIVE MODE", &.{}, null);
         if (try generation(tx, op.address.run) != authority.generation) return error.GenerationChanged;
+    }
+
+    fn convergeDeviation(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, record: Record, meta: Json) Error!void {
+        if (record.state != .succeeded or meta != .object) return;
+        const settled = meta.object.get("boundary") orelse return;
+        if (settled != .object) return;
+        const raw = settled.object.get("deviation") orelse return;
+        const deviation = try boundary.Deviation.decode(raw, scratch);
+        try op.expectedDeviation(tx, scratch, owner, deviation);
+        try op.announce(tx, scratch, owner, .{ .finished = .succeeded });
+    }
+
+    fn expectedDeviation(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, deviation: boundary.Deviation) Error!void {
+        const source = try std.fmt.allocPrint(scratch, "{s}:attempt:{s}:{d}:deviation", .{ op.store.history.source, &op.address.digest, op.address.number });
+        const key = op.invocation.cache_key orelse op.address.digest;
+        var data = try deviation.encode(scratch);
+        try data.object.put(scratch, "runId", .{ .string = op.address.run });
+        try data.object.put(scratch, "stepKeyDigest", .{ .string = &op.address.digest });
+        try data.object.put(scratch, "attempt", .{ .integer = op.address.number });
+        try op.emitBoundary(tx, scratch, owner, source, boundary.deviation_event, data, &key);
     }
 
     fn hardViolation(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, failure: Json) Error!void {
@@ -401,12 +437,13 @@ const Operation = struct {
         if (!prior.eql(owner)) return error.FenceLost;
         const final = command orelse return .{ .preserved = record };
         const declaration = try declarationMeta(scratch, op.invocation, null);
-        try op.settle(tx, scratch, owner, final.state, final.success, final.failure, declaration);
+        try op.settle(tx, scratch, owner, final.state, final.success, final.failure, declaration, null);
         return .{ .finished = try op.read(tx, scratch) };
     }
 
-    fn settle(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, status: history.Final, success: ?[]const u8, failure: ?[]const u8, meta: ?[]const u8) Error!void {
+    fn settle(op: *const Operation, tx: *Tx, scratch: Allocator, owner: runs.OwnerId, status: history.Final, success: ?[]const u8, failure: ?[]const u8, meta: ?[]const u8, deviation: ?boundary.Deviation) Error!void {
         if (!try rows.finish(tx, op.address, status, try op.now(tx), success, failure, meta)) return error.FenceLost;
+        if (deviation) |observed| try op.expectedDeviation(tx, scratch, owner, observed);
         try op.announce(tx, scratch, owner, .{ .finished = status });
     }
 
