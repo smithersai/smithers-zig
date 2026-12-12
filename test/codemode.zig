@@ -124,6 +124,7 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
         author: smithers.harness.session.Author = undefined,
         evaluator: smithers.harness.session.Evaluator = undefined,
         catalog: *const smithers.chain.catalog.Catalog = undefined,
+        cell_chain: ?smithers.chain.Chain = null,
         const prompt = "Use the echo fixture.";
 
         fn cast(context: ?*anyopaque) *@This() {
@@ -158,6 +159,23 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
         }
 
         fn releaseFailed(_: ?*anyopaque, _: smithers.engine_store.StoreError) void {}
+
+        fn resolveCell(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, request: smithers.agent.markdown_action.Request) smithers.engine.RuntimeError!smithers.agent.markdown_cell.Seat {
+            const fixture = cast(context);
+            if (!std.mem.eql(u8, request.prompt, prompt)) return error.ActionDispatchFailed;
+            return .{
+                .name = "fixture",
+                .model = "test-model",
+                .execution_digest = try smithers.crypto.Digest.standard.digest("fixture execution pin"),
+                .author = fixture.author,
+                .chain = fixture.cell_chain orelse return error.ActionDispatchFailed,
+            };
+        }
+
+        fn wakeCell(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, request: smithers.agent.markdown_action.Request, _: u64, code: smithers.harness.session.ParkCode) smithers.engine.RuntimeError!bool {
+            const value = request.resume_value orelse return false;
+            return cast(context).approval and code == .approval and value == .bool and value.bool;
+        }
 
         fn scan(_: ?*anyopaque, allocator: std.mem.Allocator, _: std.Io, _: smithers.registry.Source) smithers.registry.DiscoveryError!smithers.registry.SourceScan {
             const digest = smithers.crypto.Digest.standard.digest(prompt) catch return error.Unknown;
@@ -244,6 +262,7 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
     fixture.author = author.author();
     fixture.evaluator = .durableChain(&chain);
     fixture.catalog = &catalog;
+    fixture.cell_chain = chain;
     var registry = try smithers.registry.Registry.init(allocator, io, .standard, .{ .context = null, .scan = Fixture.scan }, .{ .context = null, .read = Fixture.read }, &.{.{ .name = "local", .root = "/fixtures" }});
     defer registry.deinit();
     var view = try registry.view();
@@ -285,4 +304,43 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.authorings);
     try std.testing.expectEqual(@as(u32, 1), sandbox_fixture.complete);
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ceiling = try smithers.capability.CapabilitySet.fromPatterns(allocator, &.{});
+    defer ceiling.deinit();
+    var cells: smithers.agent.markdown_cell.Executor = .{
+        .store = files.service(),
+        .clock = .standard,
+        .digest = .standard,
+        .seats = .{ .context = &fixture, .resolve = Fixture.resolveCell },
+        .wake = .{ .context = &fixture, .authorize = Fixture.wakeCell },
+    };
+    const drive = cells.service();
+    var action: smithers.agent.markdown_action.Request = .{
+        .execution_id = "reviewed-zig-graph",
+        .step = try smithers.keys.deriveKey(arena, .standard, .{ .string = "reviewed-step" }),
+        .attempt = 1,
+        .lease_until_ms = std.Io.Clock.real.now(io).toMilliseconds() + 90_000,
+        .fence = .{ .owner = claim.owner, .revision = 2 },
+        .flow = "echo-flow",
+        .seats = &.{"fixture"},
+        .prompt = Fixture.prompt,
+        .resume_value = null,
+        .authority = &ceiling,
+    };
+    fixture.approval = false;
+    const waiting = (try drive.run(drive.context, arena, io, action)).park;
+    try std.testing.expectEqualStrings("approval", waiting.reason);
+    try std.testing.expect(waiting.token != null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.authorings);
+    fixture.approval = true;
+    action.resume_value = .{ .bool = true };
+    action.fence.revision += 1;
+    try std.testing.expectEqual(@as(i64, 17), (try drive.run(drive.context, arena, io, action)).success.integer);
+    try std.testing.expectEqual(@as(i64, 17), (try drive.run(drive.context, arena, io, action)).success.integer);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.authorings);
+    try std.testing.expectEqual(@as(u32, 2), sandbox_fixture.complete);
 }
