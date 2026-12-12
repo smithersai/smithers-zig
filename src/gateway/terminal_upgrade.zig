@@ -9,6 +9,7 @@ const native = @import("terminal_upgrade_socket.zig");
 
 pub const registry = @import("terminal_registry.zig");
 pub const host = @import("terminal_host.zig");
+pub const seat = @import("terminal_seat.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

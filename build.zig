@@ -103,6 +103,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(cli);
+    const seat = b.addExecutable(.{
+        .name = "smithers-terminal-seat",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/terminal_seat_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = target.result.os.tag == .linux or target.result.os.tag == .macos,
+        }),
+    });
+    const install_seat = b.addInstallArtifact(seat, .{});
+    b.step("terminal-seat", "Build the opt-in loopback terminal seat").dependOn(&install_seat.step);
     const suffix = if (target.result.os.tag == .windows) ".exe" else "";
     inline for (.{ "smthrs", "smithers" }) |alias| {
         const installed = b.addInstallArtifact(cli, .{ .dest_sub_path = b.fmt("{s}{s}", .{ alias, suffix }) });
