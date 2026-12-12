@@ -224,7 +224,14 @@ test "hosted listener joins blocked peers on cancellation and keeps the caller s
     try std.testing.expectError(error.Canceled, running.cancel(io));
     var read_buffer: [32]u8 = undefined;
     var receiving = blocked.reader(io, &read_buffer);
-    try std.testing.expectError(error.EndOfStream, receiving.interface.peekGreedy(1));
+    // Cancellation can close before the kernel consumes the partial request.
+    // The peer may see a reset in that case instead of a clean EOF.
+    if (receiving.interface.peekGreedy(1)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => try std.testing.expectEqual(error.ConnectionResetByPeer, receiving.err orelse return err),
+    }
     const still_open = try exchange(&listener, health, false);
     defer gpa.free(still_open);
     try expectReply(still_open, 200, "{\"ok\":true}");
