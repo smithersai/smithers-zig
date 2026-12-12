@@ -5,6 +5,7 @@ const sqlite = @import("../database_sqlite.zig");
 const local = @import("sqlite.zig");
 const batch = @import("batch.zig");
 const driver = @import("client.zig");
+const progressive = @import("progressive.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -19,6 +20,7 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try durable(allocator, io, library_path);
     try limitsAndOrdering(allocator, io, library_path);
     try taggedMembership(allocator, io, library_path);
+    try progressiveSubset(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -350,4 +352,122 @@ pub fn taggedMembership(allocator: Allocator, io: Io, library_path: []const u8) 
     try bounded_shape.initialize(io);
     try std.testing.expectError(error.MembershipLimit, apply(&bounded_shape, allocator, io, 0, initial, true, first));
     try expectState(&bounded_shape, allocator, io, 0, null, &.{});
+}
+
+pub fn progressiveSubset(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+
+    var snapshots: std.heap.ArenaAllocator = .init(allocator);
+    defer snapshots.deinit();
+    const mem = snapshots.allocator();
+    const options: local.Limits = .{ .tagged = .{}, .progressive = .{} };
+    const metadata = "{\"metadata\":{\"snapshot_mark\":42,\"database_lsn\":\"18446744073709551615\",\"xmin\":\"2\",\"xmax\":\"4\",\"xip_list\":[\"3\"]},\"data\":[";
+    const row_a = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\",\"tags\":[\"alpha\"]},\"value\":{\"id\":\"a\",\"n\":1,\"text\":\"retained\"}}";
+    const row_b = "{\"key\":\"wire/b\",\"headers\":{\"operation\":\"insert\",\"tags\":[\"alpha\"]},\"value\":{\"id\":\"b\",\"n\":4}}";
+    const subset = try progressive.Subset.parse(mem, metadata ++ row_a ++ "," ++ row_b ++ "]}", 4096, 2);
+    const conflicting = try progressive.Subset.parse(mem, metadata ++
+        "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":99}}]}", 4096, 2);
+    const before_full: []const local.Row = &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1,\"text\":\"retained\"}" },
+        .{ .key = "s:b", .wire_key = "wire/b", .json = "{\"id\":\"b\",\"n\":4}" },
+    };
+    const after_full: []const local.Row = &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":5,\"text\":\"retained\"}" },
+        .{ .key = "s:c", .wire_key = "wire/c", .json = "{\"id\":\"c\",\"n\":7}" },
+    };
+    const patch = "[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"a\",\"n\":5}}," ++
+        "{\"key\":\"wire/c\",\"headers\":{\"operation\":\"insert\",\"tags\":[\"beta\"]},\"value\":{\"id\":\"c\",\"n\":7}}," ++
+        "{\"key\":\"wire/unknown\",\"headers\":{\"operation\":\"update\"},\"value\":{\"id\":\"unknown\",\"n\":8}}]";
+    const journal_update = "[{\"headers\":{\"event\":\"move-out\",\"patterns\":[{\"pos\":0,\"value\":\"alpha\"}]}},{\"headers\":{\"control\":\"up-to-date\"}}]";
+    const three: driver.Position = .{ .handle = "fixture-shape", .offset = "10_3" };
+    var late: progressive.Ticket = undefined;
+    {
+        var connection = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&connection);
+        var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+        const store = try local.Store.init(&writer, "progress", 1, schema, options);
+        const neighbor = try local.Store.init(&writer, "progress:neighbor", 1, schema, options);
+        try store.initialize(io);
+        try neighbor.initialize(io);
+        const ticket = (try store.beginSubset(io)).?;
+        late = ticket;
+        try std.testing.expectEqualDeep(progressive.SubsetReceipt.stale, try neighbor.installSubset(io, ticket, subset));
+
+        // An earlier root turn can advance its staging frontier while this
+        // subset's response is in flight. The root's installed cursor is null.
+        const started = try advance(&store, allocator, io, 0, initial, true, "[]");
+        try std.testing.expect(started == .staged);
+        try std.testing.expectEqualDeep(driver.Snapshot{ .revision = 1, .position = initial }, try store.rootFrontier(mem, io));
+        try std.testing.expectEqualDeep(progressive.SubsetReceipt{ .installed = 2 }, try store.installSubset(io, ticket, subset));
+        try expectState(&store, allocator, io, 1, null, before_full);
+        try expectState(&neighbor, allocator, io, 0, null, &.{});
+        try std.testing.expectError(error.SubsetConflict, store.installSubset(io, ticket, conflicting));
+        try std.testing.expect((try advance(&store, allocator, io, 1, later, false, patch)) == .staged);
+        try std.testing.expectEqualDeep(driver.Snapshot{ .revision = 2, .position = later }, try store.rootFrontier(mem, io));
+    }
+
+    var reopened = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer close(&reopened);
+    var writer: database.DurableWriter = .{ .client = reopened.service(), .io = io, .allocator = allocator, .observer = observer };
+    const store = try local.Store.init(&writer, "progress", 1, schema, options);
+    try store.initialize(io);
+    try expectState(&store, allocator, io, 2, null, before_full);
+    try std.testing.expectEqualDeep(driver.Snapshot{ .revision = 2, .position = later }, try store.rootFrontier(mem, io));
+    const complete: @FieldType(driver.Update, "apply") = .{
+        .position = three,
+        .first = false,
+        .messages = &.{},
+        .info = .{ .up_to_date = true },
+    };
+    try execute(&writer, "CREATE TRIGGER fixture_progress BEFORE UPDATE ON smithers_electric_shape " ++
+        "WHEN NEW.offset='10_3' BEGIN SELECT RAISE(ABORT,'synthetic swap failure'); END");
+    try std.testing.expectError(error.Constraint, store.advanceRoot(io, 2, complete));
+    try expectState(&store, allocator, io, 2, null, before_full);
+    try execute(&writer, "DROP TRIGGER fixture_progress");
+
+    const finished = try store.advanceRoot(io, 2, complete);
+    try std.testing.expect(finished == .installed and finished.installed.changes == 3);
+    try expectState(&store, allocator, io, 3, three, after_full);
+    try std.testing.expectEqualDeep(progressive.SubsetReceipt.established, try store.installSubset(io, late, conflicting));
+    try std.testing.expect((try store.beginSubset(io)) == null);
+
+    // The provisional-only row never entered root membership. The retained
+    // baseline row did, so a normal root movement still removes it.
+    const fourth: driver.Position = .{ .handle = "fixture-shape", .offset = "10_4" };
+    try apply(&store, allocator, io, 3, fourth, false, journal_update);
+    try expectState(&store, allocator, io, 4, fourth, after_full[1..]);
+    try std.testing.expect(try store.commit(io, 4, .reset));
+    try expectState(&store, allocator, io, 5, null, &.{});
+    try std.testing.expectEqualDeep(progressive.SubsetReceipt.stale, try store.installSubset(io, late, subset));
+    try std.testing.expect((try store.beginSubset(io)).?.generation != late.generation);
+
+    const limited = try local.Store.init(&writer, "progress:limit", 1, schema, .{
+        .messages = 1,
+        .tagged = .{},
+        .progressive = .{ .provisional_rows = 1 },
+    });
+    try limited.initialize(io);
+    try std.testing.expect((try advance(&limited, allocator, io, 0, initial, true, "[" ++ row_a ++ "]")) == .staged);
+    // Completing with a bodyless 204 does not consume another log slot.
+    try std.testing.expect((try limited.advanceRoot(io, 1, complete)) == .installed);
+    try expectState(&limited, allocator, io, 2, three, before_full[0..1]);
+
+    const bounded = try local.Store.init(&writer, "progress:bytes", 1, schema, .{
+        .tagged = .{},
+        .progressive = .{ .state_bytes = 128 },
+    });
+    try bounded.initialize(io);
+    try std.testing.expectError(error.ProgressiveLimit, advance(&bounded, allocator, io, 0, initial, true, "[" ++ row_a ++ "]"));
+    try expectState(&bounded, allocator, io, 0, null, &.{});
+}
+
+fn advance(store: *const local.Store, allocator: Allocator, io: Io, revision: u64, position: driver.Position, first: bool, payload: []const u8) !progressive.RootReceipt {
+    var parsed = try batch.parse(allocator, payload, 8192);
+    defer parsed.deinit();
+    return store.advanceRoot(io, revision, .{ .first = first, .position = position, .messages = parsed.messages(), .info = parsed.info });
 }
