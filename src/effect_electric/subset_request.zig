@@ -86,7 +86,7 @@ pub fn wipeUrl(allocator: Allocator, bytes: []u8) void {
     allocator.free(bytes);
 }
 
-fn validateShape(shape: Shape) Error!void {
+pub fn validateShape(shape: Shape) Error!void {
     const origin = query.origin(shape.origin) catch return error.InvalidConfiguration;
     if (origin.len != shape.origin.len or origin.len > 4096 or shape.parameters.len > max_shape_pairs)
         return error.InvalidConfiguration;
@@ -565,7 +565,7 @@ pub const Scheduler = struct {
     }
 };
 
-fn cacheBuster(allocator: Allocator, io: Io, clock: retry.Clock) Error!Text {
+pub fn cacheBuster(allocator: Allocator, io: Io, clock: retry.Clock) Allocator.Error!Text {
     const random = clock.random(clock.context, io);
     const fraction = if (std.math.isFinite(random)) std.math.clamp(random, 0, 0.9999999999999999) else 0.5;
     var remainder = fraction;

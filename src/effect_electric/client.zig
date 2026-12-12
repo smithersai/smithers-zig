@@ -83,6 +83,8 @@ pub const Driver = struct {
     observer: ?Observer = null,
     body_limit: usize = batch.default_body_bytes,
     initial_offset: Text = "-1",
+    /// Direct Electric 1.5 emits a synthetic must-refetch on a complete 409.
+    conflict: enum { control_body, status } = .control_body,
 
     pub fn turn(driver: Driver, allocator: Allocator, live: bool) Error!Outcome {
         if (driver.body_limit == 0 or !validCursor(driver.initial_offset)) return error.InvalidConfiguration;
@@ -176,6 +178,7 @@ pub const Driver = struct {
             error.BodyTooLarge => return .{ .done = driver.stop(.{ .status = response.status, .reason = .body_too_large }) },
             else => return .{ .retry = .{} },
         };
+        if (resetting and driver.conflict == .status) return .{ .done = try driver.reset(current) };
         var data = batch.parse(allocator, bytes, driver.body_limit) catch |failure| switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BodyTooLarge => return .{ .done = driver.stop(.{ .status = response.status, .reason = .body_too_large }) },
@@ -183,13 +186,15 @@ pub const Driver = struct {
         };
         defer data.deinit();
         if (!resetting) driver.emit(.{ .succeeded = request.phase });
-        if (data.info.must_refetch) {
-            const stored = try driver.store.commit(driver.store.context, io, current.revision, .reset);
-            if (stored) driver.emit(.reset);
-            return .{ .done = if (stored) .reset else .superseded };
-        }
+        if (data.info.must_refetch) return .{ .done = try driver.reset(current) };
         if (resetting) return .{ .done = driver.stop(.{ .status = response.status, .reason = .unreadable }) };
         return .{ .done = try driver.apply(current, position.?, data.messages(), data.info) };
+    }
+
+    fn reset(driver: Driver, current: Snapshot) Error!Outcome {
+        const stored = try driver.store.commit(driver.store.context, driver.io, current.revision, .reset);
+        if (stored) driver.emit(.reset);
+        return if (stored) .reset else .superseded;
     }
 
     fn apply(driver: Driver, snapshot: Snapshot, position: Position, messages: []const batch.Json, info: batch.Info) Error!Outcome {

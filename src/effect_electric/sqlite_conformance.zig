@@ -23,6 +23,7 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try taggedMembership(allocator, io, library_path);
     try progressiveSubset(allocator, io, library_path);
     try onDemandSnapshots(allocator, io, library_path);
+    try liveWatcher(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -545,4 +546,53 @@ pub fn onDemandSnapshots(allocator: Allocator, io: Io, library_path: []const u8)
     const wire = try local.Store.init(&writer, "snapshot:wire", 1, schema, .{ .on_demand = .{} });
     try wire.initialize(io);
     try @import("subset_request_conformance.zig").onDemandFixture(allocator, io, &wire);
+}
+
+pub fn liveWatcher(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    const host = @import("builtin").os.tag;
+    if (host != .linux and host != .macos) return;
+    const fixture = @import("subset_request_conformance.zig").watcherFixture;
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    {
+        var connection = try sqlite.Connection.open(&library, io, filename, .{});
+        defer close(&connection);
+        var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+        const eager = try local.Store.init(&writer, "watch:eager", 1, schema, .{});
+        try eager.initialize(io);
+        try execute(&writer, "CREATE TRIGGER fixture_watch BEFORE UPDATE ON smithers_electric_shape " ++
+            "WHEN NEW.offset='10_1' BEGIN SELECT RAISE(ABORT,'synthetic watcher failure'); END");
+        try fixture(allocator, io, &eager, .rollback);
+        try expectState(&eager, allocator, io, 0, null, &.{});
+        try execute(&writer, "DROP TRIGGER fixture_watch");
+        try fixture(allocator, io, &eager, .eager_initial);
+        try expectState(&eager, allocator, io, 1, initial, &.{
+            .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" },
+        });
+    }
+    var connection = try sqlite.Connection.open(&library, io, filename, .{ .create = false });
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const eager = try local.Store.init(&writer, "watch:eager", 1, schema, .{});
+    try fixture(allocator, io, &eager, .eager_restart);
+    try expectState(&eager, allocator, io, 4, .{
+        .handle = "refreshed",
+        .offset = "30_1",
+        .cursor = "resume-reset",
+    }, &.{});
+
+    const staging = try local.Store.init(&writer, "watch:progressive", 1, schema, .{ .progressive = .{} });
+    try staging.initialize(io);
+    try fixture(allocator, io, &staging, .progressive);
+    try expectState(&staging, allocator, io, 2, later, &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" },
+    });
+    const demand = try local.Store.init(&writer, "watch:on-demand", 1, schema, .{ .on_demand = .{} });
+    try demand.initialize(io);
+    try fixture(allocator, io, &demand, .on_demand);
+    try expectState(&demand, allocator, io, 1, initial, &.{});
 }

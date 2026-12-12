@@ -11,6 +11,7 @@ const tags = @import("membership.zig");
 const progressive = @import("progressive.zig");
 const tracker = @import("snapshot_tracker.zig");
 const canonical = @import("../canonical.zig");
+const evidence = @import("watch_evidence.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -146,6 +147,16 @@ pub const Store = struct {
         return work.operation.commit.applied;
     }
 
+    /// Evidence borrows this receipt, and becomes observable only when Work.run
+    /// confirms its encompassing SQL commit. The next attempt starts empty.
+    pub fn commitObserved(self: *const Store, io: Io, expected: u64, update: driver.Update, observed: *evidence.Window) Error!bool {
+        var work = Work{ .store = self, .operation = .{ .commit = .{ .expected = expected, .update = update, .observed = observed } } };
+        observed.clear();
+        errdefer observed.clear();
+        try work.run(io);
+        return work.operation.commit.applied;
+    }
+
     /// The current root fetch position. The installed snapshot may still be
     /// empty while this position advances with its durable buffered log.
     pub fn rootFrontier(self: *const Store, allocator: Allocator, io: Io) Error!driver.Snapshot {
@@ -192,6 +203,15 @@ pub const Store = struct {
     pub fn advanceRoot(self: *const Store, io: Io, expected: u64, receipt: @FieldType(driver.Update, "apply")) Error!progressive.RootReceipt {
         if (self.limits.progressive == null) return error.UnsupportedShape;
         var work = Work{ .store = self, .operation = .{ .advance = .{ .expected = expected, .receipt = receipt } } };
+        try work.run(io);
+        return work.operation.advance.result;
+    }
+
+    pub fn advanceObserved(self: *const Store, io: Io, expected: u64, receipt: @FieldType(driver.Update, "apply"), observed: *evidence.Window) Error!progressive.RootReceipt {
+        if (self.limits.progressive == null) return error.UnsupportedShape;
+        var work = Work{ .store = self, .operation = .{ .advance = .{ .expected = expected, .receipt = receipt, .observed = observed } } };
+        observed.clear();
+        errdefer observed.clear();
         try work.run(io);
         return work.operation.advance.result;
     }
@@ -254,14 +274,14 @@ const Read = struct {
     rows: std.ArrayList(Row) = .empty,
 };
 
-const Commit = struct { expected: u64, update: driver.Update, applied: bool = false };
+const Commit = struct { expected: u64, update: driver.Update, applied: bool = false, observed: ?*evidence.Window = null };
 const TicketWork = struct { arena: *std.heap.ArenaAllocator, result: ?progressive.Start = null };
 const SubsetWork = struct {
     ticket: progressive.Ticket,
     value: progressive.Subset,
     result: progressive.SubsetReceipt = .stale,
 };
-const RootWork = struct { expected: u64, receipt: @FieldType(driver.Update, "apply"), result: progressive.RootReceipt = .stale };
+const RootWork = struct { expected: u64, receipt: @FieldType(driver.Update, "apply"), result: progressive.RootReceipt = .stale, observed: ?*evidence.Window = null };
 
 const AnchorWork = struct { arena: *std.heap.ArenaAllocator, result: tracker.Anchor = undefined };
 const InjectWork = struct {
@@ -350,6 +370,7 @@ const Work = struct {
             },
             .commit => |*attempt| {
                 attempt.applied = false;
+                if (attempt.observed) |window| window.clear();
                 var current = (try session.current(session.allocator)) orelse return error.Schema;
                 if (current.version != session.shape.schema_version or @as(u64, @intCast(current.revision)) != attempt.expected) return;
                 try ensureRevision(current);
@@ -358,7 +379,7 @@ const Work = struct {
                     .apply => |receipt| {
                         if (current.position == null and (current.progress or session.shape.limits.progressive != null))
                             return error.UnsupportedShape;
-                        try session.apply(&current, receipt, false);
+                        try session.apply(&current, receipt, false, attempt.observed);
                     },
                 }
                 try session.publish(current, current.version);
@@ -395,10 +416,11 @@ const Work = struct {
             },
             .advance => |*advance| {
                 advance.result = .stale;
+                if (advance.observed) |window| window.clear();
                 var current = (try session.current(session.allocator)) orelse return error.Schema;
                 if (current.version != session.shape.schema_version or @as(u64, @intCast(current.revision)) != advance.expected) return;
                 try ensureRevision(current);
-                advance.result = try session.advanceRoot(&current, advance.receipt);
+                advance.result = try session.advanceRoot(&current, advance.receipt, advance.observed);
                 try session.publish(current, current.version);
             },
             .anchor => |*read| {
@@ -599,7 +621,7 @@ const Session = struct {
         if (rows != 1) return error.Schema;
     }
 
-    fn apply(session: Session, state: *State, receipt: @FieldType(driver.Update, "apply"), implicit_up_to_date: bool) Error!void {
+    fn apply(session: Session, state: *State, receipt: @FieldType(driver.Update, "apply"), implicit_up_to_date: bool, observed_changes: ?*evidence.Window) Error!void {
         const limits = session.shape.limits;
         if (receipt.messages.len > limits.messages or state.rows > limits.collection_rows or state.bytes > limits.collection_bytes)
             return error.ReceiptTooLarge;
@@ -649,7 +671,13 @@ const Session = struct {
                 }
                 continue;
             }
-            if (observed.changes == before) continue;
+            if (observed.changes == before) {
+                if (observed_changes) |window| {
+                    if (batch.string(headers, "control")) |control|
+                        if (http.equal(control, "snapshot-end")) try window.capture(value);
+                }
+                continue;
+            }
             if (membership == null) try session.checkTagAdmission(headers);
             const payload = batch.field(value, "value").?;
             const wire_key = try session.readWireKey(value);
@@ -668,6 +696,7 @@ const Session = struct {
                     try model.change(key, headers);
                 }
             }
+            if (observed_changes) |window| try window.capture(value);
         }
         if (receipt.messages.len == 0 or implicit_up_to_date) observed.up_to_date = receipt.info.up_to_date;
         if (!std.meta.eql(observed, receipt.info)) return error.InvalidBatch;
@@ -797,9 +826,9 @@ const Session = struct {
         }.less);
     }
 
-    fn advanceRoot(session: Session, state: *State, receipt: @FieldType(driver.Update, "apply")) Error!progressive.RootReceipt {
+    fn advanceRoot(session: Session, state: *State, receipt: @FieldType(driver.Update, "apply"), observed_changes: ?*evidence.Window) Error!progressive.RootReceipt {
         if (state.position != null) {
-            try session.apply(state, receipt, false);
+            try session.apply(state, receipt, false, observed_changes);
             return .{ .installed = receipt.info };
         }
         const limits = session.shape.limits;
@@ -855,7 +884,7 @@ const Session = struct {
             .messages = staging.log.items,
             .info = complete,
             .first = true,
-        }, implicit_up_to_date);
+        }, implicit_up_to_date, observed_changes);
         return .{ .installed = complete };
     }
 

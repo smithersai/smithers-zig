@@ -241,6 +241,7 @@ const Clock = struct {
 const WireReply = struct {
     target: Text,
     wire: Text,
+    lead: Text = "",
     received: ?*Io.Event = null,
     hold: ?*Io.Event = null,
 };
@@ -265,6 +266,10 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
             if (std.ascii.eqlIgnoreCase(field.name, "x-request-id")) correlation = http.equal(field.value, "subset-fixture");
         }
         try std.testing.expect(auth and correlation);
+        if (reply.lead.len != 0) {
+            try output.interface.writeAll(reply.lead);
+            try output.interface.flush();
+        }
         if (reply.received) |event| event.set(runtime);
         if (reply.hold) |event| try event.wait(runtime);
         try output.interface.writeAll(reply.wire);
@@ -453,4 +458,176 @@ pub fn onDemandFixture(allocator: Allocator, runtime: Io, store: *const sqlite.S
     defer rows.deinit();
     try std.testing.expectEqual(@as(usize, 2), rows.items.len);
     try std.testing.expect(rows.snapshot.position == null);
+}
+
+const watcher = @import("watcher.zig");
+const cold_route = shape_path ++ "?log=full&offset=-1&table=public.items";
+const first_route = shape_path ++ "?handle=fixture-shape&log=full&offset=10_1&table=public.items";
+const live_route = shape_path ++ "?cursor=resume-a&handle=fixture-shape&live=true&log=full&offset=10_1&table=public.items";
+const follow_live_route = shape_path ++ "?cursor=resume-b&handle=fixture-shape&live=true&log=full&offset=10_2&table=public.items";
+const first_root = "HTTP/1.0 200 OK\r\nElectric-Handle: fixture-shape\r\nElectric-Offset: 10_1\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: resume-a\r\n\r\n";
+const second_root = "HTTP/1.0 200 OK\r\nElectric-Handle: fixture-shape\r\nElectric-Offset: 10_2\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: resume-b\r\n\r\n";
+const failed_root = "HTTP/1.0 200 OK\r\nElectric-Handle: fixture-shape\r\nElectric-Offset: 10_9\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: bad\r\nContent-Length: 500\r\n\r\n";
+const add_note = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\",\"txids\":[41]}," ++
+    "\"value\":{\"id\":\"a\",\"n\":1}}";
+const edit_note = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"txids\":[42]}," ++
+    "\"value\":{\"id\":\"a\",\"n\":2}}";
+const root_ready = "{\"headers\":{\"control\":\"up-to-date\"}}";
+const reset_root = "HTTP/1.0 409 Conflict\r\nElectric-Handle: refreshed\r\nContent-Length: 0\r\n\r\n";
+const recovery_route = shape_path ++ "?cache-buster=1000-i&expired_handle=fixture-shape&handle=refreshed&log=full&offset=-1&table=public.items";
+const recovered_root = "HTTP/1.0 200 OK\r\nElectric-Handle: refreshed\r\nElectric-Offset: 30_1\r\n" ++
+    "Electric-Schema: {}\r\nElectric-Cursor: resume-reset\r\n\r\n";
+const resumed_recovery_route = shape_path ++ "?handle=refreshed&log=full&offset=30_1&table=public.items";
+const snapshot_end = "{\"headers\":{\"control\":\"snapshot-end\",\"xmin\":\"20\",\"xmax\":\"40\",\"xip_list\":[\"31\"]}}";
+const immediate: Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
+const wait_bound: Io.Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(4000) };
+
+pub const WatcherCase = enum { eager_initial, eager_restart, progressive, on_demand, rollback };
+
+pub fn watcherFixture(allocator: Allocator, runtime: Io, store: *const sqlite.Store, which: WatcherCase) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var native_client = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4000,
+        .body_idle_ms = 4000,
+    });
+    defer native_client.deinit();
+    var clock: Clock = .{};
+    var watch = try watcher.Watcher.init(allocator, runtime, .{
+        .store = store,
+        .transport = native_client.transport(),
+        .clock = .{ .context = &clock, .now = Clock.now, .sleep = Clock.sleep, .random = Clock.random },
+    }, .{
+        .shape = .{
+            .origin = origin,
+            .parameters = &.{.{ .key = "table", .value = "public.items" }},
+            .log = if (which == .on_demand) .changes_only else .full,
+        },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+        .policy = .{ .max_retries = 0 },
+    });
+    defer watch.deinit() catch |err| std.log.err("closing watcher fixture: {t}", .{err});
+
+    switch (which) {
+        .eager_initial => {
+            const replies: []const WireReply = &.{
+                .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "," ++ snapshot_end ++ "," ++ root_ready ++ "]" },
+                .{ .target = live_route, .wire = failed_root ++ "[" ++ edit_note ++ "," ++ root_ready ++ "]" },
+            };
+            var peer = try runtime.concurrent(serve, .{ runtime, &listener, replies });
+            defer stop(runtime, &peer);
+            var notice = try runtime.concurrent(watcher.Watcher.awaitTxId, .{ &watch, @as(u64, 41), wait_bound });
+            defer stop(runtime, &notice);
+            try std.testing.expect((try watch.turn("subset-fixture")) == .installed);
+            try notice.await(runtime);
+            try watch.awaitTxId(41, immediate);
+            try watch.awaitTxId(15, immediate);
+            try watch.awaitTxId(29, immediate);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(31, immediate));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .stopped);
+            try std.testing.expectError(error.SyncFailed, watch.awaitTxId(42, immediate));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .stopped);
+            try peer.await(runtime);
+            try std.testing.expectEqual(@as(usize, 2), authority.calls);
+        },
+        .eager_restart => {
+            var arrived: Io.Event = .unset;
+            var release: Io.Event = .unset;
+            const replies = [_]WireReply{
+                .{ .target = first_route, .wire = second_root ++ "[" ++ edit_note ++ "," ++ root_ready ++ "]", .received = &arrived, .hold = &release },
+                .{ .target = first_route, .wire = second_root ++ "[" ++ edit_note ++ "," ++ root_ready ++ "]" },
+                .{ .target = follow_live_route, .wire = reset_root },
+                .{ .target = recovery_route, .wire = first_root ++ "[" ++ add_note ++ "]" },
+                .{ .target = recovery_route, .wire = recovered_root ++ "[]" },
+            };
+            var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &replies) });
+            defer stop(runtime, &peer);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(41, immediate));
+            var replaced = try runtime.concurrent(watcher.Watcher.turn, .{ &watch, @as(Text, "subset-fixture") });
+            defer stop(runtime, &replaced);
+            try arrived.waitTimeout(runtime, .{ .duration = wait_bound });
+            try std.testing.expectError(error.Busy, watch.turn("subset-fixture"));
+            const pause = try watch.pause();
+            try std.testing.expectError(error.Paused, watch.turn("subset-fixture"));
+            release.set(runtime);
+            try std.testing.expect((try replaced.await(runtime)) == .superseded);
+            try watch.unpause(pause);
+            try std.testing.expectError(error.InvalidPause, watch.unpause(pause));
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(42, immediate));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .installed);
+            try watch.awaitTxId(42, immediate);
+            const partial = try std.json.parseFromSlice(std.json.Value, allocator, "{\"n\":2}", .{});
+            defer partial.deinit();
+            try watch.awaitMatch(.{ .operation = .update, .value = partial.value }, immediate);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitMatch(.{ .operation = .insert, .value = partial.value }, immediate));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .reset);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(42, immediate));
+            try std.testing.expectError(error.ShapeChanged, watch.turn("subset-fixture"));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .installed);
+            try peer.await(runtime);
+
+            var body_started: Io.Event = .unset;
+            var body_pending: Io.Event = .unset;
+            const pending = WireReply{
+                .target = resumed_recovery_route,
+                .wire = "",
+                .lead = failed_root ++ "[",
+                .received = &body_started,
+                .hold = &body_pending,
+            };
+            var streaming = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &.{pending}) });
+            defer stop(runtime, &streaming);
+            var canceling = try runtime.concurrent(watcher.Watcher.turn, .{ &watch, @as(Text, "subset-fixture") });
+            defer stop(runtime, &canceling);
+            try body_started.waitTimeout(runtime, .{ .duration = wait_bound });
+            try std.testing.expectError(error.Canceled, canceling.cancel(runtime));
+            try std.testing.expectError(error.Canceled, streaming.cancel(runtime));
+            try watch.reconnect();
+        },
+        .progressive => {
+            const replies: []const WireReply = &.{
+                .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "]" },
+                .{ .target = first_route, .wire = second_root ++ "[" ++ root_ready ++ "]" },
+            };
+            var peer = try runtime.concurrent(serve, .{ runtime, &listener, replies });
+            defer stop(runtime, &peer);
+            try std.testing.expect((try watch.turn("subset-fixture")) == .staged);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(41, immediate));
+            try std.testing.expect((try watch.turn("subset-fixture")) == .installed);
+            try watch.awaitTxId(41, immediate);
+            try peer.await(runtime);
+        },
+        .on_demand => {
+            const unseen = "{\"key\":\"wire/uncached\",\"headers\":{\"operation\":\"update\",\"txids\":[44],\"lsn\":\"12\"}," ++
+                "\"value\":{\"id\":\"uncached\",\"n\":8}}";
+            const replies: []const WireReply = &.{
+                .{ .target = shape_path ++ "?log=changes_only&offset=now&table=public.items", .wire = first_root ++ "[" ++ unseen ++ "," ++ root_ready ++ "]" },
+            };
+            var peer = try runtime.concurrent(serve, .{ runtime, &listener, replies });
+            defer stop(runtime, &peer);
+            try std.testing.expect((try watch.turn("subset-fixture")) == .installed);
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(44, immediate));
+            try peer.await(runtime);
+        },
+        .rollback => {
+            const replies: []const WireReply = &.{
+                .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "," ++ snapshot_end ++ "," ++ root_ready ++ "]" },
+            };
+            var peer = try runtime.concurrent(serve, .{ runtime, &listener, replies });
+            defer stop(runtime, &peer);
+            try std.testing.expectError(error.Constraint, watch.turn("subset-fixture"));
+            try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(41, immediate));
+            try peer.await(runtime);
+        },
+    }
 }
