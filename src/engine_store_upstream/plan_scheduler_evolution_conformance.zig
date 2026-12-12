@@ -235,3 +235,64 @@ test "delay-rebase remeasures and keeps the node active while irreversible confl
     try testing.expectEqual(.failed, report.settlements[1].outcome);
     try testing.expectEqual(@as(u32, 1), report.settlements[1].attempts);
 }
+
+test "an exhausted materialization conflict journals the injected reordering before settlement" {
+    const reconciliation = @import("reconciliation.zig");
+    const Harness = struct {
+        events: usize = 0,
+
+        fn drive(_: ?*anyopaque, _: Allocator, _: Io, invocation: scheduler.Invocation) scheduler.Error!scheduler.Outcome {
+            if (!std.mem.eql(u8, invocation.node.id, "conflict")) return error.DispatchFailed;
+            return .conflicted;
+        }
+
+        fn choose(_: ?*anyopaque, _: Allocator, _: Io, context: reconciliation.Conflict) reconciliation.Error!reconciliation.Verdict {
+            if (!std.mem.eql(u8, context.node_id, "conflict") or context.attempt != 1 or context.rebases != 0)
+                return error.ReconciliationFailed;
+            return .{ .reorder = .{ .depends_on = &.{ "owner", "owner", "not-in-plan" }, .reason = "observed ownership" } };
+        }
+
+        fn observe(ctx: ?*anyopaque, _: Allocator, _: Io, _: scheduler.RunIdentity, event: scheduler.Event) scheduler.Error!void {
+            const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.ScheduleRecordFailed));
+            switch (event) {
+                .reconciled => |row| {
+                    if (state.events != 0 or row.ordinal != 1 or row.decision.trigger != .@"materialization-conflict")
+                        return error.ScheduleRecordFailed;
+                    state.events += 1;
+                },
+                .settled => {
+                    if (state.events == 0) return error.ScheduleRecordFailed;
+                    state.events += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    const allocator = testing.allocator;
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "reconciliation",
+        .flow = "fixture",
+        .nodes = &.{
+            .{ .id = "conflict", .priority = 7, .material = .{ .body = .null } },
+            .{ .id = "owner", .material = .{ .body = .null } },
+        },
+    });
+    defer compiled.deinit();
+    var harness: Harness = .{};
+    var settings = options;
+    settings.steps = 1;
+    settings.rebase_limit = 0;
+    var report = try scheduler.run(allocator, testing.io, compiled, settings, .{
+        .digest = .standard,
+        .boundary = .{ .measure = .{ .context = null, .measure = measure } },
+        .executor = .{ .context = null, .run = Harness.drive },
+        .recorder = .{ .context = &harness, .record = Harness.observe },
+        .reconciler = .{ .context = null, .on_deviation = reconciliation.Service.deterministic.on_deviation, .on_conflict = Harness.choose },
+    });
+    defer report.deinit();
+    try testing.expectEqual(@as(usize, 3), harness.events);
+    try testing.expectEqual(@as(usize, 1), report.verdicts.len);
+    try testing.expectEqualStrings("observed ownership", report.verdicts[0].verdict.reorder.reason);
+    try testing.expectEqual(.failed, report.settlements[0].outcome);
+    try testing.expectEqual(.skipped, report.settlements[1].outcome);
+}

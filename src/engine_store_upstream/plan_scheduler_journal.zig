@@ -4,6 +4,7 @@ const journal = @import("../journal.zig");
 const store = @import("../journal_upstream_store.zig");
 const provenance = @import("provenance.zig");
 const scheduler = @import("plan_scheduler.zig");
+const evidence = @import("plan_deviations.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,6 +23,30 @@ pub const Journal = struct {
 
     pub fn recorder(journal_port: *const Journal) scheduler.Recorder {
         return .{ .context = @constCast(journal_port), .record = record };
+    }
+
+    pub fn deviations(journal_port: *const Journal) evidence.Reader {
+        return .{ .context = @constCast(journal_port), .read = readDeviations };
+    }
+
+    fn readDeviations(context: ?*anyopaque, arena: Allocator, io: Io, run_id: []const u8, after: ?u64) evidence.Error!evidence.Page {
+        const journal_port: *const Journal = @ptrCast(@alignCast(context orelse return error.DeviationReadFailed));
+        try io.checkCancel();
+        var found = journal_port.journal_store.entries(arena, .{
+            .run_id = run_id,
+            .after = after,
+            .limit = 512,
+            .event_types = &.{evidence.event_type},
+        }, null) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |specific| return specific,
+            else => return error.DeviationReadFailed,
+        };
+        defer found.deinit();
+        const items = try arena.alloc(evidence.Entry, found.entries.len);
+        for (items, found.entries) |*item, entry| {
+            item.* = .{ .seq = entry.seq, .payload_json = try arena.dupe(u8, entry.payload_json) };
+        }
+        return .{ .entries = items, .has_more = found.has_more };
     }
 
     fn record(context: ?*anyopaque, allocator: Allocator, io: Io, run: scheduler.RunIdentity, event: scheduler.Event) scheduler.Error!void {
@@ -93,6 +118,28 @@ fn encode(arena: Allocator, run: scheduler.RunIdentity, event: scheduler.Event, 
                 // the original worker observed its successful execution.
                 .dedupe = if (row.outcome == .clean) .identity else .content,
                 .event_type = "flows.engine.node-settled",
+                .payload = payload,
+                .meta = meta,
+            };
+        },
+        .reconciled => |row| reconciled: {
+            const decision = row.decision;
+            const encoded = try std.json.Stringify.valueAlloc(arena, decision.verdict, .{});
+            const verdict = std.json.parseFromSliceLeaky(Json, arena, encoded, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidSettlement,
+            };
+            const payload = try provenance.object(arena, &.{
+                .{ "planId", .{ .string = run.plan_id } },
+                .{ "nodeId", .{ .string = decision.node_id } },
+                .{ "trigger", .{ .string = @tagName(decision.trigger) } },
+                .{ "verdict", verdict },
+            });
+            break :reconciled .{
+                .run_id = run.run_id,
+                .source_id = try std.fmt.allocPrint(arena, "{s}/node/{s}/reconciled/{d}", .{ run.source_id, decision.node_id, row.ordinal }),
+                .source_seq = 0,
+                .event_type = "flows.engine.node-reconciled",
                 .payload = payload,
                 .meta = meta,
             };

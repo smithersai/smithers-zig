@@ -57,6 +57,42 @@ pub const World = struct {
     pins: projection.Pins = .empty,
 
     pub fn open(allocator: Allocator, io: Io, digest: crypto.Digest, store: inputs.Store, admission: Admission, host: Host) Error!World {
+        return restore(allocator, io, digest, store, admission, host, .{ .admit = &.{} });
+    }
+
+    pub const Opening = union(enum) {
+        /// May observe ordinary generations for the first time. Every listed
+        /// merge generation already committed its own observation atomically.
+        admit: []const u53,
+        committed,
+    };
+
+    pub fn restore(allocator: Allocator, io: Io, digest: crypto.Digest, store: inputs.Store, admission: Admission, host: Host, mode: Opening) Error!World {
+        var world = try init(allocator, digest, admission, host);
+        errdefer world.deinit();
+        const base = world.compiled.base_digest.text();
+        const environment = admission.environment.text();
+        var end: usize = 0;
+        for (0..@as(usize, world.compiled.generation) + 1) |generation| {
+            try io.checkCancel();
+            const start = end;
+            while (end < world.compiled.nodes.len and world.compiled.nodes[end].generation == generation) end += 1;
+            const missing_is_corrupt = switch (mode) {
+                .admit => |completed| std.mem.indexOfScalar(u53, completed, @intCast(generation)) != null,
+                .committed => true,
+            };
+            try world.observe(allocator, io, store, admission.owner, .{
+                .run_id = world.run_id,
+                .plan_id = world.compiled.plan_id,
+                .base_digest = &base,
+                .environment_digest = &environment,
+                .generation = generation,
+            }, world.compiled.nodes[start..end], world.observations[start..end], admission.authority, missing_is_corrupt);
+        }
+        return world;
+    }
+
+    fn init(allocator: Allocator, digest: crypto.Digest, admission: Admission, host: Host) Error!World {
         if (!snapshot_wire.nonEmpty(admission.run_id)) return error.InvalidInput;
         var world: World = .{
             .arena = .init(allocator),
@@ -73,22 +109,26 @@ pub const World = struct {
         @memset(world.observations, null);
         try world.names.ensureTotalCapacity(arena, @intCast(world.compiled.nodes.len));
         for (world.compiled.nodes, 0..) |node, index| world.names.putAssumeCapacityNoClobber(node.id, index);
-        const base = world.compiled.base_digest.text();
-        const environment = admission.environment.text();
-        var end: usize = 0;
-        for (0..@as(usize, world.compiled.generation) + 1) |generation| {
-            try io.checkCancel();
-            const start = end;
-            while (end < world.compiled.nodes.len and world.compiled.nodes[end].generation == generation) end += 1;
-            try world.observe(allocator, io, store, admission.owner, .{
-                .run_id = world.run_id,
-                .plan_id = world.compiled.plan_id,
-                .base_digest = &base,
-                .environment_digest = &environment,
-                .generation = generation,
-            }, world.compiled.nodes[start..end], world.observations[start..end], admission.authority);
-        }
         return world;
+    }
+
+    /// A private observation context for the new generation. Previously
+    /// admitted pin strings borrow the current World until staging finishes.
+    pub fn stage(world: *const World, allocator: Allocator, digest: crypto.Digest, admission: Admission) Error!World {
+        var next = try init(allocator, digest, admission, world.host);
+        errdefer next.deinit();
+        next.pins = try world.pins.clone(allocator);
+        return next;
+    }
+
+    pub fn captureNewest(world: *World, arena: Allocator, io: Io, authority: ?*const capability.CapabilitySet) Error!inputs.Snapshot {
+        return world.capture(arena, io, world.compiled.generation, world.compiled.nodes[plan.generationStart(world.compiled)..], authority);
+    }
+
+    pub fn validateNewest(world: *World, allocator: Allocator, io: Io, snapshot: inputs.Snapshot) Error!void {
+        const nodes = world.compiled.nodes[plan.generationStart(world.compiled)..];
+        var validated = try projection.validate(allocator, io, snapshot, nodes, world.pins, .{ .context = world, .before = writerScopes });
+        validated.deinit(allocator);
     }
 
     pub fn deinit(world: *World) void {
@@ -116,9 +156,11 @@ pub const World = struct {
         nodes: []const plan.PlanNode,
         slots: []?[]const inputs.Read,
         authority: ?*const capability.CapabilitySet,
+        missing_is_corrupt: bool,
     ) Error!void {
         const writers: projection.Writers = .{ .context = world, .before = writerScopes };
         var saved = if (try store.get(allocator, null, address, owner)) |existing| existing else fresh: {
+            if (missing_is_corrupt) return error.CorruptState;
             var scratch: std.heap.ArenaAllocator = .init(allocator);
             defer scratch.deinit();
             const arena = scratch.allocator();
@@ -229,7 +271,10 @@ pub const World = struct {
         var iterator = reads.iterator();
         var written: usize = 0;
         while (iterator.next()) |item| : (written += 1) {
-            result[written] = .{ .path = item.key_ptr.*, .digest = item.value_ptr.* };
+            result[written] = .{
+                .path = try arena.dupe(u8, item.key_ptr.*),
+                .digest = try arena.dupe(u8, item.value_ptr.*),
+            };
         }
         std.mem.sortUnstable(Read, result, {}, readOrder);
         return result;

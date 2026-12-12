@@ -95,3 +95,96 @@ fn clock(_: ?*anyopaque, _: Io) journal.JournalError!u64 {
 fn now(_: ?*anyopaque, _: Io) runs.RunStoreError!i64 {
     return 910;
 }
+
+/// Both workers have already committed evidence when the coordinator reads
+/// its first page. It sees the same symmetric relationship for each node.
+pub fn verifyDeviations(writer: *db.DurableWriter) !void {
+    const id = "scheduler-deviations-fixture";
+    const allocator = writer.allocator;
+    const io = writer.io;
+    const store: runs.Store = .{
+        .writer = writer,
+        .clock = .{ .context = null, .now_ms = now },
+        .consensus = .sql,
+        .transitions = .{ .context = null, .record = ignore },
+    };
+    try std.testing.expectEqual(.created, try store.apply(id, .{ .create = "{\"version\":1,\"flowName\":\"SchedulerFixture\",\"payload\":null}" }));
+    var initial = try store.get(allocator, id);
+    defer initial.deinit();
+    const claim = try store.apply(id, .{ .claim_and_own = .{ .claim = .{ .expected = initial.row.snapshot, .claimant = owner, .now_ms = 910 } } });
+    try std.testing.expect(claim.claim_and_own == .activated);
+    const source: native.Journal = .{
+        .journal_store = .{ .writer = writer, .consensus = .sql },
+        .services = .{ .clock = .{ .context = null, .now = clock }, .redactor = .structural, .digest = .standard },
+    };
+    var compiled = try plan.compile(allocator, .standard, .{
+        .plan_id = "soft-boundary-fixture",
+        .flow = "SchedulerFixture",
+        .nodes = &.{
+            .{ .id = "one", .material = .{ .body = .{ .string = "first" } }, .effects = .{ .boundary_mode = .expected } },
+            .{ .id = "two", .material = .{ .body = .{ .string = "second" } }, .effects = .{ .boundary_mode = .expected } },
+        },
+    });
+    defer compiled.deinit();
+    const Worker = struct {
+        journal: *const native.Journal,
+        offers: std.atomic.Value(usize) = .init(0),
+        complete: Io.Event = .unset,
+
+        fn invokeSoft(ctx: ?*anyopaque, arena: Allocator, worker_io: Io, request: scheduler.Invocation) scheduler.Error!scheduler.Outcome {
+            const harness: *@This() = @ptrCast(@alignCast(ctx orelse return error.DispatchFailed));
+            const step = try requestDigest(request);
+            const json = try std.json.Stringify.valueAlloc(arena, .{
+                .runId = request.run.run_id,
+                .stepKeyDigest = &step,
+                .attempt = request.attempt,
+                ._tag = "ExpectedSetDeviation",
+                .paths = [_][]const u8{ "unexpected", "sample" },
+                .diffIdentity = "recorded-diff",
+            }, .{});
+            const payload = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.DispatchFailed,
+            };
+            const source_id = try std.fmt.allocPrint(arena, "fixture-soft/node/{s}:attempt:{s}:{d}:deviation", .{ request.node.id, &step, request.attempt });
+            _ = harness.journal.journal_store.append(arena, .{
+                .run_id = request.run.run_id,
+                .source_id = source_id,
+                .source_seq = 0,
+                .event_type = "flows.engine.expected-set-deviation",
+                .payload = payload,
+            }, .{ .owned = request.run.owner }, harness.journal.services) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |specific| return specific,
+                else => return error.DispatchFailed,
+            };
+            if (harness.offers.fetchAdd(1, .acq_rel) == 1) harness.complete.set(worker_io);
+            harness.complete.waitTimeout(worker_io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => return error.DispatchFailed,
+            };
+            return .{ .built = request.node.material.body };
+        }
+
+        fn requestDigest(request: scheduler.Invocation) scheduler.Error![64]u8 {
+            return @import("../crypto.zig").Digest.standard.digest(&request.dispatch.key.text());
+        }
+    };
+    var worker: Worker = .{ .journal = &source };
+    var report = try scheduler.run(allocator, io, compiled, .{ .run_id = id, .source_id = "fixture-soft", .owner = owner, .steps = 2 }, .{
+        .digest = .standard,
+        .boundary = .{ .measure = .{ .context = null, .measure = measure }, .environment = .{ .declared = true } },
+        .executor = .{ .context = &worker, .run = Worker.invokeSoft },
+        .recorder = source.recorder(),
+        .deviations = source.deviations(),
+    });
+    defer report.deinit();
+    try std.testing.expectEqual(@as(usize, 2), report.verdicts.len);
+    for (report.verdicts) |decision| try std.testing.expect(decision.verdict == .factor_out);
+    var entries = try source.journal_store.entries(allocator, .{ .run_id = id, .limit = 16 }, null);
+    defer entries.deinit();
+    try std.testing.expectEqual(@as(usize, 8), entries.entries.len);
+    try std.testing.expectEqualStrings("flows.engine.node-reconciled", entries.entries[4].event_type);
+    try std.testing.expectEqualStrings("flows.engine.node-settled", entries.entries[5].event_type);
+    try std.testing.expectEqualStrings("flows.engine.node-reconciled", entries.entries[6].event_type);
+    try std.testing.expectEqualStrings("flows.engine.node-settled", entries.entries[7].event_type);
+}

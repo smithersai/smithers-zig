@@ -9,7 +9,9 @@ const keys = @import("../keys.zig");
 const plan = @import("../plan.zig");
 const plan_model = @import("../plan/model.zig");
 const run_model = @import("../run_store_upstream/model.zig");
+const deviations = @import("plan_deviations.zig");
 const merges = @import("plan_merge_graph.zig");
+const reconciliation = @import("reconciliation.zig");
 const runtime = @import("runtime_graph.zig");
 const writer_fences = @import("writer_fences.zig");
 
@@ -17,7 +19,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
 
-pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError || merges.Error || Io.ConcurrentError || error{
+pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError ||
+    merges.Error || reconciliation.Error || deviations.Error || Io.ConcurrentError || error{
     CapabilityOutsideGrant,
     DispatchFailed,
     AttemptAdmissionRejected,
@@ -29,6 +32,7 @@ pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispat
     InvalidSettlement,
     SchedulerInvariant,
     PlanEvolutionFailed,
+    PlanChanged,
 };
 
 pub const ResolvedInput = struct {
@@ -91,6 +95,13 @@ pub const Event = union(enum) {
         action: ?[]const u8,
     },
     settled: Settlement,
+    reconciled: struct { decision: Decision, ordinal: usize },
+};
+
+pub const Decision = struct {
+    node_id: []const u8,
+    trigger: enum { deviation, @"materialization-conflict" },
+    verdict: reconciliation.Verdict,
 };
 
 pub const Recorder = struct {
@@ -127,6 +138,8 @@ pub const Services = struct {
     executor: Executor,
     recorder: Recorder,
     evolution: ?Evolution = null,
+    reconciler: reconciliation.Service = .deterministic,
+    deviations: ?deviations.Reader = null,
 };
 
 pub const Options = struct {
@@ -147,6 +160,7 @@ pub const Report = struct {
     settlements: []const Settlement = &.{},
     values: []const ?Json = &.{},
     appended: []const []const u8 = &.{},
+    verdicts: []const Decision = &.{},
 
     fn init(allocator: Allocator, digest: crypto.Digest, source: plan.Plan) Error!Report {
         const arena = try allocator.create(std.heap.ArenaAllocator);
@@ -253,6 +267,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
         .retired = report.retired,
         .services = services,
     };
+    if (services.deviations != null) try scheduler.deviations.indexWriters(arena, report.compiled.nodes);
     try scheduler.recover(recovered);
     try scheduler.coordinate();
     if (report.retired.len != 0) {
@@ -264,6 +279,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
     report.settlements = entries;
     report.values = values[0..size];
     report.appended = scheduler.appended.items;
+    report.verdicts = scheduler.verdicts.items;
     return report;
 }
 
@@ -287,6 +303,8 @@ const Scheduler = struct {
     active: plan.scheduling.Usage = .{},
     pending_merges: std.ArrayList(merges.Intent) = .empty,
     appended: std.ArrayList([]const u8) = .empty,
+    verdicts: std.ArrayList(Decision) = .empty,
+    deviations: deviations.State = .{},
 
     fn coordinate(scheduler: *Scheduler) Error!void {
         while (true) {
@@ -322,9 +340,82 @@ const Scheduler = struct {
                     continue;
                 }
             }
-            try scheduler.settle(index, outcome.tag(), key, attempt, value);
+            try scheduler.graph.stage(node.id, outcome.tag());
+            if (outcome == .conflicted and node.material.kind != .irreversible)
+                try scheduler.reconcileConflict(node, key, attempt);
+            if (scheduler.services.deviations) |reader| try scheduler.drainDeviations(reader);
+            const final = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
+            try scheduler.settle(index, final.outcome, key, attempt, if (final.outcome == .failed) null else value);
             scheduler.graph.reconcile();
         }
+    }
+
+    fn drainDeviations(scheduler: *Scheduler, reader: deviations.Reader) Error!void {
+        while (true) {
+            const more = try scheduler.deviations.readPage(reader, scheduler.allocator, scheduler.arena, scheduler.io, scheduler.identity.run_id, scheduler.graph);
+            var index: usize = 0;
+            while (index < scheduler.deviations.pending.items.len) {
+                const node_index = scheduler.deviations.pending.items[index].node;
+                const node = scheduler.graph.nodeAt(node_index) orelse return error.SchedulerInvariant;
+                const state = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
+                if (state.status != .settled) {
+                    index += 1;
+                    continue;
+                }
+                try scheduler.reconcileDeviation(node_index, index);
+                _ = scheduler.deviations.pending.orderedRemove(index);
+            }
+            if (!more) return;
+        }
+    }
+
+    fn reconcileDeviation(scheduler: *Scheduler, node: usize, entry: usize) Error!void {
+        var scratch: std.heap.ArenaAllocator = .init(scheduler.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const evidence = try scheduler.deviations.deviation(arena, scheduler.io, scheduler.graph, scheduler.compiled.*, entry);
+        const reconciler = scheduler.services.reconciler;
+        const verdict = try reconciler.on_deviation(reconciler.context, arena, scheduler.io, evidence);
+        if (!try scheduler.applyVerdict(evidence.node_id, .deviation, verdict)) return;
+        try scheduler.graph.stage(evidence.node_id, .failed);
+        if (scheduler.results[node]) |*previous| previous.outcome = .failed;
+        scheduler.values[node] = null;
+    }
+
+    fn reconcileConflict(scheduler: *Scheduler, node: *const plan.PlanNode, key: keys.StoredKey, attempt: u32) Error!void {
+        const state = scheduler.graph.state(node.id) orelse return error.SchedulerInvariant;
+        var scratch: std.heap.ArenaAllocator = .init(scheduler.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const conflicts = try arena.alloc([]const u8, node.conflicts.len);
+        for (node.conflicts, conflicts) |conflict, *recorded| recorded.* = conflict.with;
+        const reconciler = scheduler.services.reconciler;
+        const verdict = try reconciler.on_conflict(reconciler.context, arena, scheduler.io, .{
+            .node_id = node.id,
+            .key_digest = &key.text(),
+            .attempt = attempt,
+            .rebases = state.rebases,
+            .strategy = runtimeStrategy(node),
+            .conflicts_with = conflicts,
+        });
+        _ = try scheduler.applyVerdict(node.id, .@"materialization-conflict", verdict);
+    }
+
+    fn applyVerdict(scheduler: *Scheduler, id: []const u8, trigger: @FieldType(Decision, "trigger"), raw: reconciliation.Verdict) Error!bool {
+        const decision: Decision = .{
+            .node_id = try scheduler.arena.dupe(u8, id),
+            .trigger = trigger,
+            .verdict = try raw.capture(scheduler.arena),
+        };
+        try scheduler.verdicts.ensureUnusedCapacity(scheduler.arena, 1);
+        try scheduler.record(.{ .reconciled = .{ .decision = decision, .ordinal = scheduler.verdicts.items.len + 1 } });
+        scheduler.verdicts.appendAssumeCapacity(decision);
+        switch (decision.verdict) {
+            .fail => return true,
+            .reorder => |order| try scheduler.graph.reorder(scheduler.io, id, order.depends_on),
+            .factor_out => {},
+        }
+        return false;
     }
 
     fn captureResult(scheduler: *Scheduler, value: Json) Error!Json {
@@ -423,6 +514,7 @@ const Scheduler = struct {
         defer scheduler.allocator.free(fences);
         const merge_id = try scheduler.arena.dupe(u8, prepared.completion.mergeId);
         try scheduler.appended.ensureUnusedCapacity(scheduler.arena, 1);
+        if (scheduler.services.deviations != null) try scheduler.deviations.indexWriters(scheduler.arena, suffix);
         try evolution.commit(evolution.context, scheduler.allocator, scheduler.io, scheduler.identity, scheduler.compiled.*, intent, prepared, scheduler.authority);
         // Durable data is already recoverable if the in-memory append fails.
         try scheduler.graph.append(scheduler.io, suffix, fences);
@@ -554,6 +646,7 @@ const Scheduler = struct {
         } });
         if (attempt == 1) try scheduler.graph.start(node.id);
         try scheduler.graph.progress(node.id, attempt, rebases, key.key);
+        if (scheduler.services.deviations != null) try scheduler.deviations.register(scheduler.arena, scheduler.services.digest, index, key.key);
         const args = .{ scheduler.services.executor, arena, scheduler.io, index, job.invocation };
         if (scheduler.limits.limits.steps == 1)
             scheduler.workers.async(.node, execute, args)
@@ -640,6 +733,7 @@ test "the native scheduler overlaps ready work, projects refs and skips only the
                     self.scheduled += 1;
                 },
                 .settled => self.settled += 1,
+                .reconciled => return error.ScheduleRecordFailed,
             }
         }
 
