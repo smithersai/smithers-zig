@@ -348,3 +348,9 @@ test "native artifact collection preserves marked SQLite roots and the backup le
 test "native SQLite execution facts and lineage cancellation share the durable journal transaction" {
     try smithers.engine_store_upstream.execution_facts.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
+
+test "native whole-tree snapshots agree with the mediated transcript and reject unsafe entries" {
+    var scratch = std.testing.tmpDir(.{});
+    defer scratch.cleanup();
+    try smithers.engine_store_upstream.step_boundary_tree.testing.verify(std.testing.allocator, std.testing.io, scratch.dir);
+}
