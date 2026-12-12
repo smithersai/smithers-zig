@@ -13,6 +13,10 @@ const io = std.testing.io;
 const id = "93fb25d8-da5a-47f1-b212-2fd245a27d5a".*;
 const lease: terminal.Lease = @splat(4);
 
+test {
+    _ = @import("terminal_pty_launch_conformance.zig");
+}
+
 const Darwin = struct {
     extern "c" fn openpty(*c_int, *c_int, ?[*]u8, ?*const posix.termios, ?*const posix.winsize) c_int;
     const set_ctty = 0x20007461;

@@ -10,6 +10,7 @@ const Error = terminal.Error;
 const protocol = terminal.protocol;
 
 pub const creation = @import("terminal_pty_create.zig");
+pub const launch = @import("terminal_pty_launch.zig");
 
 pub const OwnerState = enum { active, ended };
 
@@ -30,6 +31,8 @@ pub const Existing = struct {
     owner: OwnerProof,
     authorizer: terminal.Authorizer,
     in_use: std.atomic.Value(bool) = .init(false),
+    // The local launch owner retains the exact master beyond child exit.
+    drain_after_end: bool = false,
 
     pub fn driver(existing: *Existing) terminal.Driver {
         return .{ .context = existing, .open = open };
@@ -119,12 +122,12 @@ const Viewer = struct {
         const viewer = from(context);
         const until = native.deadline(io, timeout, 250);
         while (true) {
-            if (try viewer.mayRead(io) == .ended) return .{ .ended = .closed };
+            if (try viewer.mayRead(io) == .ended and !viewer.existing.drain_after_end) return .{ .ended = .closed };
             if (!try native.ready(io, viewer.pty.handle, .output, until)) {
                 if (try viewer.mayRead(io) == .ended) return .{ .ended = .closed };
                 return .pending;
             }
-            if (try viewer.mayRead(io) == .ended) return .{ .ended = .closed };
+            if (try viewer.mayRead(io) == .ended and !viewer.existing.drain_after_end) return .{ .ended = .closed };
             switch (try native.read(viewer.pty.handle, buffer)) {
                 .again => continue,
                 .end => {
@@ -252,4 +255,5 @@ fn sameChild(left: terminal.Identity, right: terminal.Identity) bool {
 
 test {
     _ = creation;
+    _ = launch;
 }

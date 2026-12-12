@@ -101,7 +101,7 @@ pub const TrustedProcess = struct {
         }, command, deadline, process.tracker, .{ .context = &activation_cwd, .check = ActivationCwd.check });
     }
 
-    fn validate(process: TrustedProcess, command: kernel.Command) Error!void {
+    pub fn validate(process: TrustedProcess, command: kernel.Command) Error!void {
         const approved = process.program.argv;
         if (approved.len == 0 or command.cwd != null or command.environment != null or command.timeout == .none)
             return error.InvalidResource;
@@ -126,7 +126,7 @@ pub const TrustedProcess = struct {
         }
     }
 
-    fn authorize(process: TrustedProcess, allocator: Allocator, io: Io, action: capability.Action, resource: []const u8) kernel.HostError!void {
+    pub fn authorize(process: TrustedProcess, allocator: Allocator, io: Io, action: capability.Action, resource: []const u8) kernel.HostError!void {
         const claim = capability.Capability.init(action, resource) catch return error.InvalidResource;
         if (!process.ceiling.allows(claim)) return error.PermissionDenied;
         return process.grants.check(process.grants.context, allocator, io, claim, .null);
@@ -143,7 +143,7 @@ pub const TrustedProcess = struct {
     }
 };
 
-fn pinExecutable(io: Io, path: []const u8) Error!File {
+pub fn pinExecutable(io: Io, path: []const u8) Error!File {
     const uid = switch (comptime builtin.os.tag) {
         .linux => std.os.linux.geteuid(),
         .macos => std.c.geteuid(),
@@ -185,7 +185,7 @@ fn inspect(io: Io, parent: Dir, name: [:0]const u8) Error!metadata.Info {
     return (try probe.stat(probe.context, io, parent, name)) orelse error.NotFound;
 }
 
-fn copyEnvironment(allocator: Allocator, source: ?*const Env) Error!Env {
+pub fn copyEnvironment(allocator: Allocator, source: ?*const Env) Error!Env {
     var env: Env = .init(allocator);
     errdefer env.deinit();
     if (source) |configured| {
