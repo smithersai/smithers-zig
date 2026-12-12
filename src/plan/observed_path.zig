@@ -39,6 +39,14 @@ pub fn overlapsPath(allocator: Allocator, writer: files.Entry, path: []const u8)
     };
 }
 
+pub fn overlaps(allocator: Allocator, left: files.Entry, right: files.Entry) Error!bool {
+    if (right == .path) return overlapsPath(allocator, left, right.path);
+    if (left == .path) return overlapsPath(allocator, right, left.path);
+    if (left == .glob or right == .glob) return true;
+    if (try overlapsPath(allocator, left, right.tree_artifact)) return true;
+    return overlapsPath(allocator, right, left.tree_artifact);
+}
+
 fn exactOrDescendant(source: []const u8, target: []const u8, descend: bool) bool {
     if (std.mem.eql(u8, source, target)) return true;
     return descend and source.len < target.len and
