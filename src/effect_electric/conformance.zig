@@ -464,3 +464,18 @@ test "cursor bytes survive upstream release and a superseded retry makes no furt
     try std.testing.expectEqual(@as(usize, 2), fixture.attempts);
     try std.testing.expectEqual(@as(usize, 1), fixture.stored_calls);
 }
+
+test "Electric subset POST is refused by the guarded shape proxy before forwarding" {
+    const allocator = std.testing.allocator;
+    var fixture: ProxyFixture = .{};
+    const proxy_service = fixture.service(false);
+    var answer = try proxy_service.handle(allocator, .{
+        .method = .POST,
+        .target = "/shape?offset=now&log=changes_only",
+        .request_id = "trusted-request",
+    });
+    defer answer.deinit();
+    try std.testing.expectEqual(@as(u16, 405), answer.status);
+    try std.testing.expectEqualStrings("GET", http.header(answer.headers, "allow").?);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+}

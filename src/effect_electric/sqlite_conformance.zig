@@ -27,6 +27,7 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try continuousWatcher(allocator, io, library_path);
     try continuousProgressive(allocator, io, library_path);
     try eventStreamWatcher(allocator, io, library_path);
+    try subsetPost(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -677,4 +678,32 @@ pub fn eventStreamWatcher(allocator: Allocator, io: Io, library_path: []const u8
         .offset = "20_0",
         .cursor = "sse-cursor",
     }, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" }});
+}
+
+pub fn subsetPost(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    const host = @import("builtin").os.tag;
+    if (host != .linux and host != .macos) return;
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const gets = try local.Store.init(&writer, "subset:fixture-get", 1, schema, .{ .on_demand = .{} });
+    const posts = try local.Store.init(&writer, "subset:fixture-post", 1, schema, .{ .on_demand = .{} });
+    try gets.initialize(io);
+    try posts.initialize(io);
+    const ready = "[{\"headers\":{\"control\":\"up-to-date\"}}]";
+    try apply(&gets, allocator, io, 0, initial, true, ready);
+    try apply(&posts, allocator, io, 0, initial, true, ready);
+    try @import("subset_request_conformance.zig").pairedSubsetMethods(allocator, io, &gets, &posts);
+    const row_items: []const local.Row = &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" },
+        .{ .key = "s:b", .wire_key = "wire/b", .json = "{\"id\":\"b\",\"n\":2}" },
+    };
+    try expectState(&gets, allocator, io, 3, initial, row_items);
+    try expectState(&posts, allocator, io, 3, initial, row_items);
 }

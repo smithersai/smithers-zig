@@ -9,11 +9,11 @@ const guarded = @import("../mcp/client_egress.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Tls = std.crypto.tls.Client;
-const WireError = @import("../mcp/client_rpc.zig").Error;
+const WireError = ConnectionError || error{RequestDenied};
 pub const Error = Allocator.Error || error{InvalidConfiguration};
 pub const Connector = guarded.Connector;
 pub const Trust = guarded.Trust;
-pub const ConnectionError = WireError;
+pub const ConnectionError = @import("../mcp/client_rpc.zig").Error;
 
 const route = "/v1/shape";
 const max_url = 64 * 1024;
@@ -28,19 +28,35 @@ const max_timeout_ms = 30 * 60 * 1000;
 
 pub const Authority = struct {
     context: ?*anyopaque,
-    /// Admit a shape GET to the configured origin and fixed route. The value
+    /// Admit the shape request to the configured origin and fixed route. The value
     /// contains no query, bearer token or correlation ID. Return a numeric pin.
     pin: *const fn (?*anyopaque, Io, secrets.Redacted, Io.Clock.Timestamp) ConnectionError!?Io.net.IpAddress,
+};
+
+pub const PostIntent = struct {
+    endpoint: secrets.Redacted,
+    url_sha256: [32]u8,
+    body_sha256: [32]u8,
+    body_bytes: usize,
+};
+
+/// Separate host capability for direct Electric subset POSTs. Its proof binds
+/// exactly the target and payload without disclosing either in diagnostics.
+pub const PostAuthority = struct {
+    context: ?*anyopaque,
+    approve: *const fn (?*anyopaque, Io, PostIntent, Io.Clock.Timestamp) ConnectionError!bool,
 };
 
 pub const Services = struct {
     authority: Authority,
     connector: Connector = .native,
     trust: ?Trust = null,
+    subset_post: ?PostAuthority = null,
 };
 
 pub const Limits = struct {
     body_bytes: usize = 16 * 1024 * 1024,
+    subset_post_bytes: usize = http.max_subset_post_bytes,
     head_timeout_ms: u32 = 90_000,
     body_idle_ms: u32 = 90_000,
     body_timeout_ms: u32 = 300_000,
@@ -56,7 +72,8 @@ pub const Client = struct {
     limits: Limits,
 
     pub fn init(allocator: Allocator, configured_url: []const u8, services: Services, limits: Limits) Error!Client {
-        if (configured_url.len > max_url or limits.body_bytes == 0 or limits.body_bytes > max_body)
+        if (configured_url.len > max_url or limits.body_bytes == 0 or limits.body_bytes > max_body or
+            limits.subset_post_bytes == 0 or limits.subset_post_bytes > http.max_subset_post_bytes)
             return error.InvalidConfiguration;
         for ([_]u32{ limits.head_timeout_ms, limits.body_idle_ms, limits.body_timeout_ms }) |timeout| {
             if (timeout == 0 or timeout > max_timeout_ms) return error.InvalidConfiguration;
@@ -88,20 +105,42 @@ pub const Client = struct {
             if (authorization.bytes.len == 0 or authorization.bytes.len > max_credential or !http.validText(authorization.bytes))
                 return error.RequestFailed;
         }
+        if (request.payload == .subset_post) {
+            const bytes = request.payload.subset_post.bytes;
+            if (client.services.subset_post == null or request.accept != .unspecified or bytes.len < 2 or
+                bytes.len > client.limits.subset_post_bytes or bytes[0] != '{' or bytes[bytes.len - 1] != '}' or
+                !std.unicode.utf8ValidateSlice(bytes)) return error.RequestDenied;
+        }
         const deadline = after(io, client.limits.head_timeout_ms);
         const result = socket_io.timed(open, io, deadline, .{ client, allocator, io, request, path, deadline }, Pending.abandon) catch |err|
             return switch (err) {
-                error.OutOfMemory, error.Canceled => |failure| failure,
+                error.OutOfMemory, error.Canceled, error.RequestDenied => |failure| failure,
                 else => error.RequestFailed,
             };
         return result.response;
     }
 
     fn open(client: *const Client, allocator: Allocator, io: Io, request: http.Request, path: []const u8, deadline: Io.Clock.Timestamp) WireError!Pending {
+        if (request.payload == .subset_post) {
+            const service = client.services.subset_post orelse return error.RequestDenied;
+            const body = request.payload.subset_post.bytes;
+            const Sha = std.crypto.hash.sha2.Sha256;
+            var intent: PostIntent = .{
+                .endpoint = .init(client.target.endpoint),
+                .url_sha256 = undefined,
+                .body_sha256 = undefined,
+                .body_bytes = body.len,
+            };
+            Sha.hash(request.url.bytes, &intent.url_sha256, .{});
+            Sha.hash(body, &intent.body_sha256, .{});
+            if (!try service.approve(service.context, io, intent, deadline)) return error.RequestDenied;
+            try socket_io.check(io, deadline);
+        }
         const authority = client.services.authority;
         const peer = (try authority.pin(authority.context, io, .init(client.target.endpoint), deadline)) orelse
-            return error.ConnectionClosed;
-        if (!client.target.admits(peer)) return error.ConnectionClosed;
+            return if (request.payload == .subset_post) error.RequestDenied else error.ConnectionClosed;
+        if (!client.target.admits(peer))
+            return if (request.payload == .subset_post) error.RequestDenied else error.ConnectionClosed;
         try socket_io.check(io, deadline);
 
         const exchange = try client.allocator.create(Exchange);
@@ -232,12 +271,20 @@ fn validQuery(bytes: []const u8) bool {
 }
 
 fn writeRequest(writer: *Io.Writer, authority: []const u8, path: []const u8, request: http.Request) Io.Writer.Error!void {
-    try writer.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nAccept-Encoding: identity\r\nX-Request-ID: {s}\r\n", .{
-        path, authority, request.request_id,
+    const body = switch (request.payload) {
+        .none => null,
+        .subset_post => |payload| payload.bytes,
+    };
+    try writer.print("{s} {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nAccept-Encoding: identity\r\nX-Request-ID: {s}\r\n", .{
+        if (body == null) "GET" else "POST", path, authority, request.request_id,
     });
     if (request.accept == .event_stream) try writer.writeAll("Accept: text/event-stream\r\n");
     if (request.authorization) |authorization| try writer.print("Authorization: {s}\r\n", .{authorization.bytes});
+    if (body) |bytes| {
+        try writer.print("Content-Type: application/json\r\nContent-Length: {d}\r\n", .{bytes.len});
+    }
     try writer.writeAll("\r\n");
+    if (body) |bytes| try writer.writeAll(bytes);
     try writer.flush();
 }
 

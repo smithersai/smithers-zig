@@ -246,6 +246,7 @@ const WireReply = struct {
     hold: ?*Io.Event = null,
     disconnected: ?*Io.Event = null,
     sse_accept: bool = false,
+    post: ?Text = null,
 };
 
 fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
@@ -257,20 +258,36 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
         var input = socket.reader(runtime, &read_buffer);
         var output = socket.writer(runtime, &write_buffer);
         var server: std.http.Server = .init(&input.interface, &output.interface);
-        const request = try server.receiveHead();
-        try std.testing.expectEqual(std.http.Method.GET, request.head.method);
+        var request = try server.receiveHead();
+        try std.testing.expectEqual(if (reply.post == null) std.http.Method.GET else .POST, request.head.method);
         try std.testing.expectEqualStrings(reply.target, request.head.target);
         var headers = request.iterateHeaders();
         var auth = false;
         var correlation = false;
         var accepts_sse = false;
+        var content_type: ?Text = null;
         while (headers.next()) |field| {
             if (std.ascii.eqlIgnoreCase(field.name, "authorization")) auth = http.equal(field.value, "Bearer synthetic");
             if (std.ascii.eqlIgnoreCase(field.name, "x-request-id")) correlation = http.equal(field.value, "subset-fixture");
             if (std.ascii.eqlIgnoreCase(field.name, "accept")) accepts_sse = http.equal(field.value, "text/event-stream");
+            if (std.ascii.eqlIgnoreCase(field.name, "content-type")) content_type = field.value;
         }
         try std.testing.expect(auth and correlation);
         try std.testing.expectEqual(reply.sse_accept, accepts_sse);
+        if (reply.post) |planned| {
+            try std.testing.expectEqualStrings("application/json", content_type orelse return error.InvalidPost);
+            try std.testing.expectEqual(@as(?u64, planned.len), request.head.content_length);
+            var decoder: [512]u8 = undefined;
+            var actual: [512]u8 = undefined;
+            const reader = request.readerExpectNone(&decoder);
+            var remaining = planned;
+            while (remaining.len != 0) {
+                const count = @min(remaining.len, actual.len);
+                try reader.readSliceAll(actual[0..count]);
+                try std.testing.expectEqualSlices(u8, remaining[0..count], actual[0..count]);
+                remaining = remaining[count..];
+            }
+        }
         if (reply.lead.len != 0) {
             try output.interface.writeAll(reply.lead);
             try output.interface.flush();
@@ -956,4 +973,182 @@ pub fn eventStreamFixture(allocator: Allocator, runtime: Io, store: *const sqlit
     try disconnect.waitTimeout(runtime, .{ .duration = wait_bound });
     try peer.await(runtime);
     try std.testing.expectEqual(@as(usize, replies.len), authority.calls);
+}
+
+test "Electric subset POST preserves pinned JSON field order, bind types and URL separation" {
+    const shape: subset.Shape = .{ .origin = "http://127.0.0.1:8123", .parameters = shape_params, .log = .changes_only };
+    const status: subset.RequestState = .{ .offset = "4_7", .handle = "original", .cursor = "4 +" };
+    const target = try subset.postUrl(gpa, shape, status);
+    defer subset.wipeUrl(gpa, target);
+    try std.testing.expectEqualStrings(shape.origin ++ shape_path ++ "?cursor=4+%2B&handle=original&log=changes_only&offset=4_7" ++
+        "&params%5B1%5D=root+principal&table=public.items&where=%22owner%22+%3D+%241", target);
+    const body = try subset.postBody(gpa, standard);
+    defer subset.wipeUrl(gpa, body);
+    try std.testing.expectEqualStrings("{\"where\":\"\\\"id\\\" = $1\",\"params\":{\"1\":\"O'Neil +\",\"2\":4,\"10\":\"9007199254740993\"}," ++
+        "\"limit\":2,\"offset\":3,\"order_by\":\"\\\"n\\\" DESC\"}", body);
+
+    const where_expr = try std.json.parseFromSlice(std.json.Value, gpa, "{\"type\":\"func\",\"name\":\"eq\",\"args\":[{\"type\":\"ref\",\"column\":\"id\"},{\"type\":\"val\",\"paramIndex\":1}]}", .{});
+    defer where_expr.deinit();
+    const order_expr = try std.json.parseFromSlice(std.json.Value, gpa, "[{\"column\":\"n\",\"direction\":\"desc\"}]", .{});
+    defer order_expr.deinit();
+    var structured = standard;
+    structured.where_expr = where_expr.value;
+    structured.order_by_expr = order_expr.value;
+    const serialized = try subset.postBody(gpa, structured);
+    defer subset.wipeUrl(gpa, serialized);
+    try std.testing.expectEqualStrings(
+        "{\"where\":\"\\\"id\\\" = $1\",\"where_expr\":{\"type\":\"func\",\"name\":\"eq\",\"args\":[{\"type\":\"ref\",\"column\":\"id\"},{\"type\":\"val\",\"paramIndex\":1}]},\"params\":{\"1\":\"O'Neil +\",\"2\":4,\"10\":\"9007199254740993\"}," ++
+            "\"limit\":2,\"offset\":3,\"order_by\":\"\\\"n\\\" DESC\",\"order_by_expr\":[{\"column\":\"n\",\"direction\":\"desc\"}]}",
+        serialized,
+    );
+}
+
+test "Electric subset POST body permits demands that exceed the GET URL bound" {
+    const large = try gpa.alloc(u8, 16 * 1024);
+    defer gpa.free(large);
+    @memcpy(large[0..7], "true /*");
+    @memset(large[7 .. large.len - 2], '+');
+    @memcpy(large[large.len - 2 ..], "*/");
+    const shape: subset.Shape = .{ .origin = "http://127.0.0.1:8123", .parameters = shape_params };
+    const demand: subset.Demand = .{ .where = large, .order_by = large };
+    try std.testing.expectError(error.InvalidDemand, subset.url(gpa, shape, .{}, demand));
+    const post = try subset.postBody(gpa, demand);
+    defer subset.wipeUrl(gpa, post);
+    try std.testing.expect(post.len > 32 * 1024 and post.len < http.max_subset_post_bytes);
+}
+
+const PostPolicy = struct {
+    origin: Text,
+    endpoint: Text,
+    allowed: []const WireReply,
+    approvals: usize = 0,
+    denials: usize = 0,
+
+    fn approve(context: ?*anyopaque, _: Io, intent: native.PostIntent, deadline: Io.Clock.Timestamp) native.ConnectionError!bool {
+        const self: *PostPolicy = @ptrCast(@alignCast(context orelse return error.ProtocolError));
+        if (!http.equal(self.endpoint, intent.endpoint.reveal()) or deadline.clock != .awake) return error.ProtocolError;
+        const Sha = std.crypto.hash.sha2.Sha256;
+        for (self.allowed) |reply| {
+            const body = reply.post orelse continue;
+            if (body.len != intent.body_bytes) continue;
+            var target = Sha.init(.{});
+            target.update(self.origin);
+            target.update(reply.target);
+            var digest: [32]u8 = undefined;
+            Sha.hash(body, &digest, .{});
+            if (std.mem.eql(u8, &digest, &intent.body_sha256) and std.mem.eql(u8, &target.finalResult(), &intent.url_sha256)) {
+                self.approvals += 1;
+                return true;
+            }
+        }
+        self.denials += 1;
+        return false;
+    }
+};
+
+pub fn pairedSubsetMethods(allocator: Allocator, runtime: Io, get_store: *const sqlite.Store, post_store: *const sqlite.Store) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+
+    const shape_query = "&params%5B1%5D=root+principal";
+    const shape_end = "&table=public.items&where=%22owner%22+%3D+%241";
+    const old = "handle=fixture-shape&log=changes_only&offset=10_1" ++ shape_query;
+    const post_old = shape_path ++ "?cursor=resume-a&" ++ old ++ shape_end;
+    const post_new = shape_path ++ "?cache-buster=1000-i&cursor=resume-a&expired_handle=fixture-shape" ++
+        "&handle=rotated&log=changes_only&offset=10_1" ++ shape_query ++ shape_end;
+    const binds = "&subset__params=%7B%221%22%3A%221%22%7D";
+    const post_ties = "{\"where\":\"\\\"n\\\" = $1\",\"params\":{\"1\":\"1\"}}";
+    const post_later = "{\"where\":\"\\\"n\\\" > $1\",\"params\":{\"1\":\"1\"},\"limit\":2}";
+    const head = "HTTP/1.0 200 OK\r\nElectric-Handle: snapshot-only\r\nElectric-Offset: 99_9\r\n" ++
+        "Electric-Schema: {}\r\nElectric-Cursor: snapshot-cursor\r\n\r\n";
+    const ties = head ++ "{\"metadata\":{\"snapshot_mark\":3,\"database_lsn\":\"42\",\"xmin\":\"2\",\"xmax\":\"4\",\"xip_list\":[]}," ++
+        "\"data\":[{\"key\":\"wire/a\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"a\",\"n\":1}}]}";
+    const after = head ++ "{\"metadata\":{\"snapshot_mark\":4,\"database_lsn\":\"43\",\"xmin\":\"3\",\"xmax\":\"5\",\"xip_list\":[]}," ++
+        "\"data\":[{\"key\":\"wire/b\",\"headers\":{\"operation\":\"insert\"},\"value\":{\"id\":\"b\",\"n\":2}}]}";
+    const replies = [_]WireReply{
+        .{ .target = shape_path ++ "?" ++ old ++ binds ++ "&subset__where=%22n%22+%3D+%241" ++ shape_end, .wire = ties },
+        .{ .target = shape_path ++ "?" ++ old ++ "&subset__limit=2" ++ binds ++ "&subset__where=%22n%22+%3E+%241" ++ shape_end, .wire = after },
+        .{ .target = post_old, .post = post_ties, .wire = "HTTP/1.0 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n" },
+        .{ .target = post_old, .post = post_ties, .wire = "HTTP/1.0 409 Conflict\r\nElectric-Handle: rotated\r\nContent-Length: 0\r\n\r\n" },
+        .{ .target = post_new, .post = post_ties, .wire = ties },
+        .{ .target = post_old, .post = post_later, .wire = after },
+    };
+    var policy: PostPolicy = .{ .origin = origin, .endpoint = endpoint, .allowed = &replies };
+    const pin: native.Authority = .{ .context = &authority, .pin = Pin.authorize };
+    var native_get = try native.Client.init(allocator, origin, .{ .authority = pin }, .{
+        .head_timeout_ms = 4_000,
+        .body_idle_ms = 4_000,
+    });
+    defer native_get.deinit();
+    var native_post = try native.Client.init(allocator, origin, .{
+        .authority = pin,
+        .subset_post = .{ .context = &policy, .approve = PostPolicy.approve },
+    }, .{ .head_timeout_ms = 4_000, .body_idle_ms = 4_000 });
+    defer native_post.deinit();
+    const get = native_get.transport();
+    const post = native_post.transport();
+    const target = try std.mem.concat(allocator, u8, &.{ origin, post_old });
+    defer allocator.free(target);
+    const unadmitted: http.Request = .{
+        .url = .{ .bytes = target },
+        .request_id = "subset-fixture",
+        .payload = .{ .subset_post = .{ .bytes = post_ties } },
+    };
+    try std.testing.expectError(error.RequestDenied, get.send(get.context, allocator, runtime, unadmitted));
+    var wrong_body = unadmitted;
+    wrong_body.payload.subset_post.bytes = "{\"where\":\"false\"}";
+    try std.testing.expectError(error.RequestDenied, post.send(post.context, allocator, runtime, wrong_body));
+    try std.testing.expectEqual(@as(usize, 0), authority.calls);
+    try std.testing.expectEqual(@as(usize, 1), policy.denials);
+
+    const n: compiler.Expr = .{ .ref = &.{"n"} };
+    const one: compiler.Expr = .{ .val = .{ .number = 1 } };
+    const current: compiler.Expr = .{ .func = .{ .name = "eq", .args = &.{ &n, &one } } };
+    const next: compiler.Expr = .{ .func = .{ .name = "gt", .args = &.{ &n, &one } } };
+    var plan = try compiler.compile(allocator, .{
+        .limit = 2,
+        .cursor = .{ .where_current = &current, .where_from = &next },
+    }, .{ .mode = .on_demand });
+    defer plan.deinit();
+    const id: tracker.Digest = @splat(83);
+    var clock: Clock = .{};
+    const options: subset.Settings = .{
+        .shape = .{ .origin = origin, .parameters = shape_params },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+    };
+    var direct = options;
+    direct.method = .direct_post;
+    var get_scope = on_demand.Coordinator.init(allocator, runtime, .{ .store = get_store, .transport = get }, options);
+    defer get_scope.close();
+    var post_scope = on_demand.Coordinator.init(allocator, runtime, .{
+        .store = post_store,
+        .transport = post,
+        .clock = .{ .context = &clock, .now = Clock.now, .sleep = Clock.sleep, .random = Clock.random },
+    }, direct);
+    defer post_scope.close();
+
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, @as([]const WireReply, &replies) });
+    defer stop(runtime, &peer);
+    const rows_get = try get_scope.load(&plan, id, "subset-fixture");
+    const rows_post = try post_scope.load(&plan, id, "subset-fixture");
+    try std.testing.expectEqualDeep(rows_get, rows_post);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .installed = .{ .revision = 2, .rows = 1 } }, rows_post.first);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .installed = .{ .revision = 3, .rows = 1 } }, rows_post.following.?);
+    try std.testing.expectEqual(@as(usize, 1), clock.sleeps);
+    try std.testing.expectEqual(@as(u32, 3000), clock.delay);
+    try peer.await(runtime);
+    var replay_scope = on_demand.Coordinator.init(allocator, runtime, .{ .store = post_store, .transport = get }, options);
+    defer replay_scope.close();
+    const replayed = try replay_scope.load(&plan, id, "subset-fixture");
+    try std.testing.expectEqualDeep(tracker.Outcome{ .replay = .{ .revision = 2, .rows = 1 } }, replayed.first);
+    try std.testing.expectEqualDeep(tracker.Outcome{ .replay = .{ .revision = 3, .rows = 1 } }, replayed.following.?);
+    try std.testing.expectEqual(@as(usize, 6), authority.calls);
+    try std.testing.expectEqual(@as(usize, 4), policy.approvals);
 }

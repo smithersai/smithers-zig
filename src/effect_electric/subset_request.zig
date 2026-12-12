@@ -1,6 +1,7 @@
-//! Direct Electric subset GETs and exact-demand scoped coalescing.
+//! Direct Electric subset requests and exact-demand scoped coalescing.
 const std = @import("std");
 const canonical = @import("../canonical.zig");
+const bounded = @import("../bounded_json.zig");
 const http = @import("http.zig");
 const query = @import("query.zig");
 const retry = @import("retry.zig");
@@ -53,17 +54,36 @@ pub const Demand = struct {
 pub const RequestState = struct {
     offset: Text = "-1",
     handle: ?Text = null,
+    cursor: ?Text = null,
     expired_handle: ?Text = null,
     cache_buster: ?Text = null,
 
     fn from(position: ?client.Position) RequestState {
         const frontier = position orelse return .{};
-        return .{ .offset = frontier.offset, .handle = frontier.handle };
+        return .{ .offset = frontier.offset, .handle = frontier.handle, .cursor = frontier.cursor };
     }
 };
 
 /// Caller-owned sensitive URL. Release with wipeUrl.
 pub fn url(allocator: Allocator, shape: Shape, state: RequestState, demand: Demand) Error![]u8 {
+    var pairs = try rootPairs(allocator, shape, state);
+    defer pairs.deinit(allocator);
+    return encodeDemand(allocator, shape.origin, &pairs, demand);
+}
+
+/// POST keeps shape and resume parameters in the URL, and carries the
+/// compiled subset in the separately authorized JSON body.
+pub fn postUrl(allocator: Allocator, shape: Shape, state: RequestState) Error![]u8 {
+    var pairs = try rootPairs(allocator, shape, state);
+    defer pairs.deinit(allocator);
+    if (state.cursor) |cursor| {
+        if (!validToken(cursor)) return error.InvalidDemand;
+        try pairs.append(allocator, .{ .key = "cursor", .value = cursor });
+    }
+    return encodeUrl(allocator, shape.origin, pairs.items);
+}
+
+fn rootPairs(allocator: Allocator, shape: Shape, state: RequestState) Error!std.ArrayList(query.Pair) {
     try validateShape(shape);
     if (!validToken(state.offset)) return error.InvalidDemand;
     for ([_]?Text{ state.handle, state.expired_handle, state.cache_buster }) |maybe| {
@@ -71,14 +91,14 @@ pub fn url(allocator: Allocator, shape: Shape, state: RequestState, demand: Dema
     }
 
     var pairs: std.ArrayList(query.Pair) = .empty;
-    defer pairs.deinit(allocator);
+    errdefer pairs.deinit(allocator);
     try pairs.appendSlice(allocator, shape.parameters);
     try pairs.append(allocator, .{ .key = "offset", .value = state.offset });
     try pairs.append(allocator, .{ .key = "log", .value = @tagName(shape.log) });
     if (state.handle) |value| try pairs.append(allocator, .{ .key = "handle", .value = value });
     if (state.expired_handle) |value| try pairs.append(allocator, .{ .key = "expired_handle", .value = value });
     if (state.cache_buster) |value| try pairs.append(allocator, .{ .key = "cache-buster", .value = value });
-    return encodeDemand(allocator, shape.origin, &pairs, demand);
+    return pairs;
 }
 
 pub fn wipeUrl(allocator: Allocator, bytes: []u8) void {
@@ -108,24 +128,47 @@ fn validToken(value: Text) bool {
     return value.len != 0 and value.len <= 4096 and http.validText(value);
 }
 
-fn encodeDemand(allocator: Allocator, origin: Text, pairs: *std.ArrayList(query.Pair), demand: Demand) Error![]u8 {
-    const where = demand.where orelse "true = true";
-    if (where.len == 0 or where.len > max_argument) return error.InvalidDemand;
-    if (demand.order_by) |order| if (order.len == 0 or order.len > max_argument) return error.InvalidDemand;
-    if ((demand.where_expr != null and demand.where == null) or (demand.order_by_expr != null and demand.order_by == null))
-        return error.InvalidDemand;
+const ExpressionOrder = enum { canonical, wire };
 
-    const params = try encodeParams(allocator, demand.parameters);
-    defer wipeUrl(allocator, params);
-    const where_expr = if (demand.where_expr) |value| try expression(allocator, value, .object) else null;
-    defer if (where_expr) |bytes| wipeUrl(allocator, bytes);
-    const order_expr = if (demand.order_by_expr) |value| try expression(allocator, value, .array) else null;
-    defer if (order_expr) |bytes| wipeUrl(allocator, bytes);
-    try pairs.append(allocator, .{ .key = "subset__where", .value = where });
-    try pairs.append(allocator, .{ .key = "subset__params", .value = params });
+const EncodedDemand = struct {
+    where: Text,
+    params: []u8,
+    where_expr: ?[]u8,
+    order_expr: ?[]u8,
+
+    fn init(allocator: Allocator, demand: Demand, order_: ExpressionOrder) Error!EncodedDemand {
+        const where = demand.where orelse "true = true";
+        if (where.len == 0 or where.len > max_argument or !std.unicode.utf8ValidateSlice(where) or
+            std.mem.indexOfScalar(u8, where, 0) != null) return error.InvalidDemand;
+        if (demand.order_by) |order| {
+            if (order.len == 0 or order.len > max_argument or !std.unicode.utf8ValidateSlice(order) or
+                std.mem.indexOfScalar(u8, order, 0) != null) return error.InvalidDemand;
+        }
+        if ((demand.where_expr != null and demand.where == null) or (demand.order_by_expr != null and demand.order_by == null))
+            return error.InvalidDemand;
+        const params = try encodeParams(allocator, demand.parameters);
+        errdefer wipeUrl(allocator, params);
+        const where_expr = if (demand.where_expr) |value| try expression(allocator, value, .object, order_) else null;
+        errdefer if (where_expr) |bytes| wipeUrl(allocator, bytes);
+        const order_expr = if (demand.order_by_expr) |value| try expression(allocator, value, .array, order_) else null;
+        return .{ .where = where, .params = params, .where_expr = where_expr, .order_expr = order_expr };
+    }
+
+    fn deinit(self: EncodedDemand, allocator: Allocator) void {
+        wipeUrl(allocator, self.params);
+        if (self.where_expr) |bytes| wipeUrl(allocator, bytes);
+        if (self.order_expr) |bytes| wipeUrl(allocator, bytes);
+    }
+};
+
+fn encodeDemand(allocator: Allocator, origin: Text, pairs: *std.ArrayList(query.Pair), demand: Demand) Error![]u8 {
+    const encoded = try EncodedDemand.init(allocator, demand, .canonical);
+    defer encoded.deinit(allocator);
+    try pairs.append(allocator, .{ .key = "subset__where", .value = encoded.where });
+    try pairs.append(allocator, .{ .key = "subset__params", .value = encoded.params });
     if (demand.order_by) |order| try pairs.append(allocator, .{ .key = "subset__order_by", .value = order });
-    if (where_expr) |bytes| try pairs.append(allocator, .{ .key = "subset__where_expr", .value = bytes });
-    if (order_expr) |bytes| try pairs.append(allocator, .{ .key = "subset__order_by_expr", .value = bytes });
+    if (encoded.where_expr) |bytes| try pairs.append(allocator, .{ .key = "subset__where_expr", .value = bytes });
+    if (encoded.order_expr) |bytes| try pairs.append(allocator, .{ .key = "subset__order_by_expr", .value = bytes });
     var limit_bytes: [10]u8 = undefined;
     var offset_bytes: [10]u8 = undefined;
     if (demand.limit) |limit| {
@@ -136,15 +179,56 @@ fn encodeDemand(allocator: Allocator, origin: Text, pairs: *std.ArrayList(query.
         const value = std.fmt.bufPrint(&offset_bytes, "{d}", .{offset}) catch return error.InvalidDemand;
         try pairs.append(allocator, .{ .key = "subset__offset", .value = value });
     }
-    return query.url(allocator, origin, pairs.items) catch |err| switch (err) {
+    return encodeUrl(allocator, origin, pairs.items);
+}
+
+fn encodeUrl(allocator: Allocator, origin: Text, pairs: []query.Pair) Error![]u8 {
+    return query.url(allocator, origin, pairs) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidDemand,
     };
 }
 
-fn expression(allocator: Allocator, value: Json, kind: std.meta.Tag(Json)) Error![]u8 {
+/// Caller-owned sensitive JSON, encoded in the Electric SDK's field order.
+pub fn postBody(allocator: Allocator, demand: Demand) Error![]u8 {
+    const encoded = try EncodedDemand.init(allocator, demand, .wire);
+    defer encoded.deinit(allocator);
+    var count: Io.Writer.Discarding = .init(&.{});
+    writePost(&count.writer, demand, encoded) catch return error.InvalidDemand;
+    const length = count.fullCount();
+    if (length > http.max_subset_post_bytes) return error.InvalidDemand;
+    const output = try allocator.alloc(u8, @intCast(length));
+    errdefer wipeUrl(allocator, output);
+    var writer: Io.Writer = .fixed(output);
+    writePost(&writer, demand, encoded) catch return error.InvalidDemand;
+    return output;
+}
+
+fn writePost(writer: *Io.Writer, demand: Demand, encoded: EncodedDemand) Io.Writer.Error!void {
+    try writer.writeAll("{\"where\":");
+    try std.json.Stringify.value(encoded.where, .{}, writer);
+    if (encoded.where_expr) |bytes| {
+        try writer.writeAll(",\"where_expr\":");
+        try writer.writeAll(bytes);
+    }
+    try writer.writeAll(",\"params\":");
+    try writer.writeAll(encoded.params);
+    if (demand.limit) |limit| try writer.print(",\"limit\":{d}", .{limit});
+    if (demand.offset) |offset| try writer.print(",\"offset\":{d}", .{offset});
+    if (demand.order_by) |order| {
+        try writer.writeAll(",\"order_by\":");
+        try std.json.Stringify.value(order, .{}, writer);
+    }
+    if (encoded.order_expr) |bytes| {
+        try writer.writeAll(",\"order_by_expr\":");
+        try writer.writeAll(bytes);
+    }
+    try writer.writeByte('}');
+}
+
+fn expression(allocator: Allocator, value: Json, kind: std.meta.Tag(Json), order: ExpressionOrder) Error![]u8 {
     if (value != kind) return error.InvalidDemand;
-    var checked = try @import("../bounded_json.zig").admit(allocator, value, .{
+    var checked = try bounded.admit(allocator, value, .{
         .max_bytes = max_argument,
         .max_depth = 32,
         .max_members = 4096,
@@ -153,7 +237,15 @@ fn expression(allocator: Allocator, value: Json, kind: std.meta.Tag(Json)) Error
     }, .{});
     defer checked.deinit();
     if (checked != .ok) return error.InvalidDemand;
-    // Stable object identity across hosts, with array order retained.
+    if (order == .wire) {
+        const output = try allocator.alloc(u8, checked.ok.bytes);
+        errdefer wipeUrl(allocator, output);
+        var writer: Io.Writer = .fixed(output);
+        bounded.writeAdmitted(&writer, checked.ok.value) catch return error.InvalidDemand;
+        if (writer.buffered().len != output.len) return error.InvalidDemand;
+        return output;
+    }
+    // Keep the canonical expression bytes used by existing subset GETs.
     const encoded = canonical.serialize(allocator, checked.ok.value) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidDemand;
     if (encoded.len > max_argument) {
@@ -195,13 +287,18 @@ fn encodeParams(allocator: Allocator, input: []const Param) Error![]u8 {
     return allocator.dupe(u8, writer.buffered());
 }
 
-fn demandKey(allocator: Allocator, start: progressive.Start, demand: Demand) Error!Key {
+fn demandKey(allocator: Allocator, start: progressive.Start, demand: Demand, post: ?Text) Error!Key {
+    if (post) |encoded| return keyFrom(start, demand, encoded);
     var normalized = demand;
     if (normalized.offset == 0) normalized.offset = null;
     var pairs: std.ArrayList(query.Pair) = .empty;
     defer pairs.deinit(allocator);
     const encoded = try encodeDemand(allocator, "", &pairs, normalized);
     defer wipeUrl(allocator, encoded);
+    return keyFrom(start, normalized, encoded);
+}
+
+fn keyFrom(start: progressive.Start, demand: Demand, encoded: Text) Key {
     var h = Sha.init(.{});
     var number: [8]u8 = undefined;
     std.mem.writeInt(u64, &number, start.ticket.generation, .little);
@@ -282,11 +379,15 @@ pub const Options = struct {
     refetch: bool = false,
 };
 
+pub const Method = enum { get, direct_post };
+
 pub const Settings = struct {
     shape: Shape,
     authorization: ?http.Sensitive = null,
     known_schema: ?Text = null,
     initial_offset: Text = "-1",
+    /// POST requires a trusted direct upstream and separate transport admission.
+    method: Method = .get,
     policy: retry.Policy = .{},
     limits: Limits = .{},
 };
@@ -361,7 +462,9 @@ pub const Scheduler = struct {
         const allocator = work.allocator();
         const start = (try self.services.store.capture(self.services.store.context, allocator, self.io)) orelse
             return .{ .receipt = .established };
-        const key = try demandKey(self.allocator, start, demand);
+        const post = if (self.settings.method == .direct_post) try postBody(self.allocator, demand) else null;
+        defer if (post) |bytes| wipeUrl(self.allocator, bytes);
+        const key = try demandKey(self.allocator, start, demand, post);
         switch (try self.claim(key, options)) {
             .cached => |receipt| return .{ .receipt = (try self.recheck(allocator, start.ticket)) orelse receipt, .shared = true },
             .wait => |flight| {
@@ -372,7 +475,7 @@ pub const Scheduler = struct {
                 return .{ .receipt = (try self.recheck(allocator, start.ticket)) orelse receipt, .shared = true };
             },
             .owner => |flight| {
-                const result = self.fetch(allocator, start, demand, options.request_id);
+                const result = self.fetch(allocator, start, demand, post, options.request_id);
                 self.complete(flight, result);
                 return .{ .receipt = try result };
             },
@@ -463,7 +566,7 @@ pub const Scheduler = struct {
         }
     }
 
-    fn fetch(self: *Scheduler, allocator: Allocator, start: progressive.Start, demand: Demand, request_id: Text) Result {
+    fn fetch(self: *Scheduler, allocator: Allocator, start: progressive.Start, demand: Demand, post: ?Text, request_id: Text) Result {
         var state = RequestState.from(start.frontier);
         if (start.frontier == null) state.offset = self.settings.initial_offset;
         const runtime = self.io;
@@ -479,13 +582,17 @@ pub const Scheduler = struct {
             if (failures + expired != 0) {
                 if (try self.recheck(memory, start.ticket)) |receipt| return receipt;
             }
-            const target = try url(self.allocator, self.settings.shape, state, demand);
+            const target = if (post != null)
+                try postUrl(self.allocator, self.settings.shape, state)
+            else
+                try url(self.allocator, self.settings.shape, state, demand);
             defer wipeUrl(self.allocator, target);
             const transport = self.services.transport;
             const answer = transport.send(transport.context, memory, runtime, .{
                 .url = .{ .bytes = target },
                 .authorization = self.settings.authorization,
                 .request_id = request_id,
+                .payload = if (post) |bytes| .{ .subset_post = .{ .bytes = bytes } } else .none,
             }) catch |err| switch (err) {
                 error.RequestFailed => {
                     const delay = self.settings.policy.delay(failures, clock.random(clock.context, runtime), .{}) orelse return err;

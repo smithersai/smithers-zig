@@ -236,7 +236,7 @@ pub const Driver = struct {
                 error.Canceled => return error.Canceled,
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StreamLimit => return driver.endStream(if (outcome == .quiet_stream) .unreadable else .bounded, outcome),
-                error.BodyFailed, error.RequestFailed => return driver.endStream(.disconnected, outcome),
+                error.BodyFailed, error.RequestFailed, error.RequestDenied => return driver.endStream(.disconnected, outcome),
                 error.Unreadable, error.BodyTooLarge => return driver.endStream(.unreadable, outcome),
             };
             var data = result orelse {

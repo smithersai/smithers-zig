@@ -1,4 +1,4 @@
-//! Ordered, scoped on-demand snapshot GETs over the transactional Electric store.
+//! Ordered, scoped on-demand snapshot requests over the transactional Electric store.
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const tracker = @import("snapshot_tracker.zig");

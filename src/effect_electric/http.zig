@@ -4,7 +4,7 @@ const std = @import("std");
 pub const Allocator = std.mem.Allocator;
 pub const Text = []const u8;
 pub const Header = struct { name: Text, value: Text };
-pub const Error = Allocator.Error || std.Io.Cancelable || error{ RequestFailed, BodyFailed, BodyTooLarge };
+pub const Error = Allocator.Error || std.Io.Cancelable || error{ RequestFailed, RequestDenied, BodyFailed, BodyTooLarge };
 
 pub fn header(headers: []const Header, key: Text) ?Text {
     for (headers) |entry| if (std.ascii.eqlIgnoreCase(entry.name, key)) return entry.value;
@@ -38,11 +38,15 @@ pub const Sensitive = struct {
     }
 };
 
+pub const max_subset_post_bytes = 128 * 1024;
+pub const Payload = union(enum) { none, subset_post: Sensitive };
+
 pub const Request = struct {
     url: Sensitive,
     authorization: ?Sensitive = null,
     request_id: Text,
     accept: enum { unspecified, event_stream } = .unspecified,
+    payload: Payload = .none,
     redirect: enum { manual } = .manual,
     tracing: enum { redacted } = .redacted,
 };
