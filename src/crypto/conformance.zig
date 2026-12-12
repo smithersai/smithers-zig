@@ -208,3 +208,41 @@ test "capture uses injected digest service and frees all allocations on failure"
     try std.testing.expectError(error.DigestFailed, Capture.init(std.testing.allocator, digest, revision, &.{&root}));
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.make, .{});
 }
+
+test "native callback revisions keep exact cache material and derive a normalized resume digest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const declarations: Container = .{ .record = &.{} };
+    const left = Revision.fromZig("fn run(left: u32, right: u32) u32 { const product = left * right; return product + left; }");
+    const equivalent = Revision.fromZig("fn run(x: u32, y: u32) u32 { const p=x*y; return p+x; }");
+    const swapped = Revision.fromZig("fn run(x: u32, y: u32) u32 { const p=x*y; return p+y; }");
+    var a = try identity.Capture.init(allocator, .standard, left, &.{&declarations});
+    defer a.deinit();
+    var b = try identity.Capture.init(allocator, .standard, equivalent, &.{&declarations});
+    defer b.deinit();
+    var c = try identity.Capture.init(allocator, .standard, swapped, &.{&declarations});
+    defer c.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &a.identity.digest, &b.identity.digest));
+    try std.testing.expectEqual(a.identity.resume_digest.?, b.identity.resume_digest.?);
+    try std.testing.expect(!std.mem.eql(u8, &a.identity.resume_digest.?, &c.identity.resume_digest.?));
+
+    var session = identity.IdentitySession.init(.secure);
+    const first = try session.register(allocator, io, .standard, left);
+    const second = try session.register(allocator, io, .standard, equivalent);
+    try std.testing.expectEqual(first.resume_digest.?, second.resume_digest.?);
+    try std.testing.expect(!std.mem.eql(u8, &first.digest, &second.digest));
+    try std.testing.expectError(error.InvalidSource, session.register(allocator, io, .standard, Revision.fromZig("fn run() void { _ = @src(); }")));
+    try std.testing.expectEqual(2, session.next_ordinal);
+}
+
+test "opaque callback sources cannot claim captures or a resume digest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const declarations: Container = .{ .record = &.{} };
+    const opaque_source: Revision = .{ .source = "function bound() { [  native\u{00a0}code  ] }", .resume_source = "claimed shape" };
+    try std.testing.expectError(error.InvalidSource, identity.Capture.init(allocator, .standard, opaque_source, &.{&declarations}));
+    var session = identity.IdentitySession.init(.secure);
+    const registered = try session.register(allocator, io, .standard, opaque_source);
+    try std.testing.expectEqual(null, registered.resume_digest);
+    try std.testing.expectEqual(identity.Algorithm.@"sha256-source-ephemeral/v4", registered.algorithm);
+}

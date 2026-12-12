@@ -3,6 +3,7 @@ const std = @import("std");
 
 const incremental = @import("crypto/incremental.zig");
 pub const host = @import("crypto/host.zig");
+pub const WebCrypto = @import("crypto/web_crypto.zig");
 pub const monotonic = @import("crypto/monotonic.zig");
 pub const identity = @import("crypto/identity.zig");
 pub const Sha256 = @import("crypto/sha256.zig");
@@ -196,6 +197,7 @@ test {
     _ = incremental;
     _ = identity;
     _ = host;
+    _ = WebCrypto;
     _ = monotonic;
     _ = Sha256;
 }
