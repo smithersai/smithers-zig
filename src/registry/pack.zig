@@ -68,6 +68,8 @@ pub const Access = struct {
     /// An absent leaf may be reported only after proving the applicable
     /// authority. Escaping, denied and unreadable paths carry typed failures.
     source: *const fn (?*anyopaque, Allocator, Io, []const u8, []const u8) file_service.Error!file_service.Kind,
+    /// Read an exact pack-relative file under current authority.
+    read_body: ?*const fn (?*anyopaque, Allocator, Io, []const u8, []const u8, usize) file_service.Error!?[]u8 = null,
 };
 
 /// Uses an operator-owned, canonical native directory and its same per-file
@@ -76,7 +78,7 @@ pub const ScopedAccess = struct {
     pinned: *scope.Scope,
 
     pub fn service(self: *ScopedAccess) Access {
-        return .{ .context = self, .root = root, .read_manifest = manifest, .source = source };
+        return .{ .context = self, .root = root, .read_manifest = manifest, .source = source, .read_body = body };
     }
 
     fn root(context: ?*anyopaque, allocator: Allocator, io: Io, label: []const u8) file_service.Error!void {
@@ -87,10 +89,15 @@ pub const ScopedAccess = struct {
     }
 
     fn manifest(context: ?*anyopaque, allocator: Allocator, io: Io, label: []const u8, limit: usize) file_service.Error!?[]u8 {
+        return body(context, allocator, io, label, manifest_name, limit);
+    }
+
+    fn body(context: ?*anyopaque, allocator: Allocator, io: Io, label: []const u8, relative: []const u8, limit: usize) file_service.Error!?[]u8 {
         const self: *ScopedAccess = @ptrCast(@alignCast(context orelse return error.PermissionDenied));
+        if (!validRelative(relative)) return error.InvalidModulePath;
         try root(context, allocator, io, label);
         const fs = self.pinned.service();
-        return fs.read(fs.context, allocator, io, manifest_name, limit);
+        return fs.read(fs.context, allocator, io, relative, limit);
     }
 
     fn source(context: ?*anyopaque, allocator: Allocator, io: Io, label: []const u8, relative: []const u8) file_service.Error!file_service.Kind {
@@ -265,10 +272,47 @@ pub fn sources(allocator: Allocator, io: Io, pack: *const Installed, access: Acc
 pub const Scan = struct { pack: *const Installed, entries: []const Json, warnings: []const registry.Warning };
 pub const Config = struct { pack: *const Installed, access: Access };
 
+/// The actual scanner inputs of a row, independent of its serialized provenance.
+pub const Binding = struct {
+    pack_root: []const u8,
+    source_root: []const u8,
+    source_name: []const u8,
+    access: Access,
+
+    pub fn read(binding: Binding, allocator: Allocator, io: Io, path: []const u8, limit: usize) file_service.Error![]u8 {
+        const read_body = binding.access.read_body orelse return error.PermissionDenied;
+        const source_path = relativeUnder(binding.pack_root, binding.source_root) orelse return error.InvalidModulePath;
+        const relative = relativeUnder(binding.pack_root, path) orelse return error.InvalidModulePath;
+        if (!inside(binding.source_root, path)) return error.InvalidModulePath;
+        try binding.checkSource(allocator, io, source_path);
+        const bytes = (try read_body(binding.access.context, allocator, io, binding.pack_root, relative, limit)) orelse return error.ModuleFileUnreadable;
+        errdefer allocator.free(bytes);
+        if (bytes.len > limit) return error.ModuleFileTooLarge;
+        try binding.checkSource(allocator, io, source_path);
+        return bytes;
+    }
+
+    fn checkSource(binding: Binding, allocator: Allocator, io: Io, relative: []const u8) file_service.Error!void {
+        const access = binding.access;
+        try access.root(access.context, allocator, io, binding.pack_root);
+        if (try access.source(access.context, allocator, io, binding.pack_root, relative) != .directory)
+            return error.ModuleFileUnreadable;
+    }
+};
+
+pub const BoundScan = struct { catalog: registry.SourceScan, bindings: []const Binding };
+
 /// The discovery service must keep the supplied confinement root in force
 /// through enumeration and reads. The scoped access proof is checked around
 /// every scan. Returned entries and diagnostics are owned by the caller arena.
 pub fn scan(allocator: Allocator, io: Io, packs: []const Config, runtime_version: []const u8, lockfile_root: ?[]const u8, discovery: registry.Discovery) HostError!Result(registry.SourceScan) {
+    return switch (try scanBound(allocator, io, packs, runtime_version, lockfile_root, discovery)) {
+        .ok => |bound| .{ .ok = bound.catalog },
+        .failure => |refusal| .{ .failure = refusal },
+    };
+}
+
+pub fn scanBound(allocator: Allocator, io: Io, packs: []const Config, runtime_version: []const u8, lockfile_root: ?[]const u8, discovery: registry.Discovery) HostError!Result(BoundScan) {
     for (packs) |config| {
         try io.checkCancel();
         switch (try checkCompatible(allocator, config.pack, runtime_version)) {
@@ -277,19 +321,33 @@ pub fn scan(allocator: Allocator, io: Io, packs: []const Config, runtime_version
         }
     }
     const scanned = try allocator.alloc(Scan, packs.len);
-    for (packs, scanned) |config, *slot| {
+    const bindings = try allocator.alloc([]const Binding, packs.len);
+    for (packs, scanned, bindings) |config, *slot, *origins| {
         var pack_entries: std.ArrayList(Json) = .empty;
+        var pack_bindings: std.ArrayList(Binding) = .empty;
         var warnings: std.ArrayList(registry.Warning) = .empty;
         try warnings.appendSlice(allocator, config.pack.warnings);
         const roots = switch (try sources(allocator, io, config.pack, config.access)) {
             .ok => |directories| directories,
             .failure => |refusal| return .{ .failure = refusal },
         };
+        if (roots.len == 0) {
+            // `sources` still validates an empty manifest's root syntax.
+            const boundary = canonicalRoot(allocator, config.pack.dir) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPack => return .{ .failure = try scanFailure(allocator, config.pack, config.pack.dir, err) },
+            };
+            config.access.root(config.access.context, allocator, io, boundary) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |host| return host,
+                else => return .{ .failure = try scanFailure(allocator, config.pack, boundary, err) },
+            };
+        }
         for (roots) |declared| {
             var source = declared;
             source.lockfile_root = lockfile_root;
             const boundary = source.confinement_root.?;
-            const relative = source.root[boundary.len + @as(usize, if (boundary.len == 1) 0 else 1) ..];
+            const origin: Binding = .{ .pack_root = boundary, .source_root = source.root, .source_name = source.name, .access = config.access };
+            const relative = relativeUnder(boundary, source.root) orelse return .{ .failure = try scanFailure(allocator, config.pack, source.root, error.InvalidDescriptor) };
             prove(allocator, io, config.access, boundary, relative) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |host| return host,
                 else => return .{ .failure = try scanFailure(allocator, config.pack, source.root, err) },
@@ -298,7 +356,7 @@ pub fn scan(allocator: Allocator, io: Io, packs: []const Config, runtime_version
                 error.OutOfMemory, error.Canceled => |host| return host,
                 else => return .{ .failure = try scanFailure(allocator, config.pack, source.root, err) },
             };
-            prove(allocator, io, config.access, boundary, relative) catch |err| switch (err) {
+            origin.checkSource(allocator, io, relative) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |host| return host,
                 else => return .{ .failure = try scanFailure(allocator, config.pack, source.root, err) },
             };
@@ -307,11 +365,13 @@ pub fn scan(allocator: Allocator, io: Io, packs: []const Config, runtime_version
                     return .{ .failure = try scanFailure(allocator, config.pack, source.root, error.InvalidDescriptor) };
             }
             try pack_entries.appendSlice(allocator, found.entries);
+            try pack_bindings.appendNTimes(allocator, origin, found.entries.len);
             try warnings.appendSlice(allocator, found.warnings);
         }
         slot.* = .{ .pack = config.pack, .entries = pack_entries.items, .warnings = warnings.items };
+        origins.* = pack_bindings.items;
     }
-    const merged = merge(allocator, scanned) catch |err| switch (err) {
+    const merged = mergeInternal(allocator, scanned, bindings) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = try failure(allocator, .invalid_pack, "make", "", err, "pack scan returned an invalid descriptor") },
     };
@@ -321,13 +381,18 @@ pub fn scan(allocator: Allocator, io: Io, packs: []const Config, runtime_version
 
 /// Inputs and result share the caller arena, except copied diagnostics and pack identities.
 pub fn merge(allocator: Allocator, scans: []const Scan) (Allocator.Error || error{InvalidDescriptor})!registry.SourceScan {
+    return (try mergeInternal(allocator, scans, null)).catalog;
+}
+
+fn mergeInternal(allocator: Allocator, scans: []const Scan, bindings: ?[]const []const Binding) (Allocator.Error || error{InvalidDescriptor})!BoundScan {
     const Selected = struct { path: []const u8, pack: *const Installed };
     var kept: std.StringHashMapUnmanaged(Selected) = .empty;
     defer kept.deinit(allocator);
     var entries: std.ArrayList(Json) = .empty;
+    var selected_bindings: std.ArrayList(Binding) = .empty;
     var warnings: std.ArrayList(registry.Warning) = .empty;
     for ([_]Origin{ .local, .installed }) |origin| {
-        for (scans) |item| {
+        for (scans, 0..) |item, scan_index| {
             if (item.pack.origin != origin) continue;
             for (item.warnings) |notice| try warnings.append(allocator, .{
                 .code = notice.code,
@@ -335,7 +400,7 @@ pub fn merge(allocator: Allocator, scans: []const Scan) (Allocator.Error || erro
                 .name = if (notice.name) |name| try allocator.dupe(u8, name) else null,
                 .message = try allocator.dupe(u8, notice.message),
             });
-            for (item.entries) |value| {
+            for (item.entries, 0..) |value, entry_index| {
                 const name = registry.descriptor.requiredString(value, "name") catch return error.InvalidDescriptor;
                 const path = registry.descriptor.requiredString(value, "path") catch return error.InvalidDescriptor;
                 if (kept.get(name)) |existing| {
@@ -353,10 +418,11 @@ pub fn merge(allocator: Allocator, scans: []const Scan) (Allocator.Error || erro
                 }
                 try kept.put(allocator, name, .{ .path = path, .pack = item.pack });
                 try entries.append(allocator, try attribute(allocator, value, item.pack));
+                if (bindings) |origins| try selected_bindings.append(allocator, origins[scan_index][entry_index]);
             }
         }
     }
-    return .{ .entries = entries.items, .warnings = warnings.items };
+    return .{ .catalog = .{ .entries = entries.items, .warnings = warnings.items }, .bindings = selected_bindings.items };
 }
 
 pub fn attribute(allocator: Allocator, value: Json, pack: *const Installed) (Allocator.Error || error{InvalidDescriptor})!Json {
@@ -411,9 +477,14 @@ fn scopedDescriptor(allocator: Allocator, source: registry.Source, value: Json) 
 }
 
 fn inside(root: []const u8, path: []const u8) bool {
-    if (std.mem.eql(u8, root, "/")) return path.len > 1 and path[0] == '/' and validRelative(path[1..]);
-    return path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/' and
-        validRelative(path[root.len + 1 ..]);
+    return relativeUnder(root, path) != null;
+}
+
+fn relativeUnder(root: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, root, "/")) return if (path.len > 1 and path[0] == '/' and validRelative(path[1..])) path[1..] else null;
+    if (path.len <= root.len or !std.mem.startsWith(u8, path, root) or path[root.len] != '/') return null;
+    const relative = path[root.len + 1 ..];
+    return if (validRelative(relative)) relative else null;
 }
 
 fn prove(allocator: Allocator, io: Io, access: Access, root: []const u8, relative: []const u8) file_service.Error!void {

@@ -21,9 +21,11 @@ pub const module_projector = @import("registry/module_projector.zig");
 pub const module_projector_files = @import("registry/module_projector_files.zig");
 pub const local_module = @import("registry/local_module.zig");
 pub const pack = @import("registry/pack.zig");
+const pack_registry = @import("registry/pack_registry.zig");
 pub const module_resolver_files = @import("registry/module_resolver_files.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
+pub const PackConfig = pack_registry.Config;
 pub const DiscoveryError = Allocator.Error || std.Io.Cancelable || error{ RootMissing, ReadFailed, InvalidRoot, LimitExceeded, Unknown };
 pub const RegistryError = Allocator.Error || std.Io.Cancelable || error{
     NotFound,
@@ -139,6 +141,7 @@ const Snapshot = struct {
     warnings: []Warning = &.{},
     by_name: std.StringHashMapUnmanaged(usize) = .empty,
     lockfile_scopes: std.StringHashMapUnmanaged(LockfileScope) = .empty,
+    pack_scopes: std.StringHashMapUnmanaged(pack.Binding) = .empty,
     has_lockfile_sources: bool = false,
     visible: []Descriptor = &.{},
 
@@ -190,6 +193,7 @@ pub const Registry = struct {
     refresh_gate: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     active: ?*Snapshot = null,
+    packs: ?pack_registry.Owned = null,
 
     pub const service_id = "flows/registry/Registry";
 
@@ -199,10 +203,21 @@ pub const Registry = struct {
         return registry;
     }
 
+    /// The registry owns the selected pack metadata and borrows the access,
+    /// discovery and reader services for its lifetime.
+    pub fn initWithPacks(allocator: Allocator, io: std.Io, digest: crypto.Digest, scanner: Discovery, reader: BodyReader, ordered: []const Source, config: PackConfig) RegistryFailure!Registry {
+        var registry: Registry = .{ .allocator = allocator, .io = io, .digest = digest, .discovery = scanner, .reader = reader };
+        registry.packs = try pack_registry.Owned.init(allocator, config);
+        errdefer if (registry.packs) |*cohort| cohort.deinit();
+        try registry.refresh(ordered);
+        return registry;
+    }
+
     /// Caller must stop refreshes before destroying the registry. Outstanding
     /// views retain their snapshots and may be released later.
     pub fn deinit(registry: *Registry) void {
         if (registry.active) |snapshot| snapshot.release();
+        if (registry.packs) |*cohort| cohort.deinit();
         registry.* = undefined;
     }
 
@@ -230,10 +245,7 @@ pub const Registry = struct {
         const snapshot = try registry.allocator.create(Snapshot);
         snapshot.* = .{ .arena = .init(registry.allocator) };
         errdefer snapshot.release();
-        const owned = snapshot.arena.allocator();
-        var results: std.ArrayList(Descriptor) = .empty;
-        var filtered: std.ArrayList(Descriptor) = .empty;
-        var notices: std.ArrayList(Warning) = .empty;
+        var fold: Fold = .{ .snapshot = snapshot };
         for (sources) |source| {
             var scratch: std.heap.ArenaAllocator = .init(registry.allocator);
             defer scratch.deinit();
@@ -241,75 +253,72 @@ pub const Registry = struct {
                 error.RootMissing => if (source.optional_root) continue else return err,
                 else => return err,
             };
-            for (batch.warnings) |notice| try notices.append(owned, .{
-                .code = notice.code,
-                .path = try owned.dupe(u8, notice.path),
-                .name = if (notice.name) |name| try owned.dupe(u8, name) else null,
-                .message = try owned.dupe(u8, notice.message),
-            });
-            const lockfile_scope = if (source.lockfile_root) |root| struct { absolute: []const u8, locator: []const u8 }{
-                .locator = try discovery.lockfileLocator(owned, source.root, root),
-                .absolute = try owned.dupe(u8, root),
-            } else null;
-            if (lockfile_scope != null) snapshot.has_lockfile_sources = true;
-            for (batch.entries) |item| {
-                const name = try descriptor.requiredString(item, "name");
-                if (snapshot.by_name.contains(name)) {
-                    if (source.system) return error.SystemCollision;
-                    try notices.append(owned, .{
-                        .code = .duplicate_name,
-                        .path = try owned.dupe(u8, try descriptor.requiredString(item, "path")),
-                        .name = try owned.dupe(u8, name),
-                        .message = "Duplicate flow name; keeping the first entry",
-                    });
-                    continue;
-                }
-                const entry = try Descriptor.admit(owned, item);
-                if (lockfile_scope) |scope| {
-                    const recorded = (try descriptor.lockfileIdentity(entry.value)) orelse return error.InvalidDescriptor;
-                    if (!std.mem.eql(u8, entry.root, source.root) or !std.mem.eql(u8, entry.source, source.name) or
-                        !std.mem.eql(u8, recorded.root, scope.locator)) return error.InvalidDescriptor;
-                    try snapshot.lockfile_scopes.put(owned, entry.name, .{
-                        .absolute = scope.absolute,
-                        .locator = scope.locator,
-                        .digest = recorded.digest,
-                    });
-                }
-                try snapshot.by_name.put(owned, entry.name, results.items.len);
-                try results.append(owned, entry);
-                if (entry.model_invocable) try filtered.append(owned, entry);
+            try fold.appendWarnings(batch.warnings);
+            const lock = try fold.lockfile(source.name, source.root, source.lockfile_root);
+            for (batch.entries) |item| try fold.append(item, source.system, lock, null);
+        }
+        if (registry.packs) |cohort| {
+            var scratch: std.heap.ArenaAllocator = .init(registry.allocator);
+            defer scratch.deinit();
+            const config = cohort.config;
+            const bound = switch (try pack.scanBound(scratch.allocator(), registry.io, config.installed, config.runtime_version, config.lockfile_root, registry.discovery)) {
+                .ok => |batch| batch,
+                .failure => |refusal| return refusal.typed(),
+            };
+            try fold.appendWarnings(bound.catalog.warnings);
+            var lock: ?Fold.Lockfile = null;
+            for (bound.catalog.entries, bound.bindings) |entry, binding| {
+                if (config.lockfile_root != null and (lock == null or
+                    !std.mem.eql(u8, lock.?.root, binding.source_root) or !std.mem.eql(u8, lock.?.source, binding.source_name)))
+                    lock = try fold.lockfile(binding.source_name, binding.source_root, config.lockfile_root);
+                try fold.append(entry, false, lock, binding);
             }
         }
-        snapshot.entries = results.items;
-        snapshot.warnings = notices.items;
-        snapshot.visible = filtered.items;
+        snapshot.entries = fold.entries.items;
+        snapshot.warnings = fold.warnings.items;
+        snapshot.visible = fold.visible.items;
         return snapshot;
     }
 
     pub fn loadBody(registry: *const Registry, allocator: Allocator, entry: Descriptor, expected_execution: ?[64]u8) RegistryError!Body {
         const pinned = entry.content_digest orelse return error.BodyUnavailable;
-        if (expected_execution) |expected| {
-            const actual = (try entry.executionDigest(allocator, registry.digest)) orelse return error.ExecutionChanged;
-            if (!std.mem.eql(u8, &actual, &expected)) return error.ExecutionChanged;
+        var current = try @constCast(registry).view();
+        defer current.deinit();
+        var trusted = entry;
+        if (registry.packs != null) {
+            trusted = (current.get(entry.name) catch return error.BodyUnavailable).*;
+            if (!sameBodyLocation(entry, trusted) or entry.body_kind != trusted.body_kind or
+                !std.meta.eql(entry.content_digest, trusted.content_digest)) return error.BodyUnavailable;
         }
-        try registry.verifyLockfiles(allocator, entry);
-        const bytes = try registry.reader.read(registry.reader.context, allocator, registry.io, entry.root, entry.body_path, max_entry_bytes);
+        if (expected_execution != null or registry.packs != null) {
+            const actual = (try entry.executionDigest(allocator, registry.digest)) orelse return error.ExecutionChanged;
+            if (expected_execution) |expected| if (!std.mem.eql(u8, &actual, &expected)) return error.ExecutionChanged;
+            if (registry.packs != null) {
+                const active = (try trusted.executionDigest(allocator, registry.digest)) orelse return error.BodyUnavailable;
+                if (!std.mem.eql(u8, &actual, &active)) return error.BodyUnavailable;
+            }
+        }
+        try registry.verifyLockfiles(allocator, current, trusted);
+        const bytes = if (current.snapshot.pack_scopes.get(trusted.name)) |binding|
+            binding.read(allocator, registry.io, trusted.body_path, max_entry_bytes) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |host| return host,
+                else => return error.BodyUnavailable,
+            }
+        else
+            try registry.reader.read(registry.reader.context, allocator, registry.io, trusted.root, trusted.body_path, max_entry_bytes);
         errdefer allocator.free(bytes);
         if (bytes.len > max_entry_bytes) return error.BodyUnavailable;
         const actual = registry.digest.digest(bytes) catch return error.DigestFailed;
         if (!std.mem.eql(u8, &actual, &pinned)) return error.BodyUnavailable;
-        return .{ .bytes = bytes, .kind = entry.body_kind };
+        return .{ .bytes = bytes, .kind = trusted.body_kind };
     }
 
-    fn verifyLockfiles(registry: *const Registry, allocator: Allocator, entry: Descriptor) RegistryError!void {
+    fn verifyLockfiles(registry: *const Registry, allocator: Allocator, current: View, entry: Descriptor) RegistryError!void {
         const recorded = try descriptor.lockfileIdentity(entry.value);
-        var current = try @constCast(registry).view();
-        defer current.deinit();
         if (current.snapshot.has_lockfile_sources) {
             // An undiscovered alias cannot bypass a configured lockfile scope.
             const trusted = current.get(entry.name) catch return error.BodyUnavailable;
-            if (!std.mem.eql(u8, entry.root, trusted.root) or !std.mem.eql(u8, entry.source, trusted.source) or
-                !std.mem.eql(u8, entry.path, trusted.path) or !std.mem.eql(u8, entry.body_path, trusted.body_path)) return error.BodyUnavailable;
+            if (!sameBodyLocation(entry, trusted.*)) return error.BodyUnavailable;
         }
         const scope = current.snapshot.lockfile_scopes.get(entry.name) orelse {
             if (recorded != null) return error.BodyUnavailable;
@@ -323,6 +332,84 @@ pub const Registry = struct {
             else => return error.BodyUnavailable,
         };
         if (!std.mem.eql(u8, &measured, &locked.digest)) return error.BodyUnavailable;
+    }
+};
+
+fn sameBodyLocation(left: Descriptor, right: Descriptor) bool {
+    return std.mem.eql(u8, left.root, right.root) and std.mem.eql(u8, left.source, right.source) and
+        std.mem.eql(u8, left.path, right.path) and std.mem.eql(u8, left.body_path, right.body_path);
+}
+
+const Fold = struct {
+    const Lockfile = struct { source: []const u8, root: []const u8, absolute: []const u8, locator: []const u8 };
+
+    snapshot: *Snapshot,
+    entries: std.ArrayList(Descriptor) = .empty,
+    warnings: std.ArrayList(Warning) = .empty,
+    visible: std.ArrayList(Descriptor) = .empty,
+    systems: std.ArrayList(bool) = .empty,
+
+    fn lockfile(fold: *Fold, source: []const u8, root: []const u8, absolute: ?[]const u8) DiscoveryError!?Lockfile {
+        const scope = absolute orelse return null;
+        const owned = fold.snapshot.arena.allocator();
+        fold.snapshot.has_lockfile_sources = true;
+        return .{
+            .source = source,
+            .root = root,
+            .absolute = try owned.dupe(u8, scope),
+            .locator = try discovery.lockfileLocator(owned, root, scope),
+        };
+    }
+
+    fn appendWarnings(fold: *Fold, warnings: []const Warning) Allocator.Error!void {
+        const owned = fold.snapshot.arena.allocator();
+        for (warnings) |warning| try fold.warnings.append(owned, try pack_registry.duplicateWarning(owned, warning));
+    }
+
+    fn append(fold: *Fold, value: Json, system: bool, lock: ?Lockfile, binding: ?pack.Binding) RegistryError!void {
+        const snapshot = fold.snapshot;
+        const owned = snapshot.arena.allocator();
+        const name = try descriptor.requiredString(value, "name");
+        if (snapshot.by_name.get(name)) |offset| {
+            if (system) return error.SystemCollision;
+            const winner = fold.entries.items[offset];
+            try fold.warnings.append(owned, .{
+                .code = .duplicate_name,
+                .path = try owned.dupe(u8, try descriptor.requiredString(value, "path")),
+                .name = winner.name,
+                .message = if (fold.systems.items[offset])
+                    try std.fmt.allocPrint(owned, "Flow name \"{s}\" belongs to the system namespace; keeping the system flow from \"{s}\"", .{ name, winner.path })
+                else
+                    try std.fmt.allocPrint(owned, "Duplicate flow name \"{s}\"; keeping first entry from \"{s}\"", .{ name, winner.path }),
+            });
+            return;
+        }
+        const entry = try Descriptor.admit(owned, value);
+        if (lock) |scope| {
+            const recorded = (try descriptor.lockfileIdentity(entry.value)) orelse return error.InvalidDescriptor;
+            if (!std.mem.eql(u8, entry.root, scope.root) or !std.mem.eql(u8, entry.source, scope.source) or
+                !std.mem.eql(u8, recorded.root, scope.locator)) return error.InvalidDescriptor;
+            try snapshot.lockfile_scopes.put(owned, entry.name, .{
+                .absolute = scope.absolute,
+                .locator = scope.locator,
+                .digest = recorded.digest,
+            });
+        }
+        if (binding) |origin| {
+            if (!std.mem.eql(u8, entry.root, origin.source_root) or !std.mem.eql(u8, entry.source, origin.source_name))
+                return error.InvalidDescriptor;
+            if (lock == null and (try descriptor.lockfileIdentity(entry.value)) != null) return error.InvalidDescriptor;
+            try snapshot.pack_scopes.put(owned, entry.name, .{
+                .pack_root = try owned.dupe(u8, origin.pack_root),
+                .source_root = entry.root,
+                .source_name = entry.source,
+                .access = origin.access,
+            });
+        }
+        try snapshot.by_name.put(owned, entry.name, fold.entries.items.len);
+        try fold.entries.append(owned, entry);
+        try fold.systems.append(owned, system);
+        if (entry.model_invocable) try fold.visible.append(owned, entry);
     }
 };
 
@@ -348,6 +435,7 @@ test {
     _ = module_projector_files;
     _ = pack;
     _ = @import("registry/lockfile_scope_conformance.zig");
+    _ = @import("registry/pack_registry_conformance.zig");
 }
 
 test "registry keeps source order, refuses system collisions, and leaves old views usable" {
