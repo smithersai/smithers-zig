@@ -241,6 +241,15 @@ const Operation = struct {
 
 pub const Delegation = struct { run_id: []const u8, sequence: u64, at_ms: u64, consent: ?u64 };
 
+pub const Uptake = enum { resuming, unknown };
+
+pub const Executor = struct {
+    context: ?*anyopaque,
+    /// After admission commits, takes up the exact outstanding sequence only.
+    /// Returns resuming once the executor has durably taken responsibility.
+    take: *const fn (?*anyopaque, Allocator, Io, []const u8, u64) (Error || error{PersistenceError})!Uptake,
+};
+
 pub const Inbox = struct {
     writer: *database.DurableWriter,
 
@@ -262,6 +271,21 @@ pub const Inbox = struct {
         var op: Clear = .{ .id = id, .sequence = sequence };
         try inbox.writer.write(.{ .context = &op, .run = Clear.run });
         return op.cleared;
+    }
+
+    /// A hosting executor may re-enter the writer. Run it after admission and
+    /// preserve any newer delegation that arrives during uptake.
+    pub fn offer(inbox: Inbox, arena: Allocator, io: Io, executor: Executor, id: []const u8, sequence: u64) (Error || error{PersistenceError})!Uptake {
+        try io.checkCancel();
+        if (sequence == 0 or sequence > protocol.max_safe_integer or !identifier(id)) return error.PersistenceError;
+        const uptake = try executor.take(executor.context, arena, io, id, sequence);
+        if (uptake == .resuming) {
+            _ = inbox.clear(id, sequence) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |host| return host,
+                else => return error.PersistenceError,
+            };
+        }
+        return uptake;
     }
 };
 

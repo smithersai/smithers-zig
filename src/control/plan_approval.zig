@@ -71,6 +71,7 @@ pub const Node = struct {
     context: ?*anyopaque = null,
     /// The host binds the request and digest to the exact persisted wait attempt.
     matches: *const fn (?*anyopaque, Allocator, Io, run_store.Waiting, authority.NodeTarget) authority.Error!bool,
+    executor: ?resume_run.Executor = null,
 };
 
 pub const SqliteService = struct {
@@ -164,6 +165,16 @@ pub const SqliteService = struct {
             .fingerprint = identity.fingerprint,
         };
         writer.write(.{ .context = &change, .run = Operation.apply }) catch |err| return hostOrPersistence(err);
+        if (change.delegation) |sequence| {
+            const node = store.node orelse return persistence();
+            if (node.executor) |executor| {
+                const inbox: resume_run.Inbox = .{ .writer = writer };
+                _ = inbox.offer(arena, io, executor, request.target.Node.run_id, sequence) catch |err| switch (err) {
+                    error.PersistenceError => return .{ .fail = .{ .PersistenceError = "take up a resume delegation" } },
+                    else => |host| return host,
+                };
+            }
+        }
         return change.result orelse persistence();
     }
 };
@@ -177,10 +188,12 @@ const Operation = struct {
     key: []const u8,
     fingerprint: []const u8,
     result: ?Result = null,
+    delegation: ?u64 = null,
 
     fn apply(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
         const change: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         change.result = null;
+        change.delegation = null;
         const address = Address.of(change.request.target);
         var flow: Flow = .{ .tx = tx, .address = address, .node = change.store.node };
         const lookup: authority.FlowLookup = .{ .context = &flow, .flow = Flow.find };
@@ -349,6 +362,7 @@ const Operation = struct {
             const sequence = try sql.nextSequence(tx, "resume");
             try sql.recordResume(tx, run, sequence, change.request.principal.stamped_at, null);
             try change.emit(tx, run, "control.run.resumed", try project(arena, .{ .runId = run, .delegationSequence = sequence }));
+            change.delegation = sequence;
         }
         const receipt = try project(arena, .{ ._tag = "Accepted", .receiptId = change.input.key, .runId = address.run });
         const count = try tx.execute(

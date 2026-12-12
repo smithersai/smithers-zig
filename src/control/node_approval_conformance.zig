@@ -8,14 +8,20 @@ const json = @import("../rpc/json.zig");
 const protocol = @import("protocol.zig");
 const resume_run = @import("resume.zig");
 const runs = @import("../run_store.zig");
+const sql = @import("mutation_sql.zig");
 
 const Fixture = struct {
+    const Mode = enum { fail, resuming, replaced };
+
     io: std.Io,
     arena: std.mem.Allocator,
     store: *const approval.SqliteService,
     target: authority.NodeTarget,
     result: ?approval.SqliteService.Registration = null,
     pin: ?[]const u8 = "drifted",
+    mode: Mode = .fail,
+    offered: usize = 0,
+    offered_sequence: u64 = 0,
 
     fn register(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
         const fixture: *Fixture = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
@@ -41,6 +47,35 @@ const Fixture = struct {
 
     fn repair(_: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
         _ = try tx.execute("DROP TRIGGER reject_approval_resume", &.{}, null);
+    }
+
+    fn publishNewer(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        const fixture: *Fixture = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        const newer = try sql.nextSequence(tx, "resume");
+        if (newer <= fixture.offered_sequence) return error.Constraint;
+        try sql.recordResume(tx, fixture.target.run_id, newer, 1000, 12);
+    }
+
+    fn take(context: ?*anyopaque, arena: std.mem.Allocator, _: std.Io, id: []const u8, sequence: u64) (resume_run.Error || error{PersistenceError})!resume_run.Uptake {
+        const fixture: *Fixture = @ptrCast(@alignCast(context orelse return error.PersistenceError));
+        const writer = fixture.store.history.writer;
+        fixture.offered += 1;
+        fixture.offered_sequence = sequence;
+        const inbox: resume_run.Inbox = .{ .writer = writer };
+        const pending = inbox.pending(arena, sequence - 1, 1) catch return error.PersistenceError;
+        if (pending.len != 1 or pending[0].sequence != sequence or !std.mem.eql(u8, pending[0].run_id, id)) return error.PersistenceError;
+        writer.write(.{ .context = fixture, .run = register }) catch return error.PersistenceError;
+        if (fixture.result.? != .resolved or
+            !std.mem.eql(u8, json.field(fixture.result.?.resolved.object, "_tag") catch return error.PersistenceError, "Approved"))
+            return error.PersistenceError;
+        switch (fixture.mode) {
+            .fail => return error.PersistenceError,
+            .resuming => return .resuming,
+            .replaced => {
+                writer.write(.{ .context = fixture, .run = publishNewer }) catch return error.PersistenceError;
+                return .resuming;
+            },
+        }
     }
 };
 
@@ -160,4 +195,46 @@ pub fn verify(allocator: std.mem.Allocator, io: std.Io, store: runs.RunStore, hi
     try std.testing.expectEqual(.activated, try store.claimAndOwn(id, parked.row().snapshot, owner, 200, null));
     try std.testing.expectEqual(.transitioned, try store.transitionOwned(id, owner, .completed, null, .any));
     try std.testing.expectEqualStrings("Terminal", try json.field((try port.decide(port.context, arena, io, vote)).receipt.object, "_tag"));
+
+    var hosted = decisions;
+    hosted.node.?.executor = .{ .context = &fixture, .take = Fixture.take };
+    fixture.store = &hosted;
+    const hosted_port = hosted.service();
+    for ([_]Fixture.Mode{ .fail, .resuming, .replaced }, 204..) |mode, sequence| {
+        fixture.mode = mode;
+        const run_id = try std.fmt.allocPrint(arena, "hosted-node-{s}", .{@tagName(mode)});
+        try store.createLaunched(run_id, state, .{ .sequence = sequence, .actor = launcher, .review = review });
+        try std.testing.expectEqual(.activated, try store.claimAndOwn(run_id, .{}, owner, 200, null));
+        try std.testing.expectEqual(.transitioned, try store.parkOwned(run_id, owner, null, .any, .{ .reason = "approval", .request = request, .token = digest }));
+        var fields = payload.object;
+        var target = fields.get("target").?.object;
+        try target.put(arena, "runId", .{ .string = run_id });
+        try fields.put(arena, "target", .{ .object = target });
+        try fields.put(arena, "idempotencyKey", .{ .string = run_id });
+        const approved = try approval.Input.decode(arena, .{ .object = fields }, .{ .actor = person, .stamped_at = 1 }, .approved);
+        fixture.target = approved.request.target.Node;
+        try history.writer.write(invoke);
+        try std.testing.expect(fixture.result.? == .pending);
+        const calls = fixture.offered;
+        const decision = try hosted_port.decide(hosted_port.context, arena, io, approved);
+        if (mode == .fail) {
+            try std.testing.expectEqualStrings("take up a resume delegation", decision.fail.PersistenceError);
+        } else {
+            try std.testing.expectEqualStrings("Accepted", try json.field(decision.receipt.object, "_tag"));
+        }
+        try std.testing.expectEqual(calls + 1, fixture.offered);
+        const repeated = (try hosted_port.decide(hosted_port.context, arena, io, approved)).receipt.object;
+        try std.testing.expectEqualStrings("AlreadyApplied", try json.field(repeated, "_tag"));
+        try std.testing.expectEqual(calls + 1, fixture.offered);
+        const outstanding = try inbox.pending(arena, fixture.offered_sequence - 1, 10);
+        switch (mode) {
+            .fail => try std.testing.expectEqual(fixture.offered_sequence, outstanding[0].sequence),
+            .resuming => try std.testing.expectEqual(@as(usize, 0), outstanding.len),
+            .replaced => {
+                try std.testing.expectEqual(fixture.offered_sequence + 1, outstanding[0].sequence);
+                try std.testing.expectEqual(@as(?u64, 12), outstanding[0].consent);
+            },
+        }
+        if (outstanding.len != 0) try std.testing.expect(try inbox.clear(run_id, outstanding[0].sequence));
+    }
 }
