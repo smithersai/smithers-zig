@@ -1,7 +1,9 @@
 //! std.http delivery for the model proxy. The listener owns each connection.
 const std = @import("std");
+const observation = @import("../model/proxy_observation.zig");
 const proxy = @import("../model/proxy_server.zig");
 const wire = @import("../model/proxy_wire.zig");
+const trace = @import("../observability/http_trace.zig");
 
 const Io = std.Io;
 const Http = std.http;
@@ -12,22 +14,29 @@ const Request = Http.Server.Request;
 pub fn serve(options: proxy.Options, allocator: std.mem.Allocator, io: Io, request: *Request) proxy.Error!u16 {
     var connection: Connection = .{ .request = request };
     var request_id: ?[]const u8 = null;
+    var ambiguous_id = false;
+    var trace_headers: trace.Decoder = .{};
     var headers = request.iterateHeaders();
     while (headers.next()) |header| {
+        trace_headers.add(header);
         if (std.ascii.eqlIgnoreCase(header.name, wire.request_id_header)) {
-            if (request_id == null) {
-                request_id = header.value;
-            } else {
-                // Repeated correlation headers are not a single opaque token.
-                request_id = null;
-                break;
-            }
+            if (request_id != null) ambiguous_id = true;
+            request_id = header.value;
         }
     }
-    return proxy.serve(options, allocator, io, .{
+    const parent = if (trace_headers.decode()) |remote| remote.context else null;
+    var configured = options;
+    var http = if (options.observations) |services|
+        if (services.parent == null) observation.HttpSpan.begin(services, io, .server, parent, request.head.method) else null
+    else
+        null;
+    defer if (http) |*span| span.finish();
+    if (http) |*span| configured.observations.?.parent = span.span.current();
+    const result = proxy.serve(configured, allocator, io, .{
         .context = &connection,
         .method = request.head.method,
-        .request_id = request_id,
+        .request_id = if (ambiguous_id) null else request_id,
+        .trace_parent = parent,
         .content_length = request.head.content_length,
         .read = Connection.read,
     }, .{
@@ -37,6 +46,15 @@ pub fn serve(options: proxy.Options, allocator: std.mem.Allocator, io: Io, reque
         .heartbeat = Connection.heartbeat,
         .finish = Connection.finish,
     });
+    if (http) |*span| {
+        span.status = connection.status;
+        if (result) |_| {
+            span.outcome = .success;
+        } else |err| {
+            span.outcome = if (err == error.Canceled) .interrupted else .failed;
+        }
+    }
+    return result;
 }
 
 const Connection = struct {
@@ -44,6 +62,7 @@ const Connection = struct {
     input: ?*Io.Reader = null,
     input_buffer: [8192]u8 = undefined,
     output: ?Http.BodyWriter = null,
+    status: ?u16 = null,
 
     fn read(pointer: ?*anyopaque, io: Io, buffer: []u8) (Io.Cancelable || error{ModelProxyRead})!usize {
         const connection: *Connection = @ptrCast(@alignCast(pointer.?));
@@ -82,6 +101,7 @@ const Connection = struct {
             .extra_headers = headers[0..head.headers.len],
             .transfer_encoding = if (version == .@"HTTP/1.0") .none else null,
         } }) catch return writeFailure(io);
+        connection.status = head.status;
         try flush(&connection.output.?, io);
     }
 

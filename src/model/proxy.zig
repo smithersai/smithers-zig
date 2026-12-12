@@ -2,9 +2,11 @@
 const std = @import("std");
 const endpoint = @import("endpoint.zig");
 const failure = @import("failure.zig");
+const observations = @import("proxy_observation.zig");
 const proxy_wire = @import("proxy_wire.zig");
 const requests = @import("request.zig");
 const route = @import("route.zig");
+const timing = @import("timing.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -102,6 +104,8 @@ pub const Client = struct {
     permission: route.Permission,
     base_url: ?[]const u8 = null,
     credentials: ?Credentials = null,
+    observations: ?observations.Services = null,
+    clock: timing.Clock = .realtime,
     ids: IdSource = .{},
     max_request_bytes: usize = requests.default_max_body_bytes,
     max_response_line_bytes: usize = proxy_wire.max_line_bytes,
@@ -114,11 +118,33 @@ pub const Client = struct {
 
     fn stream(pointer: ?*anyopaque, output: Allocator, io: Io, input: Json, sink: route.EventSink, alive: ?route.Liveness) anyerror!?failure.ModelError {
         const client: *const Client = @ptrCast(@alignCast(pointer.?));
+        const started = if (client.observations != null) client.clock.now(client.clock.context, io) else 0;
         const id = try client.ids.mint(io);
+        var observed = observations.Call.begin(client.observations, .client, &id, null, null, client.clock, io, started);
+        defer observed.finish(output);
+        const answer = client.exchange(output, io, input, sink, alive, &observed);
+        if (answer) |result| {
+            if (result) |err| {
+                observed.code = err.code;
+                observed.error_tag = failure.ModelError.tag;
+                if (observed.outcome == null) observed.outcome = .failed;
+            } else observed.outcome = .success;
+        } else |err| {
+            if (observed.outcome == null and err != error.Canceled) {
+                observed.outcome = .failed;
+                observed.code = .unknown;
+                observed.error_tag = "defect";
+            }
+        }
+        return answer;
+    }
+
+    fn exchange(client: *const Client, output: Allocator, io: Io, input: Json, sink: route.EventSink, alive: ?route.Liveness, observed: *observations.Call) anyerror!?failure.ModelError {
+        const id = observed.request_id;
         var prepared = prepare(output, client.url, input, client.max_request_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidProxyEndpoint => return refusal(output, &id, .invalid_request, "Endpoint URL could not be parsed."),
-            error.InvalidRequest, error.RequestTooLarge => return refusal(output, &id, .invalid_request, "The request could not be encoded."),
+            error.InvalidProxyEndpoint => return refusal(output, id, .invalid_request, "Endpoint URL could not be parsed."),
+            error.InvalidRequest, error.RequestTooLarge => return refusal(output, id, .invalid_request, "The request could not be encoded."),
         };
         defer prepared.deinit();
         const arena = prepared.arena.allocator();
@@ -126,60 +152,85 @@ pub const Client = struct {
         if (std.Uri.parse(client.url)) |_| {
             request.url = try resolve(arena, relative_validation_base, client.url);
         } else |_| {
-            const base = client.base_url orelse return refusal(output, &id, .invalid_request, "The endpoint needs an HTTP origin.");
+            const base = client.base_url orelse return refusal(output, id, .invalid_request, "The endpoint needs an HTTP origin.");
             request.url = resolve(arena, base, client.url) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return refusal(output, &id, .invalid_request, "Endpoint URL could not be parsed."),
+                else => return refusal(output, id, .invalid_request, "Endpoint URL could not be parsed."),
             };
         }
+        // The supplied JSON remains alive for the whole client call.
+        observed.model_id = input.object.get("modelId").?.string;
         try client.permission.check(client.permission.context, io, request.modelId, request.url);
         const trusted = if (client.credentials) |credentials|
             try credentials.headers(credentials.context, arena, io, request)
         else
             &.{};
+        const trace_managed = if (client.observations) |services| services.tracer != null else false;
         for (trusted) |header| {
-            if (!route.validHeader(header) or route.transportHeader(header.name) or reservedHeader(header.name))
-                return refusal(output, &id, .invalid_request, "A model proxy request header is invalid.");
+            if (!route.validHeader(header) or route.transportHeader(header.name) or reservedHeader(header.name) or
+                (trace_managed and std.ascii.eqlIgnoreCase(header.name, "traceparent")))
+                return refusal(output, id, .invalid_request, "A model proxy request header is invalid.");
         }
-        request.publicHeaders = &.{ public_headers[0], public_headers[1], .{ .name = proxy_wire.request_id_header, .value = &id } };
+        var http = if (client.observations) |services| observations.HttpSpan.begin(services, io, .client, observed.context(), .POST) else null;
+        defer if (http) |*span| span.finish();
+        const propagation = observed.propagation(if (http) |*span| span.span.current() else null);
+        var headers: [4]route.Header = .{ public_headers[0], public_headers[1], .{ .name = proxy_wire.request_id_header, .value = id }, undefined };
+        if (propagation) |*encoded| headers[3] = .{ .name = "traceparent", .value = &encoded.traceparent };
+        request.publicHeaders = headers[0..if (propagation == null) 3 else 4];
         const timeout: Io.Timeout = if (client.response_start.nanoseconds == 0) .none else .{
             .duration = .{ .clock = .awake, .raw = client.response_start },
         };
-        const response = client.transport.send(client.transport.context, io, .{ .public = request, .signed = trusted }, timeout) catch |err| switch (err) {
-            error.Transport, error.CallTimeout => return refusal(output, &id, .transport, "The model host could not be reached."),
-            else => return err,
+        const response = client.transport.send(client.transport.context, io, .{ .public = request, .signed = trusted }, timeout) catch |err| {
+            if (http) |*span| span.outcome = if (err == error.Canceled) .interrupted else .failed;
+            return switch (err) {
+                error.Transport, error.CallTimeout => refusal(output, id, .transport, "The model host could not be reached."),
+                else => return err,
+            };
         };
         defer response.close(response.context, io);
-        if (response.status < 200 or response.status >= 300) return try statusFailure(output, arena, io, response, &id);
+        if (http) |*span| {
+            span.status = response.status;
+            span.outcome = .success;
+            span.finish();
+            http = null;
+        }
+        observed.status = response.status;
+        if (response.status < 200 or response.status >= 300) {
+            observed.outcome = if (response.status < 500) .refused else .failed;
+            return try statusFailure(output, arena, io, response, id);
+        }
 
-        var relay: Relay = .{ .sink = sink };
+        var relay: Relay = .{ .sink = sink, .observed = observed };
         var decoder = proxy_wire.Decoder.init(arena, client.max_response_line_bytes);
         defer decoder.deinit();
         var buffer: [8192]u8 = undefined;
         while (decoder.terminal == null) {
             const count = response.read(response.context, io, &buffer, .none) catch |err| switch (err) {
-                error.Transport, error.CallTimeout => return refusal(output, &id, .transport, "The model stream broke."),
+                error.Transport, error.CallTimeout => return refusal(output, id, .transport, "The model stream broke."),
                 else => return err,
             };
             if (count == 0) break;
-            if (count > buffer.len) return refusal(output, &id, .transport, "The model stream broke.");
+            if (count > buffer.len) return refusal(output, id, .transport, "The model stream broke.");
             if (alive) |beat| try beat.beat(beat.context, io);
             decoder.feed(buffer[0..count], .{ .context = &relay, .receive = Relay.receive }) catch |err| {
-                if (relay.err) |cause| return cause;
+                if (relay.err) |cause| {
+                    observed.outcome = .interrupted;
+                    return cause;
+                }
                 return switch (err) {
-                    error.ProxyLineTooLarge => refusal(output, &id, .invalid_provider_output, "The model host sent an oversized line."),
-                    error.InvalidProxyLine => refusal(output, &id, .invalid_provider_output, "The model host sent an unreadable line."),
+                    error.ProxyLineTooLarge => refusal(output, id, .invalid_provider_output, "The model host sent an oversized line."),
+                    error.InvalidProxyLine => refusal(output, id, .invalid_provider_output, "The model host sent an unreadable line."),
                     else => return err,
                 };
             };
         }
-        const terminal = decoder.finish() catch return refusal(output, &id, .transport, "The model stream ended before it finished.");
+        const terminal = decoder.finish() catch return refusal(output, id, .transport, "The model stream ended before it finished.");
         switch (terminal) {
             .end => return null,
             .failure => |err| {
                 const source = if (err.resetSource) |text| try output.dupe(u8, text) else null;
                 errdefer if (source) |text| output.free(text);
-                var result = (try refusal(output, &id, err.code, err.message)).?;
+                var result = (try refusal(output, id, err.code, err.message)).?;
                 result.resetSource = source;
                 result.retryAfterMillis = err.retryAfterMillis;
                 result.resetAtEpochMillis = err.resetAtEpochMillis;
@@ -192,10 +243,12 @@ pub const Client = struct {
 
 const Relay = struct {
     sink: route.EventSink,
+    observed: *observations.Call,
     err: ?anyerror = null,
 
     fn receive(pointer: ?*anyopaque, event: route.ModelEvent) anyerror!void {
         const relay: *Relay = @ptrCast(@alignCast(pointer.?));
+        relay.observed.event(event);
         relay.sink.receive(relay.sink.context, event) catch |err| {
             relay.err = err;
             return err;

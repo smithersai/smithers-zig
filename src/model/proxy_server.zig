@@ -2,7 +2,9 @@
 const std = @import("std");
 const failure = @import("failure.zig");
 const faults = @import("../flow_fault.zig");
+const gen_ai = @import("gen_ai_trace.zig");
 const proxy = @import("proxy.zig");
+const observation = @import("proxy_observation.zig");
 const route = @import("route.zig");
 const request = @import("request.zig");
 const timing = @import("timing.zig");
@@ -73,6 +75,7 @@ pub const Incoming = struct {
     context: ?*anyopaque,
     method: std.http.Method,
     request_id: ?[]const u8 = null,
+    trace_parent: ?observation.Context = null,
     content_length: ?u64 = null,
     read: *const fn (?*anyopaque, Io, []u8) (Io.Cancelable || error{ModelProxyRead})!usize,
 };
@@ -95,12 +98,14 @@ pub const Options = struct {
     max_body_bytes: usize = request.default_max_body_bytes,
     clock: timing.Clock = .realtime,
     ids: proxy.IdSource = .{},
+    observations: ?observation.Services = null,
 };
 
 /// The host owns the request authority and chooses the entire provider call.
 /// Once admitted and started, a call runs its meter once before its terminal
 /// line. A client disconnect leaves the last metered usage available to it.
 pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming, output: Output) Error!u16 {
+    const started = if (options.observations != null) options.clock.now(options.clock.context, io) else 0;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -108,45 +113,53 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
     const minted = if (identifier == null) try mint(options.ids, io) else undefined;
     const request_id = if (identifier) |accepted| try scratch.dupe(u8, accepted) else &minted;
     const invocation_id = try mint(options.ids, io);
-    if (incoming.method != .POST) return reject(scratch, io, output, request_id, .{
+    var observed = observation.Call.begin(options.observations, .server, request_id, &invocation_id, incoming.trace_parent, options.clock, io, started);
+    defer observed.finish(allocator);
+    if (incoming.method != .POST) return reject(scratch, io, output, &observed, .invalid, .{
         .status = 405,
         .message = "Send a POST request.",
         .code = .invalid_request,
     });
     var body: std.ArrayList(u8) = .empty;
     if (incoming.content_length) |length| {
-        if (length > options.max_body_bytes) return tooLarge(scratch, io, output, request_id, options.max_body_bytes);
+        if (length > options.max_body_bytes) return tooLarge(scratch, io, output, &observed, options.max_body_bytes);
     }
     var chunk: [8192]u8 = undefined;
     while (true) {
         const count = incoming.read(incoming.context, io, &chunk) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.ModelProxyRead => return malformed(scratch, io, output, request_id),
+            error.ModelProxyRead => return malformed(scratch, io, output, &observed),
         };
         if (count == 0) break;
-        if (count > chunk.len) return malformed(scratch, io, output, request_id);
-        if (count > options.max_body_bytes - body.items.len) return tooLarge(scratch, io, output, request_id, options.max_body_bytes);
+        if (count > chunk.len) return malformed(scratch, io, output, &observed);
+        if (count > options.max_body_bytes - body.items.len) return tooLarge(scratch, io, output, &observed, options.max_body_bytes);
         try body.appendSlice(scratch, chunk[0..count]);
     }
+    observed.request_bytes = body.items.len;
     const decoded = request.read(scratch, body.items, options.max_body_bytes, .model) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.RequestTooLarge => return tooLarge(scratch, io, output, request_id, options.max_body_bytes),
-        error.InvalidRequest => return malformed(scratch, io, output, request_id),
+        error.RequestTooLarge => return tooLarge(scratch, io, output, &observed, options.max_body_bytes),
+        error.InvalidRequest => return malformed(scratch, io, output, &observed),
     };
     defer decoded.deinit();
     const admission: Admission = .{ .requestId = request_id, .invocationId = &invocation_id, .requestBytes = body.items.len };
     const decision = options.prepare(options.context, scratch, io, decoded.value, admission) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.OutOfMemory => return error.OutOfMemory,
-        else => return hostFailed(scratch, io, output, request_id),
+        else => return hostFailed(scratch, io, output, &observed),
     };
     const prepared = switch (decision) {
         .accepted => |accepted| accepted,
-        .refused => |refusal| return reject(scratch, io, output, request_id, refusal),
+        .refused => |refusal| return reject(scratch, io, output, &observed, .refused, refusal),
     };
-    if (prepared.request != .object) return hostFailed(scratch, io, output, request_id);
-    const model_id = prepared.request.object.get("modelId") orelse return hostFailed(scratch, io, output, request_id);
-    if (model_id != .string) return hostFailed(scratch, io, output, request_id);
+    if (prepared.request != .object) return hostFailed(scratch, io, output, &observed);
+    const model_id = prepared.request.object.get("modelId") orelse return hostFailed(scratch, io, output, &observed);
+    if (model_id != .string) return hostFailed(scratch, io, output, &observed);
+    if (options.observations != null) {
+        observed.model_id = try scratch.dupe(u8, model_id.string);
+        observed.provider = try scratch.dupe(u8, prepared.model.provider_name);
+    }
+    observed.status = 200;
 
     try output.begin(output.context, io, .{ .status = 200, .headers = &.{
         .{ .name = "content-type", .value = wire.content_type },
@@ -154,7 +167,18 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
         .{ .name = "x-content-type-options", .value = "nosniff" },
         .{ .name = wire.request_id_header, .value = request_id },
     } });
-    var stream: Stream = .{ .allocator = allocator, .io = io, .output = output, .clock = options.clock };
+    var model_span = if (options.observations) |sink|
+        gen_ai.Call.start(sink, io, options.clock, observed.context(), model_id.string, prepared.model.provider_name)
+    else
+        null;
+    var stream: Stream = .{
+        .allocator = allocator,
+        .io = io,
+        .output = output,
+        .clock = options.clock,
+        .observed = &observed,
+        .model_span = if (model_span) |*span| span else null,
+    };
     var ended: End = .{
         .requestId = request_id,
         .invocationId = &invocation_id,
@@ -167,8 +191,8 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
         .context = &stream,
         .receive = Stream.receive,
     }, .{ .context = &stream, .beat = Stream.beat });
-    ended.usage = stream.usage;
-    ended.produced = stream.produced;
+    ended.usage = observed.usage;
+    ended.produced = observed.produced;
     var terminal: wire.Terminal = .end;
     var interrupted: ?Error = stream.disconnect;
     if (call) |result| {
@@ -176,6 +200,7 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
             ended.outcome = .failed;
             ended.errorCode = err.code;
             ended.httpStatus = err.httpStatus;
+            observed.error_tag = failure.ModelError.tag;
             terminal = .{ .failure = .fromFailure(err) };
         }
     } else |err| switch (err) {
@@ -185,6 +210,7 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
         else => {
             ended.outcome = .failed;
             ended.errorCode = .unknown;
+            observed.error_tag = "defect";
             terminal = .{ .failure = .fromFailure(null) };
         },
     }
@@ -192,13 +218,26 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
         ended.outcome = .interrupted;
         ended.errorCode = null;
         ended.httpStatus = null;
+        observed.error_tag = null;
     }
+    observed.outcome = switch (ended.outcome) {
+        .success => .success,
+        .failed => .failed,
+        .interrupted => .interrupted,
+    };
+    observed.code = ended.errorCode;
+    if (model_span) |*span| span.finish(observed.outcome.?, observed.code);
     if (options.on_end) |meter| {
         const previous = io.swapCancelProtection(.blocked);
         const metered = meter(options.context, io, ended);
         _ = io.swapCancelProtection(previous);
         metered catch {
-            if (interrupted == null) terminal = .{ .failure = .fromFailure(null) };
+            if (interrupted == null) {
+                observed.outcome = .failed;
+                observed.code = .unknown;
+                observed.error_tag = "defect";
+                terminal = .{ .failure = .fromFailure(null) };
+            }
         };
     }
     if (interrupted) |err| return err;
@@ -219,20 +258,17 @@ const Stream = struct {
     io: Io,
     output: Output,
     clock: timing.Clock,
+    observed: *observation.Call,
+    model_span: ?*gen_ai.Call,
     latest: ?i64 = null,
-    usage: route.Usage = .{},
-    produced: bool = false,
     disconnect: ?Error = null,
 
     fn receive(pointer: ?*anyopaque, event: route.ModelEvent) anyerror!void {
         const stream: *Stream = @ptrCast(@alignCast(pointer.?));
         if (stream.disconnect) |err| return err;
         stream.latest = stream.clock.now(stream.clock.context, stream.io);
-        switch (event) {
-            .retry => stream.usage = .{},
-            .usage => |usage| stream.usage = stream.usage.merge(usage),
-            else => stream.produced = true,
-        }
+        stream.observed.event(event);
+        if (stream.model_span) |span| span.event(stream.allocator, event);
         var line: std.Io.Writer.Allocating = .init(stream.allocator);
         defer line.deinit();
         try wire.writeEvent(stream.allocator, &line.writer, event);
@@ -264,22 +300,28 @@ fn mint(source: proxy.IdSource, io: Io) Error![32]u8 {
     };
 }
 
-fn hostFailed(allocator: Allocator, io: Io, output: Output, id: []const u8) Error!u16 {
-    return reject(allocator, io, output, id, .{ .status = 500, .code = .unknown, .message = "The model host failed." });
+fn hostFailed(allocator: Allocator, io: Io, output: Output, observed: *observation.Call) Error!u16 {
+    observed.error_tag = "defect";
+    return reject(allocator, io, output, observed, .failed, .{ .status = 500, .code = .unknown, .message = "The model host failed." });
 }
 
-fn malformed(allocator: Allocator, io: Io, output: Output, id: []const u8) Error!u16 {
-    return reject(allocator, io, output, id, .{ .status = 400, .code = .invalid_request, .message = "Send a JSON ModelRequest." });
+fn malformed(allocator: Allocator, io: Io, output: Output, observed: *observation.Call) Error!u16 {
+    return reject(allocator, io, output, observed, .invalid, .{ .status = 400, .code = .invalid_request, .message = "Send a JSON ModelRequest." });
 }
 
-fn tooLarge(allocator: Allocator, io: Io, output: Output, id: []const u8, max_bytes: usize) Error!u16 {
+fn tooLarge(allocator: Allocator, io: Io, output: Output, observed: *observation.Call, max_bytes: usize) Error!u16 {
     var buffer: [64]u8 = undefined;
     const message = std.fmt.bufPrint(&buffer, "Send at most {d} bytes.", .{max_bytes}) catch return error.ModelProxyWrite;
-    return reject(allocator, io, output, id, .{ .status = 413, .code = .invalid_request, .message = message });
+    return reject(allocator, io, output, observed, .invalid, .{ .status = 413, .code = .invalid_request, .message = message });
 }
 
-fn reject(allocator: Allocator, io: Io, output: Output, id: []const u8, refusal: Refusal) Error!u16 {
-    const admitted = Refusal.init(refusal.status, refusal.message, refusal.code) catch return hostFailed(allocator, io, output, id);
+fn reject(allocator: Allocator, io: Io, output: Output, observed: *observation.Call, outcome: observation.Outcome, refusal: Refusal) Error!u16 {
+    const admitted = Refusal.init(refusal.status, refusal.message, refusal.code) catch return hostFailed(allocator, io, output, observed);
+    const code = try admitted.modelErrorCode(allocator);
+    observed.status = admitted.status;
+    observed.outcome = outcome;
+    observed.code = code;
+    const id = observed.request_id;
     const headers = [_]route.Header{
         .{ .name = "content-type", .value = "application/json" },
         .{ .name = "cache-control", .value = "no-store" },
@@ -289,7 +331,7 @@ fn reject(allocator: Allocator, io: Io, output: Output, id: []const u8, refusal:
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
     wire.writeErrorBody(allocator, &body.writer, .{
-        .code = try admitted.modelErrorCode(allocator),
+        .code = code,
         .message = admitted.message,
         .requestId = id,
     }) catch |err| switch (err) {
