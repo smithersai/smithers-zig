@@ -6,6 +6,7 @@ const kernel = @import("../kernel.zig");
 const filesystem = @import("filesystem.zig");
 const metadata = @import("metadata.zig");
 const process_io = @import("process_io.zig");
+const process_ledger = @import("process_ledger.zig");
 const publication = @import("publication.zig");
 
 const Allocator = std.mem.Allocator;
@@ -36,6 +37,7 @@ pub const TrustedProcess = struct {
     grants: kernel.GrantStore,
     program: Program,
     port: Port = .native,
+    tracker: ?process_ledger.Tracker = null,
 
     /// Exposes the raw host slot. Kernel.Host.spawn requires a separate
     /// filesystem and network confinement implementation.
@@ -83,7 +85,7 @@ pub const TrustedProcess = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
-        }, command, deadline);
+        }, command, deadline, process.tracker);
     }
 
     fn validate(process: TrustedProcess, command: kernel.Command) Error!void {
@@ -120,7 +122,7 @@ pub const TrustedProcess = struct {
     fn dispatch(context: ?*anyopaque, allocator: Allocator, io: Io, target: kernel.Target, command: kernel.Command) kernel.HostError!std.process.RunResult {
         const process: *const TrustedProcess = @ptrCast(@alignCast(context orelse return error.InvalidResource));
         return process.runResolved(allocator, io, target, command) catch |err| switch (err) {
-            error.NotFound, error.SpawnFailed, error.CleanupFailed => error.HostUnavailable,
+            error.NotFound, error.SpawnFailed, error.CleanupFailed, error.ProcessIdentityUnavailable, error.ProcessLedgerWriteFailed => error.HostUnavailable,
             error.TimedOut => error.ResourceLimit,
             inline else => |host_error| host_error,
         };

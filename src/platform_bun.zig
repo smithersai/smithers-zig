@@ -15,6 +15,8 @@ pub const TrustedProcess = node.TrustedProcess;
 pub const ProcessProgram = node.ProcessProgram;
 pub const ProcessPort = node.ProcessPort;
 pub const ProcessError = node.ProcessError;
+pub const process_ledger = node.process_ledger;
+pub const process_recovery = node.process_recovery;
 
 test {
     _ = @import("platform_bun/conformance.zig");

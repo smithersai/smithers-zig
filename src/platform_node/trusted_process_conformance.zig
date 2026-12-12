@@ -4,6 +4,8 @@ const node = @import("../platform_node.zig");
 const bun = @import("../platform_bun.zig");
 const capability = @import("../capability.zig");
 const kernel = @import("../kernel.zig");
+const journal = @import("../journal.zig");
+const ledger = node.process_ledger;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -135,7 +137,7 @@ test "trusted process separately bounds stdout and stderr and retains a nonzero 
     try std.testing.expect(std.mem.indexOf(u8, failed.stderr, "smithers-fixture-missing") != null);
 }
 
-test "trusted process carries a deadline past output EOF and reaps its direct child after cancellation" {
+test "trusted process records timeout and cancellation only after reaping its direct child" {
     if (comptime !supported) return error.SkipZigTest;
     const Tracked = struct {
         fixture: Dir,
@@ -143,6 +145,18 @@ test "trusted process carries a deadline past output EOF and reaps its direct ch
         started: Io.Event = .unset,
         polls: usize = 0,
         reaped: bool = false,
+        claims: u8 = 0,
+
+        fn now(_: ?*anyopaque, _: Io) i64 {
+            return 1_800_000_000_101;
+        }
+
+        fn birth(context: ?*anyopaque, _: Allocator, _: Io, child: *const Child) ledger.Error!ledger.Birth {
+            const tracked: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidProcessRecord));
+            if (child.id == null) return error.ProcessIdentityUnavailable;
+            tracked.claims += 1;
+            return @splat(tracked.claims);
+        }
 
         fn spawn(context: ?*anyopaque, run_allocator: Allocator, run_io: Io, options: std.process.SpawnOptions) node.ProcessError!Child {
             const tracked: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidResource));
@@ -177,6 +191,10 @@ test "trusted process carries a deadline past output EOF and reaps its direct ch
             try native.reap(native.context, run_io, child);
             tracked.reaped = child.id == null and child.stdout == null and child.stderr == null;
         }
+
+        fn refuseAppend(_: *anyopaque, _: Io, _: journal.PreparedAppend, _: journal.Fence, _: journal.Fingerprint) journal.JournalError!journal.DurableReceipt {
+            return error.SinkFailed;
+        }
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -189,6 +207,9 @@ test "trusted process carries a deadline past output EOF and reaps its direct ch
     var ceiling = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.CapabilityPattern.init(.@"*", "**")});
     defer ceiling.deinit();
     var tracked: Tracked = .{ .fixture = tmp.dir, .ended_pipes = true };
+    var memory: journal.MemoryStore = .init(allocator);
+    defer memory.deinit();
+    const log: journal.Journal = .{ .io = io, .store = memory.store(), .redactor = .structural, .digest = .standard };
     const argv = &.{ sleep_exe, "30" };
     const direct: node.TrustedProcess = .{
         .root = &root,
@@ -196,6 +217,11 @@ test "trusted process carries a deadline past output EOF and reaps its direct ch
         .grants = .{ .context = null, .check = allow },
         .program = .{ .argv = argv },
         .port = .{ .context = &tracked, .spawn = Tracked.spawn, .poll = Tracked.poll, .reap = Tracked.reap },
+        .tracker = .{
+            .ledger = .{ .journal = log, .options = .{ .host_id = "tracked", .owner_pid = 1, .incarnation = "previous" } },
+            .claim = .{ .context = &tracked, .birth = Tracked.birth },
+            .clock = .{ .now = Tracked.now },
+        },
     };
     var request = command(argv);
     request.timeout.duration.raw = .fromMilliseconds(500);
@@ -209,6 +235,29 @@ test "trusted process carries a deadline past output EOF and reaps its direct ch
     defer if (task.cancel(io)) |result| freeResult(result) else |_| {};
     try tracked.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
     try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(tracked.reaped);
+    try std.testing.expectEqual(2, tracked.claims);
+    var page = try log.entries(allocator, .{ .run_id = "flows.host:tracked", .limit = 8 });
+    defer page.deinit();
+    try std.testing.expectEqual(4, page.entries.len);
+    for (page.entries, 0..) |row, index| {
+        try std.testing.expectEqualStrings(if (index % 2 == 0) "flows.host.process-spawned.v1" else "flows.host.process-exited.v1", row.event_type);
+        try std.testing.expect(std.mem.indexOf(u8, row.payload_json, "1800000000101") != null);
+        try std.testing.expect(std.mem.indexOf(u8, row.payload_json, "\"30\"") == null);
+    }
+    var successor = direct.tracker.?.ledger;
+    successor.options.incarnation = "next";
+    var orphaned = try successor.orphans(allocator, io);
+    defer orphaned.deinit();
+    try std.testing.expectEqual(0, orphaned.items.len);
+
+    var refused = direct;
+    var fault = log.store.vtable.*;
+    fault.append = Tracked.refuseAppend;
+    refused.tracker.?.ledger.journal.store.vtable = &fault;
+    tracked.reaped = false;
+    tracked.started = .unset;
+    try std.testing.expectError(error.ProcessLedgerWriteFailed, refused.run(allocator, io, request));
     try std.testing.expect(tracked.reaped);
 }
 

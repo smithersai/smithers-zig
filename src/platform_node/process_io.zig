@@ -2,13 +2,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const kernel = @import("../kernel.zig");
+const ledger = @import("process_ledger.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const File = Io.File;
 const Child = std.process.Child;
 
-pub const Error = kernel.HostError || error{ NotFound, SpawnFailed, TimedOut, CleanupFailed };
+pub const Error = kernel.HostError || error{ NotFound, SpawnFailed, TimedOut, CleanupFailed, ProcessIdentityUnavailable, ProcessLedgerWriteFailed };
 
 pub const Port = struct {
     context: ?*anyopaque,
@@ -21,27 +22,57 @@ pub const Port = struct {
     pub const native: Port = .{ .context = null, .spawn = spawnNative, .poll = pollNative, .reap = reapNative };
 };
 
-pub fn run(allocator: Allocator, io: Io, port: Port, spawn: std.process.SpawnOptions, command: kernel.Command, deadline: Io.Clock.Timestamp) Error!std.process.RunResult {
+pub fn run(allocator: Allocator, io: Io, port: Port, spawn: std.process.SpawnOptions, command: kernel.Command, deadline: Io.Clock.Timestamp, tracker: ?ledger.Tracker) Error!std.process.RunResult {
     try checkDeadline(io, deadline);
+    var tracked: ?ledger.Record = null;
     var child = acquire: {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        break :acquire try port.spawn(port.context, allocator, io, spawn);
+        const started = if (tracker) |tracking| tracking.startedAt(io) else 0;
+        var child = try port.spawn(port.context, allocator, io, spawn);
+        if (tracker) |tracking| {
+            tracked = tracking.acquire(allocator, io, &child, command.argv[0], started) catch |err| {
+                try reapOwned(port, io, &child);
+                return trackingError(err);
+            };
+        }
+        break :acquire child;
     };
-    const result = capture(allocator, io, port, &child, command, deadline);
+    var terminal = false;
+    const result = capture(allocator, io, port, &child, command, deadline, &terminal);
     errdefer if (result) |complete| {
         allocator.free(complete.stdout);
         allocator.free(complete.stderr);
     } else |_| {};
-    if (child.id != null) {
+    if (child.id != null or (terminal and tracked != null)) {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try port.reap(port.context, io, &child);
+        if (child.id != null) {
+            try reapOwned(port, io, &child);
+            terminal = true;
+        }
+        if (terminal) if (tracked) |record| {
+            tracker.?.ledger.append(allocator, io, record, .exited) catch |err| return trackingError(err);
+        };
     }
     return result;
 }
 
-fn capture(allocator: Allocator, io: Io, port: Port, child: *Child, command: kernel.Command, deadline: Io.Clock.Timestamp) Error!std.process.RunResult {
+fn reapOwned(port: Port, io: Io, child: *Child) Error!void {
+    try port.reap(port.context, io, child);
+    if (child.id != null) return error.CleanupFailed;
+}
+
+fn trackingError(err: ledger.Error) Error {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.ProcessIdentityUnavailable => error.ProcessIdentityUnavailable,
+        else => error.ProcessLedgerWriteFailed,
+    };
+}
+
+fn capture(allocator: Allocator, io: Io, port: Port, child: *Child, command: kernel.Command, deadline: Io.Clock.Timestamp, terminal: *bool) Error!std.process.RunResult {
     const stdout = child.stdout orelse return error.SpawnFailed;
     const stderr = child.stderr orelse return error.SpawnFailed;
     var storage: Io.File.MultiReader.Buffer(2) = undefined;
@@ -64,7 +95,6 @@ fn capture(allocator: Allocator, io: Io, port: Port, child: *Child, command: ker
         error.Canceled => return error.Canceled,
         else => return error.HostUnavailable,
     };
-
     // A command can close both pipes before exiting. The same deadline also
     // covers its wait, and a canceled wait cannot invalidate the owned PID.
     const term = while (true) {
@@ -73,6 +103,8 @@ fn capture(allocator: Allocator, io: Io, port: Port, child: *Child, command: ker
         const remaining = deadline.durationFromNow(io).raw;
         try io.sleep(.fromNanoseconds(@max(0, @min(remaining.nanoseconds, 5 * std.time.ns_per_ms))), .awake);
     };
+    if (child.id != null) return error.CleanupFailed;
+    terminal.* = true;
     const output = try reader.toOwnedSlice(0);
     errdefer allocator.free(output);
     const diagnostics = try reader.toOwnedSlice(1);
