@@ -384,8 +384,9 @@ const EncodedCall = struct {
         if (call.failure) |failure| {
             try writer.objectField("failure");
             try writer.beginObject();
-            inline for (@typeInfo(model_failure.ModelError).@"struct".field_names) |name| {
-                const value = @field(failure, name);
+            const projected = failure.wire();
+            inline for (@typeInfo(model_failure.ModelError.Wire).@"struct".field_names) |name| {
+                const value = @field(projected, name);
                 if (@typeInfo(@TypeOf(value)) == .optional) {
                     if (value) |present| {
                         try writer.objectField(name);

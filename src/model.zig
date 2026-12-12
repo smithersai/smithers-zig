@@ -23,6 +23,7 @@ pub const proxy_server = @import("model/proxy_server.zig");
 pub const proxy_wire = @import("model/proxy_wire.zig");
 pub const rebuild_transport = @import("model/rebuild_transport.zig");
 pub const request = @import("model/request.zig");
+pub const reset_metadata = @import("model/reset_metadata.zig");
 pub const retry = @import("model/retry.zig");
 pub const route = @import("model/route.zig");
 pub const settled_message = @import("model/settled_message.zig");
@@ -55,6 +56,7 @@ test {
     _ = proxy_wire;
     _ = rebuild_transport;
     _ = request;
+    _ = reset_metadata;
     _ = retry;
     _ = route;
     _ = settled_message;

@@ -52,6 +52,8 @@ test "provider transport streams an owned response and closes authenticated redi
                 .redirect => try request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/unavailable" }} }),
                 .success => try request.respond("data: message\n\n", .{ .keep_alive = false, .extra_headers = &.{
                     .{ .name = "retry-after-ms", .value = "19" },
+                    .{ .name = "X-RateLimit-Remaining-Requests", .value = "0" },
+                    .{ .name = "X-RateLimit-Reset-Requests", .value = "1s" },
                     .{ .name = "x-request-id", .value = "public-provider-id" },
                     .{ .name = "x-codex-turn-state", .value = "synthetic-affinity" },
                     .{ .name = "set-cookie", .value = "synthetic-sensitive-response" },
@@ -110,10 +112,12 @@ test "provider transport streams an owned response and closes authenticated redi
         const response = try service.send(service.context, io, request, deadline);
         defer response.close(response.context, io);
         try std.testing.expectEqual(@as(u16, 200), response.status);
-        try std.testing.expectEqual(@as(usize, 3), response.headers.len);
+        try std.testing.expectEqual(@as(usize, 5), response.headers.len);
         try std.testing.expectEqualStrings("19", response.headers[0].value);
-        try std.testing.expectEqualStrings("public-provider-id", response.headers[1].value);
-        try std.testing.expectEqualStrings("synthetic-affinity", response.headers[2].value);
+        try std.testing.expectEqualStrings("0", response.headers[1].value);
+        try std.testing.expectEqualStrings("1s", response.headers[2].value);
+        try std.testing.expectEqualStrings("public-provider-id", response.headers[3].value);
+        try std.testing.expectEqualStrings("synthetic-affinity", response.headers[4].value);
         var buffer: [32]u8 = undefined;
         var length: usize = 0;
         while (length < buffer.len) {

@@ -202,7 +202,7 @@ const Scan = struct {
                 inline else => |payload| try guard.typed(@TypeOf(payload), payload),
             }
         }
-        if (item.failure) |model_error| try guard.typed(failure.ModelError, model_error);
+        if (item.failure) |model_error| try guard.typed(failure.ModelError.Wire, model_error.wire());
 
         var scratch: std.heap.ArenaAllocator = .init(guard.allocator);
         defer scratch.deinit();

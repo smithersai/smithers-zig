@@ -2,6 +2,7 @@
 const std = @import("std");
 const canonical = @import("../canonical.zig");
 const flow_fault = @import("../flow_fault.zig");
+const reset_metadata = @import("reset_metadata.zig");
 
 pub const ModelErrorCode = enum {
     invalid_request,
@@ -56,8 +57,23 @@ pub const ModelError = struct {
     providerCode: ?[]const u8 = null,
     requestId: ?[]const u8 = null,
     httpStatus: ?u16 = null,
+    /// Owned reset path when it was read from a transient provider response.
+    reported_reset_source: ?reset_metadata.Source = null,
 
     pub const tag = "flows/model/ModelError";
+
+    pub const Wire = struct {
+        code: ModelErrorCode,
+        message: []const u8,
+        path: ?[]const u8 = null,
+        retryAfterMillis: ?f64 = null,
+        resetAtEpochMillis: ?f64 = null,
+        resetSource: ?[]const u8 = null,
+        quotaScope: ?QuotaScope = null,
+        providerCode: ?[]const u8 = null,
+        requestId: ?[]const u8 = null,
+        httpStatus: ?u16 = null,
+    };
 
     pub fn retryable(failure: ModelError) bool {
         switch (failure.code) {
@@ -77,12 +93,32 @@ pub const ModelError = struct {
         return faultClass(failure.code);
     }
 
+    pub fn resetSourceText(failure: *const ModelError) ?[]const u8 {
+        if (failure.resetSource) |source| return source;
+        return if (failure.reported_reset_source) |*source| source.text() else null;
+    }
+
+    pub fn wire(failure: *const ModelError) Wire {
+        var result: Wire = undefined;
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| {
+            @field(result, name) = if (comptime std.mem.eql(u8, name, "resetSource")) failure.resetSourceText() else @field(failure, name);
+        }
+        return result;
+    }
+
+    pub fn fromWire(value: Wire) ModelError {
+        var result: ModelError = .{ .code = value.code, .message = value.message };
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| @field(result, name) = @field(value, name);
+        return result;
+    }
+
     pub fn jsonStringify(failure: ModelError, writer: *std.json.Stringify) std.Io.Writer.Error!void {
         try writer.beginObject();
         try writer.objectField("_tag");
         try writer.write(tag);
-        inline for (@typeInfo(ModelError).@"struct".field_names) |name| {
-            const value = @field(failure, name);
+        const projected = failure.wire();
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| {
+            const value = @field(projected, name);
             if (@typeInfo(@TypeOf(value)) == .optional) {
                 if (value) |some| {
                     try writer.objectField(name);

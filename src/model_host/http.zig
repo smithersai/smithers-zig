@@ -2,6 +2,7 @@
 const std = @import("std");
 const route = @import("../model/route.zig");
 const rebuild = @import("../model/rebuild_transport.zig");
+const reset_metadata = @import("../model/reset_metadata.zig");
 const wire_trace = @import("../model/wire_trace.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -174,6 +175,7 @@ const State = struct {
                     break;
                 }
             }
+            if (allowed == null and reset_metadata.isWindowHeader(header.name)) allowed = header.name;
             if (allowed == null) if (model_request.affinity_header) |name| {
                 if (std.ascii.eqlIgnoreCase(header.name, name)) allowed = name;
             };

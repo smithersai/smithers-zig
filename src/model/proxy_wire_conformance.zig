@@ -92,13 +92,14 @@ test "proxy wire retains exact reset evidence while suppressing the provider's f
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     const watch: timing.Timing = .{ .closedMs = 0 };
+    const reset = (try @import("reset_metadata.zig").fromResponse(allocator, &.{.{ .name = "retry-after-ms", .value = "75" }}, "", 25)).?;
     try proxy.writeEvent(allocator, &output.writer, .{ .settle = .{ .stopReason = .stop, .responseId = "\xed\xa0\xbd", .timing = &watch } });
-    try proxy.writeTerminal(allocator, &output.writer, .{ .failure = proxy.ErrorLine.fromFailure(.{
+    try proxy.writeTerminal(allocator, &output.writer, .{ .failure = proxy.ErrorLine.fromFailure(&.{
         .code = .quota_exceeded,
         .message = "secret provider evidence",
         .retryAfterMillis = 75,
         .resetAtEpochMillis = 100,
-        .resetSource = "retry-after-ms",
+        .reported_reset_source = reset.source,
         .quotaScope = .account,
         .httpStatus = 402,
     }) });

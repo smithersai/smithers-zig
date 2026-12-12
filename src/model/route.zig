@@ -6,6 +6,7 @@ const canonical = @import("../canonical.zig");
 const endpoint = @import("endpoint.zig");
 const failure = @import("failure.zig");
 const framing = @import("framing.zig");
+const reset_metadata = @import("reset_metadata.zig");
 const retry = @import("retry.zig");
 const timing = @import("timing.zig");
 const wire_trace = @import("wire_trace.zig");
@@ -404,7 +405,7 @@ pub const Route = struct {
                 defer response.close(response.context, io);
                 var scratch: std.heap.ArenaAllocator = .init(allocator);
                 defer scratch.deinit();
-                break :body try route.readError(scratch.allocator(), io, response, clock.now(clock.context, io));
+                break :body try route.readError(scratch.allocator(), io, request, response, clock);
             } else |err| switch (err) {
                 error.Transport => .{ .code = .transport, .message = "Model transport failed" },
                 error.CallTimeout => .{ .code = .transport, .message = "The provider did not start a response before its deadline" },
@@ -423,8 +424,8 @@ pub const Route = struct {
         }
     }
 
-    fn readError(route: *const Route, allocator: Allocator, io: std.Io, response: Response, now: i64) RuntimeError!failure.ModelError {
-        const buffer = try allocator.alloc(u8, 65_536);
+    fn readError(route: *const Route, allocator: Allocator, io: std.Io, request: Request, response: Response, clock: retry.Clock) RuntimeError!failure.ModelError {
+        const buffer = try allocator.alloc(u8, reset_metadata.max_body_bytes);
         const limit = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromSeconds(5), .clock = .awake });
         var length: usize = 0;
         while (length < buffer.len) {
@@ -436,26 +437,59 @@ pub const Route = struct {
             if (count > buffer.len - length) return error.Transport;
             length += count;
         }
-        const body = buffer[0..length];
+        const now = clock.now(clock.context, io);
+        const raw = if (length == buffer.len) framing.stripIncompleteUtf8Tail(buffer) else buffer[0..length];
+        var decoded: std.ArrayList(u8) = .empty;
+        defer decoded.deinit(allocator);
+        const body = try framing.replaceInvalidText(allocator, &decoded, framing.stripBom(raw));
         const detail: RefusalDetail = if (route.protocol.classify_detail) |classifier|
             try classifier(route.protocol.context, allocator, response.status, body, now)
         else if (route.protocol.classify) |classifier|
             .{ .code = try classifier(route.protocol.context, allocator, response.status, body) }
         else
             .{ .code = try classifyError(allocator, response.status, body) };
-        const reset = retry.hint(headerValue(response.headers, "retry-after-ms"), headerValue(response.headers, "retry-after"), now);
+        const reset = try reset_metadata.fromResponse(allocator, response.headers, body, now);
+        const retry_after = if (reset) |value| value.retry_after orelse if (detail.code == .rate_limited)
+            @max(0, value.at - @as(f64, @floatFromInt(now)))
+        else
+            null else null;
+        var source = if (detail.reset_at_ms == null) if (reset) |value| value.source else null else null;
+        if (source) |*value| if (reflectsCredential(value.text(), request.signed)) {
+            source = null;
+        };
+        const static_source: ?[]const u8 = if (source) |*value| static: {
+            for ([_][]const u8{ "retry-after", "retry-after-ms" }) |name| {
+                if (std.mem.eql(u8, value.text(), name)) break :static name;
+            }
+            break :static null;
+        } else null;
         return .{
             .code = detail.code,
             .httpStatus = response.status,
             .message = "Provider request failed",
             .providerCode = detail.provider_code,
             .quotaScope = detail.quota_scope,
-            .retryAfterMillis = if (reset) |value| @floatFromInt(value.delay) else null,
-            .resetAtEpochMillis = if (detail.reset_at_ms) |epoch| @floatFromInt(epoch) else if (reset) |value| @floatFromInt(value.epoch) else null,
-            .resetSource = if (detail.reset_at_ms != null) null else if (reset) |value| value.source else null,
+            .retryAfterMillis = retry_after,
+            .resetAtEpochMillis = if (detail.reset_at_ms) |epoch| @floatFromInt(epoch) else if (reset) |value| value.at else null,
+            .resetSource = static_source,
+            .reported_reset_source = if (static_source == null) source else null,
         };
     }
 };
+
+fn reflectsCredential(text: []const u8, headers: []const Header) bool {
+    for (headers) |header| {
+        if (!endpoint.isCredentialName(header.name)) continue;
+        if (header.value.len != 0 and std.ascii.findIgnoreCase(text, header.value) != null) return true;
+        var words = std.mem.tokenizeAny(u8, header.value, " \t");
+        if (words.next()) |scheme| {
+            if (std.ascii.eqlIgnoreCase(scheme, "Bearer") or std.ascii.eqlIgnoreCase(scheme, "Basic")) {
+                if (words.next()) |token| if (std.ascii.findIgnoreCase(text, token) != null) return true;
+            }
+        }
+    }
+    return false;
+}
 
 fn runtimeFailure(err: RuntimeError) RuntimeError!?failure.ModelError {
     return switch (err) {
@@ -874,6 +908,9 @@ test "executor closes each failed response and spends only remaining retry budge
         closes: usize = 0,
         events: usize = 0,
         waited: u32 = 0,
+        body: []const u8 = "",
+        offset: usize = 0,
+        headers: []const Header = &.{.{ .name = "Retry-After", .value = "45" }},
 
         fn data(context: ?*anyopaque) *@This() {
             return @ptrCast(@alignCast(context.?));
@@ -915,17 +952,22 @@ test "executor closes each failed response and spends only remaining retry budge
             const state = data(context);
             if (state.sends != state.closes) return error.Transport;
             state.sends += 1;
+            state.offset = 0;
             return .{
                 .context = state,
                 .status = 429,
-                .headers = &.{.{ .name = "Retry-After", .value = "45" }},
+                .headers = state.headers,
                 .read = read,
                 .close = close,
             };
         }
 
-        fn read(_: ?*anyopaque, _: std.Io, _: []u8, _: std.Io.Timeout) RuntimeError!usize {
-            return 0;
+        fn read(context: ?*anyopaque, _: std.Io, buffer: []u8, _: std.Io.Timeout) RuntimeError!usize {
+            const state = data(context);
+            const count = @min(buffer.len, state.body.len - state.offset);
+            @memcpy(buffer[0..count], state.body[state.offset..][0..count]);
+            state.offset += count;
+            return count;
         }
 
         fn close(context: ?*anyopaque, _: std.Io) void {
@@ -939,7 +981,7 @@ test "executor closes each failed response and spends only remaining retry budge
         .sleep = Harness.sleep,
         .random = Harness.entropy,
     };
-    const route: Route = .{
+    var route: Route = .{
         .id = "fixture",
         .provider_name = "fixture",
         .protocol = .{ .context = null, .id = "fixture", .lower = Harness.lower, .start = Harness.start },
@@ -961,8 +1003,34 @@ test "executor closes each failed response and spends only remaining retry budge
     try std.testing.expect(result == .failure);
     try std.testing.expectEqual(failure.ModelErrorCode.rate_limited, result.failure.code);
     try std.testing.expectEqual(@as(?f64, 45_000), result.failure.retryAfterMillis);
+    try std.testing.expectEqualStrings("retry-after", result.failure.resetSourceText().?);
     try std.testing.expectEqual(@as(usize, 2), harness.sends);
     try std.testing.expectEqual(@as(usize, 2), harness.closes);
     try std.testing.expectEqual(@as(usize, 4), harness.events);
     try std.testing.expectEqual(@as(u32, 45_000), harness.waited);
+
+    route.retries.max_retries = 0;
+    harness.headers = &.{
+        .{ .name = "x-ratelimit-remaining-requests", .value = "0" },
+        .{ .name = "x-ratelimit-reset-requests", .value = "3s" },
+    };
+    harness.body = "\xef\xbb\xbf{\"broken\":\"\xff\",\"windows\":[{\"retry_after_ms\":1500.25}]}";
+    const reported = try route.open(allocator, std.testing.io, .{ .public = prepared.wire(), .signed = &.{} }, &watch);
+    try std.testing.expect(reported == .failure);
+    try std.testing.expectEqual(@as(?f64, 1500.25), reported.failure.retryAfterMillis);
+    try std.testing.expectEqual(@as(?f64, 46_600.25), reported.failure.resetAtEpochMillis);
+    try std.testing.expectEqualStrings("body.windows[0].retry_after_ms", reported.failure.resetSourceText().?);
+    const serialized = try std.json.Stringify.valueAlloc(allocator, reported.failure, .{});
+    defer allocator.free(serialized);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "\"resetSource\":\"body.windows[0].retry_after_ms\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "reported_reset_source") == null);
+
+    harness.body = "{\"synthetic-credential\":{\"retry_after_ms\":1.25}}";
+    const hidden = try route.open(allocator, std.testing.io, .{ .public = prepared.wire(), .signed = &.{.{
+        .name = "authorization",
+        .value = "Bearer synthetic-credential",
+    }} }, &watch);
+    try std.testing.expect(hidden == .failure);
+    try std.testing.expectEqual(@as(?f64, 1.25), hidden.failure.retryAfterMillis);
+    try std.testing.expectEqual(null, hidden.failure.resetSourceText());
 }

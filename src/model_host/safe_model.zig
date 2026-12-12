@@ -241,8 +241,9 @@ const State = struct {
         if (safe.requestId) |text| if (state.parts.contains(text)) {
             safe.requestId = null;
         };
-        if (safe.resetSource) |text| if (state.parts.contains(text)) {
+        if (safe.resetSourceText()) |text| if (state.parts.contains(text)) {
             safe.resetSource = null;
+            safe.reported_reset_source = null;
         };
         return safe;
     }

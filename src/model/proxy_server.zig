@@ -194,6 +194,7 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
     ended.usage = observed.usage;
     ended.produced = observed.produced;
     var terminal: wire.Terminal = .end;
+    var terminal_failure: failure.ModelError = undefined;
     var interrupted: ?Error = stream.disconnect;
     if (call) |result| {
         if (result) |err| {
@@ -201,7 +202,8 @@ pub fn serve(options: Options, allocator: Allocator, io: Io, incoming: Incoming,
             ended.errorCode = err.code;
             ended.httpStatus = err.httpStatus;
             observed.error_tag = failure.ModelError.tag;
-            terminal = .{ .failure = .fromFailure(err) };
+            terminal_failure = err;
+            terminal = .{ .failure = .fromFailure(&terminal_failure) };
         }
     } else |err| switch (err) {
         error.Canceled => if (interrupted == null) {

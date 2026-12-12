@@ -10,6 +10,7 @@ pub const Limits = struct {
     max_frame: usize = 16 * 1024 * 1024,
     max_depth: usize = 128,
     max_tokens: usize = 1_000_000,
+    finite_numbers: bool = true,
 };
 
 pub fn preflight(allocator: std.mem.Allocator, text: []const u8, limits: Limits) DecodeError!void {
@@ -26,7 +27,7 @@ pub fn preflight(allocator: std.mem.Allocator, text: []const u8, limits: Limits)
         if (token == .end_of_document) return;
         if (tokens == limits.max_tokens or scanner.stackHeight() > limits.max_depth) return error.ResourceLimit;
         tokens += 1;
-        if (token == .number) {
+        if (limits.finite_numbers and token == .number) {
             const number = std.fmt.parseFloat(f64, token.number) catch return error.InvalidJson;
             if (!std.math.isFinite(number)) return error.InvalidJson;
         }

@@ -101,7 +101,7 @@ fn numeric(input: []const u8, scale: f64) ?u64 {
     return @intFromFloat(interval);
 }
 
-fn httpDate(value: []const u8) ?u64 {
+pub fn httpDate(value: []const u8) ?u64 {
     if (value.len != 29 or !std.mem.eql(u8, value[25..], " GMT") or
         !std.mem.eql(u8, value[3..5], ", ") or value[7] != ' ' or value[11] != ' ' or
         value[16] != ' ' or value[19] != ':' or value[22] != ':') return null;

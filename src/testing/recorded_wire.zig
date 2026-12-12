@@ -27,7 +27,7 @@ pub fn call(allocator: Allocator, input: Json, max_events: usize) Error!recorded
         .request = request,
         .model = model,
         .events = events,
-        .failure = if (record.get("failure")) |value| try decode(model_failure.ModelError, allocator, value) else null,
+        .failure = if (record.get("failure")) |value| .fromWire(try decode(model_failure.ModelError.Wire, allocator, value)) else null,
     };
 }
 

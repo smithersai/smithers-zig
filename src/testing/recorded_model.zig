@@ -100,7 +100,7 @@ pub fn snapshotEvent(arena: Allocator, bytes: *usize, event: route.ModelEvent) E
 }
 
 pub fn snapshotFailure(arena: Allocator, bytes: *usize, failure: model_failure.ModelError) Error!model_failure.ModelError {
-    return clone(model_failure.ModelError, arena, bytes, failure);
+    return .fromWire(try clone(model_failure.ModelError.Wire, arena, bytes, failure.wire()));
 }
 
 fn spend(bytes: *usize, n: usize) Error!void {

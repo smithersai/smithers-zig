@@ -27,14 +27,14 @@ pub const ErrorLine = struct {
     resetSource: ?[]const u8 = null,
     quotaScope: ?failure.QuotaScope = null,
 
-    pub fn fromFailure(value: ?failure.ModelError) ErrorLine {
+    pub fn fromFailure(value: ?*const failure.ModelError) ErrorLine {
         const err = value orelse return .{ .code = .unknown, .message = failure_copy.modelHeadline(.unknown) };
         return .{
             .code = err.code,
             .message = failure_copy.modelHeadline(err.code),
             .retryAfterMillis = err.retryAfterMillis,
             .resetAtEpochMillis = if (err.resetAtEpochMillis) |reset| if (std.math.isFinite(reset)) reset else null else null,
-            .resetSource = err.resetSource,
+            .resetSource = err.resetSourceText(),
             .quotaScope = err.quotaScope,
         };
     }
