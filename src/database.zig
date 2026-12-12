@@ -33,6 +33,23 @@ pub const Command = union(enum) {
 
 pub const Dialect = enum { sqlite, postgres };
 
+/// Select bind markers for a trusted SQL template whose numbered parameters use ?N.
+pub fn bindSql(comptime statement: []const u8, dialect: Dialect) []const u8 {
+    if (statement.len < 2) return statement;
+    const postgres = comptime blk: {
+        @setEvalBranchQuota(@max(1000, statement.len * 2));
+        var result: [statement.len]u8 = statement[0..statement.len].*;
+        for (result[0 .. result.len - 1], 0..) |*byte, i| {
+            if (byte.* == '?' and std.ascii.isDigit(result[i + 1])) byte.* = '$';
+        }
+        break :blk result;
+    };
+    return switch (dialect) {
+        .sqlite => statement,
+        .postgres => &postgres,
+    };
+}
+
 pub const SqlClient = struct {
     context: *anyopaque,
     vtable: *const VTable,

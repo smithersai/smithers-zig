@@ -340,3 +340,7 @@ test "cross-store SQLite execution roots preserve live ancestors and validate th
 test "native artifact collection preserves marked SQLite roots and the backup lease" {
     try smithers.engine_store_upstream.artifact_gc.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
+
+test "native SQLite execution facts and lineage cancellation share the durable journal transaction" {
+    try smithers.engine_store_upstream.execution_facts.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}

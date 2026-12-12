@@ -1,28 +1,30 @@
-//! Isolated SQLite fixtures for the public memory note store.
+//! Isolated SQLite and PostgreSQL fixtures for the public memory note store.
 const std = @import("std");
 const db = @import("../database.zig");
 const sqlite = @import("../database_sqlite.zig");
+const postgres = @import("../database_postgres.zig");
 const caps = @import("../capability.zig");
 const schema = @import("schema.zig");
 const scope = @import("namespace.zig");
 const notes = @import("notes.zig");
 const model = @import("model.zig");
 
+const Fixture = struct {
+    ms: i64 = 100,
+
+    fn now(ctx: ?*const anyopaque, _: std.Io) std.Io.Cancelable!i64 {
+        const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+        return self.ms;
+    }
+
+    fn databaseEvent(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
+
+    fn indexFailure(_: ?*anyopaque, _: *db.Transaction, _: model.Note) db.DatabaseError!void {
+        return error.DatabaseIo;
+    }
+};
+
 pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
-    const Fixture = struct {
-        ms: i64 = 100,
-
-        fn now(ctx: ?*const anyopaque, _: std.Io) std.Io.Cancelable!i64 {
-            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
-            return self.ms;
-        }
-
-        fn databaseEvent(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
-
-        fn indexFailure(_: ?*anyopaque, _: *db.Transaction, _: model.Note) db.DatabaseError!void {
-            return error.DatabaseIo;
-        }
-    };
     var library = try sqlite.Library.open(library_path);
     defer library.close();
     var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
@@ -33,8 +35,13 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
         .allocator = allocator,
         .observer = .{ .context = null, .event = Fixture.databaseEvent },
     };
-    try schema.install(&writer);
-    try schema.install(&writer);
+    try verify(&writer);
+}
+
+fn verify(writer: *db.DurableWriter) !void {
+    const allocator = writer.allocator;
+    try schema.install(writer);
+    try schema.install(writer);
 
     var grants = try caps.CapabilitySet.fromPatterns(allocator, &.{
         try caps.parsePattern("memory:*:flow-local"),
@@ -51,7 +58,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     };
     var clock: Fixture = .{};
     var store: notes.Store = .{
-        .writer = &writer,
+        .writer = writer,
         .authority = allowed.authority(),
         .clock = .{ .context = &clock, .now_ms = Fixture.now },
     };
@@ -223,25 +230,97 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     defer filtered.deinit();
     try std.testing.expectEqual(@as(usize, 1), filtered.value.len);
     try std.testing.expectEqualStrings("tagged-099", filtered.value[0].id);
+    var selected = try store.listNotes(allocator, .{ .namespace = flow, .ids = &.{ "tagged-099", "peer-only" } });
+    defer selected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), selected.value.len);
+    try std.testing.expectEqualStrings("tagged-099", selected.value[0].id);
+    var none = try store.listNotes(allocator, .{ .namespace = flow, .ids = &.{} });
+    defer none.deinit();
+    try std.testing.expectEqual(@as(usize, 0), none.value.len);
+}
+
+pub fn postgresConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8, socket: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(library_path);
+    defer library.close();
+    var options: postgres.Options = .{ .socket_dir = socket, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
+    {
+        var setup = try postgres.Connection.open(&library, allocator, io, .system, options);
+        defer setup.close();
+        _ = try setup.service().execute(allocator, io, "CREATE SCHEMA memory_note_fixture", &.{}, null);
+        _ = try setup.service().execute(allocator, io, "CREATE SCHEMA memory_note_legacy_fixture", &.{}, null);
+    }
+    options.schema = "memory_note_fixture";
+    var connection = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer connection.close();
+    var writer: db.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = .{ .context = null, .event = Fixture.databaseEvent } };
+    try verify(&writer);
+    var peer = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer peer.close();
+    var second: db.DurableWriter = .{ .client = peer.service(), .io = io, .allocator = allocator, .observer = writer.observer };
+    try compareWrites(&writer, &second);
+
+    options.schema = "memory_note_legacy_fixture";
+    var legacy = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer legacy.close();
+    var legacy_writer: db.DurableWriter = .{ .client = legacy.service(), .io = io, .allocator = allocator, .observer = writer.observer };
+    try invalidLegacy(&legacy_writer);
+}
+
+fn compareWrites(writer: *db.DurableWriter, peer: *db.DurableWriter) !void {
+    const allocator = writer.allocator;
+    const io = writer.io;
+    var capability = try caps.CapabilitySet.fromPatterns(allocator, &.{try caps.parsePattern("memory:*:flow-local")});
+    defer capability.deinit();
+    const allowed: scope.ScopedAuthority = .{
+        .namespaces = &.{.{ .kind = .flow, .id = "local" }},
+        .capabilities = &capability,
+    };
+    const stamp: Fixture = .{ .ms = 1_724_040_000_000 };
+    const clock: notes.Clock = .{ .context = &stamp, .now_ms = Fixture.now };
+    const first: notes.Store = .{ .writer = writer, .authority = allowed.authority(), .clock = clock };
+    const second: notes.Store = .{ .writer = peer, .authority = allowed.authority(), .clock = clock };
+    const namespace: scope.Input = .{ .bank = "local" };
+    for ([_][]const u8{ "cycle-a", "cycle-b" }) |id| {
+        var note = try first.putNote(allocator, .{ .namespace = namespace, .id = id, .text = "synthetic", .tags = &.{} });
+        defer note.deinit();
+        try std.testing.expectEqual(stamp.ms, note.value.created_at_ms);
+    }
+    var pending = try io.concurrent(notes.Store.supersede, .{
+        first, allocator, model.SupersedeInput{ .namespace = namespace, .superseder_id = "cycle-a", .target_id = "cycle-b" },
+    });
+    const other = second.supersede(allocator, .{ .namespace = namespace, .superseder_id = "cycle-b", .target_id = "cycle-a" });
+    const original = pending.await(io);
+    if (original) |_| {
+        try std.testing.expectError(error.SupersedeConflict, other);
+    } else |err| {
+        try std.testing.expectEqual(error.SupersedeConflict, err);
+        try other;
+    }
+    var current = try first.listNotes(allocator, .{ .namespace = namespace, .ids = &.{ "cycle-a", "cycle-b" } });
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), current.value.len);
 }
 
 pub fn sqliteSchemaConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
-    const Fixture = struct {
-        fn event(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
-    };
     var library = try sqlite.Library.open(library_path);
     defer library.close();
     var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
     defer connection.close() catch |err| std.log.err("Memory fixture close failed: {s}", .{@errorName(err)});
-    const client = connection.service();
-    _ = try client.execute(allocator, io, "CREATE TABLE memory_notes (id TEXT PRIMARY KEY NOT NULL)", &.{}, null);
     var writer: db.DurableWriter = .{
-        .client = client,
+        .client = connection.service(),
         .io = io,
         .allocator = allocator,
-        .observer = .{ .context = null, .event = Fixture.event },
+        .observer = .{ .context = null, .event = Fixture.databaseEvent },
     };
-    try std.testing.expectError(error.Schema, schema.install(&writer));
+    try invalidLegacy(&writer);
+}
+
+fn invalidLegacy(writer: *db.DurableWriter) !void {
+    const client = writer.client;
+    const allocator = writer.allocator;
+    const io = writer.io;
+    _ = try client.execute(allocator, io, "CREATE TABLE memory_notes (id TEXT PRIMARY KEY NOT NULL)", &.{}, null);
+    try std.testing.expectError(error.Schema, schema.install(writer));
     try std.testing.expectError(error.Schema, client.execute(
         allocator,
         io,

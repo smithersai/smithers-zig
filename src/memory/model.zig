@@ -129,6 +129,7 @@ pub const StatusFilter = union(enum) { any, one: NoteStatus, only: []const NoteS
 pub const ListNotesInput = struct {
     namespace: scope.Input,
     prefix: ?[]const u8 = null,
+    ids: ?[]const []const u8 = null,
     limit: ?usize = null,
     tag_groups: []const scope.TagGroup = &.{},
     status: StatusFilter = .{ .one = .accepted },

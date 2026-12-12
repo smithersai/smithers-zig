@@ -150,6 +150,16 @@ test "native retention previews and deletes terminal PostgreSQL histories child 
     );
 }
 
+test "PostgreSQL notes share the namespace contract and reject concurrent supersession cycles" {
+    try smithers.memory.testing.postgresConformance(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}
+
 test "cross-store PostgreSQL execution roots preserve live ancestors and validate their identities" {
     try smithers.engine_store_upstream.execution_snapshot_roots.testing.runPostgres(
         std.testing.allocator,
@@ -162,6 +172,16 @@ test "cross-store PostgreSQL execution roots preserve live ancestors and validat
 
 test "native artifact collection preserves marked PostgreSQL roots and the backup lease" {
     try smithers.engine_store_upstream.artifact_gc.testing.runPostgres(
+        std.testing.allocator,
+        std.testing.io,
+        options.library,
+        options.directory,
+        options.port,
+    );
+}
+
+test "native PostgreSQL execution facts and lineage cancellation share the durable journal transaction" {
+    try smithers.engine_store_upstream.execution_facts.testing.runPostgres(
         std.testing.allocator,
         std.testing.io,
         options.library,

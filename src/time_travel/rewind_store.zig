@@ -310,19 +310,7 @@ fn fromDatabase(err: db.DatabaseError) Error {
     };
 }
 
-pub fn sql(comptime statement: []const u8, dialect: db.Dialect) []const u8 {
-    const postgres = comptime blk: {
-        var result: [statement.len]u8 = statement[0..statement.len].*;
-        for (result[0 .. result.len - 1], 0..) |*char, i| {
-            if (char.* == '?' and std.ascii.isDigit(result[i + 1])) char.* = '$';
-        }
-        break :blk result;
-    };
-    return switch (dialect) {
-        .sqlite => statement,
-        .postgres => &postgres,
-    };
-}
+pub const sql = db.bindSql;
 
 fn createTables(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
     _ = try tx.execute(

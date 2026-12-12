@@ -1,4 +1,4 @@
-//! Namespace-authorized, transactional note operations over an injected SQLite writer.
+//! Namespace-authorized, transactional note operations over an injected SQL writer.
 const std = @import("std");
 const db = @import("../database.zig");
 const canonical = @import("../canonical.zig");
@@ -41,7 +41,7 @@ pub const Store = struct {
         var transfer = false;
         defer if (!transfer) model.release(arena);
         var capture: One = .{ .arena = arena.allocator(), .namespace = namespace };
-        store.writer.query(select_note, &idArgs(namespace, input.id), capture.sink()) catch |err|
+        store.writer.query(db.bindSql(select_note, store.writer.client.dialect), &idArgs(namespace, input.id), capture.sink()) catch |err|
             return capture.refusal orelse model.fromDatabase(err);
         const note = capture.note orelse return null;
         transfer = true;
@@ -125,9 +125,15 @@ pub const Store = struct {
         const arena = try model.newArena(allocator);
         errdefer model.release(arena);
         const mask = statusMask(input.status);
-        if (input.limit == 0 or mask == 0) return .{ .arena = arena, .value = &.{} };
+        if (input.limit == 0 or mask == 0 or (input.ids != null and input.ids.?.len == 0))
+            return .{ .arena = arena, .value = &.{} };
         var scratch: std.heap.ArenaAllocator = .init(allocator);
         defer scratch.deinit();
+        const ids = if (input.ids) |requested| value: {
+            for (requested) |id| if (!scope.validText(id)) return error.InvalidArgument;
+            break :value try std.json.Stringify.valueAlloc(allocator, requested, .{});
+        } else null;
+        defer if (ids) |bytes| allocator.free(bytes);
         var reader: ListRows = .{
             .arena = arena.allocator(),
             .scratch = &scratch,
@@ -138,6 +144,10 @@ pub const Store = struct {
         const paged = input.limit != null and input.tag_groups.len != 0;
         const row_limit: ?usize = if (paged) @min(256, @max(64, input.limit.?)) else input.limit;
         reader.page_size = if (paged) row_limit else null;
+        const statement = switch (store.writer.client.dialect) {
+            .sqlite => selectNotes(.sqlite),
+            .postgres => db.bindSql(selectNotes(.postgres), .postgres),
+        };
         var cursor: ?RowKey = null;
         while (true) {
             reader.count = 0;
@@ -151,8 +161,9 @@ pub const Store = struct {
                 if (cursor) |key| .{ .integer = key.ms } else .null,
                 if (cursor) |key| .{ .text = key.id } else .null,
                 .{ .integer = if (row_limit) |limit| @intCast(limit) else -1 },
+                textValue(ids),
             };
-            store.writer.query(select_notes, &args, .{ .context = &reader, .row = ListRows.read }) catch |err|
+            store.writer.query(statement, &args, .{ .context = &reader, .row = ListRows.read }) catch |err|
                 return reader.refusal orelse model.fromDatabase(err);
             if (reader.reachedLimit()) break;
             cursor = reader.next orelse break;
@@ -166,7 +177,6 @@ pub const Store = struct {
             error.AuthorityUnavailable => return error.Store,
             else => |refusal| return refusal,
         };
-        if (store.writer.client.dialect != .sqlite) return error.Store;
         return namespace;
     }
 
@@ -237,8 +247,9 @@ const PutJob = struct {
         job.refusal = null;
         _ = job.storage.reset(.free_all);
         const arena = job.storage.allocator();
+        const dialect = tx.writer.client.dialect;
         const args = idArgs(job.namespace, job.id);
-        const created = try tx.execute(insert_note, &(args ++ [_]db.Value{
+        const created = try tx.execute(db.bindSql(insert_note, dialect), &(args ++ [_]db.Value{
             .{ .text = job.text },
             .{ .text = job.tags_json },
             .{ .text = job.provenance_json },
@@ -246,7 +257,7 @@ const PutJob = struct {
             .{ .integer = job.time },
         }), null) > 0;
         var capture: One = .{ .arena = arena, .namespace = job.namespace };
-        _ = tx.execute(select_note, &args, capture.sink()) catch |err| {
+        _ = tx.execute(db.bindSql(select_note, dialect), &args, capture.sink()) catch |err| {
             job.refusal = capture.refusal;
             return err;
         };
@@ -266,8 +277,9 @@ const PutJob = struct {
                 !std.mem.eql(u8, capture.tags_json orelse return error.Schema, job.tags_json) or
                 !std.mem.eql(u8, provenance, job.provenance_json)) return job.conflict();
             var persisted: Matches = .{ .values = job.targets };
-            _ = try tx.execute("SELECT target_id FROM memory_note_supersedes WHERE " ++
-                "namespace_kind = ?1 AND namespace_id = ?2 AND superseder_id = ?3", &args, .{
+            const statement = "SELECT target_id FROM memory_note_supersedes WHERE " ++
+                "namespace_kind = ?1 AND namespace_id = ?2 AND superseder_id = ?3";
+            _ = try tx.execute(db.bindSql(statement, dialect), &args, .{
                 .context = &persisted,
                 .row = Matches.read,
             });
@@ -298,7 +310,10 @@ const StatusJob = struct {
         defer scratch.deinit();
         var capture: StatusRow = .{ .arena = scratch.allocator() };
         const args = idArgs(job.namespace, job.id);
-        _ = try tx.execute("SELECT status, status_at_ms, accepted_todo FROM memory_notes WHERE " ++ by_id, &args, .{
+        const select = "SELECT status, status_at_ms, accepted_todo FROM memory_notes WHERE " ++ by_id;
+        const dialect = tx.writer.client.dialect;
+        const statement = if (dialect == .sqlite) select else db.bindSql(select ++ " FOR UPDATE", .postgres);
+        _ = try tx.execute(statement, &args, .{
             .context = &capture,
             .row = StatusRow.read,
         });
@@ -315,7 +330,7 @@ const StatusJob = struct {
         if (status == job.status and (job.todo == null or eqlOptional(job.todo, capture.todo))) return;
         const status_at = if (status == job.status) capture.status_at else job.time;
         const changes = try tx.execute(
-            "UPDATE memory_notes SET status = ?4, status_at_ms = ?5, accepted_todo = ?6 WHERE " ++ by_id,
+            db.bindSql("UPDATE memory_notes SET status = ?4, status_at_ms = ?5, accepted_todo = ?6 WHERE " ++ by_id, dialect),
             &(args ++ [_]db.Value{
                 .{ .text = @tagName(job.status) },
                 if (status_at) |time| .{ .integer = time } else .null,
@@ -366,7 +381,7 @@ const EdgeJob = struct {
         if (!try exists(tx, job.namespace, job.source) or !try exists(tx, job.namespace, job.target))
             return job.conflict();
         var cycle: bool = false;
-        _ = try tx.execute(check_cycle, &(idArgs(job.namespace, job.target) ++ [_]db.Value{.{ .text = job.source }}), .{
+        _ = try tx.execute(db.bindSql(check_cycle, tx.writer.client.dialect), &(idArgs(job.namespace, job.target) ++ [_]db.Value{.{ .text = job.source }}), .{
             .context = &cycle,
             .row = flag,
         });
@@ -394,7 +409,8 @@ const check_cycle =
 
 fn exists(tx: *db.Transaction, namespace: scope.Namespace, id: []const u8) db.DatabaseError!bool {
     var found: bool = false;
-    _ = try tx.execute("SELECT 1 FROM memory_notes WHERE " ++ by_id ++ " LIMIT 1", &idArgs(namespace, id), .{
+    const statement = "SELECT 1 FROM memory_notes WHERE " ++ by_id ++ " LIMIT 1";
+    _ = try tx.execute(db.bindSql(statement, tx.writer.client.dialect), &idArgs(namespace, id), .{
         .context = &found,
         .row = flag,
     });
@@ -414,7 +430,7 @@ fn persistEdge(
     target: []const u8,
     ms: i64,
 ) db.DatabaseError!void {
-    _ = try tx.execute(insert_edge, &(idArgs(namespace, source) ++ [_]db.Value{
+    _ = try tx.execute(db.bindSql(insert_edge, tx.writer.client.dialect), &(idArgs(namespace, source) ++ [_]db.Value{
         .{ .text = target }, .{ .integer = ms },
     }), null);
 }
@@ -459,21 +475,25 @@ fn eqlOptional(left: ?[]const u8, right: ?[]const u8) bool {
     return right == null;
 }
 
-const select_notes = "SELECT " ++ rows.columns ++ " FROM memory_notes notes " ++
-    \\WHERE notes.namespace_kind = ?1 AND notes.namespace_id = ?2
-    \\  AND (?3 IS NULL OR substr(notes.id, 1, length(?3)) = ?3)
-    \\  AND ((CASE notes.status WHEN 'pending' THEN 1 WHEN 'accepted' THEN 2
-    \\    WHEN 'rejected' THEN 4 ELSE 0 END) & ?4) <> 0
-    \\  AND (?5 <> 0 OR NOT EXISTS (
-    \\    SELECT 1 FROM memory_note_supersedes edges
-    \\    JOIN memory_notes superseder ON superseder.namespace_kind = edges.namespace_kind
-    \\      AND superseder.namespace_id = edges.namespace_id AND superseder.id = edges.superseder_id
-    \\    WHERE edges.namespace_kind = notes.namespace_kind AND edges.namespace_id = notes.namespace_id
-    \\      AND edges.target_id = notes.id AND superseder.status = 'accepted'
-    \\  ))
-    \\  AND (?6 IS NULL OR (notes.created_at_ms, notes.id) > (?6, ?7))
-    \\ORDER BY notes.created_at_ms, notes.id LIMIT ?8
-;
+fn selectNotes(comptime backend: db.Dialect) []const u8 {
+    const id_rows = if (backend == .sqlite) "SELECT value FROM json_each(?9)" else "SELECT json_array_elements_text(CAST(?9 AS JSON))";
+    const limit = if (backend == .sqlite) "?8" else "NULLIF(CAST(?8 AS BIGINT), -1)";
+    return "SELECT " ++ rows.columns ++ " FROM memory_notes notes " ++
+        \\WHERE notes.namespace_kind = ?1 AND notes.namespace_id = ?2
+        \\  AND (CAST(?3 AS TEXT) IS NULL OR substr(notes.id, 1, length(?3)) = ?3)
+        \\  AND ((CASE notes.status WHEN 'pending' THEN 1 WHEN 'accepted' THEN 2
+        \\    WHEN 'rejected' THEN 4 ELSE 0 END) & ?4) <> 0
+        \\  AND (?5 <> 0 OR NOT EXISTS (
+        \\    SELECT 1 FROM memory_note_supersedes edges
+        \\    JOIN memory_notes superseder ON superseder.namespace_kind = edges.namespace_kind
+        \\      AND superseder.namespace_id = edges.namespace_id AND superseder.id = edges.superseder_id
+        \\    WHERE edges.namespace_kind = notes.namespace_kind AND edges.namespace_id = notes.namespace_id
+        \\      AND edges.target_id = notes.id AND superseder.status = 'accepted'
+        \\  ))
+        \\  AND (CAST(?6 AS BIGINT) IS NULL OR (notes.created_at_ms, notes.id) > (?6, ?7))
+    ++ " AND (CAST(?9 AS TEXT) IS NULL OR notes.id IN (" ++ id_rows ++ "))" ++
+        " ORDER BY notes.created_at_ms, notes.id LIMIT " ++ limit;
+}
 
 fn statusMask(status: model.StatusFilter) u3 {
     switch (status) {

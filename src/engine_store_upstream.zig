@@ -51,6 +51,7 @@ pub const reconciliation = @import("engine_store_upstream/reconciliation.zig");
 pub const disaster_recovery = @import("engine_store_upstream/disaster_recovery.zig");
 pub const artifact_gc = @import("engine_store_upstream/artifact_gc.zig");
 pub const execution_snapshot_roots = @import("engine_store_upstream/execution_snapshot_roots.zig");
+pub const execution_facts = @import("engine_store_upstream/execution_facts.zig");
 pub const retention = @import("engine_store_upstream/retention.zig");
 pub const wake_bus = @import("engine_store_upstream/wake_bus.zig");
 pub const wake_delivery = @import("engine_store_upstream/wake_delivery.zig");
