@@ -2,6 +2,7 @@
 const session = @import("agent/session.zig");
 
 pub const markdown_cell = @import("agent/markdown_cell.zig");
+pub const markdown_seat = @import("agent/markdown_seat.zig");
 pub const markdown_action = @import("agent/markdown_action.zig");
 pub const AgentSession = session.AgentSession;
 pub const AgentSessionError = session.AgentSessionError;
@@ -16,4 +17,6 @@ pub const Progress = session.Progress;
 test {
     _ = @import("agent/conformance.zig");
     _ = @import("agent/markdown_cell_conformance.zig");
+    _ = markdown_seat;
+    _ = @import("agent/markdown_seat_conformance.zig");
 }

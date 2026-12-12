@@ -100,7 +100,7 @@ pub const Action = struct {
     }
 };
 
-fn checkFence(state: *runs.Read, fence: engine.DispatchFence) engine.RuntimeError!void {
+pub fn checkFence(state: *runs.Read, fence: engine.DispatchFence) engine.RuntimeError!void {
     const row = state.row();
     if (row.cancelRequestedAtMs != null) return error.Canceled;
     if (state.revision != fence.revision or row.snapshot.status != .running or
