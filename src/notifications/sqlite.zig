@@ -7,6 +7,7 @@ const encoding = @import("../journal/encoding.zig");
 const schema = @import("../journal/sqlite_schema.zig");
 const sqlite_rows = @import("../journal/sqlite_rows.zig");
 const run_store = @import("../run_store.zig");
+const archive = @import("../time_travel/archive_migrations.zig");
 const model = @import("model.zig");
 const store = @import("store.zig");
 
@@ -18,14 +19,21 @@ pub const SqliteJournalStore = struct {
     redactor: journal.Redactor,
     clock: run_store.Clock,
     max_entry_bytes: usize = journal_model.default_max_entry_bytes,
+    generation_fencing: bool = false,
 
     pub fn initialize(sql: SqliteJournalStore) Error!void {
         if (sql.writer.client.dialect != .sqlite) return error.NotificationUnavailable;
-        sql.writer.write(.{ .context = null, .run = schema.initialize }) catch |err| return sqlite_rows.mapError(err, error.SinkFailed);
+        sql.writer.write(.{ .context = @constCast(&sql), .run = initializeTables }) catch |err| return sqlite_rows.mapError(err, error.SinkFailed);
     }
 
     pub fn backend(sql: *const SqliteJournalStore) store.Store {
-        return .{ .context = sql, .transact = transact };
+        return .{ .context = sql, .transact = transact, .commits_outermost = true };
+    }
+
+    fn initializeTables(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+        const sql: *const SqliteJournalStore = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        try schema.initialize(null, tx);
+        if (sql.generation_fencing) try archive.initialize(null, tx);
     }
 
     /// Receipts are provisional until the enclosing writer commits.
@@ -64,7 +72,12 @@ const Operation = struct {
         const operation: *Operation = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         operation.failure = null;
         var session: Session = .{ .rows = .{ .tx = tx }, .sql = operation.sql };
-        operation.body.run(operation.body.context, .{ .context = &session, .entries = Session.entries, .emit_unfenced = Session.emit }) catch |err| {
+        operation.body.run(operation.body.context, .{
+            .context = &session,
+            .entries = Session.entries,
+            .emit_unfenced = Session.emit,
+            .history = if (operation.sql.generation_fencing) Session.history else null,
+        }) catch |err| {
             operation.failure = err;
             return session.rows.db_error orelse error.InvalidStatement;
         };
@@ -79,6 +92,12 @@ const Operation = struct {
 const Session = struct {
     rows: sqlite_rows.Rows,
     sql: *const SqliteJournalStore,
+
+    fn history(context: *anyopaque, run: []const u8) Error!store.History {
+        const session: *Session = @ptrCast(@alignCast(context));
+        const generation = try session.rows.maximum("SELECT generation FROM flows_journal_generations WHERE run_id = ?1", &.{.{ .text = run }}, error.ReadFailed);
+        return .{ .generation = generation orelse 0, .compacted = try session.rows.floor(run) };
+    }
 
     fn entries(context: *anyopaque, allocator: Allocator, options: journal.EntriesOptions) Error!journal.EntriesPage {
         const session: *Session = @ptrCast(@alignCast(context));

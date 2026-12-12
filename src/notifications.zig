@@ -20,6 +20,8 @@ pub const DrainReceipt = model.DrainReceipt;
 pub const PendingReceipt = model.PendingReceipt;
 pub const Diagnostic = model.Diagnostic;
 pub const default_capacity = model.default_capacity;
+pub const inbox = @import("notifications/inbox.zig");
+pub const fold_cache = @import("notifications/fold_cache.zig");
 pub const SteerPayload = @import("notifications/steer_payload.zig").SteerPayload;
 pub const Thinking = @import("notifications/steer_payload.zig").Thinking;
 
@@ -34,5 +36,7 @@ pub const promoted_event_type = wire.promoted_type;
 pub const testing = @import("notifications/sqlite_conformance.zig");
 
 test {
+    _ = inbox;
+    _ = fold_cache;
     _ = @import("notifications/conformance.zig");
 }

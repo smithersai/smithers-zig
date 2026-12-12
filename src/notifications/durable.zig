@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const wire = @import("wire.zig");
 const fold = @import("fold.zig");
 const store = @import("store.zig");
+const fold_cache = @import("fold_cache.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.Error;
@@ -16,6 +17,7 @@ pub const DurableQueue = struct {
     backend: store.Store,
     digest: crypto.Digest,
     capacity: usize = model.default_capacity,
+    cache: ?*fold_cache.Cache = null,
 
     pub fn service(queue: *const DurableQueue) model.NotificationQueue {
         return .{ .context = queue, .vtable = &vtable };
@@ -63,10 +65,13 @@ pub const DurableQueue = struct {
     }
 
     fn perform(queue: DurableQueue, allocator: Allocator, run_id: []const u8, request: Request, detail: ?*model.Diagnostic) Error!Receipt {
-        var operation: Operation = .{ .allocator = allocator, .run_id = run_id, .request = request, .capacity = queue.capacity, .detail = detail };
+        const cache = if (queue.cache) |candidate| if (candidate.serves(queue.backend)) candidate else null else null;
+        var operation: Operation = .{ .allocator = allocator, .run_id = run_id, .request = request, .capacity = queue.capacity, .detail = detail, .cache = cache };
         errdefer operation.discard();
         try queue.backend.transact(queue.backend.context, .{ .context = &operation, .run = Operation.run });
-        return operation.result orelse error.NotificationUnavailable;
+        const receipt = operation.result orelse return error.NotificationUnavailable;
+        if (operation.snapshot) |snapshot| cache.?.publish(run_id, snapshot);
+        return receipt;
     }
 };
 
@@ -90,12 +95,16 @@ const Operation = struct {
     capacity: usize,
     detail: ?*model.Diagnostic,
     result: ?Receipt = null,
+    cache: ?*fold_cache.Cache,
+    snapshot: ?fold_cache.Snapshot = null,
 
     fn discard(operation: *Operation) void {
         if (operation.result) |*result| switch (result.*) {
             inline else => |*receipt| receipt.deinit(),
         };
         operation.result = null;
+        if (operation.snapshot) |*snapshot| snapshot.deinit();
+        operation.snapshot = null;
     }
 
     fn run(context: *anyopaque, session: Session) Error!void {
@@ -104,7 +113,7 @@ const Operation = struct {
         if (operation.detail) |detail| detail.* = .{};
         var scratch: std.heap.ArenaAllocator = .init(operation.allocator);
         defer scratch.deinit();
-        const state = try fold.State.load(scratch.allocator(), operation.allocator, session, operation.run_id);
+        const state = try operation.load(scratch.allocator(), session);
         // JSON arrays hold a managed allocator whose address must survive returning a receipt.
         const receipt = try operation.allocator.create(std.heap.ArenaAllocator);
         receipt.* = .init(operation.allocator);
@@ -133,6 +142,16 @@ const Operation = struct {
                 operation.result = .{ .pending = .{ .arena = receipt, .notifications = values } };
             },
         }
+    }
+
+    fn load(operation: *Operation, scratch: Allocator, session: Session) Error!fold.State {
+        const cache = operation.cache orelse return fold.State.load(scratch, operation.allocator, session, operation.run_id);
+        const head = session.history orelse return fold.State.load(scratch, operation.allocator, session, operation.run_id);
+        const history = try head(session.context, operation.run_id);
+        operation.snapshot = cache.take(operation.run_id, history) orelse fold_cache.Snapshot.init(cache.allocator, history);
+        const snapshot = &operation.snapshot.?;
+        try snapshot.state.extend(snapshot.arena.allocator(), operation.allocator, session, operation.run_id);
+        return snapshot.state;
     }
 };
 

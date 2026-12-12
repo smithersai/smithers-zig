@@ -5,6 +5,10 @@ const journal = @import("../journal.zig");
 const model = @import("model.zig");
 const SqliteJournalStore = @import("sqlite.zig").SqliteJournalStore;
 const DurableQueue = @import("durable.zig").DurableQueue;
+const fold_cache = @import("fold_cache.zig");
+const archive = @import("../time_travel/archive_store.zig");
+const runs = @import("../run_store.zig");
+const attempts = @import("../attempt_store.zig");
 
 const Observer = struct {
     fn event(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
@@ -40,7 +44,8 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, lib_path: []c
         try versioned(allocator, queue_a.service(), queue_b.service());
         try coalescing(allocator, a.backend(), b.backend());
         try redaction(allocator, a, queue_a.service());
-        try rollback(allocator, &a, queue_b.service());
+        try rollback(allocator, &a, queue_b.service(), null);
+        try cachedTail(allocator, io, &writer_a, &writer_b);
     }
     var reopened = try sqlite.Connection.open(&library, io, filename, .{});
     defer reopened.close() catch |err| std.log.err("closing reopened notification connection: {t}", .{err});
@@ -56,6 +61,67 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, lib_path: []c
 
 const observer: db.WriteObserver = .{ .context = null, .event = Observer.event };
 const clock: @import("../run_store.zig").Clock = .{ .context = null, .now_ms = Observer.clock };
+
+fn cachedTail(allocator: std.mem.Allocator, io: std.Io, writer: *db.DurableWriter, peer: *db.DurableWriter) !void {
+    const Fixture = struct {
+        const run = "fold-history";
+        const owner: runs.OwnerId = .{ .host_id = "notification-fixture", .pid = 7, .nonce = "cache" };
+        store: archive.SqlJournalArchive,
+        observed: archive.History,
+
+        fn fence(_: ?*const anyopaque, _: *db.Transaction, id: []const u8, requested: runs.OwnerId) db.DatabaseError!attempts.FenceStatus {
+            return if (std.mem.eql(u8, id, run) and requested.eql(owner)) .owned else .lost;
+        }
+
+        fn rewind(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            const receipt = fixture.store.archiveSuffixIn(tx, .{
+                .position = .{ .run_id = run, .frame = .{ .lineage_id = "root", .seq = 0 } },
+                .observed = fixture.observed,
+                .owner = owner,
+            }, null) catch return error.InvalidStatement;
+            if (receipt.archived != 1 or receipt.generation != 1) return error.InvalidStatement;
+        }
+    };
+    const sql: SqliteJournalStore = .{ .writer = writer, .redactor = .structural, .clock = clock, .generation_fencing = true };
+    try sql.initialize();
+    const backend = sql.backend();
+    var cache = try fold_cache.Cache.init(allocator, io, backend, 2, fold_cache.default_retained_bytes);
+    defer cache.deinit();
+    const queue: DurableQueue = .{ .backend = backend, .digest = .standard, .cache = &cache };
+    const external_sql: SqliteJournalStore = .{ .writer = peer, .redactor = .structural, .clock = clock };
+    const external_queue: DurableQueue = .{ .backend = external_sql.backend(), .digest = .standard };
+    var admitted = try queue.service().admit(allocator, Fixture.run, .humanSteer("root", "first", "person:test", .null, null), null);
+    defer admitted.deinit();
+    var first = try queue.service().pending(allocator, Fixture.run);
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), first.notifications.len);
+    var external = try external_queue.service().admit(allocator, Fixture.run, .humanSteer("root", "peer", "person:test", .null, null), null);
+    defer external.deinit();
+    try std.testing.expectEqual(.admitted, external.decision);
+    var both = try queue.service().pending(allocator, Fixture.run);
+    defer both.deinit();
+    try std.testing.expectEqual(@as(usize, 2), both.notifications.len);
+    var warm = cache.take(Fixture.run, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?u64, 1), warm.state.cursor);
+    cache.publish(Fixture.run, warm);
+
+    const rewind: archive.SqlJournalArchive = .{ .writer = peer, .clock = clock, .fence = .{ .context = null, .check_fn = Fixture.fence } };
+    var observed = try rewind.observe(allocator, Fixture.run);
+    defer observed.deinit();
+    var truncation: Fixture = .{ .store = rewind, .observed = observed.value };
+    try peer.write(.{ .context = &truncation, .run = Fixture.rewind });
+    var after = try queue.service().pending(allocator, Fixture.run);
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, 1), after.notifications.len);
+    try std.testing.expectEqualStrings("first", after.notifications[0].id);
+    try std.testing.expect(cache.take(Fixture.run, .{}) == null);
+    warm = cache.take(Fixture.run, .{ .generation = 1 }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?u64, 0), warm.state.cursor);
+    cache.publish(Fixture.run, warm);
+    try rollback(allocator, &sql, queue.service(), &cache);
+    try std.testing.expect(cache.take("rolled-back", .{}) == null);
+}
 
 fn concurrency(allocator: std.mem.Allocator, io: std.Io, first: model.NotificationQueue, second: model.NotificationQueue) !void {
     const Race = struct {
@@ -184,15 +250,16 @@ fn redaction(allocator: std.mem.Allocator, sql: SqliteJournalStore, normal: mode
     try std.testing.expectEqualStrings("[REDACTED]", waiting.notifications[0].payload.object.get("authorization").?.string);
 }
 
-fn rollback(allocator: std.mem.Allocator, sql: *const SqliteJournalStore, witness: model.NotificationQueue) !void {
+fn rollback(allocator: std.mem.Allocator, sql: *const SqliteJournalStore, witness: model.NotificationQueue, cache: ?*fold_cache.Cache) !void {
     const Fixture = struct {
         allocator: std.mem.Allocator,
         sql: *const SqliteJournalStore,
+        cache: ?*fold_cache.Cache,
 
         fn abort(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
             const binding: SqliteJournalStore.InTransaction = .{ .journal_store = fixture.sql, .transaction = tx };
-            const queue: DurableQueue = .{ .backend = binding.backend(), .digest = .standard };
+            const queue: DurableQueue = .{ .backend = binding.backend(), .digest = .standard, .cache = fixture.cache };
             const value: model.Notification = .humanSteer("rolled-back", "borrowed", "person:test", .null, null);
             var provisional = queue.service().admit(fixture.allocator, "rolled-back", value, null) catch return error.InvalidStatement;
             defer provisional.deinit();
@@ -202,7 +269,7 @@ fn rollback(allocator: std.mem.Allocator, sql: *const SqliteJournalStore, witnes
             return error.Constraint;
         }
     };
-    var fixture: Fixture = .{ .allocator = allocator, .sql = sql };
+    var fixture: Fixture = .{ .allocator = allocator, .sql = sql, .cache = cache };
     try std.testing.expectError(error.Constraint, sql.writer.write(.{ .context = &fixture, .run = Fixture.abort }));
     var after = try witness.pending(allocator, "rolled-back");
     defer after.deinit();

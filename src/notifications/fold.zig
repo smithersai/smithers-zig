@@ -40,6 +40,11 @@ pub const State = struct {
 
     pub fn load(arena: Allocator, scratch: Allocator, session: Session, run_id: []const u8) Error!State {
         var state: State = .{};
+        try state.extend(arena, scratch, session, run_id);
+        return state;
+    }
+
+    pub fn extend(state: *State, arena: Allocator, scratch: Allocator, session: Session, run_id: []const u8) Error!void {
         while (true) {
             var page = try session.entries(session.context, scratch, .{
                 .run_id = run_id,
@@ -49,6 +54,7 @@ pub const State = struct {
             });
             defer page.deinit();
             for (page.entries) |row| {
+                if (!eql(u8, row.run_id, run_id)) return error.ReadFailed;
                 if (state.cursor) |last| if (row.seq <= last) return error.ReadFailed;
                 state.cursor = row.seq;
                 var body: std.heap.ArenaAllocator = .init(scratch);
@@ -59,7 +65,7 @@ pub const State = struct {
                     .promoted => |promoted| try state.recordPromotion(arena, promoted, row.seq),
                 }
             }
-            if (!page.has_more) return state;
+            if (!page.has_more) return;
             if (page.entries.len == 0) return error.ReadFailed;
         }
     }
