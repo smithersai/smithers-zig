@@ -9,10 +9,39 @@ const max_nodes = 4096;
 
 pub const Budget = struct {
     nodes: usize = 0,
+    anchors: std.StringHashMapUnmanaged(json.Json) = .empty,
 
     pub fn add(budget: *Budget, depth: usize) Error!void {
         if (depth >= max_depth or budget.nodes == max_nodes) return error.InvalidFrontmatter;
         budget.nodes += 1;
+    }
+
+    pub fn anchor(budget: *Budget, allocator: Allocator, name: []const u8, value: json.Json) Error!void {
+        if (budget.anchors.count() == 64 or budget.anchors.contains(name)) return error.InvalidFrontmatter;
+        try budget.anchors.put(allocator, name, value);
+    }
+
+    fn reference(budget: *Budget, name: []const u8, depth: usize) Error!json.Json {
+        const value = budget.anchors.get(name) orelse return error.InvalidFrontmatter;
+        // The alias occurrence already charged its root. Charge every
+        // projected descendant, even if the underlying native values share.
+        try budget.descendants(value, depth);
+        return value;
+    }
+
+    fn descendants(budget: *Budget, value: json.Json, depth: usize) Error!void {
+        switch (value) {
+            .array => |list| for (list.items) |child| {
+                try budget.add(depth + 1);
+                try budget.descendants(child, depth + 1);
+            },
+            .object => |fields| for (fields.values()) |child| {
+                try budget.add(depth + 1);
+                try budget.add(depth + 1);
+                try budget.descendants(child, depth + 1);
+            },
+            else => {},
+        }
     }
 };
 
@@ -44,9 +73,34 @@ const Parser = struct {
         return switch (opening) {
             '[' => parser.array(depth + 1),
             '{' => parser.object(depth + 1),
+            '&' => parser.anchored(depth, flow),
+            '*' => parser.reference(depth),
             '\'', '"' => .{ .string = try parser.quoted(opening) },
             else => .{ .string = try parser.plain(flow, false) },
         };
+    }
+
+    fn anchored(parser: *Parser, depth: usize, flow: bool) Error!json.Json {
+        const start = parser.position;
+        const name = try anchorName(parser.source[start + 1 ..]);
+        parser.position += name.len + 1;
+        parser.whitespace();
+        const first = parser.peek();
+        if (first == '&' or first == '*') return error.InvalidFrontmatter;
+        const blank = first == null or (flow and std.mem.indexOfScalar(u8, ",]}", first.?) != null);
+        const item = if (blank) @as(json.Json, .{ .string = "" }) else child: {
+            // The marker and its value represent one node.
+            parser.budget.nodes -= 1;
+            break :child try parser.value(depth, flow);
+        };
+        try parser.budget.anchor(parser.allocator, name, item);
+        return item;
+    }
+
+    fn reference(parser: *Parser, depth: usize) Error!json.Json {
+        const name = try anchorName(parser.source[parser.position + 1 ..]);
+        parser.position += name.len + 1;
+        return parser.budget.reference(name, depth);
     }
 
     fn array(parser: *Parser, depth: usize) Error!json.Json {
@@ -190,4 +244,16 @@ const Parser = struct {
 
 pub fn space(byte: u8) bool {
     return byte == ' ' or byte == '\t';
+}
+
+pub fn anchorName(source: []const u8) Error![]const u8 {
+    var length: usize = 0;
+    for (source) |byte| {
+        if (space(byte) or std.mem.indexOfScalar(u8, ",]}", byte) != null) break;
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_' and byte != '.') return error.InvalidFrontmatter;
+        length += 1;
+        if (length > 128) return error.InvalidFrontmatter;
+    }
+    if (length == 0) return error.InvalidFrontmatter;
+    return source[0..length];
 }

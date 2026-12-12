@@ -97,6 +97,7 @@ const Block = struct {
         try block.budget.add(depth);
         const raw = std.mem.trim(u8, source[0..edge], " \t");
         if (raw.len == 0) return error.InvalidFrontmatter;
+        if (raw[0] == '&' or raw[0] == '*') return error.InvalidFrontmatter;
         const name = try inline_yaml.key(block.arena, raw);
         if (values.contains(name)) return error.InvalidFrontmatter;
         const tail = std.mem.trim(u8, source[edge + 1 ..], " \t");
@@ -134,12 +135,20 @@ const Block = struct {
             try block.budget.add(depth);
             return .{ .string = "" };
         }
+        if (source[0] == '&') {
+            const name = try inline_yaml.anchorName(source[1..]);
+            const tail = std.mem.trimStart(u8, source[name.len + 1 ..], " \t");
+            if (tail.len != 0 and (tail[0] == '&' or tail[0] == '*')) return error.InvalidFrontmatter;
+            const value = try block.afterValue(tail, indent, depth, indentation_optional);
+            try block.budget.anchor(block.arena, name, value);
+            return value;
+        }
         if (source[0] == '|' or source[0] == '>') {
             try block.budget.add(depth);
             return .{ .string = try block.scalar(source, indent) };
         }
         const value = try inline_yaml.parse(block.arena, &block.budget, source, depth);
-        if (value != .string or source[0] == '\'' or source[0] == '"') return value;
+        if (value != .string or source[0] == '\'' or source[0] == '"' or source[0] == '*') return value;
         var folded: std.ArrayList(u8) = .empty;
         while (true) {
             const start = block.position;
@@ -360,4 +369,29 @@ test "bounded YAML frontmatter refuses ambiguous keys and alias expansion" {
         defer storage.deinit();
         try std.testing.expectError(error.InvalidFrontmatter, parse(null, storage.allocator(), std.testing.io, input));
     }
+}
+
+test "frontmatter accepts shared YAML anchors within an expanded-node budget" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const source =
+        \\shared: &model
+        \\  name: fixture
+        \\  tools: [scan, review]
+        \\first: *model
+        \\second: {mode: &mode analysis, repeated: *mode}
+    ;
+    const actual = try std.json.Stringify.valueAlloc(arena, try parse(null, arena, std.testing.io, source), .{});
+    const expected =
+        \\{"shared":{"name":"fixture","tools":["scan","review"]},"first":{"name":"fixture","tools":["scan","review"]},"second":{"mode":"analysis","repeated":"analysis"}}
+    ;
+    try std.testing.expectEqualStrings(expected, actual);
+
+    var expansion: std.Io.Writer.Allocating = .init(arena);
+    defer expansion.deinit();
+    try expansion.writer.writeAll("first: &x0 [small]\n");
+    for (1..16) |stage| try expansion.writer.print("n{d}: &x{d} [*x{d}, *x{d}]\n", .{ stage, stage, stage - 1, stage - 1 });
+    try std.testing.expectError(error.InvalidFrontmatter, parse(null, arena, std.testing.io, expansion.written()));
+    try std.testing.expectError(error.InvalidFrontmatter, parse(null, arena, std.testing.io, "first: *missing\n"));
 }
