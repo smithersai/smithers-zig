@@ -61,11 +61,13 @@ pub fn build(b: *std.Build) void {
         const options = b.addOptions();
         options.addOption([]const u8, "zig_root", sandbox_zig.?);
         options.addOption([]const u8, "bubblewrap", bubblewrap.?);
+        options.addOption(?[]const u8, "sqlite_library", sqlite_library);
         const sandbox_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/codemode.zig"),
                 .target = target,
                 .optimize = optimize,
+                .link_libc = sqlite_library != null,
                 .imports = &.{
                     .{ .name = "smithers", .module = library },
                     .{ .name = "sandbox_options", .module = options.createModule() },
