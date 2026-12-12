@@ -10,6 +10,7 @@ const facts = @import("facts.zig");
 const threads = @import("threads_conformance.zig");
 const recall = @import("recall_conformance.zig");
 const semantic = @import("semantic_conformance.zig");
+const maintenance = @import("maintenance_conformance.zig");
 const fts = @import("fts.zig");
 const caps = @import("../capability.zig");
 const scope = @import("namespace.zig");
@@ -43,6 +44,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library_path: []const u8) !void {
     try expectCount(&writer, "SELECT count(*) FROM memory_messages WHERE id='old-message' AND namespace_id='first'", 1);
     try expectCount(&writer, "SELECT count(*) FROM memory_facts WHERE namespace_kind='flow' AND namespace_id='first' " ++
         "AND fact_key='old-fact' AND tags_json IS NULL", 1);
+    try maintenance.verify(&writer);
 
     var native = try sqlite.Connection.open(&library, io, ":memory:", .{});
     defer native.close() catch |err| std.log.err("native note migration SQLite close: {t}", .{err});
@@ -68,6 +70,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library_path: []const u8, socke
     try threads.verify(&writer);
     try recall.verify(&writer);
     try semantic.verify(&writer);
+    try maintenance.verify(&writer);
 }
 
 fn adoptNative(writer: *db.DurableWriter) !void {

@@ -15,6 +15,10 @@ pub const embedding = @import("memory/embedding.zig");
 pub const vectors = @import("memory/vectors.zig");
 pub const semantic = @import("memory/semantic.zig");
 pub const semantic_projection = @import("memory/semantic_projection.zig");
+pub const maintenance = @import("memory/maintenance.zig");
+pub const snapshot = @import("memory/snapshot.zig");
+pub const source = @import("memory/source.zig");
+pub const opening = @import("memory/opening.zig");
 pub const notes = @import("memory/notes.zig");
 const model = @import("memory/model.zig");
 
@@ -102,6 +106,10 @@ pub const MemoryStore = struct {
         return .{ .base = store.search_service, .projector = projector };
     }
 
+    pub fn maintenanceService(store: MemoryStore, digest: crypto.Digest) maintenance.Service {
+        return .{ .facts = store.search_service.facts, .threads = store.threads, .digest = digest };
+    }
+
     fn readFullText(context: ?*const anyopaque, allocator: std.mem.Allocator, io: std.Io, input: fts_search.Input) Error!fts_search.Output {
         try io.checkCancel();
         const store: *const MemoryStore = @ptrCast(@alignCast(context orelse return error.Store));
@@ -117,5 +125,9 @@ test {
     _ = fts_search;
     _ = embedding;
     _ = semantic_projection;
+    _ = snapshot;
+    _ = source;
+    _ = opening;
+    _ = maintenance;
     _ = @import("memory/vector_bytes.zig");
 }
