@@ -14,6 +14,7 @@ def verify(binary, library, project):
     suites = project / "evals"
     for child in ("nested", "node_modules", ".hidden"):
         (suites / child).mkdir(parents=True)
+    suites.chmod(0o775)
     (suites / "simple.eval.zig").write_text('@compileError("discovery must not execute code");')
     for child in ("nested/other.eval.ts", ".hidden/secret.eval.ts", "node_modules/dependency.eval.ts"):
         (suites / child).write_text('throw Error("discovery must not execute code")')

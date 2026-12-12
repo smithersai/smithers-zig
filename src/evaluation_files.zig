@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const state_path = [_][]const u8{ ".flows", "evals", "runs" };
+const staged_name = "artifact";
 
 pub const UsageError = error{InvalidRunId};
 pub const Refusal = enum { eval_run_invalid, eval_run_not_found, eval_baseline_not_found };
@@ -87,7 +88,6 @@ const ExplicitFiles = struct {
             .open_options = .{ .follow_symlinks = false, .iterate = true },
         });
         errdefer dir.close(io);
-        if ((try dir.stat(io)).permissions.toMode() & 0o022 != 0) return error.UnsafeArtifactDirectory;
         return .{ .dir = dir };
     }
 };
@@ -127,9 +127,13 @@ fn checkCancel(io: Io, protection: Io.CancelProtection) Io.Cancelable!void {
 
 const Directory = struct {
     dir: Dir,
-    inode: ?Io.File.INode = null,
+    staging: ?Dir = null,
+    staging_inode: Io.File.INode = undefined,
+    file_inode: ?Io.File.INode = null,
+    owns_file: bool = false,
 
     fn close(directory: *Directory, io: Io) void {
+        if (directory.staging) |stage| stage.close(io);
         directory.dir.close(io);
     }
 
@@ -140,26 +144,32 @@ const Directory = struct {
     }
 
     fn openExclusive(directory: *Directory, io: Io, name: []const u8) !Handle {
-        const file = try directory.dir.createFile(io, name, .{
-            .exclusive = true,
-            .permissions = .fromMode(0o600),
-        });
+        // The source of the atomic operation stays private even when the
+        // destination directory is a shared project folder.
+        try directory.dir.createDir(io, name, .fromMode(0o700));
+        const stage = try directory.dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
+        directory.staging = stage;
+        const identity = try stage.stat(io);
+        directory.staging_inode = identity.inode;
+        if (identity.permissions.toMode() & 0o077 != 0) return error.ArtifactPathChanged;
+        errdefer directory.remove(io, name) catch |err| std.log.warn("evaluation staging cleanup failed {t}", .{err});
+        const file = try stage.createFile(io, staged_name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         errdefer file.close(io);
-        const stat = file.stat(io) catch |err| {
-            directory.dir.deleteFile(io, name) catch |cleanup| return cleanup;
-            return err;
-        };
-        directory.inode = stat.inode;
+        directory.owns_file = true;
+        const stat = try file.stat(io);
+        directory.file_inode = stat.inode;
         return .{ .file = file };
     }
 
-    fn publish(directory: *Directory, io: Io, temporary: []const u8, name: []const u8, overwrite: bool) !void {
-        try directory.verify(io, temporary);
+    fn publish(directory: *Directory, io: Io, _: []const u8, name: []const u8, overwrite: bool) !void {
+        const stage = directory.staging orelse return error.ArtifactPathChanged;
         const dir = directory.dir;
+        const stat = try stage.statFile(io, staged_name, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.inode != directory.file_inode) return error.ArtifactPathChanged;
         if (overwrite) {
-            try dir.rename(temporary, dir, name, io);
+            try stage.rename(staged_name, dir, name, io);
         } else {
-            try dir.hardLink(temporary, dir, name, io, .{});
+            try stage.hardLink(staged_name, dir, name, io, .{});
         }
         const handle: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
         handle.sync(io) catch |err| {
@@ -169,13 +179,21 @@ const Directory = struct {
     }
 
     fn remove(directory: *Directory, io: Io, name: []const u8) !void {
-        try directory.verify(io, name);
-        try directory.dir.deleteFile(io, name);
-    }
-
-    fn verify(directory: *Directory, io: Io, name: []const u8) !void {
+        const stage = directory.staging orelse return error.ArtifactPathChanged;
+        if (directory.owns_file) {
+            const file = stage.statFile(io, staged_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (file) |identity| {
+                if (identity.kind != .file or (directory.file_inode != null and identity.inode != directory.file_inode.?))
+                    return error.ArtifactPathChanged;
+                try stage.deleteFile(io, staged_name);
+            }
+        }
         const stat = try directory.dir.statFile(io, name, .{ .follow_symlinks = false });
-        if (stat.kind != .file or stat.inode != directory.inode) return error.ArtifactPathChanged;
+        if (stat.kind != .directory or stat.inode != directory.staging_inode) return error.ArtifactPathChanged;
+        try directory.dir.deleteDir(io, name);
     }
 };
 
@@ -208,7 +226,6 @@ fn openRunDirectory(root: Dir, io: Io, create: bool) !Dir {
         if (owns) current.close(io);
         current = next;
         owns = true;
-        if (create and (try current.stat(io)).permissions.toMode() & 0o022 != 0) return error.UnsafeArtifactDirectory;
     }
     return current;
 }

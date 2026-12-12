@@ -15,6 +15,7 @@ pub const Owned = common.Owned;
 pub const Suites = case_suites.Module(scorers);
 pub const Suite = Suites.Suite;
 pub const DurableData = @import("evals/durable_data.zig");
+pub const DurableJson = @import("evals/durable_json.zig");
 pub const Binding = Suites.Binding;
 pub const Case = model.Case;
 pub const Target = model.Target;
