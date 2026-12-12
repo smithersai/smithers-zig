@@ -7,6 +7,7 @@ const policy = @import("alert_policy.zig");
 const sink_model = @import("alert_sink.zig");
 const history_model = @import("alert_history.zig");
 const model = @import("model.zig");
+const transactions = @import("store.zig");
 const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,8 @@ const Json = std.json.Value;
 const Alerts = std.ArrayList(policy.Alert);
 pub const service_id = "/notifications/AlertRuntime";
 pub const maximum_acknowledger_length = 200;
+pub const JournalBackend = history_model.Backend;
+pub const WatchedCache = history_model.Cache;
 const longest_outcome = longest: {
     var ending: []const u8 = "refused";
     for (std.enums.values(sink_model.FailureCode)) |code| {
@@ -61,6 +64,7 @@ pub const Runtime = struct {
     queue: model.NotificationQueue,
     sink: sink_model.Sink,
     clock: run_store.Clock,
+    durable: ?JournalBackend = null,
 
     pub fn tick(runtime: Runtime, allocator: Allocator, run_id: []const u8, detail: ?*model.Diagnostic) Error!Tick {
         try runtime.enter(run_id, detail);
@@ -68,7 +72,9 @@ pub const Runtime = struct {
         errdefer memory.deinit();
         const arena = memory.allocator();
         const id = try arena.dupe(u8, run_id);
-        const history = try history_model.History.load(arena, allocator, runtime.journal, runtime.rules, id);
+        var observation = try runtime.observe(allocator, id);
+        defer observation.release();
+        const history = observation.read();
         const current = try runtime.now();
         const alerts = try runtime.decide(arena, history, id, current);
         var delivered: Alerts = .empty;
@@ -129,7 +135,9 @@ pub const Runtime = struct {
         errdefer memory.deinit();
         const arena = memory.allocator();
         const id = try arena.dupe(u8, run_id);
-        const history = try history_model.History.load(arena, allocator, runtime.journal, runtime.rules, id);
+        var observation = try runtime.observe(allocator, id);
+        defer observation.release();
+        const history = observation.read();
         const alerts = try runtime.decide(arena, history, id, try runtime.now());
         const items = try arena.alloc(Standing, alerts.len);
         for (alerts, items) |alert, *item| {
@@ -138,7 +146,7 @@ pub const Runtime = struct {
             item.* = .{
                 .alert_id = first,
                 .alert = alert,
-                .acknowledged_by = by,
+                .acknowledged_by = if (by) |name| try arena.dupe(u8, name) else null,
                 .state = if (by != null) .acknowledged else if (history.paged.contains(first)) .delivered else .raised,
             };
         }
@@ -152,7 +160,9 @@ pub const Runtime = struct {
         const arena = memory.allocator();
         const source = try policy.recordSourceId(arena, id, "acknowledged");
         _ = identifiers.identifierLength(source) catch return wire.invalid(detail, "alertId");
-        const history = try history_model.History.load(arena, allocator, runtime.journal, runtime.rules, run_id);
+        var observation = try runtime.observe(allocator, run_id);
+        defer observation.release();
+        const history = observation.read();
         for (history.fold.opened.keys(), history.fold.opened.values()) |name, open| {
             var candidate: policy.Alert = .{
                 .run_id = run_id,
@@ -192,12 +202,18 @@ pub const Runtime = struct {
         return std.math.cast(u53, runtime.clock.now_ms(runtime.clock.context, runtime.journal.io)) orelse error.InvalidEvent;
     }
 
+    fn observe(runtime: Runtime, allocator: Allocator, run_id: []const u8) Error!history_model.Observation {
+        if (runtime.durable) |backend| return backend.load(allocator, runtime.rules, run_id);
+        return history_model.Observation.loadPlain(allocator, runtime.journal, runtime.rules, run_id);
+    }
+
     fn decide(runtime: Runtime, arena: Allocator, history: history_model.History, run_id: []const u8, current: u53) Error![]policy.Alert {
         const opens = try history.fold.active(arena, run_id);
         const values = policy.decide(arena, runtime.rules, opens, current) catch |err| return history_model.mapPolicyError(err);
         const alerts = try arena.dupe(policy.Alert, values);
         for (alerts) |*alert| {
             alert.condition = try arena.dupe(u8, alert.condition);
+            if (alert.summary) |summary| alert.summary = try arena.dupe(u8, summary);
             if (alert.owner) |owner| alert.owner = try arena.dupe(u8, owner);
             if (alert.runbook) |runbook| alert.runbook = try arena.dupe(u8, runbook);
         }
@@ -257,34 +273,61 @@ pub const Runtime = struct {
     }
 
     fn emit(runtime: Runtime, allocator: Allocator, run_id: []const u8, source: []const u8, event_type: []const u8, payload: std.json.ObjectMap) Error!void {
-        const committed = try runtime.journal.emitDurableUnfenced(allocator, .{
+        var append: Append = .{ .allocator = allocator, .input = .{
             .run_id = run_id,
             .source_id = source,
             .source_seq = 0,
             .dedupe = .identity,
             .event_type = event_type,
             .payload = .{ .object = payload },
-        });
-        if (committed == .duplicate and committed.duplicate.status != .committed) return error.NotificationUnavailable;
-        const sequence = switch (committed) {
-            .accepted => |receipt| receipt.seq,
-            .duplicate => |receipt| receipt.seq,
+        } };
+        if (runtime.durable) |backend| return backend.store.transact(backend.store.context, .{ .context = &append, .run = Append.run });
+        const receipt = try runtime.journal.emitDurableUnfenced(allocator, append.input);
+        const options = try append.readback(receipt);
+        var page = try runtime.journal.entries(allocator, options);
+        defer page.deinit();
+        return append.verify(options, page);
+    }
+};
+
+const Append = struct {
+    allocator: Allocator,
+    input: journal.Input,
+
+    fn run(context: *anyopaque, session: transactions.Session) Error!void {
+        const record: *const Append = @ptrCast(@alignCast(context));
+        const receipt = try session.emit_unfenced(session.context, record.allocator, record.input);
+        const options = try record.readback(receipt);
+        var page = try session.entries(session.context, record.allocator, options);
+        defer page.deinit();
+        try record.verify(options, page);
+    }
+
+    fn readback(record: Append, receipt: journal.DurableReceipt) Error!journal.EntriesOptions {
+        if (receipt == .duplicate and receipt.duplicate.status != .committed) return error.NotificationUnavailable;
+        const sequence = switch (receipt) {
+            .accepted => |accepted| accepted.seq,
+            .duplicate => |duplicate| duplicate.seq,
         };
-        var record_page = try runtime.journal.entries(allocator, .{ .run_id = run_id, .after = if (sequence == 0) null else sequence - 1, .limit = 1 });
-        defer record_page.deinit();
-        if (record_page.entries.len != 1) return error.NotificationUnavailable;
-        const row = record_page.entries[0];
+        if (sequence > journal.max_sequence) return error.NotificationUnavailable;
+        return .{ .run_id = record.input.run_id, .after = if (sequence == 0) null else sequence - 1, .limit = 1 };
+    }
+
+    fn verify(record: Append, options: journal.EntriesOptions, page: journal.EntriesPage) Error!void {
+        if (page.entries.len != 1) return error.NotificationUnavailable;
+        const row = page.entries[0];
+        const sequence = if (options.after) |seq| seq + 1 else 0;
         if (row.seq != sequence or row.source_seq != 0 or
-            !std.mem.eql(u8, row.run_id, run_id) or !std.mem.eql(u8, row.source_id, source) or
-            !std.mem.eql(u8, row.event_type, event_type)) return error.NotificationUnavailable;
-        const stored = std.json.parseFromSlice(Json, allocator, row.payload_json, .{}) catch |err| switch (err) {
+            !std.mem.eql(u8, row.run_id, record.input.run_id) or !std.mem.eql(u8, row.source_id, record.input.source_id) or
+            !std.mem.eql(u8, row.event_type, record.input.event_type)) return error.NotificationUnavailable;
+        const stored = std.json.parseFromSlice(Json, record.allocator, row.payload_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.NotificationUnavailable,
         };
         defer stored.deinit();
         if (stored.value != .object) return error.NotificationUnavailable;
         const alert_id = stored.value.object.get("alertId") orelse return error.NotificationUnavailable;
-        if (alert_id != .string or !std.mem.eql(u8, alert_id.string, payload.get("alertId").?.string))
+        if (alert_id != .string or !std.mem.eql(u8, alert_id.string, record.input.payload.object.get("alertId").?.string))
             return error.NotificationUnavailable;
     }
 };

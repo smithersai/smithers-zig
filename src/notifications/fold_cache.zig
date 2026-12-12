@@ -1,4 +1,4 @@
-//! Scan-resistant retention for committed, generation-qualified queue folds.
+//! Scan-resistant retention for committed, generation-qualified journal folds.
 const std = @import("std");
 const journal = @import("../journal/model.zig");
 const fold = @import("fold.zig");
@@ -23,10 +23,6 @@ pub const Snapshot = struct {
         snapshot.arena.deinit();
         snapshot.* = undefined;
     }
-
-    fn progress(snapshot: Snapshot) Progress {
-        return .{ .stamp = snapshot.stamp, .cursor = snapshot.state.cursor };
-    }
 };
 
 const Progress = struct {
@@ -45,108 +41,115 @@ const Progress = struct {
     }
 };
 
-const Entry = struct {
-    key: [maximum_key_bytes]u8 = undefined,
-    len: usize,
-    reused: bool = false,
-    progress: Progress,
-    value: ?Snapshot,
-};
+pub const Cache = Retention(Snapshot);
 
-pub const Cache = struct {
-    allocator: Allocator,
-    io: Io,
-    service: store.Store,
-    slots: []Entry,
-    len: usize = 0,
-    retained_bytes: usize,
-    gate: Io.Mutex = .init,
+/// Owned snapshots expose an arena, history stamp, cursor, and deinit.
+pub fn Retention(comptime Owned: type) type {
+    const Entry = struct {
+        key: [maximum_key_bytes]u8 = undefined,
+        len: usize,
+        reused: bool = false,
+        progress: Progress,
+        value: ?Owned,
+    };
 
-    pub fn init(allocator: Allocator, io: Io, service: store.Store, runs: usize, retained_bytes: usize) Allocator.Error!Cache {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .service = service,
-            .slots = try allocator.alloc(Entry, @min(runs, maximum_runs)),
-            .retained_bytes = retained_bytes,
-        };
-    }
+    return struct {
+        const Self = @This();
 
-    /// Call after every queue using the cache has stopped.
-    pub fn deinit(cache: *Cache) void {
-        for (cache.slots[0..cache.len]) |*entry| {
-            if (entry.value) |*snapshot| snapshot.deinit();
+        allocator: Allocator,
+        io: Io,
+        service: store.Store,
+        slots: []Entry,
+        len: usize = 0,
+        retained_bytes: usize,
+        gate: Io.Mutex = .init,
+
+        pub fn init(allocator: Allocator, io: Io, service: store.Store, runs: usize, retained_bytes: usize) Allocator.Error!Self {
+            return .{
+                .allocator = allocator,
+                .io = io,
+                .service = service,
+                .slots = try allocator.alloc(Entry, @min(runs, maximum_runs)),
+                .retained_bytes = retained_bytes,
+            };
         }
-        cache.allocator.free(cache.slots);
-        cache.* = undefined;
-    }
 
-    pub fn serves(cache: *const Cache, backend: store.Store) bool {
-        return backend.commits_outermost and backend.context == cache.service.context and
-            backend.transact == cache.service.transact and cache.slots.len != 0;
-    }
+        /// Call after every reader using the cache has stopped.
+        pub fn deinit(cache: *Self) void {
+            for (cache.slots[0..cache.len]) |*entry| {
+                if (entry.value) |*snapshot| snapshot.deinit();
+            }
+            cache.allocator.free(cache.slots);
+            cache.* = undefined;
+        }
 
-    /// A checkout moves the fold into one transaction. Concurrent misses can
-    /// refold independently and cannot observe a provisional mutation.
-    pub fn take(cache: *Cache, run_id: []const u8, stamp: store.History) ?Snapshot {
-        cache.gate.lockUncancelable(cache.io);
-        defer cache.gate.unlock(cache.io);
-        const entry = cache.find(run_id) orelse return null;
-        if (!entry.progress.stamp.eql(stamp)) return null;
-        const value = entry.value orelse return null;
-        entry.reused = true;
-        entry.value = null;
-        return value;
-    }
+        pub fn serves(cache: *const Self, backend: store.Store) bool {
+            return backend.commits_outermost and backend.context == cache.service.context and
+                backend.transact == cache.service.transact and cache.slots.len != 0;
+        }
 
-    /// Consumes an owned fold after the outermost transaction commits. An
-    /// older publication can never displace a newer committed cursor.
-    pub fn publish(cache: *Cache, run_id: []const u8, snapshot: Snapshot) void {
-        var transfer = snapshot;
-        var retained = false;
-        defer if (!retained) transfer.deinit();
-        if (run_id.len > maximum_key_bytes or cache.slots.len == 0 or
-            snapshot.state.cursor == null or snapshot.arena.queryCapacity() > cache.retained_bytes) return;
-        cache.gate.lockUncancelable(cache.io);
-        defer cache.gate.unlock(cache.io);
-        const progress = snapshot.progress();
-        if (cache.find(run_id)) |entry| {
-            if (progress.precedes(entry.progress)) return;
-            if (entry.value) |*prior| prior.deinit();
-            entry.progress = progress;
-            entry.value = snapshot;
+        /// A checkout moves the fold into one transaction. Concurrent misses can
+        /// refold independently and cannot observe a provisional mutation.
+        pub fn take(cache: *Self, run_id: []const u8, stamp: store.History) ?Owned {
+            cache.gate.lockUncancelable(cache.io);
+            defer cache.gate.unlock(cache.io);
+            const entry = cache.find(run_id) orelse return null;
+            if (!entry.progress.stamp.eql(stamp)) return null;
+            const value = entry.value orelse return null;
+            entry.reused = true;
+            entry.value = null;
+            return value;
+        }
+
+        /// Consumes an owned fold after the outermost transaction commits. An
+        /// older publication can never displace a newer committed cursor.
+        pub fn publish(cache: *Self, run_id: []const u8, snapshot: Owned) void {
+            var transfer = snapshot;
+            var retained = false;
+            defer if (!retained) transfer.deinit();
+            if (run_id.len > maximum_key_bytes or cache.slots.len == 0 or
+                snapshot.state.cursor == null or snapshot.arena.queryCapacity() > cache.retained_bytes) return;
+            cache.gate.lockUncancelable(cache.io);
+            defer cache.gate.unlock(cache.io);
+            const progress: Progress = .{ .stamp = snapshot.stamp, .cursor = snapshot.state.cursor };
+            if (cache.find(run_id)) |entry| {
+                if (progress.precedes(entry.progress)) return;
+                if (entry.value) |*prior| prior.deinit();
+                entry.progress = progress;
+                entry.value = snapshot;
+                retained = true;
+                return;
+            }
+            if (cache.len == cache.slots.len) cache.evict();
+            const entry = &cache.slots[cache.len];
+            entry.* = .{ .len = run_id.len, .progress = progress, .value = snapshot };
+            @memcpy(entry.key[0..run_id.len], run_id);
+            cache.len += 1;
             retained = true;
-            return;
         }
-        if (cache.len == cache.slots.len) cache.evict();
-        const entry = &cache.slots[cache.len];
-        entry.* = .{ .len = run_id.len, .progress = progress, .value = snapshot };
-        @memcpy(entry.key[0..run_id.len], run_id);
-        cache.len += 1;
-        retained = true;
-    }
 
-    fn find(cache: *Cache, run_id: []const u8) ?*Entry {
-        for (cache.slots[0..cache.len]) |*entry| {
-            if (std.mem.eql(u8, entry.key[0..entry.len], run_id)) return entry;
+        fn find(cache: *Self, run_id: []const u8) ?*Entry {
+            for (cache.slots[0..cache.len]) |*entry| {
+                if (std.mem.eql(u8, entry.key[0..entry.len], run_id)) return entry;
+            }
+            return null;
         }
-        return null;
-    }
 
-    fn evict(cache: *Cache) void {
-        var selected: ?usize = null;
-        for (cache.slots[0..cache.len], 0..) |entry, index| {
-            if (!entry.reused) selected = index;
+        fn evict(cache: *Self) void {
+            var selected: ?usize = null;
+            for (cache.slots[0..cache.len], 0..) |entry, index| {
+                if (!entry.reused) selected = index;
+            }
+            if (selected == null) {
+                for (cache.slots[0..cache.len]) |*entry| entry.reused = false;
+            }
+            const index = selected orelse 0;
+            if (cache.slots[index].value) |*prior| prior.deinit();
+            std.mem.copyForwards(Entry, cache.slots[index .. cache.len - 1], cache.slots[index + 1 .. cache.len]);
+            cache.len -= 1;
         }
-        if (selected == null) {
-            for (cache.slots[0..cache.len]) |*entry| entry.reused = false;
-        }
-        const index = selected orelse 0;
-        if (cache.slots[index].value) |*prior| prior.deinit();
-        std.mem.copyForwards(Entry, cache.slots[index .. cache.len - 1], cache.slots[index + 1 .. cache.len]);
-        cache.len -= 1;
-    }
-};
+    };
+}
 
 test "notification fold cache retains reused folds across wide sweeps and refuses older publications" {
     const Fixture = struct {
@@ -160,6 +163,21 @@ test "notification fold cache retains reused folds across wide sweeps and refuse
     var cache = try Cache.init(allocator, std.testing.io, service, 2, default_retained_bytes);
     defer cache.deinit();
     const stamp: store.History = .{};
+    var oldest = Snapshot.init(allocator, stamp);
+    oldest.state.cursor = 4;
+    cache.publish("oldest", oldest);
+    var newest = Snapshot.init(allocator, stamp);
+    newest.state.cursor = 5;
+    cache.publish("newest", newest);
+    var pressure = Snapshot.init(allocator, stamp);
+    pressure.state.cursor = 6;
+    cache.publish("pressure", pressure);
+    try std.testing.expect(cache.take("newest", stamp) == null);
+    var survivor = cache.take("oldest", stamp).?;
+    survivor.deinit();
+    var discard = cache.take("pressure", stamp).?;
+    discard.deinit();
+
     var first = Snapshot.init(allocator, stamp);
     first.state.cursor = 7;
     cache.publish("first", first);

@@ -4,12 +4,135 @@ const journal = @import("../journal.zig");
 const identifiers = @import("../journal/model.zig");
 const policy = @import("alert_policy.zig");
 const model = @import("model.zig");
+const transactions = @import("store.zig");
+const fold_cache = @import("fold_cache.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const Error = model.Error;
 const Set = std.StringHashMapUnmanaged(void);
 pub const Hold = union(enum) { forever, until: u53 };
+
+const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    stamp: transactions.History,
+    state: History,
+
+    fn init(allocator: Allocator, stamp: transactions.History, rules: policy.Policy) Error!Snapshot {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const fold = policy.Fold.init(arena.allocator(), rules) catch |err| return mapPolicyError(err);
+        return .{ .arena = arena, .stamp = stamp, .state = .{ .fold = fold } };
+    }
+
+    pub fn deinit(snapshot: *Snapshot) void {
+        snapshot.arena.deinit();
+        snapshot.* = undefined;
+    }
+};
+
+pub const Cache = struct {
+    folds: fold_cache.Retention(Snapshot),
+    rules: policy.Policy,
+
+    /// Rule and detector storage is borrowed and immutable for the cache's lifetime.
+    pub fn init(allocator: Allocator, io: std.Io, store: transactions.Store, rules: policy.Policy, runs: usize, retained_bytes: usize) Allocator.Error!Cache {
+        return .{ .folds = try .init(allocator, io, store, runs, retained_bytes), .rules = rules };
+    }
+
+    pub fn deinit(cache: *Cache) void {
+        cache.folds.deinit();
+        cache.* = undefined;
+    }
+};
+
+/// One journal transaction authority for both observation and receipt readback.
+pub const Backend = struct {
+    store: transactions.Store,
+    watched: ?*Cache = null,
+
+    pub fn load(backend: Backend, allocator: Allocator, rules: policy.Policy, run_id: []const u8) Error!Observation {
+        var cache = backend.watched;
+        if (cache) |watched| {
+            if (!watched.folds.serves(backend.store) or !std.meta.eql(watched.rules, rules)) cache = null;
+        }
+        var operation: Load = .{
+            .allocator = allocator,
+            .rules = rules,
+            .run_id = run_id,
+            .cache = cache,
+        };
+        errdefer operation.discard();
+        try backend.store.transact(backend.store.context, .{ .context = &operation, .run = Load.run });
+        return operation.result orelse error.ReadFailed;
+    }
+};
+
+/// One caller owns a checked-out fold. The view borrows this observation.
+pub const Observation = struct {
+    snapshot: Snapshot,
+    publish_into: ?*Cache,
+    run_id: []const u8,
+
+    pub fn loadPlain(allocator: Allocator, log: journal.Journal, rules: policy.Policy, run_id: []const u8) Error!Observation {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const state = try History.load(arena.allocator(), allocator, log, rules, run_id);
+        return .{ .snapshot = .{ .arena = arena, .stamp = .{}, .state = state }, .publish_into = null, .run_id = run_id };
+    }
+
+    pub fn read(observation: *const Observation) History {
+        return observation.snapshot.state;
+    }
+
+    /// Release after copying any values returned to an independent lifetime.
+    pub fn release(observation: *Observation) void {
+        if (observation.publish_into) |cache| {
+            cache.folds.publish(observation.run_id, observation.snapshot);
+        } else observation.snapshot.deinit();
+        observation.* = undefined;
+    }
+};
+
+const Load = struct {
+    allocator: Allocator,
+    rules: policy.Policy,
+    run_id: []const u8,
+    cache: ?*Cache,
+    result: ?Observation = null,
+
+    fn discard(load: *Load) void {
+        if (load.result) |*result| result.snapshot.deinit();
+        load.result = null;
+    }
+
+    fn run(context: *anyopaque, session: transactions.Session) Error!void {
+        const load: *Load = @ptrCast(@alignCast(context));
+        load.discard();
+        const stamp = if (session.history) |head| try head(session.context, load.run_id) else null;
+        if (stamp) |current| if (current.compacted != null) return error.Compacted;
+        const cache = if (stamp != null) load.cache else null;
+        const allocator = if (cache) |watched| watched.folds.allocator else load.allocator;
+        const saved = if (cache) |watched| watched.folds.take(load.run_id, stamp.?) else null;
+        var snapshot = saved orelse try Snapshot.init(allocator, stamp orelse .{}, load.rules);
+        errdefer snapshot.deinit();
+        const arena = snapshot.arena.allocator();
+        while (true) {
+            var page = try session.entries(session.context, load.allocator, .{ .run_id = load.run_id, .after = snapshot.state.cursor, .limit = 512 });
+            defer page.deinit();
+            for (page.entries) |entry| {
+                const next = if (snapshot.state.cursor) |prior| prior + 1 else 0;
+                if (entry.seq != next or entry.seq > journal.max_sequence or !std.mem.eql(u8, entry.run_id, load.run_id))
+                    return error.ReadFailed;
+                snapshot.state.cursor = entry.seq;
+                try snapshot.state.observe(arena, load.allocator, load.run_id, entry);
+            }
+            if (!page.has_more) break;
+            if (page.entries.len == 0) return error.ReadFailed;
+        }
+        load.result = .{ .snapshot = snapshot, .publish_into = cache, .run_id = load.run_id };
+    }
+};
 
 pub const History = struct {
     fold: policy.Fold,
