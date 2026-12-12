@@ -24,6 +24,7 @@ pub const Stall = @import("patterns/stall.zig");
 pub const ReviewLoop = @import("patterns/review_loop.zig");
 pub const Saga = @import("patterns/saga.zig");
 pub const ScanFixVerify = @import("patterns/scan_fix_verify.zig");
+pub const Trellis = @import("patterns/trellis.zig");
 
 /// SHA-256 of RFC 8785 JSON, with a missing fingerprint for unrepresentable values.
 pub const canonical_fingerprint: Stall.Fingerprint = .{ .digest = fingerprint };
