@@ -67,13 +67,18 @@ pub const Options = struct {
     digest: crypto.Digest,
     on_record: ?OnRecord = null,
     limit: usize = page_size,
+    /// A graph owner supplies exact membership authority for a member whose
+    /// root association was already durably announced.
+    binding_mode: enum { root, inherited } = .root,
 };
 
 pub const Position = struct { generation: Generation, sequence: ?journal.Seq };
+pub const Cutoff = struct { generation: Generation, through: ?journal.Seq };
 pub const Pass = struct {
     status: enum { drained, pending },
     position: ?Position,
 };
+const PageOutcome = enum { more, drained, changed };
 
 pub const Projector = struct {
     allocator: Allocator,
@@ -103,27 +108,47 @@ pub const Projector = struct {
     /// The host calls this outside the engine's write transaction. Each page
     /// attempt consumes budget, even when it races a concurrent rewind.
     pub fn catchUp(projector: *Projector, io: Io, budget: usize) Error!Pass {
+        return projector.pump(io, budget, null);
+    }
+
+    /// Copy at most this committed snapshot's head. A moving generation or
+    /// missing cutoff returns pending and leaves the last durable position.
+    pub fn catchUpThrough(projector: *Projector, io: Io, budget: usize, cutoff: Cutoff) Error!Pass {
+        try cutoff.generation.validate();
+        if (cutoff.through) |seq| if (seq > journal.max_sequence) return error.InvalidEvent;
+        return projector.pump(io, budget, cutoff);
+    }
+
+    fn pump(projector: *Projector, io: Io, budget: usize, cutoff: ?Cutoff) Error!Pass {
         if (budget == 0 or budget > max_pages_per_pass) return error.InvalidEvent;
+        if (projector.options.binding_mode == .inherited and cutoff == null) return error.InvalidEvent;
         try projector.mutex.lock(io);
         defer projector.mutex.unlock(io);
-        var binding_arena: std.heap.ArenaAllocator = .init(projector.allocator);
-        defer binding_arena.deinit();
         const options = projector.options;
         try projector.authorize(io);
-        try projector.publish(io, try wire.binding(binding_arena.allocator(), options.digest, options.scope));
+        if (options.binding_mode == .root) {
+            var binding_arena: std.heap.ArenaAllocator = .init(projector.allocator);
+            defer binding_arena.deinit();
+            try projector.publish(io, try wire.binding(binding_arena.allocator(), options.digest, options.scope));
+        }
 
         for (0..budget) |_| {
             try io.checkCancel();
             try projector.authorize(io);
-            if (try projector.copyPage(io)) return .{ .status = .drained, .position = projector.position };
+            switch (try projector.copyPage(io, cutoff)) {
+                .drained => return .{ .status = .drained, .position = projector.position },
+                .changed => break,
+                .more => {},
+            }
         }
         return .{ .status = .pending, .position = projector.position };
     }
 
-    fn copyPage(projector: *Projector, io: Io) Error!bool {
+    fn copyPage(projector: *Projector, io: Io, cutoff: ?Cutoff) Error!PageOutcome {
         const options = projector.options;
         const execution = options.scope.execution_id;
         const generation = try projector.readGeneration(io);
+        if (cutoff) |cap| if (!generation.eql(cap.generation)) return .changed;
         const previous = projector.position;
         if (previous) |known| {
             if (generation.value < known.generation.value or
@@ -132,6 +157,10 @@ pub const Projector = struct {
         }
         const same_generation = previous != null and generation.eql(previous.?.generation);
         const after: ?journal.Seq = if (same_generation) previous.?.sequence else null;
+        if (cutoff) |cap| {
+            if (same_generation and cap.through == after) return .drained;
+            if (after) |seq| if (!within(cap, seq)) return .changed;
+        }
 
         var detail: journal.ErrorDetail = .{};
         var page = options.source.entries(options.source.context, projector.allocator, io, .{
@@ -147,7 +176,7 @@ pub const Projector = struct {
         const current = try projector.readGeneration(io);
         if (current.value < generation.value or
             (current.value == generation.value and current.after_seq != generation.after_seq)) return error.DecodeFailed;
-        if (!generation.eql(current)) return false;
+        if (!generation.eql(current)) return if (cutoff == null) .more else .changed;
 
         try projector.authorize(io);
         if (generation.value != 0 and !same_generation)
@@ -157,9 +186,10 @@ pub const Projector = struct {
             if (err == error.Compacted) {
                 const next = if (after) |seq| seq + 1 else 0;
                 if (detail.checkpoint_seq) |checkpoint| if (checkpoint > next and checkpoint <= journal.max_sequence) {
+                    if (cutoff) |cap| if (!within(cap, checkpoint)) return .changed;
                     try projector.gap(io, generation.value, .{ .compacted = checkpoint - 1 });
                     projector.position = .{ .generation = generation, .sequence = checkpoint - 1 };
-                    return false;
+                    return .more;
                 };
             }
             if (journal.errorCode(err)) |code| try projector.gap(io, generation.value, .{ .page_read = .{
@@ -173,7 +203,9 @@ pub const Projector = struct {
         var source_arena: std.heap.ArenaAllocator = .init(projector.allocator);
         defer source_arena.deinit();
         const source = try wire.copiedSource(source_arena.allocator(), options.digest, options.scope, generation);
+        var visited = false;
         for (checked.entries) |entry| {
+            if (cutoff) |cap| if (!within(cap, entry.seq)) break;
             try io.checkCancel();
             var item_arena: std.heap.ArenaAllocator = .init(projector.allocator);
             defer item_arena.deinit();
@@ -185,11 +217,16 @@ pub const Projector = struct {
                 else => return err,
             };
             projector.position = .{ .generation = generation, .sequence = entry.seq };
+            visited = true;
         }
-        if (checked.entries.len == 0 and !same_generation) {
+        if (!visited and !same_generation) {
             projector.position = .{ .generation = generation, .sequence = null };
         }
-        return !checked.has_more;
+        if (cutoff) |cap| {
+            if (projector.position.?.sequence == cap.through) return .drained;
+            return if (visited and checked.has_more) .more else .changed;
+        }
+        return if (checked.has_more) .more else .drained;
     }
 
     fn readGeneration(projector: *Projector, io: Io) Error!Generation {
@@ -257,6 +294,10 @@ fn validatePage(options: Options, after: ?journal.Seq, page: journal.EntriesPage
 
 fn signed(sequence: ?journal.Seq) i64 {
     return if (sequence) |value| @intCast(value) else -1;
+}
+
+fn within(cutoff: Cutoff, seq: journal.Seq) bool {
+    return seq <= (cutoff.through orelse return false);
 }
 
 /// Injection adapter for an already scoped Control journal.

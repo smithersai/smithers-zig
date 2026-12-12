@@ -100,6 +100,10 @@ test "native engine supervisor fences root terminal order and recovers across lo
     try smithers.journal.engine_supervisor.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 
+test "authorized engine graph projection verifies descendant generation and continuation order" {
+    try smithers.journal.engine_projection_graph.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "native flow composition reopens durable storage and resumes with pinned plans and ownership" {
     try smithers.flows.testing.sqliteConformance(std.testing.allocator, std.testing.io, lib);
 }

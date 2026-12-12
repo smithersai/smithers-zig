@@ -12,6 +12,7 @@ pub const sqlite_testing = if (@import("builtin").is_test) @import("journal/sqli
 pub const engine_event = @import("journal/engine_event.zig");
 pub const engine_projection = @import("journal/engine_projection.zig");
 pub const engine_supervisor = @import("journal/engine_supervisor.zig");
+pub const engine_projection_graph = @import("journal/engine_projection_graph.zig");
 pub const execution_fact = @import("journal/execution_fact.zig");
 pub const step_fact = @import("journal/step_fact.zig");
 pub const call_fact = @import("journal/call_fact.zig");
@@ -251,5 +252,6 @@ test {
     _ = engine_event;
     _ = engine_projection.testing;
     _ = engine_supervisor.testing;
+    _ = engine_projection_graph.testing;
     _ = execution_fact;
 }
