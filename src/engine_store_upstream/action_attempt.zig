@@ -1,6 +1,7 @@
 //! Owner-fenced SQL persistence for explicitly keyed action attempts.
 const std = @import("std");
 const canonical = @import("../canonical.zig");
+const crypto = @import("../crypto.zig");
 const db = @import("../database.zig");
 const journal = @import("../journal.zig");
 const keys = @import("../keys.zig");
@@ -20,6 +21,10 @@ const DbError = db.DatabaseError;
 
 pub const cause = @import("action_cause.zig");
 pub const local_key = @import("action_key_local.zig");
+pub const replay_key = @import("action_replay_key.zig");
+pub const Survivors = rows.Survivors;
+pub const SurvivorError = rows.Error || crypto.DigestError || error{InvalidAttempt};
+pub const pruned_prefix_scan_limit = rows.pruned_prefix_scan_limit;
 pub const Tier = history.Tier;
 pub const History = history.Sink;
 pub const boundary = @import("action_boundary_model.zig");
@@ -124,6 +129,23 @@ pub const Store = struct {
         return store.run(tx, allocator, invocation, command);
     }
 
+    pub fn attemptSurvivors(store: Store, scope: ?*Tx, run_id: []const u8, key: keys.StoredKey) SurvivorError!?Survivors {
+        if (!run_model.identifier(run_id) or journal.isCompanionRunId(run_id)) return error.InvalidAttempt;
+        const text = key.encode() catch return error.InvalidAttempt;
+        const digest = try store.history.services.digest.digest(&text);
+        return rows.survivors(store.history.store.writer, scope, run_id, &digest);
+    }
+
+    /// A supplied transaction preserves the caller's existing read view
+    /// across each candidate probe.
+    pub fn resolveReplayKey(store: Store, scope: ?*Tx, allocator: Allocator, run_id: []const u8, origins: []const []const u8, derive: replay_key.Derivation) replay_key.Error!keys.StoredKey {
+        if (!run_model.identifier(run_id) or journal.isCompanionRunId(run_id)) return error.InvalidAttempt;
+        const writer = store.history.store.writer;
+        if (scope) |tx| if (tx.writer != writer or tx.poisoned) return error.InvalidTransaction;
+        var probe: ReplayProbe = .{ .store = store, .scope = scope };
+        return replay_key.resolve(allocator, writer.io, run_id, origins, derive, .{ .context = &probe, .held = ReplayProbe.held });
+    }
+
     fn run(store: Store, scope: ?*Tx, allocator: Allocator, invocation: Invocation, command: Command) Error!waits.Owned(Outcome) {
         const writer = store.history.store.writer;
         if (writer.client.read_only and command != .observe) return error.InvalidTransaction;
@@ -145,6 +167,16 @@ pub const Store = struct {
             return err;
         };
         return .{ .arena = arena, .value = op.result orelse return error.InvalidTransaction };
+    }
+};
+
+const ReplayProbe = struct {
+    store: Store,
+    scope: ?*Tx,
+
+    fn held(context: ?*anyopaque, _: std.Io, run: []const u8, key: keys.StoredKey) replay_key.Error!bool {
+        const probe: *const ReplayProbe = @ptrCast(@alignCast(context orelse return error.InvalidAttempt));
+        return (try probe.store.attemptSurvivors(probe.scope, run, key)) != null;
     }
 };
 

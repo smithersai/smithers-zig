@@ -1,5 +1,6 @@
 //! Isolated SQLite and PostgreSQL verification of the keyed action attempt boundary.
 const std = @import("std");
+const action_key = @import("../action_key.zig");
 const native = @import("action_attempt.zig");
 const db = @import("../database.zig");
 const journal = @import("../journal.zig");
@@ -27,6 +28,7 @@ pub fn verify(writer: *db.DurableWriter) !void {
     try checkRecorded(&harness, store, writer);
     try checkRecovery(&harness, store, writer);
     try checkRollback(&harness, store, writer);
+    try checkReplayKeys(&harness, store, writer);
 }
 
 pub fn verifyReader(writer: *db.DurableWriter) !void {
@@ -35,7 +37,63 @@ pub fn verifyReader(writer: *db.DurableWriter) !void {
     var read = try store.apply(writer.allocator, try invocation(writer.allocator, run, 1), .observe);
     defer read.deinit();
     try testing.expectEqualStrings(result, read.value.observed.state.succeeded.?);
+    try testing.expectEqualDeep(native.Survivors{ .earliest_attempt = 1, .earliest_started_at_ms = 2_000, .latest = 5 }, (try store.attemptSurvivors(null, run, try @import("../keys.zig").StoredKey.parse(stored_key))).?);
     try testing.expectError(error.InvalidTransaction, store.apply(writer.allocator, try invocation(writer.allocator, run, 1), .{ .begin = owner }));
+}
+
+fn checkReplayKeys(harness: *Harness, store: native.Store, writer: *db.DurableWriter) !void {
+    const Deriver = struct {
+        fn candidates(context: ?*anyopaque, allocator: Allocator, _: Io, id: []const u8, _: native.replay_key.Scope) native.replay_key.Error!action_key.CandidateKeys {
+            const action: *const action_key.ActionIdentity = @ptrCast(@alignCast(context orelse return error.InvalidActionKey));
+            return action.candidates(allocator, .standard, id, "unused", 1);
+        }
+    };
+    const allocator = writer.allocator;
+    const child = "key-replay-child";
+    const parent = "key-replay-parent";
+    var declaration: action_key.ActionIdentity = .{
+        .name = "Replay/action",
+        .idempotency_key = .{ .object = .empty },
+        .schemas = .{ .current = .{ .success = .null, .failure = .null } },
+    };
+    const derive: native.replay_key.Derivation = .{ .context = &declaration, .candidates = Deriver.candidates };
+    const run_store = harness.runsStore(writer);
+    try create(run_store, child, owner);
+    try create(run_store, parent, owner);
+    const own = try declaration.candidates(allocator, .standard, child, "unused", 1);
+    const inherited = try declaration.candidates(allocator, .standard, parent, "unused", 1);
+    const older = inherited.older()[1];
+    var attempt: native.Invocation = .{ .flow = flow, .run = parent, .key = older, .number = 32, .tier = .sealed };
+    var parent_record = try store.apply(allocator, attempt, .{ .begin = owner });
+    defer parent_record.deinit();
+    try testing.expectEqual(own.current, try store.resolveReplayKey(null, allocator, child, &.{parent}, derive));
+
+    attempt.run = child;
+    harness.time += 1;
+    const started = harness.time;
+    for ([_]u53{ 32, 33, 35 }) |number| {
+        attempt.number = number;
+        var copied = try store.apply(allocator, attempt, .{ .begin = owner });
+        defer copied.deinit();
+        try testing.expect(copied.value == .started);
+        harness.time += 1;
+    }
+    try testing.expectEqualDeep(native.Survivors{ .earliest_attempt = 32, .earliest_started_at_ms = started, .latest = 33 }, (try store.attemptSurvivors(null, child, older)).?);
+    try testing.expectEqual(older, try store.resolveReplayKey(null, allocator, child, &.{parent}, derive));
+
+    attempt.key = own.older()[0];
+    attempt.number = 33;
+    var pruned = try store.apply(allocator, attempt, .{ .begin = owner });
+    defer pruned.deinit();
+    try testing.expect((try store.attemptSurvivors(null, child, attempt.key)) == null);
+    try testing.expectEqual(own.current, try store.resolveReplayKey(null, allocator, child, &.{}, derive));
+    try testing.expectEqual(older, try store.resolveReplayKey(null, allocator, child, &.{parent}, derive));
+    attempt.key = own.older()[1];
+    attempt.number = 1;
+    var historic = try store.apply(allocator, attempt, .{ .begin = owner });
+    defer historic.deinit();
+    try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, child, &.{}, derive));
+    try testing.expectEqual(attempt.key, try store.resolveReplayKey(null, allocator, child, &.{parent}, derive));
 }
 
 pub fn verifySqliteFile(allocator: Allocator, io: Io, library: *const sqlite.Library, path: [:0]const u8) !void {

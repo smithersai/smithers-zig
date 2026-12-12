@@ -142,6 +142,7 @@ test {
     _ = effect_tanstack_db;
     _ = engine;
     _ = engine_store;
+    _ = engine_store_upstream.action_attempt.replay_key;
     _ = engine_store_upstream.plan_inputs;
     _ = engine_store_upstream.plan_scheduler;
     _ = engine_store_upstream.runtime_graph;

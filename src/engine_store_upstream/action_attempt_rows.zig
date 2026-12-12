@@ -22,6 +22,53 @@ pub const Row = struct {
     meta: []const u8,
 };
 
+pub const pruned_prefix_scan_limit = 32;
+pub const Survivors = struct { earliest_attempt: u53, earliest_started_at_ms: i64, latest: u53 };
+
+pub fn survivors(writer: *db.DurableWriter, scope: ?*Tx, run: []const u8, digest: *const [64]u8) Error!?Survivors {
+    const suffix =
+        ") SELECT first.attempt,first.started_at_ms,MAX(held.attempt)" ++
+        " FROM numbered first JOIN numbered held ON held.attempt-held.pos=first.attempt-1" ++
+        " WHERE first.pos=1 AND first.attempt<=";
+    const prefix =
+        "WITH numbered AS (SELECT attempt,started_at_ms,ROW_NUMBER() OVER (ORDER BY attempt) AS pos" ++
+        " FROM flows_attempts WHERE ";
+    const sql = switch (writer.client.dialect) {
+        .sqlite => prefix ++ "run_id=?1 AND step_key_digest=?2" ++
+            " AND CAST(run_id AS BLOB)=CAST(?1 AS BLOB) AND CAST(step_key_digest AS BLOB)=CAST(?2 AS BLOB)" ++
+            suffix ++ "?3 GROUP BY first.attempt,first.started_at_ms",
+        .postgres => "WITH numbered AS (SELECT attempt::bigint,started_at_ms::bigint,ROW_NUMBER() OVER (ORDER BY attempt) AS pos" ++
+            " FROM flows_attempts WHERE run_id=$1 AND step_key_digest=$2" ++
+            " AND pg_catalog.convert_to(run_id,'UTF8')=pg_catalog.convert_to($1,'UTF8')" ++
+            " AND pg_catalog.convert_to(step_key_digest,'UTF8')=pg_catalog.convert_to($2,'UTF8')" ++
+            suffix ++ "$3 GROUP BY first.attempt,first.started_at_ms",
+    };
+    // Numbering a sorted unique range makes attempt minus position constant
+    // through its first contiguous segment. A gap changes it permanently.
+    var capture: SurvivorRow = .{};
+    try writer.queryScoped(scope, sql, &.{
+        .{ .text = run },
+        .{ .text = digest },
+        .{ .integer = pruned_prefix_scan_limit },
+    }, .{ .context = &capture, .row = SurvivorRow.read });
+    return capture.result;
+}
+
+const SurvivorRow = struct {
+    result: ?Survivors = null,
+
+    fn read(context: ?*anyopaque, columns: []const db.Field) db.DatabaseError!void {
+        const row: *SurvivorRow = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        if (row.result != null or columns.len != 3) return error.Schema;
+        for (columns) |column| if (column.value != .integer) return error.Schema;
+        const first = std.math.cast(u53, columns[0].value.integer) orelse return error.Schema;
+        const started = columns[1].value.integer;
+        const latest = std.math.cast(u53, columns[2].value.integer) orelse return error.Schema;
+        if (first == 0 or first > pruned_prefix_scan_limit or latest < first or !model.validTime(started)) return error.Schema;
+        row.result = .{ .earliest_attempt = first, .earliest_started_at_ms = started, .latest = latest };
+    }
+};
+
 pub fn get(tx: *Tx, allocator: Allocator, address: history.Address, lock: bool) Error!?Row {
     const params = arguments(&address);
     const sql = switch (tx.writer.client.dialect) {
