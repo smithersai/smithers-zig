@@ -5,6 +5,8 @@ const document_parser = @import("canonical/document.zig");
 const object_order = @import("bounded_json/object_order.zig");
 pub const issue_path = @import("canonical/issue_path.zig");
 pub const ReadonlyMap = @import("canonical/readonly_map.zig").ReadonlyMap;
+pub const collections = @import("canonical/collections.zig");
+pub const sortCollections = collections.sortCollections;
 
 pub const max_depth = 10_000;
 
@@ -439,6 +441,10 @@ test "canonical serialization refuses malformed and non-finite data" {
 }
 
 test {
+    _ = @import("canonical/collection_rank.zig");
+    _ = @import("canonical/collection_ranker.zig");
+    _ = @import("canonical/collection_value.zig");
+    _ = collections;
     _ = @import("canonical/conformance.zig");
     _ = @import("canonical/document_conformance.zig");
 }
