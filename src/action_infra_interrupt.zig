@@ -2,6 +2,7 @@
 //! inside one durable attempt.
 const std = @import("std");
 const engine = @import("engine.zig");
+const json_clone = @import("json_clone.zig");
 const wire = @import("plan/wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -78,32 +79,58 @@ pub const Policy = union(enum) {
 
 /// The engine bounds this entire loop as one attempt. The callback keeps its
 /// invocation identity, attempt number, and heartbeat through each retry.
-pub fn run(arena: Allocator, io: Io, name: []const u8, policy: Policy, work: anytype, args: anytype) engine.RuntimeError!engine.ActionOutcome {
+pub fn run(arena: Allocator, io: Io, name: []const u8, policy: Policy, work: anytype, context: ?*anyopaque, invocation: anytype) engine.RuntimeError!engine.ActionOutcome {
     if (!policy.valid()) return error.InvalidInterruptRetrySchedule;
+    var scratch: std.heap.ArenaAllocator = .init(arena);
+    defer scratch.deinit();
+    const turn = scratch.allocator();
     var attempts: u53 = 0;
     var started: ?Io.Timestamp = null;
     while (true) {
         try io.checkCancel();
-        const outcome = try @call(.auto, work, args);
-        if (outcome != .failure) return outcome;
+        const outcome = try work(context, turn, io, invocation);
+        if (outcome != .failure) return detach(arena, turn, outcome);
         attempts += 1;
         const now = Io.Clock.awake.now(io);
         const first = started orelse now;
         started = first;
-        const delay = if (attempts == std.math.maxInt(u53)) null else try policy.delay(arena, io, .{
+        const delay = if (attempts == std.math.maxInt(u53)) null else try policy.delay(turn, io, .{
             .attempts = attempts,
             .elapsed = first.durationTo(now),
             .failure = outcome.failure,
         });
         // Effect's Schedule.while samples the schedule before its predicate.
-        if (!InfraInterrupt.matches(outcome.failure)) return outcome;
+        if (!InfraInterrupt.matches(outcome.failure)) return detach(arena, turn, outcome);
         const wait = delay orelse {
-            const exhausted: InfraInterruptRetriesExhausted = .{ .action_name = name, .attempts = attempts, .interrupt = outcome.failure };
+            const interrupt = try clone(arena, turn, outcome.failure);
+            const exhausted: InfraInterruptRetriesExhausted = .{ .action_name = name, .attempts = attempts, .interrupt = interrupt };
             return .{ .defect = try exhausted.document(arena) };
         };
+        if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
         if (wait.nanoseconds < 0) return error.InvalidInterruptRetrySchedule;
         if (wait.nanoseconds != 0) try Io.sleep(io, wait, .awake);
     }
+}
+
+fn detach(arena: Allocator, scratch: Allocator, outcome: engine.ActionOutcome) engine.RuntimeError!engine.ActionOutcome {
+    return switch (outcome) {
+        .success => |value| .{ .success = try clone(arena, scratch, value) },
+        .failure => |value| .{ .failure = try clone(arena, scratch, value) },
+        .defect => |value| .{ .defect = try clone(arena, scratch, value) },
+        .park => |waiting| .{ .park = .{
+            .reason = try arena.dupe(u8, waiting.reason),
+            .wakeAt = waiting.wakeAt,
+            .token = if (waiting.token) |token| try arena.dupe(u8, token) else null,
+            .request = if (waiting.request) |request| try arena.dupe(u8, request) else null,
+        } },
+    };
+}
+
+fn clone(arena: Allocator, scratch: Allocator, value: Json) engine.RuntimeError!Json {
+    return json_clone.copy(arena, scratch, value) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidData => error.InvalidRunState,
+    };
 }
 
 test {

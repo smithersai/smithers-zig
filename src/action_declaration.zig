@@ -245,7 +245,7 @@ pub const Binding = struct {
         const payload = try declaration.payload.apply(declaration.payload.context, arena, io, assembled);
         const invocation: Invocation = .{ .action = request, .payload = payload };
         const outcome = if (declaration.interrupt_retry_policy) |policy|
-            try InterruptRetry.run(arena, io, declaration.name, policy, handler.execute, .{ handler.context, arena, io, invocation })
+            try InterruptRetry.run(arena, io, declaration.name, policy, handler.execute, handler.context, invocation)
         else
             try handler.execute(handler.context, arena, io, invocation);
         return switch (outcome) {

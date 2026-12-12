@@ -152,3 +152,28 @@ test "infrastructure interrupt retries stay inside the authored attempt and pres
     try std.testing.expectEqual(1, fixture.samples);
     try std.testing.expectEqual(1, fixture.calls);
 }
+
+test "local infrastructure retries release intermediate results and detach their final value" {
+    const Fixture = struct {
+        calls: u16 = 0,
+
+        fn execute(pointer: ?*anyopaque, arena: Allocator, _: Io, _: void) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(pointer.?));
+            fixture.calls += 1;
+            if (fixture.calls == 65) return .{ .success = .{ .string = try arena.dupe(u8, "retained after arena reset") } };
+            const bytes = try arena.alloc(u8, 4 * 1024);
+            @memset(bytes, 'r');
+            const marker: action.InfraInterrupt = .{ .reason = .{ .string = bytes } };
+            return .{ .failure = try marker.document(arena) };
+        }
+    };
+    var bytes: [64 * 1024]u8 = undefined;
+    var backing = std.heap.FixedBufferAllocator.init(&bytes);
+    var arena: std.heap.ArenaAllocator = .init(backing.allocator());
+    defer arena.deinit();
+    var fixture: Fixture = .{};
+    const result = try action.InterruptRetry.run(arena.allocator(), std.testing.io, "Infra/memory", .{ .recurs = 64 }, Fixture.execute, &fixture, {});
+    try std.testing.expect(result == .success);
+    try std.testing.expectEqualStrings("retained after arena reset", result.success.string);
+    try std.testing.expectEqual(65, fixture.calls);
+}
