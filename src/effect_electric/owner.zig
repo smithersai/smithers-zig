@@ -232,10 +232,13 @@ pub const Owner = struct {
     fn work(self: *Owner) void {
         const io = self.watch.io;
         self.begin_polling.wait(io) catch return;
-        const observer: client.Observer = .{ .context = self, .publish = received };
+        const observers: watcher.Observers = .{
+            .sync = .{ .context = self, .publish = received },
+            .settled = .{ .context = self, .publish = settled },
+        };
         const clock = self.watch.services.clock;
         while (true) {
-            const receipt = self.watch.turnObserved(self.settings.request_id, observer) catch |err| {
+            const receipt = self.watch.drive(self.settings.request_id, observers) catch |err| {
                 switch (err) {
                     error.Canceled, error.Paused, error.Closed => {},
                     else => self.events.updateSync(io, .{ .stopped = .{ .failure = err } }),
@@ -243,21 +246,27 @@ pub const Owner = struct {
                 return;
             };
             switch (receipt.outcome) {
-                .installed => |info| {
-                    const revision = receipt.revision orelse {
-                        self.events.updateSync(io, .{ .stopped = .{ .failure = error.SyncFailed } });
-                        return;
-                    };
-                    self.events.install(io, .{ .revision = revision, .info = info });
-                },
-                .staged => {},
-                .reset, .superseded => self.events.invalidate(io),
+                .installed, .staged, .reset, .quiet_stream => {},
+                .superseded => self.events.invalidate(io),
                 .stopped => |stop| {
                     self.events.updateSync(io, .{ .stopped = .{ .response = stop } });
                     return;
                 },
             }
-            clock.sleep(clock.context, io, self.settings.poll_floor_ms) catch return;
+            clock.sleep(clock.context, io, @max(self.settings.poll_floor_ms, receipt.next_delay_ms)) catch return;
+        }
+    }
+
+    fn settled(context: ?*anyopaque, receipt: watcher.Receipt) void {
+        const self: *Owner = @ptrCast(@alignCast(context.?));
+        const io = self.watch.io;
+        switch (receipt.outcome) {
+            .installed => |info| {
+                const revision = receipt.revision orelse return;
+                self.events.install(io, .{ .revision = revision, .info = info });
+            },
+            .reset => self.events.invalidate(io),
+            else => {},
         }
     }
 
@@ -267,7 +276,7 @@ pub const Owner = struct {
             .sent => |phase| .{ .sent = phase },
             .succeeded => |phase| .{ .succeeded = phase },
             .failed => |failure| .{ .failed = failure },
-            .stopped, .applied, .reset => return,
+            .stopped, .applied, .reset, .stream_end => return,
         };
         self.events.updateSync(self.watch.io, mapped);
     }

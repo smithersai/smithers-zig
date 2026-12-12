@@ -2,6 +2,7 @@
 pub const http = @import("effect_electric/http.zig");
 pub const native_http = @import("effect_electric/native_http.zig");
 pub const retry = @import("effect_electric/retry.zig");
+pub const sse = @import("effect_electric/sse.zig");
 pub const batch = @import("effect_electric/batch.zig");
 pub const proxy = @import("effect_electric/proxy.zig");
 pub const client = @import("effect_electric/client.zig");
@@ -22,4 +23,5 @@ test {
     _ = @import("effect_electric/demand_compiler_conformance.zig");
     _ = snapshot_tracker;
     _ = owner;
+    _ = sse;
 }

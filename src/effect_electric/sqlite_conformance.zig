@@ -26,6 +26,7 @@ pub fn conformance(allocator: Allocator, io: Io, library_path: []const u8) !void
     try liveWatcher(allocator, io, library_path);
     try continuousWatcher(allocator, io, library_path);
     try continuousProgressive(allocator, io, library_path);
+    try eventStreamWatcher(allocator, io, library_path);
 }
 
 pub fn durable(allocator: Allocator, io: Io, library_path: []const u8) !void {
@@ -639,4 +640,41 @@ pub fn continuousProgressive(allocator: Allocator, io: Io, library_path: []const
     try expectState(&store, allocator, io, 2, later, &.{
         .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" },
     });
+}
+
+pub fn eventStreamWatcher(allocator: Allocator, io: Io, library_path: []const u8) !void {
+    const host = @import("builtin").os.tag;
+    if (host != .linux and host != .macos) return;
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const filename = try fixturePath(allocator, io, temp.dir);
+    defer allocator.free(filename);
+    var connection = try sqlite.Connection.open(&library, io, filename, .{});
+    defer close(&connection);
+    var writer: database.DurableWriter = .{ .client = connection.service(), .io = io, .allocator = allocator, .observer = observer };
+    const streaming = try local.Store.init(&writer, "watch:streaming", 1, schema, .{});
+    const degrading = try local.Store.init(&writer, "watch:stream-fallback", 1, schema, .{});
+    try streaming.initialize(io);
+    try degrading.initialize(io);
+    const bounded = try local.Store.init(&writer, "watch:stream-limit", 1, schema, .{});
+    try bounded.initialize(io);
+    const fixture = @import("subset_request_conformance.zig").eventStreamFixture;
+    try fixture(allocator, io, &streaming, .settlements);
+    try expectState(&streaming, allocator, io, 3, .{
+        .handle = "fixture-shape",
+        .offset = "21_0",
+        .cursor = "sse-cursor",
+    }, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":3}" }});
+    try fixture(allocator, io, &degrading, .fallback);
+    try expectState(&degrading, allocator, io, 2, later, &.{
+        .{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":2}" },
+    });
+    try fixture(allocator, io, &bounded, .bounded);
+    try expectState(&bounded, allocator, io, 2, .{
+        .handle = "fixture-shape",
+        .offset = "20_0",
+        .cursor = "sse-cursor",
+    }, &.{.{ .key = "s:a", .wire_key = "wire/a", .json = "{\"id\":\"a\",\"n\":1}" }});
 }

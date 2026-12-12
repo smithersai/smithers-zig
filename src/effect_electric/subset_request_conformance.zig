@@ -245,6 +245,7 @@ const WireReply = struct {
     received: ?*Io.Event = null,
     hold: ?*Io.Event = null,
     disconnected: ?*Io.Event = null,
+    sse_accept: bool = false,
 };
 
 fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !void {
@@ -262,11 +263,14 @@ fn serve(runtime: Io, listener: *Io.net.Server, replies: []const WireReply) !voi
         var headers = request.iterateHeaders();
         var auth = false;
         var correlation = false;
+        var accepts_sse = false;
         while (headers.next()) |field| {
             if (std.ascii.eqlIgnoreCase(field.name, "authorization")) auth = http.equal(field.value, "Bearer synthetic");
             if (std.ascii.eqlIgnoreCase(field.name, "x-request-id")) correlation = http.equal(field.value, "subset-fixture");
+            if (std.ascii.eqlIgnoreCase(field.name, "accept")) accepts_sse = http.equal(field.value, "text/event-stream");
         }
         try std.testing.expect(auth and correlation);
+        try std.testing.expectEqual(reply.sse_accept, accepts_sse);
         if (reply.lead.len != 0) {
             try output.interface.writeAll(reply.lead);
             try output.interface.flush();
@@ -825,4 +829,131 @@ pub fn pausedProgressiveFixture(allocator: Allocator, runtime: Io, store: *const
     scope.close();
     try terminal.waitTimeout(runtime, .{ .duration = wait_bound });
     try peer.await(runtime);
+}
+
+const sse_first = shape_path ++ "?cursor=resume-a&experimental_live_sse=true&handle=fixture-shape" ++
+    "&live=true&live_sse=true&log=full&offset=10_1&table=public.items";
+const sse_later = shape_path ++ "?cursor=sse-cursor&experimental_live_sse=true&handle=fixture-shape" ++
+    "&live=true&live_sse=true&log=full&offset=21_0&table=public.items";
+const sse_common_head = "Electric-Handle: fixture-shape\r\nElectric-Offset: 99_999\r\nElectric-Cursor: sse-cursor\r\n";
+const sse_chunked = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n" ++
+    "Transfer-Encoding: chunked\r\n" ++ sse_common_head ++ "\r\n";
+const sse_close_delimited = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n" ++ sse_common_head ++ "\r\n";
+const event_first = ": connection\r\n\r\nid: only-transport\r\ndata: " ++ edit_note ++ "\r\n\r\n" ++
+    "data: {\"headers\":{\r\ndata: \"control\":\"up-to-date\",\"global_last_seen_lsn\":\"20\"}}\r\n\r\n";
+const new_note = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"txids\":[43]},\"value\":{\"id\":\"a\",\"n\":3}}";
+const uncommitted_note = "{\"key\":\"wire/a\",\"headers\":{\"operation\":\"update\",\"txids\":[44]},\"value\":{\"id\":\"a\",\"n\":99}}";
+const event_second = "data: " ++ new_note ++ "\n\ndata: {\"headers\":{\"control\":\"up-to-date\"," ++
+    "\"global_last_seen_lsn\":\"21\"}}\n\ndata: " ++ uncommitted_note ++ "\n\n" ++
+    "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"22\"}}\n";
+
+fn chunk(comptime payload: Text) Text {
+    return std.fmt.comptimePrint("{x}\r\n{s}\r\n", .{ payload.len, payload });
+}
+
+pub const StreamCase = enum { settlements, fallback, bounded };
+
+pub fn eventStreamFixture(allocator: Allocator, runtime: Io, store: *const sqlite.Store, scenario: StreamCase) !void {
+    if (!native_socket) return;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(runtime, .{});
+    defer listener.deinit(runtime);
+    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(origin);
+    const endpoint = try std.mem.concat(allocator, u8, &.{ origin, shape_path });
+    defer allocator.free(endpoint);
+    var authority: Pin = .{ .address = listener.socket.address, .endpoint = endpoint };
+    var transport = try native.Client.init(allocator, origin, .{ .authority = .{ .context = &authority, .pin = Pin.authorize } }, .{
+        .head_timeout_ms = 4000,
+        .body_idle_ms = 4000,
+    });
+    defer transport.deinit();
+    var timer: Clock = .{};
+    var watch = try watcher.Watcher.init(allocator, runtime, .{
+        .store = store,
+        .transport = transport.transport(),
+        .clock = .{ .context = &timer, .now = Clock.now, .sleep = Clock.sleep, .random = Clock.random },
+    }, .{
+        .shape = .{ .origin = origin, .parameters = &.{.{ .key = "table", .value = "public.items" }} },
+        .authorization = .{ .bytes = "Bearer synthetic" },
+        .policy = .{ .max_retries = 0 },
+        .live_sse = .{ .batches = if (scenario == .bounded) 1 else 16 },
+    });
+    var scope = try owner.Owner.init(&watch, .{ .request_id = "subset-fixture", .poll_floor_ms = 1 });
+    defer scope.deinit() catch |err| std.log.err("closing Electric SSE owner fixture: {t}", .{err});
+    var connected: Io.Event = .unset;
+    var continue_tail: Io.Event = .unset;
+    var reconnected: Io.Event = .unset;
+    var disconnect: Io.Event = .unset;
+    const first: WireReply = .{ .target = cold_route, .wire = first_root ++ "[" ++ add_note ++ "," ++ root_ready ++ "]" };
+    const replies: []const WireReply = switch (scenario) {
+        .settlements => &.{
+            first,
+            .{
+                .target = sse_first,
+                .wire = chunk(event_second),
+                .lead = sse_chunked ++ comptime chunk(event_first),
+                .hold = &continue_tail,
+                .received = &connected,
+                .sse_accept = true,
+            },
+            .{ .target = sse_later, .wire = "", .received = &reconnected, .disconnected = &disconnect, .sse_accept = true },
+        },
+        .fallback => &.{
+            first,
+            .{ .target = sse_first, .wire = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n" ++
+                sse_common_head ++ "\r\n[" ++ uncommitted_note ++ "," ++ root_ready ++ "]", .sse_accept = true },
+            .{ .target = sse_first, .wire = sse_close_delimited ++ "data: " ++ uncommitted_note ++ "\n\n", .sse_accept = true },
+            .{ .target = sse_first, .wire = sse_close_delimited ++ "data: " ++ uncommitted_note ++ "\n\n" ++
+                "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"9\"}}\n\n", .sse_accept = true },
+            .{ .target = live_route, .wire = second_root ++ "[" ++ edit_note ++ "," ++ root_ready ++ "]" },
+            .{ .target = follow_live_route, .wire = "", .received = &reconnected, .disconnected = &disconnect },
+        },
+        .bounded => &.{
+            first,
+            .{ .target = sse_first, .wire = sse_close_delimited ++
+                "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"20\"}}\n\n" ++
+                "data: " ++ new_note ++ "\n\n" ++
+                "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"21\"}}\n\n", .sse_accept = true },
+            .{
+                .target = shape_path ++ "?cursor=sse-cursor&experimental_live_sse=true&handle=fixture-shape" ++
+                    "&live=true&live_sse=true&log=full&offset=20_0&table=public.items",
+                .wire = "",
+                .received = &reconnected,
+                .disconnected = &disconnect,
+                .sse_accept = true,
+            },
+        },
+    };
+    var peer = try runtime.concurrent(serve, .{ runtime, &listener, replies });
+    defer stop(runtime, &peer);
+    var applied = try scope.subscribeApplied();
+    try scope.start();
+    try std.testing.expectEqual(@as(u64, 1), (try applied.next(wait_bound)).revision);
+    if (scenario == .settlements) {
+        try connected.waitTimeout(runtime, .{ .duration = wait_bound });
+        const settled = try applied.next(wait_bound);
+        try std.testing.expectEqual(@as(u64, 2), settled.revision);
+        try std.testing.expectEqualDeep(settled, try scope.currentApplied(immediate));
+        try watch.awaitTxId(42, immediate);
+        var lease: std.heap.ArenaAllocator = .init(allocator);
+        defer lease.deinit();
+        const durable = try store.snapshot(lease.allocator(), runtime);
+        try std.testing.expectEqual(@as(u64, 2), durable.revision);
+        try std.testing.expectEqualStrings("20_0", durable.position.?.offset);
+        try std.testing.expectEqualStrings("sse-cursor", durable.position.?.cursor.?);
+        continue_tail.set(runtime);
+        try std.testing.expectEqual(@as(u64, 3), (try applied.next(wait_bound)).revision);
+        try watch.awaitTxId(43, immediate);
+    } else {
+        try std.testing.expectEqual(@as(u64, 2), (try applied.next(wait_bound)).revision);
+    }
+    try reconnected.waitTimeout(runtime, .{ .duration = wait_bound });
+    if (scenario == .bounded) try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(43, immediate));
+    try std.testing.expectError(error.AwaitTimeout, watch.awaitTxId(44, immediate));
+    try std.testing.expectError(error.AwaitTimeout, applied.next(immediate));
+    scope.close();
+    try disconnect.waitTimeout(runtime, .{ .duration = wait_bound });
+    try peer.await(runtime);
+    try std.testing.expectEqual(@as(usize, replies.len), authority.calls);
 }

@@ -42,6 +42,7 @@ pub const Request = struct {
     url: Sensitive,
     authorization: ?Sensitive = null,
     request_id: Text,
+    accept: enum { unspecified, event_stream } = .unspecified,
     redirect: enum { manual } = .manual,
     tracing: enum { redacted } = .redacted,
 };

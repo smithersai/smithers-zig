@@ -44,6 +44,11 @@ pub fn parse(allocator: Allocator, raw: Text, maximum: usize) Error!Batch {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unreadable,
     };
+    return fromValue(allocator, parsed, maximum);
+}
+
+/// Validate and detach a batch assembled by a framed transport.
+pub fn fromValue(allocator: Allocator, parsed: Json, maximum: usize) Error!Batch {
     if (parsed != .array or parsed.array.items.len > max_messages) return error.Unreadable;
     var info: Info = .{};
     for (parsed.array.items) |message| try inspect(&info, message);

@@ -235,6 +235,7 @@ fn writeRequest(writer: *Io.Writer, authority: []const u8, path: []const u8, req
     try writer.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nAccept-Encoding: identity\r\nX-Request-ID: {s}\r\n", .{
         path, authority, request.request_id,
     });
+    if (request.accept == .event_stream) try writer.writeAll("Accept: text/event-stream\r\n");
     if (request.authorization) |authorization| try writer.print("Authorization: {s}\r\n", .{authorization.bytes});
     try writer.writeAll("\r\n");
     try writer.flush();

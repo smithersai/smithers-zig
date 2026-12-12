@@ -3,6 +3,7 @@ const std = @import("std");
 const http = @import("http.zig");
 const retry = @import("retry.zig");
 const batch = @import("batch.zig");
+const sse = @import("sse.zig");
 
 const Allocator = http.Allocator;
 const Text = http.Text;
@@ -25,6 +26,7 @@ pub const Poll = struct {
     handle: ?Text = null,
     cursor: ?Text = null,
     priority: enum { normal, low },
+    event_stream: bool = false,
     cache: enum { no_store } = .no_store,
 };
 
@@ -62,6 +64,7 @@ pub const Event = union(enum) {
     sent: Phase,
     succeeded: Phase,
     failed: retry.RequestFailed,
+    stream_end: sse.End,
     stopped: Stop,
     applied: batch.Info,
     reset,
@@ -72,7 +75,7 @@ pub const Observer = struct {
     publish: *const fn (?*anyopaque, Event) void,
 };
 
-pub const Outcome = union(enum) { applied: batch.Info, reset, superseded, stopped: Stop };
+pub const Outcome = union(enum) { applied: batch.Info, reset, superseded, quiet_stream, stopped: Stop };
 
 pub const Driver = struct {
     io: std.Io,
@@ -83,11 +86,13 @@ pub const Driver = struct {
     observer: ?Observer = null,
     body_limit: usize = batch.default_body_bytes,
     initial_offset: Text = "-1",
+    live_sse: ?sse.Limits = null,
     /// Direct Electric 1.5 emits a synthetic must-refetch on a complete 409.
     conflict: enum { control_body, status } = .control_body,
 
     pub fn turn(driver: Driver, allocator: Allocator, live: bool) Error!Outcome {
         if (driver.body_limit == 0 or !validCursor(driver.initial_offset)) return error.InvalidConfiguration;
+        if (driver.live_sse) |limits| if (!limits.valid()) return error.InvalidConfiguration;
         var state_arena = std.heap.ArenaAllocator.init(allocator);
         defer state_arena.deinit();
         const current = try driver.store.load(driver.store.context, state_arena.allocator(), driver.io);
@@ -101,6 +106,7 @@ pub const Driver = struct {
             .handle = position.handle,
             .cursor = if (live) position.cursor else null,
             .priority = if (live) .low else .normal,
+            .event_stream = live and driver.live_sse != null and sse.Offset.parse(position.offset) != null,
         } else .{ .phase = .first, .offset = driver.initial_offset, .priority = .normal };
         var failures: usize = 0;
 
@@ -172,6 +178,9 @@ pub const Driver = struct {
             driver.emit(.{ .succeeded = request.phase });
             return .{ .done = try driver.apply(current, position.?, &.{}, .{ .up_to_date = true }) };
         }
+        if (request.event_stream and !resetting) {
+            return .{ .done = try driver.consumeStream(allocator, current, position.?, response) };
+        }
         const bytes = http.collect(allocator, io, response.body, driver.body_limit) catch |failure| switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -189,6 +198,70 @@ pub const Driver = struct {
         if (data.info.must_refetch) return .{ .done = try driver.reset(current) };
         if (resetting) return .{ .done = driver.stop(.{ .status = response.status, .reason = .unreadable }) };
         return .{ .done = try driver.apply(current, position.?, data.messages(), data.info) };
+    }
+
+    fn consumeStream(driver: Driver, allocator: Allocator, base: Snapshot, head: Position, response: http.Response) Error!Outcome {
+        const io = driver.io;
+        var completion: http.Finish = .canceled;
+        defer http.finish(response.body, io, completion);
+        const mime = uniqueHeader(response.headers, "content-type") orelse "";
+        const body = response.body orelse return driver.endStream(.invalid_media, .quiet_stream);
+        if (response.status != 200 or !sse.eventStream(mime)) return driver.endStream(.invalid_media, .quiet_stream);
+        for ([_]Text{ "electric-handle", "electric-offset", "electric-cursor" }) |name| {
+            if (uniqueHeader(response.headers, name) == null) return driver.endStream(.unreadable, .quiet_stream);
+        }
+        const options = driver.live_sse orelse return error.InvalidConfiguration;
+        var reader: sse.Reader = .{
+            .allocator = allocator,
+            .io = io,
+            .body = body,
+            .remaining = driver.body_limit,
+            .event_limit = @min(driver.body_limit, options.event_bytes),
+            .batch_limit = driver.body_limit,
+        };
+        defer reader.deinit();
+
+        var current = base;
+        const original = base.position orelse return error.SyncFailed;
+        // The previously committed frontier owns the starting offset. The
+        // response metadata cannot advance it before an admitted frame.
+        if (!http.equal(original.handle, head.handle)) return driver.endStream(.unreadable, .quiet_stream);
+        var frontier = sse.Offset.parse(original.offset) orelse return error.SyncFailed;
+        var outcome: Outcome = .quiet_stream;
+        for (0..options.batches) |_| {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const memory = arena.allocator();
+            const result = reader.next(memory) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StreamLimit => return driver.endStream(if (outcome == .quiet_stream) .unreadable else .bounded, outcome),
+                error.BodyFailed, error.RequestFailed => return driver.endStream(.disconnected, outcome),
+                error.Unreadable, error.BodyTooLarge => return driver.endStream(.unreadable, outcome),
+            };
+            var data = result orelse {
+                completion = .complete;
+                return driver.endStream(.eof, outcome);
+            };
+            defer data.deinit();
+            const info = data.batch.info;
+            if (info.must_refetch) return driver.reset(current);
+            const lsn = data.lsn orelse return driver.endStream(.unreadable, outcome);
+            if (lsn < frontier.lsn or (lsn == frontier.lsn and (frontier.part != 0 or info.changes != 0)))
+                return driver.endStream(.unreadable, outcome);
+            const offset = try std.fmt.allocPrint(memory, "{d}_0", .{lsn});
+            driver.emit(.{ .succeeded = .live });
+            outcome = try driver.apply(current, .{ .handle = head.handle, .cursor = head.cursor, .offset = offset }, data.batch.messages(), info);
+            if (outcome == .superseded) return outcome;
+            current.revision += 1;
+            frontier = .{ .lsn = lsn, .part = 0 };
+        }
+        return driver.endStream(.bounded, outcome);
+    }
+
+    fn endStream(driver: Driver, reason: sse.End, outcome: Outcome) Outcome {
+        driver.emit(.{ .stream_end = reason });
+        return outcome;
     }
 
     fn reset(driver: Driver, current: Snapshot) Error!Outcome {
@@ -218,6 +291,16 @@ pub const Driver = struct {
         return .{ .stopped = refusal };
     }
 };
+
+fn uniqueHeader(headers: []const http.Header, name: Text) ?Text {
+    var result: ?Text = null;
+    for (headers) |field| {
+        if (!std.ascii.eqlIgnoreCase(field.name, name)) continue;
+        if (result != null) return null;
+        result = field.value;
+    }
+    return result;
+}
 
 fn validCursor(value: Text) bool {
     return value.len > 0 and value.len <= 4096 and http.validText(value);

@@ -9,6 +9,7 @@ const query = @import("query.zig");
 const retry = @import("retry.zig");
 const sqlite = @import("sqlite.zig");
 const subset = @import("subset_request.zig");
+const sse = @import("sse.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,8 @@ pub const Settings = struct {
     authorization: ?http.Sensitive = null,
     body_bytes: usize = batch.default_body_bytes,
     policy: retry.Policy = .{ .max_retries = 2 },
+    /// Direct Electric upstreams can opt into negotiated live event streams.
+    live_sse: ?sse.Limits = null,
 };
 
 pub const Outcome = union(enum) {
@@ -45,10 +48,26 @@ pub const Outcome = union(enum) {
     staged: batch.Info,
     reset,
     superseded,
+    quiet_stream,
     stopped: client.Stop,
 };
 
-pub const Receipt = struct { outcome: Outcome, revision: ?u64 = null };
+pub const Receipt = struct {
+    outcome: Outcome,
+    revision: ?u64 = null,
+    /// Electric's short-stream backoff is advisory for one-shot callers.
+    next_delay_ms: u32 = 0,
+};
+
+pub const Observers = struct {
+    sync: ?client.Observer = null,
+    settled: ?Settlement = null,
+
+    pub const Settlement = struct {
+        context: ?*anyopaque,
+        publish: *const fn (?*anyopaque, Receipt) void,
+    };
+};
 
 pub const Pause = struct { epoch: u64, owner: *const Watcher };
 
@@ -73,12 +92,15 @@ pub const Watcher = struct {
     stopped: ?client.Stop = null,
     ready_revision: ?u64 = null,
     recovery: ?Recovery = null,
+    sse_blocked: bool = false,
+    sse_shorts: u8 = 0,
 
     pub fn init(allocator: Allocator, io: Io, services: Services, settings: Settings) Error!Watcher {
         subset.validateShape(settings.shape) catch return error.InvalidConfiguration;
         const retries = settings.policy.max_retries orelse return error.InvalidConfiguration;
         if (retries > 8 or settings.policy.max_ms > retry.max_retry_after_ms or settings.body_bytes == 0 or
             settings.body_bytes > services.store.limits.batch_bytes) return error.InvalidConfiguration;
+        if (settings.live_sse) |limits| if (!limits.valid()) return error.InvalidConfiguration;
         if ((settings.shape.log == .changes_only) != (services.store.limits.on_demand != null))
             return error.InvalidConfiguration;
         return .{ .allocator = allocator, .io = io, .services = services, .settings = settings, .recent = .{ .allocator = allocator } };
@@ -93,6 +115,12 @@ pub const Watcher = struct {
     /// Emits per-attempt sync diagnostics. The returned revision identifies
     /// this turn's own SQL settlement even if some other writer has advanced.
     pub fn turnObserved(self: *Watcher, request_id: Text, observer: ?client.Observer) Error!Receipt {
+        return self.drive(request_id, .{ .sync = observer });
+    }
+
+    /// Calls the settlement observer once per durable transaction, even when
+    /// another complete batch follows on the same live stream.
+    pub fn drive(self: *Watcher, request_id: Text, observers: Observers) Error!Receipt {
         if (request_id.len == 0 or request_id.len > 128 or !http.validText(request_id))
             return error.InvalidConfiguration;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
@@ -104,7 +132,7 @@ pub const Watcher = struct {
             self.gate.unlock(self.io);
         }
         defer run.receipt.clear();
-        run.observer = observer;
+        run.observers = observers;
         if (run.halted) |reason| return .{ .outcome = .{ .stopped = reason } };
         const driver: client.Driver = .{
             .io = self.io,
@@ -112,7 +140,8 @@ pub const Watcher = struct {
             .store = .{ .context = &run, .load = Run.load, .commit = Run.commit },
             .clock = self.services.clock,
             .policy = self.settings.policy,
-            .observer = if (observer != null) .{ .context = &run, .publish = Run.observe } else null,
+            .observer = .{ .context = &run, .publish = Run.observe },
+            .live_sse = run.sse_limits,
             .body_limit = self.settings.body_bytes,
             .conflict = .status,
             .initial_offset = if (self.settings.shape.log == .changes_only) "now" else "-1",
@@ -125,8 +154,13 @@ pub const Watcher = struct {
         };
 
         switch (result) {
-            .applied, .reset => return run.committed orelse error.SyncFailed,
+            .applied, .reset => {
+                var receipt = run.committed orelse return error.SyncFailed;
+                receipt.next_delay_ms = run.sse_delay_ms;
+                return receipt;
+            },
             .superseded => return .{ .outcome = .superseded },
+            .quiet_stream => return .{ .outcome = .quiet_stream, .next_delay_ms = run.sse_delay_ms },
             .stopped => |reason| {
                 self.gate.lockUncancelable(self.io);
                 defer self.gate.unlock(self.io);
@@ -157,6 +191,7 @@ pub const Watcher = struct {
             .epoch = self.epoch,
             .initial = saved,
             .live = saved.position != null and self.ready_revision == saved.revision,
+            .sse_limits = if (self.sse_blocked) null else self.settings.live_sse,
             .halted = self.stopped,
             .request_id = request_id,
             .memory = allocator,
@@ -287,6 +322,8 @@ pub const Watcher = struct {
         self.ready_revision = null;
         if (clear_evidence) {
             self.stopped = null;
+            self.sse_blocked = false;
+            self.sse_shorts = 0;
             self.clearRecovery();
             self.wait_epoch = self.epoch;
             self.recent.clear();
@@ -345,12 +382,16 @@ const Run = struct {
     epoch: u64,
     initial: client.Snapshot,
     live: bool,
+    sse_limits: ?sse.Limits,
+    sse_started_ms: ?i64 = null,
+    sse_delay_ms: u32 = 0,
+    http_bodyless: bool = false,
     halted: ?client.Stop,
     request_id: Text,
     memory: Allocator,
     hints: Hints,
     replacement: ?Text = null,
-    observer: ?client.Observer = null,
+    observers: Observers = .{},
     receipt: evidence.Window,
     loaded: bool = false,
     retired: bool = false,
@@ -359,9 +400,39 @@ const Run = struct {
 
     fn observe(context: ?*anyopaque, event: client.Event) void {
         const run: *Run = @ptrCast(@alignCast(context.?));
-        const observer = run.observer orelse return;
-        if (run.owner.stale(run.epoch)) return;
-        observer.publish(observer.context, event);
+        switch (event) {
+            .applied, .reset => if (run.observers.settled) |observer| {
+                if (run.committed) |committed| observer.publish(observer.context, committed);
+            },
+            .stream_end => |reason| run.streamEnd(reason),
+            else => {},
+        }
+        if (run.observers.sync) |observer| {
+            if (!run.owner.stale(run.epoch)) observer.publish(observer.context, event);
+        }
+    }
+
+    fn streamEnd(run: *Run, reason: sse.End) void {
+        const owner = run.owner;
+        const clock = owner.services.clock;
+        const start = run.sse_started_ms orelse return;
+        const now = clock.now(clock.context, owner.io);
+        const fraction = clock.random(clock.context, owner.io);
+        owner.gate.lockUncancelable(owner.io);
+        defer owner.gate.unlock(owner.io);
+        if (owner.closed or owner.epoch != run.epoch) return;
+        if (reason == .bounded or now -| start >= 1000) {
+            owner.sse_shorts = 0;
+            return;
+        }
+        owner.sse_shorts += 1;
+        if (owner.sse_shorts == 3) {
+            owner.sse_blocked = true;
+            return;
+        }
+        const draw = if (std.math.isFinite(fraction)) std.math.clamp(fraction, 0, 1) else 0.5;
+        const maximum = @as(u32, 100) << @as(u5, @intCast(owner.sse_shorts));
+        run.sse_delay_ms = @intFromFloat(draw * @as(f64, @floatFromInt(maximum)));
     }
 
     fn request(context: ?*anyopaque, allocator: Allocator, io: Io, poll: client.Poll) http.Error!http.Response {
@@ -381,6 +452,10 @@ const Run = struct {
             try pairs.append(allocator, .{ .key = "live", .value = "true" });
             try pairs.append(allocator, .{ .key = "cursor", .value = poll.cursor orelse "" });
         }
+        if (poll.event_stream) {
+            try pairs.append(allocator, .{ .key = "experimental_live_sse", .value = "true" });
+            try pairs.append(allocator, .{ .key = "live_sse", .value = "true" });
+        }
         const url = query.url(allocator, shape.origin, pairs.items) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.RequestFailed,
@@ -388,11 +463,15 @@ const Run = struct {
         defer subset.wipeUrl(allocator, url);
         try run.checkRequest();
         const transport = owner.services.transport;
+        const clock = owner.services.clock;
+        run.sse_started_ms = if (poll.event_stream) clock.now(clock.context, io) else null;
         const response = try transport.send(transport.context, allocator, io, .{
             .url = .{ .bytes = url },
             .authorization = owner.settings.authorization,
             .request_id = run.request_id,
+            .accept = if (poll.event_stream) .event_stream else .unspecified,
         });
+        run.http_bodyless = response.status == 204;
         run.replacement = null;
         if (response.status == 409) {
             if (http.header(response.headers, "electric-handle")) |handle| {
@@ -441,6 +520,8 @@ const Run = struct {
                 defer if (!adopted) http.release(recovery.arena);
                 if (!(store.commit(io, revision, .reset) catch |err| return run.refuse(err))) return false;
                 owner.clearRecovery();
+                owner.sse_blocked = false;
+                owner.sse_shorts = 0;
                 owner.recovery = recovery;
                 adopted = true;
                 owner.ready_revision = null;
@@ -468,6 +549,7 @@ const Run = struct {
                     break :blk .{ .installed = receipt.info };
                 };
                 owner.clearRecovery();
+                if (run.http_bodyless) owner.sse_blocked = true;
                 if (outcome == .installed) {
                     if (outcome.installed.up_to_date or run.live) owner.ready_revision = revision + 1;
                     owner.recent.take(&run.receipt);
