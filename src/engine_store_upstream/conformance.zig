@@ -41,6 +41,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
     var writer: db.DurableWriter = .{ .client = memory.service(), .allocator = allocator, .io = io, .observer = observer };
     _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
     try contract(allocator, &writer);
+    try step_cache_publish.verify(&writer);
     try native.migrations.testing.runSqlite(allocator, io, &dynamic);
     if (@import("builtin").is_test) {
         var tmp = testing.tmpDir(.{});
@@ -89,6 +90,9 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     var reader: db.DurableWriter = .{ .client = inspector.service(), .allocator = allocator, .io = io, .observer = observer };
     try action_attempt.verifyReader(&reader);
     try step_cache_fold.verifyPostgresConcurrency(&writer, other.client, inspector.service());
+    // Publisher refusal coverage commits a rewind marker. Run the clean
+    // history fold fixture first so it reaches the controlled page boundary.
+    try step_cache_publish.verify(&writer);
     try step_cache_publish.verifyCompetition(&writer, &other);
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
@@ -109,7 +113,6 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try action_attempt.verify(writer);
     try step_cache_fold.verify(writer);
     try plan_inputs.verify(writer);
-    try step_cache_publish.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
