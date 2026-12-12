@@ -465,6 +465,23 @@ test "a durable agent compiles model-authored Zig and replays it after tool appr
     try std.testing.expectEqual(@as(u32, 2), sandbox_fixture.complete);
 }
 
+test "native Chain authoring replays a continuation in the real compiler sandbox" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDir(io, "scratch", .fromMode(0o700));
+    const scratch = try temporary.dir.openDir(io, "scratch", .{ .iterate = true, .follow_symlinks = false });
+    defer scratch.close(io);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try scratch.realPath(io, &path);
+    var harness: Harness = .{ .allow = true };
+    const sandbox = harness.sandbox(path[0..len]);
+    try smithers.chain.author.testing.runSandbox(allocator, io, &sandbox);
+    var entries = scratch.iterateAssumeFirstIteration();
+    try std.testing.expectEqual(null, try entries.next(io));
+}
+
 test "native Code Mode workspace evidence requires confirmed successful process exit" {
     const library = options.sqlite_library orelse return error.SkipZigTest;
     const allocator = std.testing.allocator;

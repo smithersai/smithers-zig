@@ -6,6 +6,7 @@ const storage = @import("../engine_store.zig");
 const runner = @import("runner.zig");
 
 pub const catalog = @import("catalog.zig");
+pub const author = @import("author.zig");
 pub const ChainError = error{ ReplayDivergence, InvalidJournal, CallUncertain };
 
 pub const AuthorizeError = error{ Denied, ApprovalRequired, AuthorizeUnavailable };
@@ -184,6 +185,10 @@ fn storeError(err: storage.StoreError) runner.ScriptFailure {
 
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test {
+    _ = author.testing;
 }
 
 test "chain replays a settled host call once and reevaluates an unjournaled approval" {
