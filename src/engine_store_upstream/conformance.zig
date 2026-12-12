@@ -58,6 +58,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     var other: db.DurableWriter = .{ .client = peer.service(), .allocator = allocator, .io = io, .observer = observer };
     try compete(allocator, &writer, &other, inspector.service(), .duplicate);
     try compete(allocator, &writer, &other, inspector.service(), .opposite);
+    try competeDeferred(allocator, &writer, &other, inspector.service());
     options.read_only = false;
     try native.migrations.testing.runPostgres(allocator, io, &dynamic, options);
 }
@@ -66,6 +67,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     var migrated = try native.migrations.run(allocator, writer, .{});
     defer migrated.deinit();
     try native.migrations.testing.checkFresh(writer, migrated.entries);
+    try native.waits.testing.run(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },
@@ -338,18 +340,7 @@ fn compete(allocator: Allocator, primary: *db.DurableWriter, peer: *db.DurableWr
         error.Canceled, error.RunParentCycleError => {},
         else => std.log.err("second competing edge: {s}", .{@errorName(err)}),
     };
-    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) });
-    const query = "SELECT count(*) FROM pg_catalog.pg_locks waiting JOIN pg_catalog.pg_locks blocker" ++
-        " ON waiting.locktype=blocker.locktype AND waiting.classid=blocker.classid AND waiting.objid=blocker.objid" ++
-        " AND waiting.objsubid=blocker.objsubid AND waiting.database=blocker.database" ++
-        " WHERE waiting.locktype='advisory' AND NOT waiting.granted AND blocker.granted AND blocker.pid=$1";
-    while (true) {
-        var waiting: ?i64 = null;
-        _ = try inspector.execute(allocator, io, query, &.{.{ .integer = hold.pid.? }}, .{ .context = &waiting, .row = oneInteger });
-        if (waiting == 1) break;
-        if (deadline.untilNow(io).raw.nanoseconds >= 0) return error.CompetingWriterDidNotWait;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
+    try expectBlocked(allocator, io, inspector, hold.pid.?);
     hold.release.set(io);
     try staged.await(io);
     if (scenario == .duplicate) {
@@ -360,6 +351,86 @@ fn compete(allocator: Allocator, primary: *db.DurableWriter, peer: *db.DurableWr
     }
     try testing.expectError(error.RunParentCycleError, pending.await(io));
     try testing.expectEqual(@as(usize, 0), try edgeCount(allocator, second, second_child, .parents));
+}
+
+fn competeDeferred(allocator: Allocator, primary: *db.DurableWriter, peer: *db.DurableWriter, inspector: db.SqlClient) !void {
+    const io = primary.io;
+    const first: native.waits.Store = .{ .writer = primary, .digest = .standard, .clock = .real };
+    const second: native.waits.Store = .{ .writer = peer, .digest = .standard, .clock = .real };
+    var hold: HeldCompletion = .{ .store = first, .allocator = allocator };
+    var staged = try io.concurrent(HeldCompletion.record, .{&hold});
+    defer _ = staged.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("winning deferred fixture: {s}", .{@errorName(err)}),
+    };
+    try hold.inserted.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    const request: native.waits.Command = .{ .complete_deferred = .{
+        .address = HeldCompletion.address,
+        .exit_json = "false",
+        .completed_at_ms = 502,
+    } };
+    var pending = try io.concurrent(native.waits.Store.apply, .{ second, allocator, request });
+    var pending_settled = false;
+    defer if (!pending_settled) {
+        if (pending.cancel(io)) |outcome| {
+            var owned = outcome;
+            owned.deinit();
+        } else |err| switch (err) {
+            error.Canceled => {},
+            else => std.log.err("competing deferred fixture: {s}", .{@errorName(err)}),
+        }
+    };
+    try expectBlocked(allocator, io, inspector, hold.pid.?);
+    hold.release.set(io);
+    try staged.await(io);
+    const result = pending.await(io);
+    pending_settled = true;
+    var replay = try result;
+    defer replay.deinit();
+    const existing = replay.value.complete_deferred.existing;
+    try testing.expectEqualStrings("true", existing.row.exit_json);
+    try testing.expectEqual(@as(i64, 501), existing.row.completed_at_ms);
+}
+
+const HeldCompletion = struct {
+    store: native.waits.Store,
+    allocator: Allocator,
+    inserted: Io.Event = .unset,
+    release: Io.Event = .unset,
+    pid: ?i64 = null,
+
+    const address: native.waits.DeferredAddress = .{ .execution_id = "root", .flow_name = "Root", .deferred_name = "race" };
+
+    fn record(writing: *HeldCompletion) Error!void {
+        return writing.store.writer.write(.{ .context = writing, .run = hold });
+    }
+
+    fn hold(context: ?*anyopaque, tx: *Tx) Error!void {
+        const writing: *HeldCompletion = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        const store = writing.store.inTransaction(tx) catch return error.InvalidTransaction;
+        var outcome = store.apply(writing.allocator, .{ .complete_deferred = .{ .address = address, .exit_json = "true", .completed_at_ms = 501 } }) catch return error.InvalidTransaction;
+        defer outcome.deinit();
+        if (outcome.value.complete_deferred != .completed) return error.InvalidTransaction;
+        _ = try tx.execute("SELECT pg_catalog.pg_backend_pid()", &.{}, .{ .context = &writing.pid, .row = oneInteger });
+        if (writing.pid == null) return error.Schema;
+        writing.inserted.set(tx.writer.io);
+        try writing.release.wait(tx.writer.io);
+    }
+};
+
+fn expectBlocked(allocator: Allocator, io: Io, inspector: db.SqlClient, pid: i64) !void {
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) });
+    const query = "SELECT count(*) FROM pg_catalog.pg_locks waiting JOIN pg_catalog.pg_locks blocker" ++
+        " ON waiting.locktype=blocker.locktype AND waiting.classid=blocker.classid AND waiting.objid=blocker.objid" ++
+        " AND waiting.objsubid=blocker.objsubid AND waiting.database=blocker.database" ++
+        " WHERE waiting.locktype='advisory' AND NOT waiting.granted AND blocker.granted AND blocker.pid=$1";
+    while (true) {
+        var waiting: ?i64 = null;
+        _ = try inspector.execute(allocator, io, query, &.{.{ .integer = pid }}, .{ .context = &waiting, .row = oneInteger });
+        if (waiting == 1) return;
+        if (deadline.untilNow(io).raw.nanoseconds >= 0) return error.CompetingWriterDidNotWait;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
 }
 
 const Held = struct {
