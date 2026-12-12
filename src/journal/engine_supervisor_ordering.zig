@@ -33,11 +33,27 @@ pub const Result = union(enum) {
     timeout: Gap,
 };
 
+pub const Timer = struct {
+    context: ?*anyopaque = null,
+    sleep: *const fn (?*anyopaque, Io, Phase, Io.Timeout) Io.Cancelable!void = sleepUntil,
+
+    pub const Phase = enum { observation, gap_write };
+
+    fn wait(timer: Timer, io: Io, stage: Phase, deadline: Io.Timeout) Io.Cancelable!void {
+        return timer.sleep(timer.context, io, stage, deadline);
+    }
+
+    fn sleepUntil(_: ?*anyopaque, io: Io, _: Phase, deadline: Io.Timeout) Io.Cancelable!void {
+        return deadline.sleep(io);
+    }
+};
+
 pub const Ordering = struct {
     custody: bridge.RootAuthority,
     destination: bridge.Destination,
     digest: crypto.Digest,
     grace: Io.Duration = default_grace,
+    timer: Timer = .{},
 
     /// The observation and timeout use one deadline across generation changes.
     /// A gap write has its own bounded grace and can lose to normal readiness.
@@ -70,14 +86,14 @@ pub const Ordering = struct {
     }
 
     fn expire(ordering: Ordering, allocator: Allocator, io: Io, run_id: []const u8, readiness: Readiness, deadline: Io.Timeout) Error!Gap {
-        try deadline.sleep(io);
+        try ordering.timer.wait(io, .observation, deadline);
         const Outcome = union(enum) { write: bridge.Error!journal.Seq, timeout: Io.Cancelable!void };
         const second: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = ordering.grace, .clock = .awake }) };
         var buffer: [2]Outcome = undefined;
         var tasks: Io.Select(Outcome) = .init(io, &buffer);
         defer tasks.cancelDiscard();
         try tasks.concurrent(.write, record, .{ ordering, allocator, io, run_id, readiness });
-        try tasks.concurrent(.timeout, Io.Timeout.sleep, .{ second, io });
+        try tasks.concurrent(.timeout, Timer.wait, .{ ordering.timer, io, .gap_write, second });
         return switch (try tasks.await()) {
             .write => |outcome| if (outcome) |seq| .{ .recorded = seq } else |err| switch (err) {
                 error.Canceled => return error.Canceled,

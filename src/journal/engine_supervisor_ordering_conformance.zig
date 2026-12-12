@@ -48,18 +48,26 @@ test "engine supervisor terminal ordering records one gap per generation and can
     var fixture: Fixture = .{};
     var bounded = fixture.service();
     bounded.grace = .fromMilliseconds(15);
+    bounded.timer = .{ .context = &fixture, .sleep = Fixture.expire };
     const first = try bounded.wait(std.testing.allocator, io, fixture_run, .outside, fixture.port());
+    try std.testing.expectEqual(.timeout, std.meta.activeTag(first));
+    try std.testing.expectEqual(.recorded, std.meta.activeTag(first.timeout));
     try std.testing.expectEqual(@as(journal.Seq, 42), first.timeout.recorded);
     const again = try bounded.wait(std.testing.allocator, io, fixture_run, .outside, fixture.port());
+    try std.testing.expectEqual(.timeout, std.meta.activeTag(again));
+    try std.testing.expectEqual(.recorded, std.meta.activeTag(again.timeout));
     try std.testing.expectEqual(@as(journal.Seq, 42), again.timeout.recorded);
     try std.testing.expectEqual(@as(usize, 2), fixture.appended);
     fixture.permit = false;
     const refused = try bounded.wait(std.testing.allocator, io, fixture_run, .outside, fixture.port());
+    try std.testing.expectEqual(.timeout, std.meta.activeTag(refused));
+    try std.testing.expectEqual(.write_failed, std.meta.activeTag(refused.timeout));
     try std.testing.expectEqual(error.FenceLost, refused.timeout.write_failed);
     try std.testing.expectEqual(@as(usize, 2), fixture.appended);
     fixture.permit = true;
     fixture.block_append = true;
     const wedged = try bounded.wait(std.testing.allocator, io, fixture_run, .outside, fixture.port());
+    try std.testing.expectEqual(.timeout, std.meta.activeTag(wedged));
     try std.testing.expectEqual(.write_timed_out, std.meta.activeTag(wedged.timeout));
     try std.testing.expectEqual(@as(usize, 2), fixture.appended);
 }
@@ -67,6 +75,7 @@ test "engine supervisor terminal ordering records one gap per generation and can
 const Fixture = struct {
     ready: Io.Event = .unset,
     append_wait: Io.Event = .unset,
+    append_entered: Io.Event = .unset,
     permit: bool = true,
     block_append: bool = false,
     appended: usize = 0,
@@ -95,6 +104,14 @@ const Fixture = struct {
         return 7;
     }
 
+    fn expire(context: ?*anyopaque, io: Io, phase: ordering.Timer.Phase, _: Io.Timeout) Io.Cancelable!void {
+        const fixture: *Fixture = @ptrCast(@alignCast(context.?));
+        if (phase == .observation) return io.checkCancel();
+        // Permit the deadline to win only after the stalled writer reached its wait.
+        if (fixture.block_append) return fixture.append_entered.wait(io);
+        return fixture.append_wait.wait(io);
+    }
+
     fn verify(context: ?*const anyopaque, _: Allocator, io: Io, binding: bridge.Binding) bridge.Error!bool {
         const fixture: *const Fixture = @ptrCast(@alignCast(context orelse return error.FenceLost));
         try io.checkCancel();
@@ -103,7 +120,10 @@ const Fixture = struct {
 
     fn append(context: ?*const anyopaque, _: Allocator, io: Io, input: journal.Input) bridge.Error!journal.DurableReceipt {
         const fixture: *Fixture = @ptrCast(@alignCast(@constCast(context orelse return error.SinkFailed)));
-        if (fixture.block_append) try fixture.append_wait.wait(io);
+        if (fixture.block_append) {
+            fixture.append_entered.set(io);
+            try fixture.append_wait.wait(io);
+        }
         if (!same(input.run_id, fixture_run) or !same(input.event_type, bridge.gap_event) or
             input.payload.object.get("generation").?.integer != 7 or input.source_id.len != fixture.producer.len)
             return error.InvalidEvent;
