@@ -8,6 +8,43 @@ const object_order = @import("bounded_json/object_order.zig");
 pub const Json = std.json.Value;
 pub const encodedStringBytes = encoding.encodedStringBytes;
 
+/// Writes already-admitted finite JSON in its native object iteration order.
+pub fn writeAdmitted(writer: *std.Io.Writer, value: Json) canonical.CanonicalError!void {
+    switch (value) {
+        .object => |object| {
+            try writer.writeByte('{');
+            var iter = object.iterator();
+            while (iter.next()) |entry| {
+                if (iter.index > 1) try writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(entry.key_ptr.*, .{}, writer);
+                try writer.writeByte(':');
+                try writeAdmitted(writer, entry.value_ptr.*);
+            }
+            try writer.writeByte('}');
+        },
+        .array => |array| {
+            try writer.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index != 0) try writer.writeByte(',');
+                try writeAdmitted(writer, item);
+            }
+            try writer.writeByte(']');
+        },
+        .float, .integer, .number_string => {
+            const n: f64 = switch (value) {
+                .float => |n| n,
+                .integer => |n| @floatFromInt(n),
+                .number_string => |n| std.fmt.parseFloat(f64, n) catch return error.CanonicalUnsupportedValue,
+                else => return error.CanonicalUnsupportedValue,
+            };
+            try canonical.writeNumber(writer, n);
+        },
+        .string => |string| try std.json.Stringify.encodeJsonString(string, .{}, writer),
+        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
+        .null => try writer.writeAll("null"),
+    }
+}
+
 pub const Limits = struct {
     max_bytes: ?usize = null,
     max_depth: usize,

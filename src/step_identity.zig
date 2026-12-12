@@ -22,6 +22,44 @@ pub const Invocation = struct {
     tier: enum { unsealed, compensable, irreversible },
 };
 
+pub const Ordinals = struct {
+    context: ?*anyopaque,
+    next: *const fn (?*anyopaque, std.mem.Allocator, []const u8) IdentityError!u64,
+};
+
+pub const InternalInvocation = struct {
+    run_id: []const u8,
+    name: []const u8,
+    parent_scope: ?[]const u8 = null,
+    include_attempt: bool = false,
+    attempt: u64 = 0,
+};
+
+/// Allocates an ordinal within the caller's declaration and selected parent scope.
+pub fn internalKey(allocator: std.mem.Allocator, digest: crypto.Digest, ordinals: Ordinals, invocation: InternalInvocation) IdentityError!keys.StoredKey {
+    if (invocation.run_id.len == 0 or !std.unicode.utf8ValidateSlice(invocation.run_id)) return error.InvalidIdentity;
+    var buffer: [32]u8 = undefined;
+    const parent = invocation.parent_scope orelse (if (invocation.include_attempt)
+        std.fmt.bufPrint(&buffer, "attempt:{d}", .{invocation.attempt}) catch return error.InvalidIdentity
+    else
+        null);
+    const scope = try allocationScope(allocator, digest, .{
+        .kind = .internal,
+        .name = invocation.name,
+        .idempotency = if (parent) |name| .{ .string = name } else null,
+    });
+    defer allocator.free(scope);
+    const ordinal = try ordinals.next(ordinals.context, allocator, scope);
+    const identity = try std.json.Stringify.valueAlloc(allocator, [2]?[]const u8{ invocation.name, parent }, .{});
+    defer allocator.free(identity);
+    return invocationKey(allocator, digest, .{
+        .run_id = invocation.run_id,
+        .ordinal = ordinal,
+        .tier = .unsealed,
+        .parent_scope = identity,
+    });
+}
+
 /// Returns the exact allocation scope. String lengths use JS UTF-16 code units.
 pub fn allocationScope(
     allocator: std.mem.Allocator,

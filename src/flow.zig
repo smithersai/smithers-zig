@@ -11,12 +11,15 @@ pub const Sleep = @import("flow_sleep.zig");
 pub const SleepSql = @import("flow_sleep_sql.zig");
 pub const WaitFor = @import("flow_wait_for.zig");
 pub const WaitForSql = @import("flow_wait_for_sql.zig");
+pub const DurableQueue = @import("flow_queue.zig");
+pub const DurableQueueWorker = @import("flow_queue_worker.zig");
 
 test {
     _ = HumanTask;
     _ = HumanTaskRuntime;
     _ = Sleep;
     _ = WaitFor;
+    _ = DurableQueue;
 }
 
 const Allocator = std.mem.Allocator;

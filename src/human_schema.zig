@@ -395,34 +395,7 @@ fn finishDiagnostic(allocator: Allocator, output: *Writer.Allocating) Error![]u8
     return std.fmt.allocPrint(allocator, "{s} [{d} characters dropped]", .{ prefix.bytes, prefix.dropped });
 }
 
-/// Writes already-admitted finite JSON in its native object iteration order.
-pub fn writeAdmitted(writer: *Writer, value: Json) Error!void {
-    switch (value) {
-        .object => |object| {
-            try writer.writeByte('{');
-            var iter = object.iterator();
-            while (iter.next()) |entry| {
-                if (iter.index > 1) try writer.writeByte(',');
-                try std.json.Stringify.encodeJsonString(entry.key_ptr.*, .{}, writer);
-                try writer.writeByte(':');
-                try writeAdmitted(writer, entry.value_ptr.*);
-            }
-            try writer.writeByte('}');
-        },
-        .array => |array| {
-            try writer.writeByte('[');
-            for (array.items, 0..) |item, index| {
-                if (index != 0) try writer.writeByte(',');
-                try writeAdmitted(writer, item);
-            }
-            try writer.writeByte(']');
-        },
-        .float, .integer, .number_string => try canonical.writeNumber(writer, number(value) orelse return error.InvalidDiagnostic),
-        .string => |string| try std.json.Stringify.encodeJsonString(string, .{}, writer),
-        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
-        .null => try writer.writeAll("null"),
-    }
-}
+pub const writeAdmitted = bounded.writeAdmitted;
 
 test "HumanTask treats required and properties as independent own-property constraints" {
     const allocator = std.testing.allocator;

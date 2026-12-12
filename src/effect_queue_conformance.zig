@@ -4,6 +4,7 @@ const db = @import("database.zig");
 const postgres = @import("database_postgres.zig");
 const sqlite = @import("database_sqlite.zig");
 const queue = @import("effect_queue.zig");
+const worker = @import("flow_queue_worker_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -87,6 +88,7 @@ fn contract(writer: *db.DurableWriter) !void {
     defer none.deinit();
     try expectEqual(@as(usize, 0), none.outcome.taken.items.len);
     try exerciseRecovery(store);
+    try worker.run(store);
     try exerciseLegacyUpgrade(store);
 }
 
