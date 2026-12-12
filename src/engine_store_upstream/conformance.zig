@@ -14,6 +14,7 @@ const sealed_rejection = @import("sealed_rejection_conformance.zig");
 const human_turn = @import("human_turn_conformance.zig");
 const action_attempt = @import("action_attempt_conformance.zig");
 const step_cache_fold = @import("step_cache_fold_conformance.zig");
+const plan_inputs = @import("plan_inputs_conformance.zig");
 const migrations = @import("../migrations.zig");
 
 const Allocator = std.mem.Allocator;
@@ -105,6 +106,7 @@ fn contract(allocator: Allocator, writer: *db.DurableWriter) !void {
     try human_turn.verify(writer);
     try action_attempt.verify(writer);
     try step_cache_fold.verify(writer);
+    try plan_inputs.verify(writer);
     var failure = false;
     const engine: native.Engine = .{
         .edges = .{ .writer = writer },

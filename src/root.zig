@@ -136,6 +136,7 @@ test {
     _ = effect_tanstack_db;
     _ = engine;
     _ = engine_store;
+    _ = engine_store_upstream.plan_inputs;
     _ = errors;
     _ = eval_agent;
     _ = eval_authoring;
