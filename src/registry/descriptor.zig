@@ -4,6 +4,7 @@ const bounded = @import("../bounded_json.zig");
 const canonical = @import("../canonical.zig");
 const crypto = @import("../crypto.zig");
 const text = @import("../capability/resource.zig");
+const schema = @import("descriptor_schema.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Json = std.json.Value;
@@ -79,6 +80,25 @@ pub const Descriptor = struct {
         };
     }
 
+    /// Decode a complete descriptor from the upstream Effect JSON codec. The
+    /// caller supplies an arena covering the result and the input strings.
+    pub fn decodeWire(allocator: Allocator, wire: Json) Error!Descriptor {
+        const value = try schema.decode(allocator, wire);
+        const body = value.object.get("body").?.object;
+        const provenance = value.object.get("provenance").?.object;
+        return .{
+            .value = value,
+            .name = value.object.get("name").?.string,
+            .path = value.object.get("path").?.string,
+            .root = provenance.get("root").?.string,
+            .source = provenance.get("source").?.string,
+            .body_path = body.get("path").?.string,
+            .body_kind = if (std.mem.eql(u8, body.get("_tag").?.string, "Module")) .Module else .Markdown,
+            .content_digest = if (body.get("contentDigest")) |digest| digest.string[0..64].* else null,
+            .model_invocable = value.object.get("modelInvocable").?.bool,
+        };
+    }
+
     pub fn declarationDigest(descriptor: Descriptor, allocator: Allocator, digester: crypto.Digest) Error![64]u8 {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
@@ -115,12 +135,23 @@ pub const Descriptor = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const owned = arena.allocator();
+        const identity = try identityShape(owned, descriptor.value);
         var fields: std.json.ObjectMap = .empty;
         for ([_][]const u8{
             "name",      "description", "body",           "input",  "output", "model",       "flows",      "capabilities", "effects",
             "placement", "sandbox",     "modelInvocable", "budget", "path",   "frontmatter", "provenance", "lockfiles",
         }) |name| {
-            if (descriptor.value.object.get(name)) |entry| try fields.put(owned, name, entry);
+            if (identity.value.object.get(name)) |entry| try fields.put(owned, name, entry);
+        }
+        if (identity.effect_codec) {
+            // Effect's ordinary Schema encoder keeps typed Options. Their
+            // inherited toJSON emits `_id`, unlike the persisted JSON codec.
+            for ([_][]const u8{ "model", "placement" }) |key| {
+                const option = fields.getPtr(key) orelse return error.InvalidDescriptor;
+                var wire = try option.object.clone(owned);
+                try wire.put(owned, "_id", .{ .string = "Option" });
+                option.* = .{ .object = wire };
+            }
         }
         try fields.put(owned, "path", .{ .string = try underRoot(owned, descriptor.root, descriptor.path) });
         for ([_][]const u8{ "body", "input", "output" }) |key| {
@@ -141,6 +172,18 @@ pub const Descriptor = struct {
         return try hash(owned, digester, .{ .object = fields });
     }
 };
+
+const IdentityShape = struct { value: Json, effect_codec: bool };
+
+fn identityShape(allocator: Allocator, input: Json) Allocator.Error!IdentityShape {
+    const value = schema.decode(allocator, input) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Native hosts historically injected partial descriptors. Those have
+        // no upstream identity and retain their original native digest.
+        error.InvalidDescriptor => return .{ .value = input, .effect_codec = false },
+    };
+    return .{ .value = value, .effect_codec = true };
+}
 
 pub fn field(value: Json, key: []const u8) ?Json {
     return if (value == .object) value.object.get(key) else null;
@@ -198,4 +241,8 @@ fn slashes(allocator: Allocator, value: []const u8) Allocator.Error![]u8 {
         char.* = '/';
     };
     return copy;
+}
+
+test {
+    _ = @import("descriptor_conformance.zig");
 }

@@ -153,7 +153,7 @@ pub const Reader = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return corrupt(err),
         };
-        const identity = schema.executionDigest(manifest.descriptor, allocator, reader.digest) catch |err| switch (err) {
+        const identity = manifest.descriptor.executionDigest(allocator, reader.digest) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return corrupt(err),
         };
@@ -245,7 +245,11 @@ fn decodeManifest(allocator: Allocator, address: artifact.Digest, value: Json) (
         addr.* = try moduleAddress(modules.object.values()[index]);
     }
     try schema.validateCompiled(compiled);
-    return .{ .address = address, .execution = execution.string, .descriptor = try schema.decodeDescriptor(allocator, declaration), .lockfiles = lockfiles.string, .modules = addresses };
+    const decoded = descriptor.Descriptor.decodeWire(allocator, declaration) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSnapshotSchema,
+    };
+    return .{ .address = address, .execution = execution.string, .descriptor = decoded, .lockfiles = lockfiles.string, .modules = addresses };
 }
 
 fn moduleAddress(value: Json) error{InvalidSnapshotSchema}!artifact.Digest {

@@ -81,6 +81,7 @@ test "snapshot roots verify pinned Effect descriptor identity and deduplicate mi
     var retained = (try host.lookup(allocator, execution, .{ .context = &measurement, .measure = Measurement.measure })).ok;
     defer retained.deinit();
     try std.testing.expectEqualStrings("task", retained.value.name);
+    try std.testing.expectEqualStrings(execution, &(try retained.value.executionDigest(allocator, .standard)).?);
     try std.testing.expectEqualStrings("/old/project/task/flow.ts", retained.value.body_path);
     try std.testing.expect(!retained.value.value.object.contains("invalidExtra"));
     try std.testing.expect(!retained.value.value.object.get("body").?.object.contains("ignored"));
