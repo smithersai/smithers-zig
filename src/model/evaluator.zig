@@ -3,6 +3,7 @@ const std = @import("std");
 const canonical = @import("../canonical.zig");
 const calendar = @import("../triggers/calendar.zig");
 const order = @import("../bounded_json/object_order.zig");
+const faults = @import("../flow_fault.zig");
 const timings = @import("timing.zig");
 const wire = @import("responses/request_wire.zig");
 
@@ -10,7 +11,25 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const Json = std.json.Value;
 pub const Error = Allocator.Error || Io.Cancelable || error{InvalidQuestion};
-pub const EvaluatorErrorCode = enum { unconfigured, @"unreachable", refused, empty, timeout, invalid_answer, invalid_question };
+pub const EvaluatorErrorCode = enum { unconfigured, @"unreachable", timeout, refused, empty, invalid_answer, invalid_question };
+
+pub const fault_rows: [@typeInfo(EvaluatorErrorCode).@"enum".field_names.len]faults.Code = rows: {
+    const names = @typeInfo(EvaluatorErrorCode).@"enum".field_names;
+    var rows: [names.len]faults.Code = undefined;
+    for (names, 0..) |name, index| rows[index] = .{
+        .name = name,
+        .class = switch (@field(EvaluatorErrorCode, name)) {
+            .unconfigured => .policy,
+            .@"unreachable", .timeout, .refused, .empty, .invalid_answer => .dependency,
+            .invalid_question => .bug,
+        },
+    };
+    break :rows rows;
+};
+
+pub fn registerFaults(registry: *faults.Registry) faults.Error!void {
+    try registry.register(.{ .tag = EvaluatorError.type_id, .table = .{ .codes = &fault_rows } });
+}
 
 pub const unreachable_message = "Jev was unavailable: the judge this host binds did not answer.";
 pub const unconfigured_message =

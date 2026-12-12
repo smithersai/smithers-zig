@@ -1,6 +1,7 @@
 //! Headless agent launch and run ownership over the native cell harness.
 const session = @import("agent/session.zig");
 
+pub const faults = @import("agent/faults.zig");
 pub const markdown_cell = @import("agent/markdown_cell.zig");
 pub const markdown_seat = @import("agent/markdown_seat.zig");
 pub const markdown_action = @import("agent/markdown_action.zig");

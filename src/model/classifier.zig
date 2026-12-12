@@ -1,5 +1,6 @@
 //! Immutable classifier declarations and question-specific judgment decoding.
 const std = @import("std");
+const faults = @import("../flow_fault.zig");
 const canonical = @import("../canonical.zig");
 const crypto = @import("../crypto.zig");
 const order = @import("../bounded_json/object_order.zig");
@@ -59,6 +60,10 @@ pub const ClassifierError = struct {
         };
     }
 };
+
+pub fn registerFaults(registry: *faults.Registry) faults.Error!void {
+    try registry.register(.{ .tag = ClassifierError.type_id, .table = .{ .codes = &evaluator.fault_rows } });
+}
 
 pub const Decoded = union(enum) { ok: []const NamedAnswer, failure: ClassifierError };
 pub const Reading = struct { answers: []const NamedAnswer, transport: evaluator.Response };

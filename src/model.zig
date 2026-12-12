@@ -10,6 +10,7 @@ pub const evaluator_backup = @import("model/evaluator_backup.zig");
 pub const evaluator_gateway = @import("model/evaluator_gateway.zig");
 pub const evaluator_seat = @import("model/evaluator_seat.zig");
 pub const failure = @import("model/failure.zig");
+pub const failure_copy = @import("model/failure_copy.zig");
 pub const framing = @import("model/framing.zig");
 pub const gemini = @import("model/gemini.zig");
 pub const openai_chat = @import("model/openai_chat.zig");
@@ -34,6 +35,7 @@ test {
     _ = evaluator_gateway;
     _ = evaluator_seat;
     _ = failure;
+    _ = failure_copy;
     _ = framing;
     _ = gemini;
     _ = openai_chat;

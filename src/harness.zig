@@ -5,6 +5,7 @@ pub const compaction_driver = @import("harness/compaction_driver.zig");
 pub const compaction_judge = @import("harness/compaction_judge.zig");
 pub const compaction_marks = @import("harness/compaction_marks.zig");
 pub const context_window = @import("harness/context_window.zig");
+pub const faults = @import("harness/faults.zig");
 pub const session = @import("harness/session.zig");
 pub const tokens = @import("harness/tokens.zig");
 pub const ModelAuthor = @import("harness/model_author.zig").ModelAuthor;

@@ -67,6 +67,12 @@ fn writeFields(value: anytype, writer: *std.json.Stringify) Io.Writer.Error!void
 pub const Clock = struct {
     context: ?*anyopaque,
     now: *const fn (?*anyopaque, Io) i64,
+
+    pub const realtime: Clock = .{ .context = null, .now = nowRealtime };
+
+    fn nowRealtime(_: ?*anyopaque, io: Io) i64 {
+        return Io.Clock.real.now(io).toMilliseconds();
+    }
 };
 
 pub const Watch = struct {

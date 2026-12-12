@@ -9,6 +9,7 @@ pub const ActionImplementations = @import("action_implementations.zig");
 pub const ActionPlan = @import("action_plan.zig");
 pub const Action = @import("action_declaration.zig");
 pub const ActionPayload = @import("action_payload.zig");
+pub const Fault = @import("flow_fault.zig");
 pub const HumanTask = @import("human_task.zig");
 pub const HumanTaskRuntime = @import("human_task_runtime.zig");
 pub const Sleep = @import("flow_sleep.zig");
@@ -23,6 +24,7 @@ test {
     _ = ActionPlan;
     _ = Action;
     _ = ActionPayload;
+    _ = Fault;
     _ = HumanTask;
     _ = HumanTaskRuntime;
     _ = Sleep;

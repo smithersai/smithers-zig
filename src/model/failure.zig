@@ -1,5 +1,6 @@
 //! Stable provider error vocabulary and classification at the HTTP boundary.
 const std = @import("std");
+const flow_fault = @import("../flow_fault.zig");
 
 pub const ModelErrorCode = enum {
     invalid_request,
@@ -18,7 +19,29 @@ pub const ModelErrorCode = enum {
 };
 
 pub const QuotaScope = enum { model, account };
-pub const Fault = enum { factory, dependency, user, wait };
+pub const Fault = flow_fault.Class;
+
+pub fn registerFaults(registry: *flow_fault.Registry) flow_fault.Error!void {
+    const rows = comptime rows: {
+        const names = @typeInfo(ModelErrorCode).@"enum".field_names;
+        var rows: [names.len]flow_fault.Code = undefined;
+        for (names, 0..) |name, i| rows[i] = .{
+            .name = name,
+            .class = faultClass(@field(ModelErrorCode, name)),
+        };
+        break :rows rows;
+    };
+    try registry.register(.{ .tag = ModelError.tag, .table = .{ .codes = &rows } });
+}
+
+fn faultClass(code: ModelErrorCode) Fault {
+    return switch (code) {
+        .invalid_request, .context_overflow => .factory,
+        .authentication, .out_of_credit, .content_policy => .user,
+        .rate_limited, .quota_exceeded => .wait,
+        .no_route, .provider_internal, .transport, .call_timeout, .invalid_provider_output, .unknown => .dependency,
+    };
+}
 
 pub const ModelError = struct {
     code: ModelErrorCode,
@@ -45,24 +68,11 @@ pub const ModelError = struct {
     }
 
     pub fn isTerminalRefusal(failure: ModelError) bool {
-        if (failure.httpStatus) |status| switch (status) {
-            400, 401, 402, 403, 404, 405, 409, 410, 413, 422 => return true,
-            else => {},
-        };
-        return switch (failure.code) {
-            .authentication, .invalid_request, .no_route, .content_policy, .context_overflow, .out_of_credit, .invalid_provider_output => true,
-            .quota_exceeded => failure.quotaScope != .model and failure.resetAtEpochMillis == null and failure.retryAfterMillis == null,
-            else => false,
-        };
+        return terminalRefusal(failure.code, failure.httpStatus, failure.quotaScope, failure.resetAtEpochMillis != null or failure.retryAfterMillis != null);
     }
 
     pub fn fault(failure: ModelError) Fault {
-        return switch (failure.code) {
-            .invalid_request, .context_overflow => .factory,
-            .authentication, .out_of_credit, .content_policy => .user,
-            .rate_limited, .quota_exceeded => .wait,
-            else => .dependency,
-        };
+        return faultClass(failure.code);
     }
 
     pub fn jsonStringify(failure: ModelError, writer: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -84,6 +94,18 @@ pub const ModelError = struct {
         try writer.endObject();
     }
 };
+
+pub fn terminalRefusal(code: ModelErrorCode, http_status: ?u16, quota_scope: ?QuotaScope, has_reset: bool) bool {
+    if (http_status) |status| switch (status) {
+        400, 401, 402, 403, 404, 405, 409, 410, 413, 422 => return true,
+        else => {},
+    };
+    return switch (code) {
+        .authentication, .invalid_request, .no_route, .content_policy, .context_overflow, .out_of_credit, .invalid_provider_output => true,
+        .quota_exceeded => quota_scope != .model and !has_reset,
+        else => false,
+    };
+}
 
 pub const MessageSource = enum { provider, @"opaque" };
 
