@@ -15,6 +15,7 @@ pub const http_trace = @import("observability/http_trace.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
+pub const otlp_relay = @import("observability/otlp_relay.zig");
 pub const otlp_runtime = @import("observability/otlp_runtime.zig");
 pub const otlp_scope = @import("observability/otlp_scope.zig");
 pub const trace = @import("observability/trace.zig");
@@ -55,6 +56,20 @@ pub const Logger = struct {
         defer logger.runtime.allocator.free(bytes);
         try logger.sink.write(logger.sink.context, logger.runtime.io, bytes);
         return true;
+    }
+
+    pub fn relay(logger: *Logger) otlp_relay.Services.Logger {
+        return .{ .context = logger, .emit = emitRelay };
+    }
+
+    fn emitRelay(context: ?*anyopaque, io: std.Io, line: otlp_relay.Line) (std.Io.Cancelable || error{RelayLogFailed})!void {
+        const logger: *const Logger = @ptrCast(@alignCast(context orelse return error.RelayLogFailed));
+        var bound = logger.*;
+        bound.runtime.io = io;
+        _ = bound.log(.{ .level = line.level, .message = line.message orelse .null, .annotations = line.annotations }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.RelayLogFailed,
+        };
     }
 };
 
@@ -549,9 +564,42 @@ test {
     _ = metric;
     _ = record;
     _ = otlp;
+    _ = otlp_relay;
     _ = otlp_runtime;
     _ = trace;
 }
+test "OTLP relay feeds the configured logger and bounded counter registry" {
+    const Probe = struct {
+        lines: usize = 0,
+
+        fn write(context: *anyopaque, _: std.Io, bytes: []const u8) anyerror!void {
+            const probe: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.find(u8, bytes, "\"message\":\"received\"") == null) return error.UnexpectedTelemetry;
+            probe.lines += 1;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var probe: Probe = .{};
+    var logger: Logger = .{
+        .runtime = .{ .allocator = allocator, .io = io, .clock = .standard, .redactor = .structural },
+        .sink = .{ .context = &probe, .write = Probe.write },
+    };
+    var counters: metric.Registry = .{};
+    var body = std.Io.Reader.fixed(
+        \\{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"received"}},{"body":{"stringValue":"extra"}}]}]}]}
+    );
+    const response = try otlp_relay.serve(allocator, io, .{ .max_records = 1 }, .{
+        .method = "POST",
+        .url = "/v1/logs",
+        .body = &body,
+    }, .{ .redactor = .structural, .logger = logger.relay(), .metrics = .registry(&counters) });
+    try std.testing.expectEqual(.ok, response.status);
+    try std.testing.expectEqual(1, probe.lines);
+    try std.testing.expectEqual(1, counters.relayed[@backingInt(Signal.logs)].load(.monotonic));
+    try std.testing.expectEqual(1, counters.relay_losses[@backingInt(Signal.logs)][@backingInt(metric.RelayLoss.over_limit)].load(.monotonic));
+}
+
 test "durable journal allocates a fresh sequence for repeated log messages" {
     try @import("observability/conformance.zig").durableSink(@This(), journal);
 }
