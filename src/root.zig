@@ -80,6 +80,7 @@ pub const review_workflows = @import("review_workflows.zig");
 pub const retry_policy = @import("retry_policy.zig");
 pub const rpc = @import("rpc.zig");
 pub const run_store = @import("run_store.zig");
+pub const run_store_upstream_sql = @import("run_store_upstream_sql.zig");
 pub const run_listing = @import("run_listing.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const scorers = @import("scorers.zig");

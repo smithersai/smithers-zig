@@ -71,3 +71,8 @@ test "trigger dialect preserves revision order and scopes deferred constraints" 
     const sqlite = options.sqlite_library orelse return error.SkipZigTest;
     try smithers.database_dialect.testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
+
+test "run-store migrations upgrade legacy revisions on both databases" {
+    const sqlite = options.sqlite_library orelse return error.SkipZigTest;
+    try smithers.run_store_upstream_sql.testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
+}
