@@ -57,13 +57,14 @@ pub const Store = struct {
     read: *const fn (*const anyopaque, Allocator, Io, []const u8) Error!?OwnedRecord,
     write: *const fn (*const anyopaque, Io, Record, ?cipher.Sealed) Error!Write,
     remove: *const fn (*const anyopaque, Io, []const u8) Error!void,
+    remove_if: *const fn (*const anyopaque, Io, Record) Error!bool,
 };
 
 pub const Sql = struct {
     writer: *database.DurableWriter,
 
     pub fn service(sql: *const Sql) Store {
-        return .{ .context = sql, .list = list, .read = read, .write = write, .remove = remove };
+        return .{ .context = sql, .list = list, .read = read, .write = write, .remove = remove, .remove_if = removeIf };
     }
 
     fn get(context: *const anyopaque) *const Sql {
@@ -119,6 +120,16 @@ pub const Sql = struct {
         if (writer.client.read_only) return error.Unavailable;
         var operation: Remove = .{ .id = id, .io = io };
         writer.write(.{ .context = &operation, .run = Remove.apply }) catch |err| return failure(err);
+    }
+
+    fn removeIf(context: *const anyopaque, io: Io, previous: Record) Error!bool {
+        try io.checkCancel();
+        if (!valid(previous)) return error.PersistenceError;
+        const writer = get(context).writer;
+        if (writer.client.read_only) return error.Unavailable;
+        var operation: Remove = .{ .id = previous.id, .io = io, .previous = previous };
+        writer.write(.{ .context = &operation, .run = Remove.apply }) catch |err| return failure(err);
+        return operation.removed;
     }
 };
 
@@ -184,16 +195,30 @@ const WriteRecord = struct {
 const Remove = struct {
     id: []const u8,
     io: Io,
+    previous: ?Record = null,
+    removed: bool = false,
 
     fn apply(context: ?*anyopaque, tx: *database.Transaction) SqlError!void {
-        const operation: *const Remove = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        const operation: *Remove = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         try operation.io.checkCancel();
-        const query = statement(
-            tx.writer.client.dialect,
+        const dialect = tx.writer.client.dialect;
+        const count = if (operation.previous) |previous| try tx.execute(statement(
+            dialect,
+            "DELETE FROM control_credentials WHERE id=?1 AND name=?2 AND version=?3 AND ciphertext=?4 AND nonce=?5",
+            "DELETE FROM control_credentials WHERE id=$1 AND name=$2 AND version=$3 AND ciphertext=$4 AND nonce=$5",
+        ), &.{
+            .{ .text = operation.id },
+            .{ .text = previous.name },
+            .{ .integer = @intCast(previous.version) },
+            .{ .text = previous.encrypted.ciphertext },
+            .{ .text = previous.encrypted.nonce },
+        }, null) else try tx.execute(statement(
+            dialect,
             "DELETE FROM control_credentials WHERE id=?1",
             "DELETE FROM control_credentials WHERE id=$1",
-        );
-        if (try tx.execute(query, &.{.{ .text = operation.id }}, null) > 1) return error.Constraint;
+        ), &.{.{ .text = operation.id }}, null);
+        if (count > 1) return error.Constraint;
+        operation.removed = count == 1;
     }
 };
 

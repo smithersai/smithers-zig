@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const base64 = std.base64.standard;
-const max_secret = 256 * 1024;
+pub const max_secret = 256 * 1024;
 const max_meta = 16 * 1024;
 
 pub const SealError = Allocator.Error || Io.Cancelable || error{ Unavailable, InvalidInput };

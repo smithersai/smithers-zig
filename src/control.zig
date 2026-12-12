@@ -26,6 +26,7 @@ pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
 pub const credential_cipher = @import("control/credential_cipher.zig");
+pub const credential = @import("control/credential.zig");
 pub const credential_store = @import("control/credential_store.zig");
 pub const migration_set = @import("control/schema_sql.zig").set;
 pub const SqlExecutions = @import("control/execution_sql.zig").SqliteSource;
@@ -149,12 +150,12 @@ pub const Mount = struct {
     }
 
     fn procedure(mount: Mount, arena: std.mem.Allocator, io: std.Io, output: *std.Io.Writer.Allocating, transport: ?[]const u8, request: wire.Request, batch: ?*follow.Batch) !void {
-        const credential = auth.select(transport, request.headers) catch {
+        const authorization = auth.select(transport, request.headers) catch {
             try respond(arena, &output.writer, request, try failed(arena, .{ .Unauthorized = {} }));
             return;
         };
         const access = mount.authenticator.authenticate(mount.authenticator.context, arena, io, .{
-            .authorization = credential,
+            .authorization = authorization,
             .tag = request.tag,
             .payload = request.payload,
         }) catch |err| switch (err) {
