@@ -24,7 +24,13 @@ pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path:
 
     var pg_library = try postgres.Library.open(postgres_path);
     defer pg_library.close();
-    const options: postgres.Options = .{ .socket_dir = socket_dir, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
+    var options: postgres.Options = .{ .socket_dir = socket_dir, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
+    {
+        var setup = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
+        defer setup.close();
+        _ = try setup.service().execute(allocator, io, "CREATE SCHEMA journal_live_fixture", &.{}, null);
+    }
+    options.schema = "journal_live_fixture";
     var pg = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer pg.close();
     try contract(allocator, io, pg.service());
