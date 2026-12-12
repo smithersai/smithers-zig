@@ -1,5 +1,6 @@
 //! Durable retry policy selection for the pinned FlowEngine dispatcher.
 const std = @import("std");
+const action_key = @import("action_key.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
@@ -31,6 +32,7 @@ pub const Declaration = struct {
     action_name: ?[]const u8 = null,
     idempotency_key: bool = false,
     configured_policy: ?retry.RetryPolicy = null,
+    invocation: ?action_key.ActionIdentity = null,
     /// Null means the action did not declare an effect envelope.
     writes: ?usize = null,
 
@@ -48,8 +50,16 @@ pub const Defaults = struct {
     declaration: *const fn (?*anyopaque, Allocator, Io, *const plan.PlanNode) Error!?Declaration,
 
     pub fn select(defaults: Defaults, allocator: Allocator, io: Io, node: *const plan.PlanNode) Error!Choice {
-        const declared = try defaults.declaration(defaults.context, allocator, io, node) orelse return .disabled;
+        return (try defaults.resolve(allocator, io, node)).choice;
+    }
+
+    pub fn resolve(defaults: Defaults, allocator: Allocator, io: Io, node: *const plan.PlanNode) Error!Selection {
+        const declared = try defaults.declaration(defaults.context, allocator, io, node) orelse return .{ .choice = .disabled };
         if (declared.configured_policy) |policy| policy.validate() catch return error.InvalidRetryDeclaration;
+        return .{ .choice = defaults.policyFor(declared, node), .invocation = declared.invocation };
+    }
+
+    fn policyFor(defaults: Defaults, declared: Declaration, node: *const plan.PlanNode) Choice {
         if (node.material.kind == .irreversible and !declared.idempotency_key) return .{
             .unkeyed_irreversible = .{
                 .name = declared.action_name orelse node.id,
@@ -60,6 +70,11 @@ pub const Defaults = struct {
         if (!declared.repeatable(node.material.kind)) return .disabled;
         return .{ .transient = defaults.faults };
     }
+};
+
+pub const Selection = struct {
+    choice: Choice,
+    invocation: ?action_key.ActionIdentity = null,
 };
 
 pub const Choice = union(enum) {

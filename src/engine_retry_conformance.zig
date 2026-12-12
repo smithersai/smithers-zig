@@ -15,6 +15,7 @@ test "typed infrastructure retries wake durably and retain the last failure when
     const Fixture = struct {
         now: i64 = 0,
         calls: usize = 0,
+        invocation_key: ?@import("keys.zig").StoredKey = null,
         mode: enum { recover, invalid_work, outage, defect } = .recover,
 
         fn encode(_: ?*anyopaque, _: Allocator, _: Io, value: Json) engine.RuntimeError!Json {
@@ -26,6 +27,12 @@ test "typed infrastructure retries wake durably and retain the last failure when
             try io.checkCancel();
             fixture.calls += 1;
             const attempt = invocation.action.attempt;
+            const key = invocation.action.invocation_key orelse return error.ActionDispatchFailed;
+            if (attempt == 1) {
+                fixture.invocation_key = key;
+            } else if (!std.mem.eql(u8, &key.hash, &fixture.invocation_key.?.hash)) {
+                return error.ExecutionIdentityConflict;
+            }
             if (fixture.mode == .defect) return error.ActionDispatchFailed;
             if (fixture.mode == .recover and attempt == 4) return .{ .success = .{ .string = "recovered" } };
             if (fixture.mode == .invalid_work and attempt == 2) return .{ .failure = .{ .string = "invalid work" } };
@@ -53,17 +60,16 @@ test "typed infrastructure retries wake durably and retain the last failure when
     const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
     var fixture: Fixture = .{};
     const codec: action.Codec = .{ .identity = .null, .context = null, .apply = Fixture.encode };
-    const definition: action.Declaration = .{
+    const handler: action.Handler = .{ .context = &fixture, .execute = Fixture.dispatch };
+    const binding = try fault.retryTransient(allocator, handler, .{
         .name = "TransientRetry/operation",
-        .has_idempotency_key = true,
+        .idempotency_key = .{ .string = "recorded-operation" },
         .implementation_version = "pinned",
-        .payload = codec,
         .success = codec,
         .failure = codec,
-    };
-    const handler: action.Handler = .{ .context = &fixture, .execute = Fixture.dispatch };
-    const binding = try action.Binding.init(allocator, definition, handler, "pinned");
+    });
     defer binding.deinit(allocator);
+    const definition = binding.declaration;
     var registry = actions.Registry.init(allocator, io);
     defer registry.deinit() catch |err| std.log.err("closing retry fixture action registry: {t}", .{err});
     var lifetime = scope.Scope.init(allocator, io, .sequential);
@@ -77,7 +83,8 @@ test "typed infrastructure retries wake durably and retain the last failure when
     const node = try definition.call(draft.allocator(), "operation", .null);
     var compiled = try plan.compile(allocator, .standard, .{ .plan_id = "fixture", .flow = "TransientRetry/host", .nodes = &.{node} });
     defer compiled.deinit();
-    var catalog: action.Catalog = .{ .items = &.{definition} };
+    var declarations = [1]action.Declaration{definition};
+    var catalog: action.Catalog = .{ .items = &declarations };
     var prepared = try action_plan.prepare(allocator, io, &registry, compiled, catalog.declarations(), null, null);
     defer prepared.deinit();
     var faults = try fault.Registry.initFlow(allocator, io);
@@ -105,11 +112,18 @@ test "typed infrastructure retries wake durably and retain the last failure when
         try std.testing.expectEqual(@as(?i64, 0), record.state.firstAttemptAt);
         try std.testing.expectEqual(wake, record.state.waiting.?.wakeAt.?);
         try std.testing.expectEqual(prior + 2, record.state.attempt);
+        try std.testing.expectEqualStrings(&fixture.invocation_key.?.text(), record.state.actionInvocationKey.?);
         runtime.store = reopened.service();
         fixture.now = wake - 1;
         try std.testing.expectEqual(.suspended, try runtime.advance("recover", compiled));
         try std.testing.expectEqual(prior + 1, fixture.calls);
         fixture.now = wake;
+        if (prior == 0) {
+            declarations[0].idempotency_key = .{ .string = "different-external-operation" };
+            try std.testing.expectError(error.ExecutionIdentityConflict, runtime.advance("recover", compiled));
+            try std.testing.expectEqual(1, fixture.calls);
+            declarations[0] = definition;
+        }
     }
     try std.testing.expectEqual(.completed, try runtime.advance("recover", compiled));
     try std.testing.expectEqual(.completed, try runtime.admit("recover", compiled, .null));

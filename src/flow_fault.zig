@@ -1,5 +1,8 @@
 //! Typed failure classification and the shared Flow response ladder.
 const std = @import("std");
+const action = @import("action_declaration.zig");
+const engine = @import("engine.zig");
+const plan = @import("plan/model.zig");
 const object_order = @import("bounded_json/object_order.zig");
 
 const Allocator = std.mem.Allocator;
@@ -16,6 +19,34 @@ pub const Fault = struct {
     class: Class,
     tag: []const u8,
 };
+
+pub const RetryTransientOptions = struct {
+    name: []const u8,
+    idempotency_key: action.Key.IdempotencyKey,
+    tier: plan.Tier = .sealed,
+    implementation_version: ?[]const u8 = null,
+    success: action.Codec,
+    failure: action.Codec,
+};
+
+/// Bind an effect with no authored input as a durable keyed action. Supply
+/// the declaration through Catalog.transientRetries when composing its runtime.
+pub fn retryTransient(allocator: Allocator, handler: action.Handler, options: RetryTransientOptions) action.Error!*action.Binding {
+    return action.Binding.init(allocator, .{
+        .name = options.name,
+        .idempotency_key = options.idempotency_key,
+        .tier = options.tier,
+        .implementation_version = options.implementation_version,
+        .payload = .{ .identity = .null, .context = null, .apply = noPayload },
+        .success = options.success,
+        .failure = options.failure,
+    }, handler, options.implementation_version);
+}
+
+fn noPayload(_: ?*anyopaque, _: Allocator, _: Io, value: Json) engine.RuntimeError!Json {
+    if (value != .null) return error.ActionDispatchFailed;
+    return .null;
+}
 
 pub const State = struct {
     attempt: i64,

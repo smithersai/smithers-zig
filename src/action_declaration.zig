@@ -4,6 +4,7 @@ const canonical = @import("canonical.zig");
 const effects = @import("action_implementations.zig");
 const action_plan = @import("action_plan.zig");
 const action_payload = @import("action_payload.zig");
+pub const Key = @import("action_key.zig");
 const engine = @import("engine.zig");
 const fault = @import("flow_fault.zig");
 const plan = @import("plan.zig");
@@ -32,6 +33,7 @@ pub const Declaration = struct {
     implementation_version: ?[]const u8 = null,
     tier: plan.Tier = .sealed,
     has_idempotency_key: bool = false,
+    idempotency_key: ?Key.IdempotencyKey = null,
     retry_policy: ?retry_policy.RetryPolicy = null,
     nondeterministic: bool = false,
     payload: Codec,
@@ -41,6 +43,21 @@ pub const Declaration = struct {
     effects: plan.NodeEffects = .{},
     has_effect_envelope: bool = false,
     placement: ?Json = null,
+
+    pub fn keyed(declaration: Declaration) bool {
+        return declaration.idempotency_key != null or declaration.has_idempotency_key;
+    }
+
+    pub fn identity(declaration: Declaration) Key.ActionIdentity {
+        return .{
+            .name = declaration.name,
+            .tier = declaration.tier,
+            .idempotency_key = declaration.idempotency_key,
+            .implementation_version = declaration.implementation_version,
+            .nondeterministic = declaration.nondeterministic,
+            .schemas = .{ .current = .{ .success = declaration.success.identity, .failure = declaration.failure.identity } },
+        };
+    }
 
     /// The caller's plan arena owns the compiled declaration and its inputs.
     pub fn call(declaration: Declaration, arena: Allocator, id: []const u8, payload: Json) Error!plan.NodeDraft {
@@ -84,20 +101,20 @@ pub const Declaration = struct {
     }
 
     fn body(declaration: Declaration, arena: Allocator, capabilities: []const []const u8) Allocator.Error!Json {
-        var identity = try wire.object(arena, &.{
+        var schema = try wire.object(arena, &.{
             .{ .name = "payload", .value = declaration.payload.identity },
             .{ .name = "success", .value = declaration.success.identity },
             .{ .name = "error", .value = declaration.failure.identity },
         });
-        if (capabilities.len != 0) try identity.object.put(arena, "capabilities", try wire.strings(arena, capabilities));
+        if (capabilities.len != 0) try schema.object.put(arena, "capabilities", try wire.strings(arena, capabilities));
         if (declaration.implementation_version) |version| {
-            try identity.object.put(arena, "implementationVersion", wire.str(version));
+            try schema.object.put(arena, "implementationVersion", wire.str(version));
         }
         return wire.object(arena, &.{
             .{ .name = "_tag", .value = wire.str("ActionCall") },
             .{ .name = "action", .value = wire.str(declaration.name) },
             .{ .name = "tier", .value = wire.str(@tagName(declaration.tier)) },
-            .{ .name = "declaration", .value = identity },
+            .{ .name = "declaration", .value = schema },
         });
     }
 };
@@ -123,7 +140,7 @@ pub const Catalog = struct {
         return .{
             .action = selected.name,
             .implementation_version = selected.implementation_version,
-            .has_idempotency_key = selected.has_idempotency_key,
+            .has_idempotency_key = selected.keyed(),
         };
     }
 
@@ -135,8 +152,9 @@ pub const Catalog = struct {
         const writes = selected.effects.writes.len +| if (selected.effects.removes) |paths| paths.len else 0;
         return .{
             .action_name = selected.name,
-            .idempotency_key = selected.has_idempotency_key,
+            .idempotency_key = selected.keyed(),
             .configured_policy = selected.retry_policy,
+            .invocation = if (selected.idempotency_key != null or !selected.has_idempotency_key) selected.identity() else null,
             .writes = if (selected.has_effect_envelope) writes else null,
         };
     }
@@ -251,6 +269,7 @@ fn literal(_: ?*anyopaque, _: Allocator, _: Io, request: engine.ActionRequest) e
 }
 
 test {
+    _ = Key;
     _ = RetryOrdinals;
     _ = Retry;
 }

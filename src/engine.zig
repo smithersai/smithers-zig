@@ -82,6 +82,7 @@ pub const State = struct {
     retryOf: ?RetryOrigin = null,
     retryDigest: ?[]const u8 = null,
     environmentDigest: ?[]const u8 = null,
+    actionInvocationKey: ?[]const u8 = null,
 
     /// Checks inherited outputs before they feed a dispatch or another retry.
     pub fn verifyRetryPrefix(state: State, allocator: Allocator, digest: crypto.Digest, id: []const u8, compiled: plan.Plan) RuntimeError!void {
@@ -104,7 +105,8 @@ pub const State = struct {
             const value = @field(state, field);
             if (comptime std.mem.eql(u8, field, "capabilityCeilings") or
                 std.mem.eql(u8, field, "retryOf") or std.mem.eql(u8, field, "retryDigest") or
-                std.mem.eql(u8, field, "environmentDigest") or std.mem.eql(u8, field, "defect"))
+                std.mem.eql(u8, field, "environmentDigest") or std.mem.eql(u8, field, "defect") or
+                std.mem.eql(u8, field, "actionInvocationKey"))
             {
                 if (value != null) {
                     try writer.objectField(field);
@@ -163,6 +165,7 @@ pub const ActionRequest = struct {
     authority: ?*const Ceiling = null,
     fence: ?DispatchFence = null,
     dispatch: ?plan_dispatch.Dispatch = null,
+    invocation_key: ?keys.StoredKey = null,
 };
 
 pub const DispatchFence = struct { owner: ownership.OwnerId, revision: u64 };
@@ -319,6 +322,7 @@ pub const Runtime = struct {
         if ((state.retryOf != null) != (state.retryDigest != null)) return error.InvalidRunState;
         if (state.retryDigest) |digest| _ = crypto.parseDigest(digest) catch return error.InvalidRunState;
         if (state.environmentDigest) |digest| _ = keys.StoredKey.parse(digest) catch return error.InvalidRunState;
+        if (state.actionInvocationKey) |key| _ = keys.StoredKey.parse(key) catch return error.InvalidRunState;
         if ((state.status == .running) != (state.leaseUntil != null)) return error.InvalidRunState;
         if ((state.status == .suspended) != (state.waiting != null)) return error.InvalidRunState;
         if (state.defect != null and (state.status != .failed or state.failure != null)) return error.InvalidRunState;
@@ -428,11 +432,12 @@ pub const Runtime = struct {
         }
         const arena = execution.arena.allocator();
         const state = &execution.state;
-        const retries = if (runtime.transient_retries) |defaults|
-            try defaults.select(arena, runtime.io, node)
+        const declaration = if (runtime.transient_retries) |defaults|
+            try defaults.resolve(arena, runtime.io, node)
         else
-            action_retry.Choice{ .configured = runtime.policy };
-        if (retries.refusal(state.attempt)) |refusal| {
+            action_retry.Selection{ .choice = .{ .configured = runtime.policy } };
+        const invocation_key = try runtime.pinInvocation(arena, id, node, state, declaration);
+        if (declaration.choice.refusal(state.attempt)) |refusal| {
             try recordRetryRefusal(arena, state, refusal);
             _ = try runtime.persist(id, execution.revision, state.*);
             return state.status;
@@ -465,10 +470,30 @@ pub const Runtime = struct {
             .resume_value = if (state.hasResumeValue) state.resumeValue orelse .null else null,
             .authority = authority,
             .dispatch = dispatch_identity,
+            .invocation_key = invocation_key,
         });
-        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, retries);
+        try runtime.recordOutcome(arena, state, outcome, compiled.nodes.len, declaration.choice);
         _ = try runtime.persist(id, revision, state.*);
         return state.status;
+    }
+
+    fn pinInvocation(runtime: Runtime, arena: Allocator, id: []const u8, node: *const plan.PlanNode, state: *State, selection: action_retry.Selection) RuntimeError!?keys.StoredKey {
+        const action = selection.invocation orelse {
+            if (state.actionInvocationKey != null) return error.ExecutionIdentityConflict;
+            return null;
+        };
+        const scope = action.ordinalScope(arena, runtime.digest, node.id) catch |err| return actionIdentityError(err);
+        defer arena.free(scope);
+        // A static-plan node owns its structural scope and dispatches once
+        // within it. Retries and durable wake-ups occupy that same position.
+        const key = action.invocationKey(arena, runtime.digest, id, scope, 1, .v4) catch |err| return actionIdentityError(err);
+        const text = key.text();
+        if (state.actionInvocationKey) |saved| {
+            if (!same(saved, &text)) return error.ExecutionIdentityConflict;
+        } else {
+            state.actionInvocationKey = try arena.dupe(u8, &text);
+        }
+        return key;
     }
 
     fn recordOutcome(runtime: Runtime, arena: Allocator, state: *State, outcome: ActionOutcome, count: usize, retries: action_retry.Choice) RuntimeError!void {
@@ -484,6 +509,7 @@ pub const Runtime = struct {
                 state.settled = settled;
                 state.attempt = 1;
                 state.firstAttemptAt = null;
+                state.actionInvocationKey = null;
                 state.status = if (settled.len == count) .completed else .pending;
                 if (state.status == .completed) state.result = value;
             },
@@ -523,6 +549,13 @@ pub const Runtime = struct {
         return revision;
     }
 };
+
+fn actionIdentityError(err: @import("action_key.zig").Error) RuntimeError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.KeyUncomputable,
+    };
+}
 
 fn recordRetryRefusal(arena: Allocator, state: *State, refusal: action_retry.IrreversibleRetryRequiresIdempotencyKey) RuntimeError!void {
     state.defect = try refusal.wire(arena);
