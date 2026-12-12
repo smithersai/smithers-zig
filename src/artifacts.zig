@@ -7,6 +7,7 @@ pub const filesystem = @import("artifacts/filesystem.zig");
 pub const memory = @import("artifacts/memory.zig");
 pub const combined = @import("artifacts/combined.zig");
 pub const remote = @import("artifacts/remote.zig");
+pub const remote_http = @import("artifacts/remote_http.zig");
 pub const r2 = @import("artifacts/r2.zig");
 pub const action_cache = @import("artifacts/action_cache.zig");
 pub const d1_action_cache = @import("artifacts/d1_action_cache.zig");
@@ -34,6 +35,7 @@ pub fn runtime(io: std.Io, digest: crypto.Digest) Runtime {
 pub const testing = struct {
     pub const d1SqliteConformance = @import("artifacts/d1/conformance.zig").sqliteConformance;
     pub const hostedCacheSqliteConformance = @import("artifacts/hosted_cache_conformance.zig").sqliteConformance;
+    pub const remoteHttpTlsConformance = @import("artifacts/remote_http_conformance.zig").tlsConformance;
 };
 
 test {
@@ -41,6 +43,7 @@ test {
     _ = @import("artifacts/hosted_authority_conformance.zig");
     _ = @import("artifacts/hosted_listener_conformance.zig");
     _ = @import("artifacts/r2_conformance.zig");
+    _ = @import("artifacts/remote_http_conformance.zig");
     _ = @import("artifacts/http_server_conformance.zig");
 }
 
