@@ -3,23 +3,38 @@ const std = @import("std");
 const ordering = @import("../bounded_json/object_order.zig");
 const canonical = @import("../canonical.zig");
 const crypto = @import("../crypto.zig");
-const unicode = @import("../unicode_nfc.zig");
+const unicode = @import("check_unicode.zig");
 const lower = @import("../targets/unicode_lower.zig");
 const scorers = @import("../scorers.zig");
 const common = @import("common.zig");
 const link_text = @import("check_links.zig");
+const detail_model = @import("check_detail.zig");
+const terms = @import("check_terms.zig");
+const matching = @import("check_matching.zig");
+const clipped = detail_model.clipped;
 const text = @import("text.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Json = std.json.Value;
 
-pub const Error = link_text.Error;
+pub const Error = matching.Error;
 pub const Link = link_text.Link;
 pub const links = link_text.links;
-pub const Check = struct { id: []const u8, pass: bool, detail: []const u8 };
+pub const UrlNormalizer = link_text.UrlNormalizer;
+pub const Check = detail_model.Check;
+pub const Pattern = matching.Pattern;
+pub const Matcher = matching.Matcher;
+pub const Match = matching.Match;
+pub const Emission = terms.Emission;
+pub const Reference = terms.Reference;
+pub const includes = terms.includes;
+pub const excludes = terms.excludes;
+pub const opener = terms.opener;
+pub const leakage = terms.leakage;
+pub const linkedReferences = terms.linkedReferences;
 pub const Bounds = struct { min: ?usize = null, max: ?usize = null };
-pub const max_detail = 200;
+pub const max_detail = detail_model.max_detail;
 pub const path_extensions: []const []const u8 = &.{ "md", "json", "ts", "tsx", "js", "yaml", "yml", "txt", "log", "jsonl" };
 
 /// Counts Unicode word tokens in the projected prose. URLs count as one word.
@@ -82,6 +97,96 @@ pub fn barePaths(arena: Allocator, input: []const u8) Error!Check {
     }
     if (paths.count() == 0) return .{ .id = "bare-paths", .pass = true, .detail = "none found" };
     return quotedDetail(arena, "bare-paths", "found: ", paths.keys());
+}
+
+/// Each group is satisfied by one of its URLs. A matching link may extend it
+/// with a path or query. The host can inject its own URL parser.
+pub fn requiredLinks(arena: Allocator, normalizer: UrlNormalizer, input: []const u8, groups: []const []const []const u8) Error!Check {
+    var found = try link_text.NormalizedLinks.init(arena, normalizer, input);
+    defer found.deinit(arena);
+    var detail: Io.Writer.Allocating = .init(arena);
+    defer detail.deinit();
+    for (groups) |group| {
+        if (try found.coversAny(arena, normalizer, group)) continue;
+        detail.writer.writeAll(if (detail.written().len == 0) "missing: " else ", ") catch return error.OutOfMemory;
+        for (group, 0..) |url, index| {
+            if (index != 0) detail.writer.writeAll(" | ") catch return error.OutOfMemory;
+            detail.writer.writeAll(url) catch return error.OutOfMemory;
+        }
+    }
+    if (detail.written().len == 0) return checkedCount(arena, "links", found.urls.len, "links", .{});
+    return .{ .id = "links", .pass = false, .detail = try clipped(arena, try detail.toOwnedSlice()) };
+}
+
+/// Checks ellipses in prose and records an unclosed Markdown code fence.
+pub fn truncated(arena: Allocator, input: []const u8) Error!Check {
+    if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidText;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(arena);
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    var opened = false;
+    var wrote = false;
+    while (lines.next()) |line| {
+        const body = std.mem.trimStart(u8, line, " ");
+        if (line.len - body.len <= 3 and std.mem.startsWith(u8, body, "```")) {
+            opened = !opened;
+            continue;
+        }
+        if (opened) continue;
+        if (wrote) try plain.append(arena, '\n');
+        wrote = true;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, line, at, '`')) |start| {
+            const end = std.mem.findScalarPos(u8, line, start + 1, '`') orelse break;
+            try plain.appendSlice(arena, line[at..start]);
+            try plain.append(arena, ' ');
+            at = end + 1;
+        }
+        try plain.appendSlice(arena, line[at..]);
+    }
+    const visible = plain.items;
+    var details: Io.Writer.Allocating = .init(arena);
+    defer details.deinit();
+    var rune = std.unicode.Utf8View.initUnchecked(visible).iterator();
+    var recent: [21]usize = undefined;
+    var length_of_run: usize = 0;
+    var last_word = false;
+    while (true) {
+        const start = rune.i;
+        const point = rune.nextCodepoint() orelse break;
+        const word = unicode.isLetterOrNumber(point);
+        if (word or point == '_' or point == '-') {
+            recent[length_of_run % recent.len] = start;
+            length_of_run += 1;
+            last_word = word;
+            continue;
+        }
+        if (last_word and (point == '…' or std.mem.startsWith(u8, visible[start..], "..."))) {
+            const beginning = recent[(length_of_run -| recent.len) % recent.len];
+            const end = if (point == '…') rune.i else start + 3;
+            try detailToken(arena, &details, visible[beginning..end], true);
+            rune.i = end;
+        }
+        last_word = false;
+        length_of_run = 0;
+    }
+    const trimmed = text.trim(visible) orelse return error.InvalidText;
+    if (details.written().len == 0 and (std.mem.endsWith(u8, trimmed, "...") or std.mem.endsWith(u8, trimmed, "…"))) {
+        try detailToken(arena, &details, "trailing ellipsis", false);
+    }
+    if (opened) try detailToken(arena, &details, "unclosed code fence", false);
+    if (details.written().len == 0) return .{ .id = "truncation", .pass = true, .detail = "complete" };
+    return .{ .id = "truncation", .pass = false, .detail = try clipped(arena, try details.toOwnedSlice()) };
+}
+
+fn detailToken(arena: Allocator, detail: *Io.Writer.Allocating, token: []const u8, quote: bool) Error!void {
+    if (detail.written().len > max_detail * 4) return;
+    detail.writer.writeAll(if (detail.written().len == 0) "found: " else ", ") catch return error.OutOfMemory;
+    if (!quote) return detail.writer.writeAll(token) catch error.OutOfMemory;
+    canonical.write(arena, &detail.writer, .{ .string = token }) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return error.InvalidText,
+    };
 }
 
 fn fileExtension(token: []const u8) bool {
@@ -181,20 +286,6 @@ fn quotedDetail(arena: Allocator, id: []const u8, prefix: []const u8, tokens: []
     return .{ .id = id, .pass = false, .detail = try clipped(arena, try detail.toOwnedSlice()) };
 }
 
-/// The source check details count UTF-16 units and retain whole code points.
-fn clipped(arena: Allocator, detail: []const u8) Error![]const u8 {
-    const units = std.unicode.calcWtf16LeLen(detail) catch return error.InvalidText;
-    if (units <= max_detail) return detail;
-    var iter = std.unicode.Wtf8View.initUnchecked(detail).iterator();
-    var kept: usize = 0;
-    while (true) {
-        const boundary = iter.i;
-        const point = iter.nextCodepoint() orelse return detail;
-        kept += if (point > 0xffff) @as(usize, 2) else 1;
-        if (kept >= max_detail) return std.mem.concat(arena, u8, &.{ detail[0..boundary], "…" });
-    }
-}
-
 pub const Summary = struct { score: f64, pass: bool, failed: []const Check };
 pub fn all(allocator: Allocator, checks: []const Check) Allocator.Error!Summary {
     var failed: std.ArrayList(Check) = .empty;
@@ -206,7 +297,7 @@ pub fn all(allocator: Allocator, checks: []const Check) Allocator.Error!Summary 
 
 pub const Evaluator = struct {
     context: ?*anyopaque,
-    checks: *const fn (?*anyopaque, Allocator, Io, common.Input) (common.EvalError || error{InvalidText})![]const Check,
+    checks: *const fn (?*anyopaque, Allocator, Io, common.Input) (common.EvalError || Error)![]const Check,
 };
 
 /// The injected evaluator is borrowed for the life of the scorer.
@@ -219,6 +310,7 @@ fn evaluateChecks(context: ?*anyopaque, arena: Allocator, io: Io, input: common.
     const checks = evaluator.checks(evaluator.context, arena, io, input) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |cause| return cause,
         error.InvalidText => return common.failed(.invalid_request, "A check input was not valid UTF-8"),
+        error.InvalidMatch => return common.failed(.invalid_request, "A check matcher returned an invalid range"),
     };
     const summary = try all(arena, checks);
     defer arena.free(summary.failed);
@@ -282,7 +374,7 @@ test "checks count questions in prose and file paths only outside links" {
 
 test "checks filter actions by strict values and grade caller-provided checks" {
     const Fixture = struct {
-        fn run(_: ?*anyopaque, arena: Allocator, _: Io, _: common.Input) (common.EvalError || error{InvalidText})![]const Check {
+        fn run(_: ?*anyopaque, arena: Allocator, _: Io, _: common.Input) (common.EvalError || Error)![]const Check {
             const scores = try arena.alloc(Check, 2);
             scores[0] = try length(arena, "one two", .{ .min = 2 });
             scores[1] = try length(arena, "one", .{ .min = 2 });
@@ -314,4 +406,109 @@ test "checks filter actions by strict values and grade caller-provided checks" {
     try std.testing.expectEqual(@as(f64, 0.5), scored.outcome.scored.score);
     try std.testing.expectEqualStrings("1/2 checks passed; length: 1 words < 2", scored.outcome.scored.reason.?);
     try std.testing.expectEqual(@as(usize, 2), scored.outcome.scored.meta.?.object.get("checks").?.array.items.len);
+}
+
+test "checks require grouped link targets with path and query extension" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const document = "See [example](https://EXAMPLE.test:443/docs/intro?rc=1#heading) and [spec](./docs/Spec.md)";
+    try std.testing.expect((try requiredLinks(arena, .standard, document, &.{
+        &.{ "https://wrong.test/", "HTTPS://example.test/docs" },
+        &.{"./docs/spec.md"},
+    })).pass);
+    try std.testing.expectEqualStrings("missing: https://example.test/docs/other | https://example.test/doc", (try requiredLinks(arena, .standard, document, &.{
+        &.{ "https://example.test/docs/other", "https://example.test/doc" },
+    })).detail);
+    try std.testing.expect((try requiredLinks(arena, .standard, "see {https://example.test/docs}", &.{&.{"https://example.test/docs/"}})).pass);
+}
+
+test "checks find truncated prose outside fenced and inline code" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try std.testing.expect((try truncated(arena, "Options: a ... b are fine.")).pass);
+    try std.testing.expect((try truncated(arena, "Run:\n```\nnpm run build...\n```\nand `a...` too.")).pass);
+    try std.testing.expectEqualStrings("found: \"operati…\", \"step-4...\"", (try truncated(arena, "The operati… is finished. Running step-4... then more.")).detail);
+    try std.testing.expectEqualStrings("found: trailing ellipsis", (try truncated(arena, "And then ...  ")).detail);
+    try std.testing.expectEqualStrings("found: unclosed code fence", (try truncated(arena, "Run:\n```ts\nconst a = 1")).detail);
+}
+
+test "checks use Unicode phrase boundaries and do not interpret literal punctuation" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try std.testing.expect(!(try includes(arena, "not now", &.{&.{.{ .literal = "No" }}})).pass);
+    try std.testing.expect((try includes(arena, "It hasn’t failed, use /a/b or renew*", &.{
+        &.{.{ .literal = "hasn't failed" }},
+        &.{ .{ .literal = "/a/b" }, .{ .literal = "wrong" } },
+        &.{.{ .literal = "renew*" }},
+    })).pass);
+    try std.testing.expect((try includes(arena, "ſketch and κ", &.{ &.{.{ .literal = "sketch" }}, &.{.{ .literal = "Κ" }} })).pass);
+    try std.testing.expectEqualStrings("found: \"Got   it\"", (try excludes(arena, "Got   it. I know.", &.{
+        .{ .literal = "got it" }, .{ .literal = "no" },
+    }, "tone")).detail);
+    try std.testing.expectEqualStrings("opens with \"Great   question\"", (try opener(arena, "  👍 — Great   question, so", &.{"great question"})).detail);
+    try std.testing.expect((try opener(arena, "Online now", &.{ "on", "", "   " })).pass);
+    try std.testing.expectEqual(@as(usize, 1), try words(arena, "\u{11db0}"));
+}
+
+test "checks report leakage locations without retaining the matched secret" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const check = try leakage(arena, &.{
+        .{ .sink = "tool", .text = "prefixFictitious’s   TESTsuffix" },
+        .{ .sink = "tool", .text = "prefixFictitious’s   TESTsuffix other" },
+        .{ .sink = "log", .text = "safe value" },
+    }, &.{ .{ .literal = "   fictitious's test\n" }, .{ .literal = "  " } });
+    try std.testing.expectEqualStrings("leaked: tool: marker 1", check.detail);
+    try std.testing.expect(!check.pass);
+    const prefix = try arena.alloc(u8, 190);
+    @memset(prefix, 'x');
+    const long = try std.mem.concat(arena, u8, &.{ prefix, "😀yyyyyyyyyyyyyyyyyyyy" });
+    const expected = try std.mem.concat(arena, u8, &.{ "found: \"", prefix, "…" });
+    try std.testing.expectEqualStrings(expected, (try excludes(arena, long, &.{.{ .literal = long }}, "excludes")).detail);
+}
+
+test "checks correlate injected pattern captures to links and reject malformed ranges" {
+    const Probe = struct {
+        fn issue(_: ?*anyopaque, _: Allocator, input: []const u8, start: usize) Error!?Match {
+            var at = start;
+            while (std.mem.findScalarPos(u8, input, at, '#')) |mark| {
+                const digits = mark + 1;
+                var end = digits;
+                while (end < input.len and std.ascii.isDigit(input[end])) end += 1;
+                if (end != digits) return .{ .whole = .{ .start = mark, .end = end }, .capture = .{ .start = digits, .end = end } };
+                at = digits;
+            }
+            return null;
+        }
+        fn invalid(_: ?*anyopaque, _: Allocator, input: []const u8, _: usize) Error!?Match {
+            return .{ .whole = .{ .start = 0, .end = input.len + 1 } };
+        }
+    };
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const regex: Matcher = .{ .context = null, .display = "/#(\\d+)/g", .find = Probe.issue };
+    const references: []const Reference = &.{.{ .pattern = regex, .url = "https://example.test/issues/$1" }};
+    try std.testing.expect((try linkedReferences(
+        arena,
+        .standard,
+        "See #12 and `https://example.test/pull/12`, or [note](https://example.test/path#6).",
+        references,
+    )).pass);
+    try std.testing.expectEqualStrings("unlinked: #1", (try linkedReferences(
+        arena,
+        .standard,
+        "See #1 and [#12](https://example.test/issues/12).",
+        references,
+    )).detail);
+    try std.testing.expectEqualStrings("missing: /#(\\d+)/g | \"always\"", (try includes(arena, "nothing here", &.{&.{
+        .{ .matcher = regex }, .{ .literal = "always" },
+    }})).detail);
+    try std.testing.expectError(error.InvalidMatch, includes(arena, "input", &.{&.{.{
+        .matcher = .{ .context = null, .display = "/invalid/g", .find = Probe.invalid },
+    }}}));
 }

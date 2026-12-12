@@ -168,3 +168,89 @@ fn trimBare(input: []const u8, start: usize, raw: []const u8) usize {
     }
     return end;
 }
+
+pub const UrlNormalizer = struct {
+    context: ?*anyopaque,
+    /// Returns a caller-owned comparison string in its supplied allocator.
+    apply: *const fn (?*anyopaque, Allocator, []const u8) Error![]u8,
+
+    pub const standard: UrlNormalizer = .{ .context = null, .apply = standardUrl };
+};
+
+pub fn covers(required: []const u8, found: []const u8) bool {
+    if (!std.mem.startsWith(u8, found, required)) return false;
+    if (required.len == found.len) return true;
+    return found[required.len] == '/' or found[required.len] == '?';
+}
+
+fn standardUrl(_: ?*anyopaque, allocator: Allocator, input: []const u8) Error![]u8 {
+    const lower = @import("../targets/unicode_lower.zig");
+    if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidText;
+    const bare_url = input[0 .. std.mem.findScalar(u8, input, '#') orelse input.len];
+    const clean = text.trim(bare_url) orelse return error.InvalidText;
+    var uri = std.Uri.parse(clean) catch return lower.lower(allocator, withoutSlash(bare_url));
+    const scheme = try lower.lower(allocator, uri.scheme);
+    defer allocator.free(scheme);
+    uri.scheme = scheme;
+    const default_port: ?u16 =
+        if (std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "ws")) 80 else if (std.mem.eql(u8, scheme, "https") or std.mem.eql(u8, scheme, "wss")) 443 else if (std.mem.eql(u8, scheme, "ftp")) 21 else null;
+    var hostname: ?[]u8 = null;
+    defer if (hostname) |name| allocator.free(name);
+    if (uri.host) |host| {
+        const name = switch (host) {
+            .raw, .percent_encoded => |bytes| bytes,
+        };
+        if (default_port != null or std.mem.eql(u8, scheme, "file")) {
+            hostname = try lower.lower(allocator, name);
+            uri.host = .{ .percent_encoded = hostname.? };
+        }
+        if (default_port != null and uri.port == default_port) uri.port = null;
+    } else if (default_port != null) {
+        return lower.lower(allocator, withoutSlash(bare_url));
+    }
+    uri.fragment = null;
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    uri.format(&output.writer) catch return error.OutOfMemory;
+    if (std.mem.endsWith(u8, output.written(), "/")) output.writer.end -= 1;
+    return output.toOwnedSlice();
+}
+
+fn withoutSlash(url: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, url, "/")) url[0 .. url.len - 1] else url;
+}
+
+pub const NormalizedLinks = struct {
+    urls: [][]const u8,
+
+    pub fn init(allocator: Allocator, normalizer: UrlNormalizer, input: []const u8) Error!NormalizedLinks {
+        const found = try links(allocator, input);
+        defer allocator.free(found);
+        const urls = try allocator.alloc([]const u8, found.len);
+        errdefer allocator.free(urls);
+        var processed: usize = 0;
+        errdefer for (urls[0..processed]) |url| allocator.free(url);
+        for (found, urls) |link, *url| {
+            url.* = try normalizer.apply(normalizer.context, allocator, link.url);
+            processed += 1;
+        }
+        return .{ .urls = urls };
+    }
+
+    pub fn deinit(table: *NormalizedLinks, allocator: Allocator) void {
+        for (table.urls) |url| allocator.free(url);
+        allocator.free(table.urls);
+        table.* = undefined;
+    }
+
+    pub fn coversAny(table: NormalizedLinks, allocator: Allocator, normalizer: UrlNormalizer, required: []const []const u8) Error!bool {
+        for (required) |url| {
+            const target = try normalizer.apply(normalizer.context, allocator, url);
+            defer allocator.free(target);
+            for (table.urls) |observed| {
+                if (covers(target, observed)) return true;
+            }
+        }
+        return false;
+    }
+};
