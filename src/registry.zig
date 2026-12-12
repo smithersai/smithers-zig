@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 pub const Descriptor = descriptor.Descriptor;
 pub const discovery = @import("registry/discovery.zig");
+pub const disclosure = @import("registry/disclosure.zig");
+pub const executable_source = @import("registry/executable_source.zig");
 pub const execution_snapshot = @import("registry/execution_snapshot.zig");
 pub const execution_snapshot_publish = @import("registry/execution_snapshot_publish.zig");
 pub const execution_snapshot_restore = @import("registry/execution_snapshot_restore.zig");
@@ -422,6 +424,8 @@ test {
 test {
     _ = descriptor;
     _ = discovery;
+    _ = disclosure;
+    _ = executable_source;
     _ = execution_snapshot;
     _ = execution_snapshot_publish;
     _ = execution_snapshot_restore;
