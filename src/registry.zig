@@ -13,6 +13,7 @@ pub const execution_snapshot_restore = @import("registry/execution_snapshot_rest
 pub const snapshot_lease = @import("registry/snapshot_lease.zig");
 pub const lockfiles = @import("registry/lockfiles.zig");
 pub const module_resolver = @import("registry/module_resolver.zig");
+pub const module_closure = @import("registry/module_closure.zig");
 pub const module_resolver_files = @import("registry/module_resolver_files.zig");
 pub const markdown = @import("registry/markdown.zig");
 pub const LocalDiscovery = @import("registry/local.zig").LocalDiscovery;
@@ -332,6 +333,7 @@ test {
     _ = snapshot_lease;
     _ = lockfiles;
     _ = module_resolver;
+    _ = module_closure;
     _ = @import("registry/lockfile_scope_conformance.zig");
 }
 
