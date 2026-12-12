@@ -122,6 +122,11 @@ pub const Signature = struct {
         };
     }
 
+    /// Control supplies the authoritative id of the review that owns this plan.
+    pub fn planForReview(signature: *const Signature, allocator: Allocator, io: std.Io, digest: crypto.Digest, id: []const u8, input: Json) flow.FlowError!plan.Plan {
+        return compilePlan(signature, allocator, io, digest, id, input);
+    }
+
     pub fn annotate(signature: Signature, allocator: Allocator, overlay: Annotations) LowerError!Signature {
         const merged = signature.annotations.merge(overlay);
         return build(allocator, signature.frontmatter(signature.flows), signature.prompt, merged);
@@ -287,6 +292,11 @@ fn planBody(
     input: Json,
 ) flow.FlowError!plan.Plan {
     const signature: *const Signature = @ptrCast(@alignCast(ctx orelse return error.InvalidFlow));
+    return compilePlan(signature, allocator, io, digest, null, input);
+}
+
+fn compilePlan(signature: *const Signature, allocator: Allocator, io: std.Io, digest: crypto.Digest, review_id: ?[]const u8, input: Json) flow.FlowError!plan.Plan {
+    try io.checkCancel();
     var scratch: std.heap.ArenaAllocator = .init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -324,6 +334,7 @@ fn planBody(
         .conflict_strategy = if (envelope) |declared| declared.on_conflict else .serialize,
         .priority = signature.annotations.priority orelse 0,
     };
+    if (review_id) |id| return plan.compile(allocator, digest, .{ .plan_id = id, .flow = signature.name, .nodes = &.{node} });
     const material = try wire.object(arena, &.{
         .{ .name = "body", .value = metadata },
         .{ .name = "payload", .value = payload },

@@ -22,6 +22,7 @@ pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
 pub const plan_list = @import("control/plan_list.zig");
 pub const plan_write = @import("control/plan_write.zig");
+pub const markdown_registry = @import("control/markdown_registry.zig");
 pub const approval_authority = @import("control/approval_authority.zig");
 pub const plan_approval = @import("control/plan_approval.zig");
 pub const launch = @import("control/launch.zig");
@@ -424,6 +425,7 @@ test {
     _ = execution_list;
     _ = approval_authority;
     _ = credential_cipher;
+    _ = markdown_registry;
     _ = @import("control/plan_card.zig");
     _ = watch;
 }

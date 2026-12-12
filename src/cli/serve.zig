@@ -112,6 +112,19 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
     var discovery: flow_discovery.FlowDiscovery = undefined;
     if (arguments.flow_root) |path| try discovery.init(allocator, io, path);
     defer if (arguments.flow_root != null) discovery.deinit();
+    var markdown_plans: smithers.control.markdown_registry.Adapter = undefined;
+    const planner: ?smithers.control.plan_write.SqliteService = if (arguments.flow_root != null and mutations and
+        try native.hasTable("control_plan_keys") and try native.hasTable("control_tokens") and
+        try native.hasTable("control_plans") and try native.hasTable("control_sequences"))
+    selected: {
+        markdown_plans = .{ .registry = &discovery.registry, .digest = digest };
+        break :selected .{
+            .history = &history,
+            .registry = markdown_plans.declarations(),
+            .digest = digest,
+            .redactor = .structural,
+        };
+    } else null;
     const zone_root = if (arguments.zoneinfo) |path| try std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) else null;
     defer if (zone_root) |directory| directory.close(io);
     var zones: ?smithers.triggers.SystemTimezone = if (zone_root) |directory| .{ .allocator = allocator, .root = directory } else null;
@@ -154,6 +167,7 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, version: []const u8, 
         .trigger_store = trigger_store,
         .execution_source = if (executions) |*engine| engine.service() else null,
         .plan_source = if (plans) |*archive| archive.service() else null,
+        .planner = if (planner) |*configured| configured.service() else null,
     };
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.cwd().realPath(io, &root);
