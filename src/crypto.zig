@@ -2,6 +2,8 @@
 const std = @import("std");
 
 const incremental = @import("crypto/incremental.zig");
+pub const host = @import("crypto/host.zig");
+pub const monotonic = @import("crypto/monotonic.zig");
 pub const identity = @import("crypto/identity.zig");
 pub const DigestParts = incremental.DigestParts;
 pub const Sha256State = incremental.State;
@@ -113,4 +115,6 @@ test "UUID v5 matches the RFC 9562 DNS namespace example" {
 test {
     _ = incremental;
     _ = identity;
+    _ = host;
+    _ = monotonic;
 }
