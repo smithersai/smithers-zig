@@ -35,16 +35,43 @@ pub const Algorithm = enum {
 };
 
 pub const Digests = struct {
+    pub const Compute = *const fn (?*anyopaque, Io, Algorithm, []const u8, []u8) (Io.Cancelable || crypto.DigestError)!void;
+    pub const Measure = *const fn (?*anyopaque, Io, Algorithm, []const u8, []u8) anyerror!usize;
+
     context: ?*anyopaque = null,
-    compute: *const fn (?*anyopaque, Io, Algorithm, []const u8, []u8) (Io.Cancelable || crypto.DigestError)!void,
+    compute: ?Compute = null,
+    /// A foreign adapter reports its actual response size and may preserve a
+    /// native failure cause for a caller that needs schema diagnostics.
+    measured: ?Measure = null,
 
     pub const standard: Digests = .{ .compute = hash };
 
     pub fn bytes(service: Digests, io: Io, algorithm: Algorithm, data: []const u8, output: []u8) (Io.Cancelable || crypto.DigestError || error{InvalidDigest})!void {
         if (output.len != algorithm.size()) return error.InvalidDigest;
+        const count = service.measure(io, algorithm, data, output) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.DigestFailed,
+        };
+        if (count != output.len) return error.InvalidDigest;
+    }
+
+    /// Copies a verified result only on success. Keeping the raw measurement
+    /// lets a schema report a bad response width without keeping the input.
+    pub fn measure(service: Digests, io: Io, algorithm: Algorithm, data: []const u8, output: []u8) anyerror!usize {
+        if (output.len != algorithm.size()) return error.InvalidDigest;
         try io.checkCancel();
-        try service.compute(service.context, io, algorithm, data, output);
+        var scratch: [64]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &scratch);
+        const target = scratch[0..output.len];
+        const count = if (service.measured) |checked|
+            try checked(service.context, io, algorithm, data, target)
+        else if (service.compute) |compute| complete: {
+            try compute(service.context, io, algorithm, data, target);
+            break :complete output.len;
+        } else return error.DigestFailed;
         try io.checkCancel();
+        if (count == output.len) @memcpy(output, target);
+        return count;
     }
 
     pub fn hex(service: Digests, io: Io, algorithm: Algorithm, data: []const u8, output: []u8) (Io.Cancelable || crypto.DigestError || error{InvalidDigest})!void {
