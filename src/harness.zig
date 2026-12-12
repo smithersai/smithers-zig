@@ -2,6 +2,7 @@
 pub const cell = @import("harness/cell.zig");
 pub const compaction = @import("harness/compaction.zig");
 pub const compaction_driver = @import("harness/compaction_driver.zig");
+pub const compaction_judge = @import("harness/compaction_judge.zig");
 pub const compaction_marks = @import("harness/compaction_marks.zig");
 pub const context_window = @import("harness/context_window.zig");
 pub const session = @import("harness/session.zig");
@@ -14,6 +15,7 @@ test {
     _ = cell;
     _ = compaction;
     _ = compaction_driver;
+    _ = compaction_judge;
     _ = compaction_marks;
     _ = context_window;
     _ = session;

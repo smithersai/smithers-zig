@@ -255,6 +255,7 @@ pub const field_bytes = 1024;
 const recall = "the run record has the whole frame";
 
 pub fn read(arena: Allocator, io: std.Io, evaluator: ?Judge, input: Context, items: []const Item) Error!ReadResult {
+    if (items.len == 0) return .{ .ok = .{ .answers = &.{}, .asked = &.{} } };
     const judge = evaluator orelse return .{ .unjudged = .{ .reason = "unconfigured", .detail = "No evaluator is installed on this host" } };
     try io.checkCancel();
     const admitted = try arena.alloc(Item, items.len);

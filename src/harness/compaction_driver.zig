@@ -5,6 +5,7 @@ const crypto = @import("../crypto.zig");
 const model = @import("../model.zig");
 const model_host = @import("../model_host.zig");
 const store = @import("../engine_store.zig");
+const text_capture = @import("../model/text_capture.zig");
 const wire = @import("../model/responses/request_wire.zig");
 const context = @import("context_window.zig");
 const compaction = @import("compaction.zig");
@@ -14,11 +15,9 @@ const Io = std.Io;
 const Json = std.json.Value;
 const Digest = context.Digest;
 const Usage = model.route.Usage;
-const Event = model.route.ModelEvent;
 pub const max_summary_bytes = 256 * 1024;
 pub const testing = @import("compaction_driver_conformance.zig");
 const max_receipt_bytes = 2 * 1024 * 1024;
-const max_parts = 1024;
 const key_prefix = "harness-compaction:v1:";
 const address_type = [key_prefix.len + 64]u8;
 
@@ -168,7 +167,7 @@ pub const Driver = struct {
             projected = window.retain();
         } else {
             const service = driver.model_service.?;
-            var capture: Capture = .{ .arena = arena };
+            var capture: text_capture.Capture = .{ .arena = arena, .max_bytes = max_summary_bytes };
             var start_guard: Start = .{ .grant = driver.grant, .boundary = request.boundary };
             const durable: model_host.outcome.Durable = .{
                 .allocator = allocator,
@@ -183,16 +182,17 @@ pub const Driver = struct {
                 .name = &seal,
                 .source = service.source,
                 .prepared = &prepared.?,
-                .sink = .{ .context = &capture, .receive = Capture.receive },
+                .sink = capture.sink(),
                 .liveness = service.liveness,
                 .on_start = .{ .context = &start_guard, .notify = Start.check },
             }) catch |err| return hostError(err);
             defer outcome.deinit();
             try driver.authorize(io, request.boundary);
             if (outcome.failure) |failure| return .{ .provider_failed = .{ .code = failure.code, .http_status = failure.httpStatus } };
-            if (!capture.settled) return .{ .harness_error = .missing_settlement };
+            if (capture.settlement == null) return .{ .harness_error = .missing_settlement };
             if (capture.excess) return .{ .harness_error = .summary_limit };
-            const text = try capture.text();
+            const text = try capture.text("\n");
+            if (text.len > max_summary_bytes) return .{ .harness_error = .summary_limit };
             if ((try case.trim(text)).len == 0) return .{ .harness_error = .empty_summary };
             const wrapped = try wrapText(arena, text);
             settlement.summary = wrapped;
@@ -375,64 +375,6 @@ fn wrapText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     writer.writeAll(summary_footer) catch return error.OutOfMemory;
     return output.toOwnedSlice();
 }
-
-const Capture = struct {
-    arena: Allocator,
-    blocks: std.StringArrayHashMapUnmanaged(?std.ArrayList(u8)) = .empty,
-    bytes: usize = 0,
-    settled: bool = false,
-    excess: bool = false,
-    usage: Usage = .{},
-
-    fn receive(opaque_context: ?*anyopaque, event: Event) anyerror!void {
-        const capture: *Capture = @ptrCast(@alignCast(opaque_context.?));
-        switch (event) {
-            .@"text-start" => |part| _ = try capture.open(part.id, true),
-            .@"text-delta" => |part| {
-                if (capture.excess) return;
-                const block = (try capture.open(part.id, true)) orelse return;
-                if (block.*) |*present| {
-                    if (part.text.len > max_summary_bytes - capture.bytes) {
-                        capture.excess = true;
-                        return;
-                    }
-                    try present.appendSlice(capture.arena, part.text);
-                    capture.bytes += part.text.len;
-                }
-            },
-            inline .@"thinking-start", .@"thinking-delta", .@"tool-call-start", .@"tool-call-delta" => |part| {
-                _ = try capture.open(part.id, false);
-            },
-            .usage => |value| capture.usage = capture.usage.merge(value),
-            .settle => capture.settled = true,
-            else => {},
-        }
-    }
-
-    fn open(capture: *Capture, id: []const u8, is_text: bool) Allocator.Error!?*?std.ArrayList(u8) {
-        if (capture.excess) return null;
-        if (capture.blocks.getPtr(id)) |known| return known;
-        if (capture.blocks.count() >= max_parts or id.len > 4096) {
-            capture.excess = true;
-            return null;
-        }
-        const entry = try capture.blocks.getOrPut(capture.arena, try capture.arena.dupe(u8, id));
-        entry.value_ptr.* = if (is_text) .empty else null;
-        return entry.value_ptr;
-    }
-
-    fn text(capture: *const Capture) Allocator.Error![]u8 {
-        var joined: std.ArrayList(u8) = .empty;
-        var first = true;
-        for (capture.blocks.values()) |maybe| {
-            const block = maybe orelse continue;
-            if (!first) try joined.append(capture.arena, '\n');
-            try joined.appendSlice(capture.arena, block.items);
-            first = false;
-        }
-        return joined.toOwnedSlice(capture.arena);
-    }
-};
 
 fn hostError(err: anyerror) Error {
     return switch (err) {

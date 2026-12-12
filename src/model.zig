@@ -2,7 +2,10 @@
 const std = @import("std");
 pub const affinity = @import("model/affinity.zig");
 pub const anthropic = @import("model/anthropic.zig");
+pub const classifier = @import("model/classifier.zig");
 pub const endpoint = @import("model/endpoint.zig");
+pub const evaluator = @import("model/evaluator.zig");
+pub const evaluator_seat = @import("model/evaluator_seat.zig");
 pub const failure = @import("model/failure.zig");
 pub const framing = @import("model/framing.zig");
 pub const gemini = @import("model/gemini.zig");
@@ -17,7 +20,10 @@ pub const ModelErrorCode = failure.ModelErrorCode;
 test {
     _ = affinity;
     _ = anthropic;
+    _ = classifier;
     _ = endpoint;
+    _ = evaluator;
+    _ = evaluator_seat;
     _ = failure;
     _ = framing;
     _ = gemini;
