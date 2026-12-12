@@ -8,6 +8,7 @@ pub const memory = @import("artifacts/memory.zig");
 pub const combined = @import("artifacts/combined.zig");
 pub const remote = @import("artifacts/remote.zig");
 pub const r2 = @import("artifacts/r2.zig");
+pub const http_server = @import("artifacts/http_server.zig");
 pub const immutable = @import("artifacts/immutable.zig");
 pub const ArtifactStoreError = contract.ArtifactStoreError;
 pub const ArtifactStoreErrorCode = contract.ArtifactStoreErrorCode;
@@ -27,6 +28,7 @@ pub fn runtime(io: std.Io, digest: crypto.Digest) Runtime {
 
 test {
     _ = @import("artifacts/r2_conformance.zig");
+    _ = @import("artifacts/http_server_conformance.zig");
 }
 
 test "memory CAS keeps owned bytes and batches only distinct missing addresses" {

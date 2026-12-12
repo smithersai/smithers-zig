@@ -127,6 +127,7 @@ pub const Runtime = struct {
 };
 
 pub const DownloadPolicy = enum { all, toplevel, minimal };
+pub const Publication = enum { inserted, present };
 
 pub const Store = struct {
     context: *anyopaque,
@@ -155,17 +156,7 @@ pub const Store = struct {
 
     pub fn getAddress(store: Store, runtime: Runtime, allocator: Allocator, digest: Digest) ArtifactStoreError!Read {
         const read = try store.vtable.get(store.context, runtime, allocator, digest);
-        switch (read) {
-            .found => {},
-            .missing => |miss| return if (miss.digest.eql(digest)) read else error.TransportFailed,
-            .corruption => |issue| return if (issue.recorded_digest.eql(digest) and
-                !issue.measured_digest.eql(digest)) read else error.TransportFailed,
-        }
-        errdefer allocator.free(read.found);
-        const measured = try runtime.hash.hash(read.found);
-        if (digest.eql(measured)) return read;
-        allocator.free(read.found);
-        return .{ .corruption = .{ .recorded_digest = digest, .measured_digest = measured } };
+        return verifyRead(runtime, allocator, digest, read);
     }
 
     pub fn has(store: Store, runtime: Runtime, allocator: Allocator, text: []const u8) ArtifactStoreError!bool {
@@ -212,6 +203,21 @@ pub const Store = struct {
         return missing;
     }
 };
+
+/// Validates and consumes a backend read at a public artifact boundary.
+pub fn verifyRead(runtime: Runtime, allocator: Allocator, digest: Digest, read: Read) ArtifactStoreError!Read {
+    switch (read) {
+        .found => {},
+        .missing => |miss| return if (miss.digest.eql(digest)) read else error.TransportFailed,
+        .corruption => |issue| return if (issue.recorded_digest.eql(digest) and
+            !issue.measured_digest.eql(digest)) read else error.TransportFailed,
+    }
+    errdefer allocator.free(read.found);
+    const measured = try runtime.hash.hash(read.found);
+    if (digest.eql(measured)) return read;
+    allocator.free(read.found);
+    return .{ .corruption = .{ .recorded_digest = digest, .measured_digest = measured } };
+}
 
 pub fn hostFailure(runtime: Runtime, cause: anyerror) ArtifactStoreError {
     return switch (cause) {

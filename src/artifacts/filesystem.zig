@@ -62,6 +62,11 @@ pub const FileStore = struct {
         bytes: []const u8,
     ) Error!void {
         const files: *FileStore = @ptrCast(@alignCast(ctx));
+        _ = try files.publishVerified(runtime, allocator, address, bytes);
+    }
+
+    /// The caller has verified address against the borrowed bytes.
+    pub fn publishVerified(files: *FileStore, runtime: Runtime, allocator: Allocator, address: Digest, bytes: []const u8) Error!contract.Publication {
         if (files.options.max_blob_bytes.toInt()) |limit| {
             if (bytes.len > limit) return error.Unavailable;
         }
@@ -70,19 +75,25 @@ pub const FileStore = struct {
         defer dir.close(runtime.io);
         const lock = try lockPublication(runtime, dir, files.options);
         defer lock.close(runtime.io);
-        if (try existingMatches(runtime, allocator, dir, &name, address, files.options)) return;
+        if (try existingMatches(runtime, allocator, dir, &name, address, files.options)) return .present;
         try publish(runtime, dir, &name, bytes, files.options);
+        return .inserted;
     }
 
     fn get(ctx: *anyopaque, runtime: Runtime, allocator: Allocator, address: Digest) Error!contract.Read {
         const files: *FileStore = @ptrCast(@alignCast(ctx));
+        return files.getBounded(runtime, allocator, address, .unlimited);
+    }
+
+    pub fn getBounded(files: FileStore, runtime: Runtime, allocator: Allocator, address: Digest, limit: std.Io.Limit) Error!contract.Read {
         const name = address.text();
         const missing: contract.Read = .{ .missing = .{ .digest = address } };
         const dir = (try openDir(runtime, files.root, name[0..2])) orelse return missing;
         defer dir.close(runtime.io);
         const file = (try openBlob(runtime, dir, &name)) orelse return missing;
         defer file.close(runtime.io);
-        const bytes = try readBlob(runtime, allocator, file, files.options.max_blob_bytes);
+        const used = files.options.max_blob_bytes.min(limit);
+        const bytes = try readBlob(runtime, allocator, file, used);
         errdefer allocator.free(bytes);
         if (try regular(runtime, dir, &name) == null) {
             allocator.free(bytes);

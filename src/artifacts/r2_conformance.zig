@@ -139,7 +139,7 @@ test "hosted reads honor an existing deadline and bound empty body chunks" {
 
 const Entry = struct { address: Digest, metadata: r2.Metadata, bytes: [128]u8, size: usize };
 
-const Fixture = struct {
+pub const Fixture = struct {
     objects: [4]Entry = undefined,
     count: usize = 0,
     lost: usize = 0,
@@ -158,7 +158,7 @@ const Fixture = struct {
     abort_body: bool = false,
     mutate_caller: ?*u8 = null,
 
-    fn service(fixture: *Fixture) r2.Bucket {
+    pub fn service(fixture: *Fixture) r2.Bucket {
         return .{ .context = fixture, .head = head, .get = get, .put = put };
     }
 

@@ -36,7 +36,7 @@ pub const Put = struct {
     sha256: Digest,
     content_type: []const u8 = "application/octet-stream",
 };
-pub const Publication = enum { inserted, present };
+pub const Publication = contract.Publication;
 
 /// A capability for one bucket. Each operation honors the supplied deadline
 /// and cancellation. A failed open leaves no live request or body behind.
@@ -83,7 +83,8 @@ pub const Store = struct {
         _ = try hosted.publishVerified(runtime, address, bytes);
     }
 
-    fn publishVerified(hosted: *const Store, runtime: Runtime, address: Digest, bytes: []const u8) Error!Publication {
+    /// The caller has verified address against the borrowed bytes.
+    pub fn publishVerified(hosted: *const Store, runtime: Runtime, address: Digest, bytes: []const u8) Error!Publication {
         if (bytes.len > hosted.options.max_bytes) return error.Unavailable;
         const bounded = runtime.bounded(hosted.options.request_timeout_ms);
         for (0..max_publication_attempts) |_| {
@@ -111,6 +112,10 @@ pub const Store = struct {
 
     fn get(context: *anyopaque, runtime: Runtime, allocator: Allocator, address: Digest) Error!contract.Read {
         const hosted: *const Store = @ptrCast(@alignCast(context));
+        return hosted.getBounded(runtime, allocator, address, hosted.options.max_bytes);
+    }
+
+    pub fn getBounded(hosted: *const Store, runtime: Runtime, allocator: Allocator, address: Digest, max_bytes: usize) Error!contract.Read {
         const bounded = runtime.bounded(hosted.options.request_timeout_ms);
         const missing: contract.Read = .{ .missing = .{ .digest = address } };
         try ready(bounded);
@@ -125,6 +130,7 @@ pub const Store = struct {
         }
         try ready(bounded);
         try hosted.verifyShape(bounded, address, object.metadata);
+        if (object.metadata.size > max_bytes) return unavailable(bounded, error.ArtifactBucketInvalidSize);
         if (!verified(bounded, address, object.metadata)) return missing;
         return .{ .found = try hosted.readBody(bounded, allocator, object) };
     }

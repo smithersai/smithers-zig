@@ -31,12 +31,18 @@ pub const MemoryStore = struct {
         bytes: []const u8,
     ) Error!void {
         const memory: *MemoryStore = @ptrCast(@alignCast(ctx));
+        _ = try memory.publishVerified(runtime, address, bytes);
+    }
+
+    /// The caller has verified address against the borrowed bytes.
+    pub fn publishVerified(memory: *MemoryStore, runtime: contract.Runtime, address: contract.Digest, bytes: []const u8) Error!contract.Publication {
         try memory.mutex.lock(runtime.io);
         defer memory.mutex.unlock(runtime.io);
-        if (memory.blobs.contains(address)) return;
+        if (memory.blobs.contains(address)) return .present;
         const copy = try memory.allocator.dupe(u8, bytes);
         errdefer memory.allocator.free(copy);
         try memory.blobs.putNoClobber(memory.allocator, address, copy);
+        return .inserted;
     }
 
     fn get(
@@ -46,9 +52,14 @@ pub const MemoryStore = struct {
         address: contract.Digest,
     ) Error!contract.Read {
         const memory: *MemoryStore = @ptrCast(@alignCast(ctx));
+        return memory.getBounded(runtime, allocator, address, .unlimited);
+    }
+
+    pub fn getBounded(memory: *MemoryStore, runtime: contract.Runtime, allocator: Allocator, address: contract.Digest, limit: std.Io.Limit) Error!contract.Read {
         try memory.mutex.lock(runtime.io);
         defer memory.mutex.unlock(runtime.io);
         const bytes = memory.blobs.get(address) orelse return .{ .missing = .{ .digest = address } };
+        if (limit.toInt()) |max| if (bytes.len > max) return error.Unavailable;
         return .{ .found = try allocator.dupe(u8, bytes) };
     }
 
