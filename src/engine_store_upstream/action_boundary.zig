@@ -181,7 +181,7 @@ pub const Store = struct {
         if (admitted != .approved) return error.InvalidBoundaryEvidence;
     }
 
-    fn descriptorDigest(store: Store, scratch: Allocator, descriptor: Descriptor) Error![64]u8 {
+    pub fn descriptorDigest(store: Store, scratch: Allocator, descriptor: Descriptor) Error![64]u8 {
         var reads: std.json.Array = .init(scratch);
         for (descriptor.reads) |read| try reads.append(try provenance.object(scratch, &.{
             .{ "path", string(read.path) }, .{ "digest", string(read.digest) },
