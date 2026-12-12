@@ -20,7 +20,7 @@ pub fn indices(allocator: std.mem.Allocator, keys: []const []const u8) std.mem.A
     return order;
 }
 
-fn propertyIndex(key: []const u8) u32 {
+pub fn propertyIndex(key: []const u8) u32 {
     if (key.len == 0 or key.len > 10 or (key.len != 1 and key[0] == '0')) return not_index;
     var number: u64 = 0;
     for (key) |byte| {

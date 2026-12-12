@@ -2,6 +2,7 @@
 const std = @import("std");
 const unicode = @import("canonical/unicode.zig");
 const document_parser = @import("canonical/document.zig");
+const object_order = @import("bounded_json/object_order.zig");
 pub const issue_path = @import("canonical/issue_path.zig");
 pub const ReadonlyMap = @import("canonical/readonly_map.zig").ReadonlyMap;
 
@@ -20,6 +21,10 @@ pub const CanonicalError = std.mem.Allocator.Error || std.Io.Writer.Error || Ref
 
 pub const Options = struct {
     lone_surrogates: enum { reject, escape } = .reject,
+    /// Ordinary JSON.stringify enumerates array-index names first, even
+    /// after a model sorts its object keys lexically.
+    object_order: enum { lexical, javascript } = .lexical,
+    include_member: ?*const fn (std.json.ObjectMap, []const u8) bool = null,
 };
 
 pub const CanonicalErrorCode = enum {
@@ -94,7 +99,7 @@ pub fn parseLegacyDocument(allocator: std.mem.Allocator, document: []const u8, p
 
 const Container = union(enum) {
     array: []const std.json.Value,
-    object: struct { map: std.json.ObjectMap, order: []usize, legacy: bool },
+    object: struct { map: std.json.ObjectMap, order: []usize, member_count: usize, legacy: bool },
 };
 
 const Frame = struct {
@@ -261,18 +266,30 @@ const Walk = struct {
         const order = try walk.allocator.alloc(usize, keys.len);
         errdefer walk.allocator.free(order);
         var legacy = false;
-        for (keys, order, 0..) |key, *index, i| {
+        var count: usize = 0;
+        for (keys, 0..) |key, i| {
+            if (walk.options.include_member) |include| {
+                if (!include(object, key)) continue;
+            }
             switch (unicode.kind(key)) {
                 .utf8 => {},
                 .surrogate => legacy = true,
                 .invalid => return walk.refuse(error.CanonicalLoneSurrogate, "lone surrogate in key", edge, .{ .key = key }),
             }
-            index.* = i;
+            order[count] = i;
+            count += 1;
+        }
+        const selected = order[0..count];
+        if (walk.options.object_order == .javascript) {
+            std.mem.sortUnstable(usize, selected, keys, javascriptLessThan);
+        } else if (legacy) {
+            std.mem.sortUnstable(usize, selected, keys, legacyLessThan);
+        } else {
+            std.mem.sortUnstable(usize, selected, keys, lessThan);
         }
         if (legacy) {
-            std.mem.sortUnstable(usize, order, keys, legacyLessThan);
             if (walk.options.lone_surrogates == .reject) {
-                var remaining = order.len;
+                var remaining = selected.len;
                 // Upstream checks the keys in reverse sorted order while scheduling the value visits.
                 while (remaining > 0) {
                     remaining -= 1;
@@ -281,10 +298,8 @@ const Walk = struct {
                         return walk.refuse(error.CanonicalLoneSurrogate, "lone surrogate in key", edge, .{ .key = key });
                 }
             }
-        } else {
-            std.mem.sortUnstable(usize, order, keys, lessThan);
         }
-        return .{ .object = .{ .map = object, .order = order, .legacy = legacy } };
+        return .{ .object = .{ .map = object, .order = order, .member_count = count, .legacy = legacy } };
     }
 
     fn writeScalar(walk: Walk, node: Node) CanonicalError!void {
@@ -331,6 +346,13 @@ fn legacyLessThan(keys: []const []const u8, a: usize, b: usize) bool {
     return unicode.lessThan(keys[a], keys[b]);
 }
 
+fn javascriptLessThan(keys: []const []const u8, a: usize, b: usize) bool {
+    const left = object_order.propertyIndex(keys[a]);
+    const right = object_order.propertyIndex(keys[b]);
+    if (left != right) return left < right;
+    return legacyLessThan(keys, a, b);
+}
+
 /// Compares well-formed UTF-8 strings in UTF-16 code unit order.
 pub fn utf16LessThan(first: []const u8, second: []const u8) bool {
     var left = (std.unicode.Utf8View.initUnchecked(first)).iterator();
@@ -358,7 +380,7 @@ fn take(writer: *std.Io.Writer, frame: *Frame) CanonicalError!?Node {
             return .{ .value = items[index], .edge = .{ .index = index } };
         },
         .object => |object| {
-            if (index == object.order.len) return null;
+            if (index == object.member_count) return null;
             if (index != 0) try writer.writeByte(',');
             const i = object.order[index];
             const key = object.map.keys()[i];
