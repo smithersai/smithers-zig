@@ -277,7 +277,9 @@ const Operation = struct {
         try io.checkCancel();
         // Once invoked, external effects remain the handler's responsibility. The result still needs the owning CAS.
         const actions = operation.host.actions;
-        return actions.run(actions.context, allocator, io, request);
+        var fenced = request;
+        fenced.fence = .{ .owner = owner, .revision = revision };
+        return actions.run(actions.context, allocator, io, fenced);
     }
 
     fn refuse(operation: *const Operation, err: Error) storage.StoreError {

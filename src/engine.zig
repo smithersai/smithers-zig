@@ -3,6 +3,7 @@ const std = @import("std");
 const canonical = @import("canonical.zig");
 const capability = @import("capability.zig");
 const crypto = @import("crypto.zig");
+const ownership = @import("ownership.zig");
 const plan = @import("plan.zig");
 const retry = @import("retry_policy.zig");
 const storage = @import("engine_store.zig");
@@ -113,7 +114,10 @@ pub const ActionRequest = struct {
     input: []const ?Json,
     resume_value: ?Json,
     authority: ?*const Ceiling = null,
+    fence: ?DispatchFence = null,
 };
+
+pub const DispatchFence = struct { owner: ownership.OwnerId, revision: u64 };
 
 pub const Actions = struct {
     context: ?*anyopaque,

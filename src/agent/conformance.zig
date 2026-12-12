@@ -1,6 +1,11 @@
 //! Conformance for a pinned launch, owner-fenced approval, and exact cell replay.
 const std = @import("std");
 const agent = @import("session.zig");
+const markdown = @import("markdown_action.zig");
+const claimed = @import("../claimed_runtime.zig");
+const capability = @import("../capability.zig");
+const engine = @import("../engine.zig");
+const graph = @import("../plan.zig");
 const registry = @import("../registry.zig");
 const harness = @import("../harness/session.zig");
 const runner = @import("../codemode/runner.zig");
@@ -25,6 +30,23 @@ test "agent parks a pinned cell on approval and resumes the exact source under t
         releases: usize = 0,
         proposals: usize = 0,
         evaluations: usize = 0,
+        markdown_calls: usize = 0,
+        cancel_target: ?[]const u8 = null,
+        cancel_store: ?runs.RunStore = null,
+
+        fn observe(_: ?*anyopaque, _: []const u8, _: u64, _: engine.Status, _: usize) void {}
+
+        fn runMarkdown(context: ?*anyopaque, _: Allocator, _: Io, request: markdown.Request) engine.RuntimeError!engine.ActionOutcome {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.ActionDispatchFailed));
+            fixture.markdown_calls += 1;
+            if (!std.mem.eql(u8, request.prompt, "test task 42") or
+                request.seats.len != 1 or !std.mem.eql(u8, request.seats[0], "test-seat"))
+                return error.ActionDispatchFailed;
+            if (!request.authority.allows(.{ .action = .@"fs:read", .resource = "fixture" }) or
+                request.authority.allows(.{ .action = .@"fs:read", .resource = "foreign" }))
+                return error.CapabilityOutsideGrant;
+            return .{ .success = .{ .integer = 42 } };
+        }
 
         fn scan(_: ?*anyopaque, allocator: Allocator, _: Io, _: registry.Source) registry.DiscoveryError!registry.SourceScan {
             const digest = crypto.Digest.standard.digest("test task") catch return error.Unknown;
@@ -51,8 +73,15 @@ test "agent parks a pinned cell on approval and resumes the exact source under t
             return allocator.dupe(u8, fixture.chars);
         }
 
-        fn render(_: ?*anyopaque, allocator: Allocator, _: Io, _: registry.Descriptor, body: []const u8, payload: Json) agent.AgentSessionError![]const u8 {
+        fn render(context: ?*anyopaque, allocator: Allocator, _: Io, _: registry.Descriptor, body: []const u8, payload: Json) agent.AgentSessionError![]const u8 {
             if (payload != .integer) return error.InvalidLaunch;
+            if (context) |opaque_context| {
+                const fixture: *@This() = @ptrCast(@alignCast(opaque_context));
+                if (fixture.cancel_target) |id| {
+                    const store = fixture.cancel_store orelse return error.InvalidLaunch;
+                    _ = try store.requestCancel(id, 4);
+                }
+            }
             return std.fmt.allocPrint(allocator, "{s} {d}", .{ body, payload.integer });
         }
 
@@ -157,4 +186,53 @@ test "agent parks a pinned cell on approval and resumes the exact source under t
     try std.testing.expectEqual(@as(usize, 1), fixture.proposals);
     try std.testing.expectEqual(@as(usize, 2), fixture.evaluations);
     try std.testing.expectEqual(fixture.resolutions, fixture.releases);
+    var owned: std.heap.ArenaAllocator = .init(allocator);
+    defer owned.deinit();
+    const arena = owned.allocator();
+    const content = try crypto.Digest.standard.digest("test task");
+    const metadata = try std.fmt.allocPrint(arena, "{{\"action\":\"fixture\",\"model\":\"test-seat\",\"promptDigest\":\"{s}\"}}", .{&content});
+    const material = try std.json.parseFromSliceLeaky(Json, arena, metadata, .{});
+    var approved = try graph.compile(allocator, .standard, .{
+        .plan_id = "native-fixture-plan",
+        .flow = "fixture",
+        .nodes = &.{.{ .id = "fixture", .material = .{ .body = material } }},
+    });
+    defer approved.deinit();
+    var scoped = try capability.CapabilitySet.fromPatterns(allocator, &.{try capability.parsePattern("fs:read:fixture")});
+    defer scoped.deinit();
+    var action: markdown.Action = .{
+        .registry = &registry_service,
+        .store = service.run_store,
+        .renderer = .{ .context = &fixture, .render = Fixture.render },
+        .executor = .{ .context = &fixture, .run = Fixture.runMarkdown },
+    };
+    var random = std.Random.DefaultPrng.init(1234);
+    const runtime: claimed.ClaimedRuntime = .{
+        .run_store = service.run_store,
+        .actions = action.service(),
+        .observer = .{ .context = null, .transition = Fixture.observe },
+        .random = random.random(),
+        .policy = .{ .initial_ms = 1, .factor = 2, .max_ms = 10, .max_attempts = 2 },
+        .authority = &scoped,
+    };
+    var reviewed: runs.Launch = .{ .sequence = 2, .review = .{
+        .planId = "native-fixture-plan",
+        .planDigest = "fixture-review",
+        .executionDigest = &digest,
+    } };
+    const claimed_id: claimed.Claim = .{ .owner = claim.owner };
+    _ = try runtime.admitLaunched("native-markdown", approved, request.payload, reviewed, null);
+    try std.testing.expectEqual(.completed, try runtime.advance("native-markdown", approved, claimed_id));
+    try std.testing.expectEqual(@as(usize, 1), fixture.markdown_calls);
+    reviewed.sequence += 1;
+    _ = try runtime.admitLaunched("changed-markdown", approved, request.payload, reviewed, null);
+    fixture.chars = "Changed fixture source";
+    try std.testing.expectError(error.ExecutionIdentityConflict, runtime.advance("changed-markdown", approved, claimed_id));
+    reviewed.sequence += 1;
+    _ = try runtime.admitLaunched("cancel-markdown", approved, request.payload, reviewed, null);
+    fixture.chars = "test task";
+    fixture.cancel_store = service.run_store;
+    fixture.cancel_target = "cancel-markdown";
+    try std.testing.expectError(error.Canceled, runtime.advance("cancel-markdown", approved, claimed_id));
+    try std.testing.expectEqual(@as(usize, 1), fixture.markdown_calls);
 }

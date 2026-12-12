@@ -126,7 +126,7 @@ fn failed(err: anyerror, id: []const u8) Error!Result {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
         error.NotFoundRow, error.FlowExecutionNotFound => .{ .fail = .{ .RunNotFound = id } },
-        error.Busy, error.EvidenceRequired, error.FenceLost, error.Quarantined => .{ .fail = .{ .ClaimLost = id } },
+        error.Busy, error.EvidenceRequired, error.FenceLost, error.Quarantined, error.RevisionConflict => .{ .fail = .{ .ClaimLost = id } },
         error.LaunchFailed, error.ExecutionIdentityConflict, error.CapabilityOutsideGrant => .{ .fail = .{ .LaunchFailed = id } },
         else => .{ .fail = .{ .PersistenceError = "drive the approved run" } },
     };
