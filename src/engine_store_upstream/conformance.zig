@@ -19,6 +19,7 @@ const step_boundary_replay = @import("step_boundary_native_replay_conformance.zi
 const step_boundary_receipt = @import("step_boundary_tree_receipt_conformance.zig");
 const step_boundary_copy_back = @import("step_boundary_copy_back_conformance.zig");
 const step_boundary_copy_back_escrow = @import("step_boundary_copy_back_escrow_conformance.zig");
+const plan_codemode_recovery = @import("plan_codemode_recovery_conformance.zig");
 const step_boundary_mediation = @import("step_boundary_mediation_conformance.zig");
 const action_compensation = @import("action_compensation_conformance.zig");
 const step_cache_fold = @import("step_cache_fold_conformance.zig");
@@ -75,6 +76,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         try step_boundary_receipt.verify(&writer, tmp.dir);
         try step_boundary_copy_back.verify(&writer, tmp.dir);
         try step_boundary_copy_back_escrow.verify(&writer, tmp.dir);
+        try plan_codemode_recovery.verify(&writer, tmp.dir);
         try step_boundary_mediation.verify(&writer, tmp.dir);
         try native.step_boundary_codemode.verify(&writer, tmp.dir, null);
         try native.plan_codemode_executor.verify(&writer, tmp.dir, null);
@@ -145,6 +147,7 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
         try step_boundary_receipt.verify(&writer, tmp.dir);
         try step_boundary_copy_back.verify(&writer, tmp.dir);
         try step_boundary_copy_back_escrow.verify(&writer, tmp.dir);
+        try plan_codemode_recovery.verify(&writer, tmp.dir);
         try step_boundary_mediation.verify(&writer, tmp.dir);
         try native.step_boundary_codemode.verify(&writer, tmp.dir, null);
         try native.plan_codemode_executor.verify(&writer, tmp.dir, null);

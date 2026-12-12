@@ -43,6 +43,7 @@ pub const step_boundary_mediation = @import("engine_store_upstream/step_boundary
 pub const step_boundary_codemode = @import("engine_store_upstream/step_boundary_codemode.zig");
 pub const plan_codemode_admission = @import("engine_store_upstream/plan_codemode_admission.zig");
 pub const plan_codemode_executor = @import("engine_store_upstream/plan_codemode_executor.zig");
+pub const plan_codemode_recovery = @import("engine_store_upstream/plan_codemode_recovery.zig");
 pub const action_compensation = @import("engine_store_upstream/action_compensation.zig");
 pub const plan_inputs = @import("engine_store_upstream/plan_inputs.zig");
 pub const plan_merge_store = @import("engine_store_upstream/plan_merge_store.zig");
