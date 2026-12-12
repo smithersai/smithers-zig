@@ -10,7 +10,7 @@ const questions: []const evaluator.NamedQuestion = &.{
 };
 
 const Fixture = struct {
-    mode: enum { ok, tool, length, extra, quota, auth, permission, timeout } = .ok,
+    mode: enum { ok, tool, length, extra, quota, auth, permission, timeout, blank } = .ok,
     metered: std.Io.Event = .unset,
     calls: usize = 0,
 
@@ -42,6 +42,13 @@ const Fixture = struct {
                 fixture.metered.set(io);
                 try std.Io.sleep(io, .fromSeconds(30), .awake);
                 return error.Canceled;
+            },
+            .blank => {
+                try std.testing.expectEqualStrings("none", try wire.string(prompt, "toolChoice"));
+                try std.testing.expectEqualStrings("medium", try wire.string(wire.field(prompt, "params").?, "reasoningEffort"));
+                try sink.receive(sink.context, .{ .@"text-delta" = .{ .id = "blank", .text = "\t\u{00a0}" } });
+                try sink.receive(sink.context, .{ .settle = .{ .stopReason = .stop } });
+                return null;
             },
             else => {},
         }
@@ -125,5 +132,11 @@ test "seat evaluator folds interleaved model blocks, validates the whole judgmen
     const timeout = (try service.evaluate(service.context, arena, std.testing.io, request)).failure;
     try std.testing.expectEqual(evaluator.EvaluatorErrorCode.timeout, timeout.code);
     try std.testing.expectEqual(@as(f64, 7), timeout.usage.?.outputTokens);
-    try std.testing.expectEqual(@as(usize, 8), fixture.calls);
+    fixture.mode = .blank;
+    route_seat.mode = .backup;
+    const blank = (try service.evaluate(service.context, arena, std.testing.io, request)).failure;
+    try std.testing.expectEqual(evaluator.EvaluatorErrorCode.empty, blank.code);
+    try std.testing.expectEqualStrings("The model returned no judgment text.", blank.message);
+    try std.testing.expectEqual(@as(f64, 7), blank.usage.?.outputTokens);
+    try std.testing.expectEqual(@as(usize, 9), fixture.calls);
 }

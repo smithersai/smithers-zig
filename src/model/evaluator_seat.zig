@@ -26,6 +26,7 @@ pub const Seat = struct {
     clock: retry.Clock,
     timeout_ms: u32 = default_timeout_ms,
     liveness: ?route.Liveness = null,
+    mode: enum { seat, backup } = .seat,
 
     pub fn service(seat: *Seat) evaluator.Evaluator {
         return .{ .context = seat, .evaluate = evaluate };
@@ -35,7 +36,7 @@ pub const Seat = struct {
         const seat: *const Seat = @ptrCast(@alignCast(pointer.?));
         try io.checkCancel();
         const started = seat.clock.now(seat.clock.context, io);
-        const prompt = promptJson(arena, seat.model_id, request) catch |err| switch (err) {
+        var prompt = promptJson(arena, seat.model_id, request) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             error.InvalidQuestion => return .{ .failure = .{
@@ -43,6 +44,10 @@ pub const Seat = struct {
                 .message = "The judgment needs JSON evidence and valid questions.",
             } },
         };
+        if (seat.mode == .backup) {
+            try prompt.object.put(arena, "toolChoice", .{ .string = "none" });
+            try prompt.object.put(arena, "params", try wire.object(arena, .{ .reasoningEffort = "medium" }));
+        }
         var captured: text_capture.Capture = .{ .arena = arena, .max_bytes = max_response_bytes };
         const Completion = union(enum) { response: anyerror!?failure.ModelError, timer: Io.Cancelable!void };
         var results: [2]Completion = undefined;
@@ -72,21 +77,23 @@ pub const Seat = struct {
                 if (reported) |refusal| return .{ .failure = try modelError(arena, refusal, seat.clock.now(seat.clock.context, io), usage) };
             },
         }
-        const settled = captured.settlement orelse return invalid(usage);
-        if (settled.stopReason != .stop or captured.saw_tool or captured.excess) return invalid(usage);
         const text = try captured.text("");
-        const json = unfence(text) catch return invalid(usage);
+        const empty_backup = seat.mode == .backup and noText(text) and !captured.excess;
+        const rejected = invalid(usage, empty_backup);
+        const settled = captured.settlement orelse return rejected;
+        if (settled.stopReason != .stop or captured.saw_tool or captured.excess) return rejected;
+        const json = unfence(text) catch return rejected;
         var decoded = canonical.parseDocumentWith(arena, json, .{ .lone_surrogates = .escape }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return invalid(usage),
+            else => return rejected,
         };
         defer decoded.deinit();
-        const body = wire.field(decoded.value, "answers") orelse return invalid(usage);
+        const body = wire.field(decoded.value, "answers") orelse return rejected;
         const answers = evaluator.decodeRawAnswers(arena, body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidAnswer => return invalid(usage),
+            error.InvalidAnswer => return rejected,
         };
-        if (!try validAnswers(arena, request.questions, answers)) return invalid(usage);
+        if (!try validAnswers(arena, request.questions, answers)) return rejected;
         return .{ .ok = .{
             .answers = answers,
             .usage = usage,
@@ -150,8 +157,14 @@ fn unavailable(usage: ?evaluator.Usage) evaluator.Result {
     return .{ .failure = .{ .code = .@"unreachable", .message = evaluator.unreachable_message, .usage = usage } };
 }
 
-fn invalid(usage: ?evaluator.Usage) evaluator.Result {
+fn invalid(usage: ?evaluator.Usage, empty_backup: bool) evaluator.Result {
+    if (empty_backup) return .{ .failure = .{ .code = .empty, .message = "The model returned no judgment text.", .usage = usage } };
     return .{ .failure = .{ .code = .invalid_answer, .message = "The seat returned an invalid judgment.", .usage = usage } };
+}
+
+fn noText(text: []const u8) bool {
+    const trimmed = js_case.trim(text) catch return false;
+    return trimmed.len == 0;
 }
 
 fn paid(arena: Allocator, usage: route.Usage, model_id: []const u8) Allocator.Error!?evaluator.Usage {

@@ -157,25 +157,29 @@ pub const Decoder = struct {
     }
 
     fn validText(decoder: *Decoder, input: []const u8) Allocator.Error![]const u8 {
-        if (std.unicode.utf8ValidateSlice(input)) return input;
-        decoder.replaced.clearRetainingCapacity();
-        var rest = input;
-        while (rest.len != 0) {
-            const lead = rest[0];
-            const width = std.unicode.utf8ByteSequenceLength(lead) catch {
-                try decoder.replaced.appendSlice(decoder.allocator, "\xef\xbf\xbd");
-                rest = rest[1..];
-                continue;
-            };
-            var count: usize = 1;
-            while (count < width and count < rest.len and validContinuation(lead, rest[count], count)) count += 1;
-            const text = if (count == width) rest[0..count] else "\xef\xbf\xbd";
-            try decoder.replaced.appendSlice(decoder.allocator, text);
-            rest = rest[count..];
-        }
-        return decoder.replaced.items;
+        return replaceInvalidText(decoder.allocator, &decoder.replaced, input);
     }
 };
+
+pub fn replaceInvalidText(allocator: Allocator, output: *std.ArrayList(u8), input: []const u8) Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(input)) return input;
+    output.clearRetainingCapacity();
+    var rest = input;
+    while (rest.len != 0) {
+        const lead = rest[0];
+        const width = std.unicode.utf8ByteSequenceLength(lead) catch {
+            try output.appendSlice(allocator, "\xef\xbf\xbd");
+            rest = rest[1..];
+            continue;
+        };
+        var count: usize = 1;
+        while (count < width and count < rest.len and validContinuation(lead, rest[count], count)) count += 1;
+        const text = if (count == width) rest[0..count] else "\xef\xbf\xbd";
+        try output.appendSlice(allocator, text);
+        rest = rest[count..];
+    }
+    return output.items;
+}
 
 fn validContinuation(lead: u8, next: u8, at: usize) bool {
     if (next < 0x80 or next > 0xbf) return false;
@@ -189,7 +193,7 @@ fn validContinuation(lead: u8, next: u8, at: usize) bool {
     };
 }
 
-fn stripBom(text: []const u8) []const u8 {
+pub fn stripBom(text: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text[3..] else text;
 }
 

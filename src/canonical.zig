@@ -23,7 +23,7 @@ pub const Options = struct {
     lone_surrogates: enum { reject, escape } = .reject,
     /// Ordinary JSON.stringify enumerates array-index names first, even
     /// after a model sorts its object keys lexically.
-    object_order: enum { lexical, javascript } = .lexical,
+    object_order: enum { lexical, javascript, javascript_insertion } = .lexical,
     include_member: ?*const fn (std.json.ObjectMap, []const u8) bool = null,
 };
 
@@ -282,6 +282,8 @@ const Walk = struct {
         const selected = order[0..count];
         if (walk.options.object_order == .javascript) {
             std.mem.sortUnstable(usize, selected, keys, javascriptLessThan);
+        } else if (walk.options.object_order == .javascript_insertion) {
+            std.mem.sortUnstable(usize, selected, keys, javascriptInsertionLessThan);
         } else if (legacy) {
             std.mem.sortUnstable(usize, selected, keys, legacyLessThan);
         } else {
@@ -351,6 +353,12 @@ fn javascriptLessThan(keys: []const []const u8, a: usize, b: usize) bool {
     const right = object_order.propertyIndex(keys[b]);
     if (left != right) return left < right;
     return legacyLessThan(keys, a, b);
+}
+
+fn javascriptInsertionLessThan(keys: []const []const u8, a: usize, b: usize) bool {
+    const left = object_order.propertyIndex(keys[a]);
+    const right = object_order.propertyIndex(keys[b]);
+    return if (left == right) a < b else left < right;
 }
 
 /// Compares well-formed UTF-8 strings in UTF-16 code unit order.

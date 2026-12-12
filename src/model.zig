@@ -5,6 +5,8 @@ pub const anthropic = @import("model/anthropic.zig");
 pub const classifier = @import("model/classifier.zig");
 pub const endpoint = @import("model/endpoint.zig");
 pub const evaluator = @import("model/evaluator.zig");
+pub const evaluator_backup = @import("model/evaluator_backup.zig");
+pub const evaluator_gateway = @import("model/evaluator_gateway.zig");
 pub const evaluator_seat = @import("model/evaluator_seat.zig");
 pub const failure = @import("model/failure.zig");
 pub const framing = @import("model/framing.zig");
@@ -23,6 +25,8 @@ test {
     _ = classifier;
     _ = endpoint;
     _ = evaluator;
+    _ = evaluator_backup;
+    _ = evaluator_gateway;
     _ = evaluator_seat;
     _ = failure;
     _ = framing;
