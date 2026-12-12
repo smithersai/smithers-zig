@@ -42,6 +42,7 @@ pub const StrictLimits = struct {
 pub const Options = struct {
     preflight_objects: bool = true,
     lossless_numbers: bool = false,
+    path_format: enum { json, bounded_dot } = .json,
 };
 
 pub const StrictOptions = struct {
@@ -442,23 +443,40 @@ const Walker = struct {
     }
 
     fn refuse(walker: *Walker, code: IssueCode, edge: ?path.Segment, key: ?path.Segment, text: []const u8) WalkError {
-        var writer: std.Io.Writer.Allocating = .init(walker.arena.allocator());
-        defer writer.deinit();
-        writer.writer.writeByte('$') catch return error.OutOfMemory;
-        for (walker.stack.items) |frame| if (frame.edge) |segment| {
-            path.write(&writer.writer, segment) catch return error.OutOfMemory;
-        };
-        if (edge) |segment| path.write(&writer.writer, segment) catch return error.OutOfMemory;
-        if (key) |segment| path.write(&writer.writer, segment) catch return error.OutOfMemory;
         walker.refusal = .{
             .arena = walker.arena,
             .code = code,
-            .path = writer.toOwnedSlice() catch return error.OutOfMemory,
+            .path = walker.refusalPath(edge, key) catch return error.OutOfMemory,
             .complaint = text,
         };
         return error.Refused;
     }
+
+    fn refusalPath(walker: *Walker, edge: ?path.Segment, key: ?path.Segment) AllocatorError![]const u8 {
+        var output: std.Io.Writer.Allocating = .init(walker.arena.allocator());
+        defer output.deinit();
+        const writer = &output.writer;
+        if (walker.policy == .ordinary and walker.policy.ordinary.path_format == .bounded_dot) {
+            var first = true;
+            for (walker.stack.items) |frame| if (frame.edge) |segment| {
+                path.writeBoundedDot(writer, segment, &first) catch return error.OutOfMemory;
+            };
+            if (edge) |segment| path.writeBoundedDot(writer, segment, &first) catch return error.OutOfMemory;
+            if (first) return "the value";
+            writer.writeByte('"') catch return error.OutOfMemory;
+        } else {
+            writer.writeByte('$') catch return error.OutOfMemory;
+            for (walker.stack.items) |frame| if (frame.edge) |segment| {
+                path.write(writer, segment) catch return error.OutOfMemory;
+            };
+            if (edge) |segment| path.write(writer, segment) catch return error.OutOfMemory;
+            if (key) |segment| path.write(writer, segment) catch return error.OutOfMemory;
+        }
+        return output.toOwnedSlice();
+    }
 };
+
+const AllocatorError = std.mem.Allocator.Error;
 
 fn losslessNumber(input: Json) bool {
     const value: f64 = switch (input) {

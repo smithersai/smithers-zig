@@ -5,6 +5,12 @@ const engine = @import("engine.zig");
 const keys = @import("keys.zig");
 const plan = @import("plan.zig");
 
+pub const HumanTask = @import("human_task.zig");
+
+test {
+    _ = HumanTask;
+}
+
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
