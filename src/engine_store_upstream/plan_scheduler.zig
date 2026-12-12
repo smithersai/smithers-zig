@@ -17,6 +17,10 @@ const Json = std.json.Value;
 pub const Error = plan.Error || plan.scheduling.Error || runtime.Error || dispatch.SchedulerError || Io.ConcurrentError || error{
     CapabilityOutsideGrant,
     DispatchFailed,
+    AttemptAdmissionRejected,
+    AttemptSuspended,
+    IrreversibleRetryRequiresIdempotencyKey,
+    ReplayRequired,
     ScheduleRecordFailed,
     InvalidSettlement,
     SchedulerInvariant,
@@ -92,6 +96,7 @@ pub const Recorder = struct {
 
 pub const RunIdentity = struct {
     run_id: []const u8,
+    flow: []const u8,
     source_id: []const u8,
     owner: run_model.OwnerId,
     plan_id: []const u8,
@@ -179,6 +184,7 @@ pub fn run(allocator: Allocator, io: Io, source: plan.Plan, options: Options, se
         .io = io,
         .identity = .{
             .run_id = options.run_id,
+            .flow = report.compiled.flow,
             .source_id = options.source_id,
             .owner = options.owner,
             .plan_id = report.compiled.plan_id,

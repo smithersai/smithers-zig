@@ -37,6 +37,7 @@ pub const runtime_graph = @import("engine_store_upstream/runtime_graph.zig");
 pub const writer_fences = @import("engine_store_upstream/writer_fences.zig");
 pub const plan_scheduler = @import("engine_store_upstream/plan_scheduler.zig");
 pub const plan_scheduler_journal = @import("engine_store_upstream/plan_scheduler_journal.zig");
+pub const plan_result_executor = @import("engine_store_upstream/plan_result_executor.zig");
 pub const step_cache_fold = @import("engine_store_upstream/step_cache_fold.zig");
 pub const step_cache_publish = @import("engine_store_upstream/step_cache_publish.zig");
 pub const testing = @import("engine_store_upstream/conformance.zig");
