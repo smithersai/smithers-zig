@@ -115,7 +115,7 @@ pub fn firstControl(value: []const u8) ?u21 {
     return null;
 }
 
-fn isControl(point: u21) bool {
+pub fn isControl(point: u21) bool {
     return switch (point) {
         0...0x1f, 0x7f...0x9f, 0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => true,
         else => false,

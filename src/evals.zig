@@ -36,6 +36,7 @@ pub const Trials = @import("evals/trials.zig");
 pub const Results = @import("evals/results.zig");
 pub const ScoreProtocol = @import("evals/score_protocol.zig");
 pub const Runner = @import("evals/runner.zig");
+pub const Report = @import("evals/report.zig");
 
 test {
     std.testing.refAllDecls(@This());
