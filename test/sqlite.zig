@@ -64,6 +64,10 @@ test "browser SQLite leader commits data and replay receipts together across fai
     try smithers.platform_browser.testing.sqliteLeaderConformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "D1 action cache preserves first publication and fences deletion across SQLite connections" {
+    try smithers.artifacts.testing.d1SqliteConformance(std.testing.allocator, std.testing.io, lib);
+}
+
 test "SQLite journal atomically fences writes, compacts and follows across connections" {
     try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
