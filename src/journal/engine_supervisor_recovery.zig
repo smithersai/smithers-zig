@@ -65,6 +65,7 @@ pub const Options = struct {
     on_record: ?bridge.OnRecord = null,
     capacity: usize = 256,
     grace: Io.Duration = ordering.default_grace,
+    timer: ordering.Timer = .{},
 };
 
 pub const Registration = enum { registered, already_registered, denied, missing, closed };
@@ -190,6 +191,7 @@ pub const Registry = struct {
             .destination = registry.options.markers.destination,
             .digest = registry.options.markers.digest,
             .grace = registry.options.grace,
+            .timer = registry.options.timer,
         };
         const outcome = try guard.wait(registry.allocator, io, id, scope, .{
             .context = entry,

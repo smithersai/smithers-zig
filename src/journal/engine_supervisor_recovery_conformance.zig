@@ -9,6 +9,7 @@ const upstream = @import("../journal_upstream_store.zig");
 const model = @import("model.zig");
 const recovery = @import("engine_supervisor_recovery.zig");
 const graph = @import("engine_supervisor_graph.zig");
+const ordering = @import("engine_supervisor_ordering.zig");
 const evidence = @import("engine_supervisor_evidence.zig");
 const bridge = @import("engine_projection.zig");
 const runs = @import("../run_store.zig");
@@ -88,6 +89,7 @@ pub fn runSqlite(allocator: Allocator, io: Io, library_path: []const u8) !void {
     var catalogs = try recovery.sql.Catalogs.init(identities, admission, control_reader, control_store, engine_archive, append_services);
     var options = catalogs.options();
     options.grace = .fromMilliseconds(20);
+    options.timer = .{ .context = &fixture, .sleep = Fixture.terminalTimer };
     var registry = try recovery.Registry.init(allocator, options);
     defer registry.deinit();
     defer registry.close(io);
@@ -115,7 +117,9 @@ pub fn runSqlite(allocator: Allocator, io: Io, library_path: []const u8) !void {
     try testing.expectEqual(.pending, std.meta.activeTag((try registry.tick(io, root)).?));
     const bypassed = try registry.readExecution(io, root, .control_transaction, reader);
     try testing.expect(bypassed.ordering == null);
+    fixture.expire_observation = true;
     const timeout = try registry.readExecution(io, root, .outside, reader);
+    fixture.expire_observation = false;
     try testing.expectEqual(.recorded, std.meta.activeTag(timeout.ordering.?.timeout));
     var gap_page = try control_store.entries(allocator, .{ .run_id = root, .event_types = &.{bridge.gap_event}, .limit = 2 }, null);
     defer gap_page.deinit();
@@ -153,6 +157,15 @@ const Fixture = struct {
     control_pin: Io.File,
     engine_pin: Io.File,
     deny: bool = false,
+    expire_observation: bool = false,
+
+    fn terminalTimer(context: ?*anyopaque, io: Io, phase: ordering.Timer.Phase, _: Io.Timeout) Io.Cancelable!void {
+        const fixture: *const Fixture = @ptrCast(@alignCast(context orelse return));
+        if (phase == .observation and fixture.expire_observation) return io.checkCancel();
+        // This fixture checks real durable publication. Its scheduler may be
+        // delayed independently of the grace encoded in the timeout event.
+        try io.sleep(.fromSeconds(10), .awake);
+    }
 
     fn findRoot(context: ?*const anyopaque, allocator: Allocator, io: Io, id: []const u8) bridge.Error!?evidence.ControlRoot {
         const fixture: *const Fixture = @ptrCast(@alignCast(context orelse return error.ReadFailed));
