@@ -119,6 +119,11 @@ pub const Body = struct {
     run: *const fn (?*anyopaque, *Transaction) DatabaseError!void,
 };
 
+pub const CommitObserver = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, std.Io) void,
+};
+
 pub const WriteRetryOptions = struct {
     max_attempts: u32 = 10,
     delay_ms: u32 = 50,
@@ -204,6 +209,7 @@ pub const DurableWriter = struct {
                 delay = @min(delay *| 2, @max(writer.retry.max_delay_ms, 1));
                 continue;
             };
+            for (state.locked_commit.items) |observer| observer.run(observer.context, writer.io);
             // A publication can perform a fresh write and must not retain this permit.
             writer.unlock(options);
             held = false;
@@ -274,6 +280,7 @@ pub const Transaction = struct {
     locks: partition_locks.Locks = .{},
     tally: ?*metrics.Tally = null,
     widened: bool = false,
+    locked_commit: std.ArrayList(CommitObserver) = .empty,
     publish: std.ArrayList(Callback) = .empty,
     undo: std.ArrayList(Callback) = .empty,
     height: u32 = 0,
@@ -286,6 +293,12 @@ pub const Transaction = struct {
 
     pub fn afterCommit(tx: *Transaction, callback: Callback) DatabaseError!void {
         return tx.publish.append(tx.writer.allocator, callback);
+    }
+
+    /// Records in-memory state at a successful outer commit before another
+    /// write can begin. The observer cannot issue SQL or use this writer.
+    pub fn afterCommitLocked(tx: *Transaction, observer: CommitObserver) DatabaseError!void {
+        return tx.locked_commit.append(tx.writer.allocator, observer);
     }
 
     pub fn afterRollback(tx: *Transaction, callback: Callback) DatabaseError!void {
@@ -314,22 +327,23 @@ pub const Transaction = struct {
         const writer = tx.writer;
         tx.height += 1;
         defer tx.height -= 1;
-        const publish_count = tx.publish.items.len;
-        const undo_count = tx.undo.items.len;
+        const callbacks = CallbackCounts{ .locked_commit = tx.locked_commit.items.len, .publish = tx.publish.items.len, .undo = tx.undo.items.len };
         if (options) |scope| {
-            try tx.acquireScope(scope, publish_count, undo_count);
+            try tx.acquireScope(scope, callbacks);
         }
         try writer.client.control(writer.io, .{ .savepoint = tx.height });
         body.run(body.context, tx) catch |err| {
-            return tx.undoSavepoint(publish_count, undo_count, err);
+            return tx.undoSavepoint(callbacks, err);
         };
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| {
-            return tx.undoSavepoint(publish_count, undo_count, err);
+            return tx.undoSavepoint(callbacks, err);
         };
         tx.locks.release(tx.height);
     }
 
-    fn acquireScope(tx: *Transaction, scope: WriteOptions, publish_count: usize, undo_count: usize) DatabaseError!void {
+    const CallbackCounts = struct { locked_commit: usize, publish: usize, undo: usize };
+
+    fn acquireScope(tx: *Transaction, scope: WriteOptions, callbacks: CallbackCounts) DatabaseError!void {
         const writer = tx.writer;
         const owned = try tx.locks.prepare(writer.allocator, scope.partition);
         errdefer if (owned) |name| writer.allocator.free(name);
@@ -337,7 +351,7 @@ pub const Transaction = struct {
         // A successful release transfers the new lock to the parent scope.
         try writer.client.control(writer.io, .{ .savepoint = tx.height });
         const started: ?std.Io.Timestamp = if (tx.tally != null) std.Io.Clock.awake.now(writer.io) else null;
-        writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
+        writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(callbacks, err);
         if (tx.tally) |tally| {
             if (started) |start| {
                 const kind: metrics.Tally.Lock = if (scope.partition == null and !tx.widened) .widen else .join;
@@ -345,20 +359,21 @@ pub const Transaction = struct {
             }
         }
         if (scope.partition == null) tx.widened = true;
-        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
+        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(callbacks, err);
         tx.locks.acquire(owned, tx.height - 1);
     }
 
-    fn undoSavepoint(tx: *Transaction, publish_count: usize, undo_count: usize, cause: DatabaseError) DatabaseError {
+    fn undoSavepoint(tx: *Transaction, callbacks: CallbackCounts, cause: DatabaseError) DatabaseError {
         const writer = tx.writer;
         const protection = writer.io.swapCancelProtection(.blocked);
         defer _ = writer.io.swapCancelProtection(protection);
         writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
         tx.locks.rollback(writer.allocator, tx.height);
-        tx.publish.items.len = publish_count;
-        const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true, null);
-        tx.undo.items.len = undo_count;
+        tx.locked_commit.items.len = callbacks.locked_commit;
+        tx.publish.items.len = callbacks.publish;
+        const failed = writer.runCallbacks(tx.undo.items[callbacks.undo..], .rollback_failed, true, null);
+        tx.undo.items.len = callbacks.undo;
         return if (failed) tx.poison(error.RollbackFailed) else cause;
     }
 
@@ -383,6 +398,7 @@ pub const Transaction = struct {
 
     fn deinit(tx: *Transaction) void {
         tx.locks.deinit(tx.writer.allocator);
+        tx.locked_commit.deinit(tx.writer.allocator);
         tx.publish.deinit(tx.writer.allocator);
         tx.undo.deinit(tx.writer.allocator);
     }

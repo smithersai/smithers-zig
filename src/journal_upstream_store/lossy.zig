@@ -180,7 +180,7 @@ pub const Queue = struct {
 
     fn oldestEvictable(queue: *const Queue) ?usize {
         for (queue.pending.items, 0..) |entry, index| {
-            if (entry.pinned == null) return index;
+            if (entry.pins == 0 and entry.inline_receipt == null) return index;
         }
         return null;
     }
@@ -216,7 +216,11 @@ pub const Queue = struct {
                 if (known.source_seq != seq or !equal(event.run_id, known.run_id) or !equal(event.source_id, known.source_id)) continue;
                 if (event.dedupe == .content and (!equal(event.event_type, known.event_type) or
                     !equal(event.payload_json, known.payload_json) or !equal(event.meta_json, known.meta_json))) return error.IdempotencyConflict;
-                return .{ .duplicate = .{ .seq = entry.seq, .source_seq = seq, .status = if (group == 2) .committed else .pending } };
+                return .{ .duplicate = .{
+                    .seq = entry.inline_receipt orelse entry.seq,
+                    .source_seq = seq,
+                    .status = if (group == 2 or entry.inline_receipt != null) .committed else .pending,
+                } };
             }
         }
         return null;
@@ -383,7 +387,6 @@ pub const Queue = struct {
         }
         const count = @min(queue.options.batch_size, queue.pending.items.len);
         const selected = queue.pending.items[0..count];
-        for (selected) |entry| entry.pinned = null;
         queue.active_settled = false;
         queue.active.appendSliceAssumeCapacity(selected);
         const rest = queue.pending.items[count..];
@@ -396,6 +399,7 @@ pub const Queue = struct {
     fn persist(context: ?*anyopaque, tx: *Tx) database.DatabaseError!void {
         const queue: *Queue = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         for (queue.active.items) |entry| {
+            if (entry.inline_receipt != null) continue;
             var detail: model.ErrorDetail = .{};
             const result = queue.store.stageReservedWithDetail(tx, queue.allocator, entry.event, entry.seq, queue.services.digest, &detail) catch |err| {
                 switch (err) {
@@ -422,11 +426,18 @@ pub const Queue = struct {
         const io = queue.store.writer.io;
         var lost: ?Loss = null;
         if (failed_batch) |code| {
-            const loss: Loss = .{ .code = code, .count = queue.active.items.len };
-            lost = loss;
-            queue.options.observer.lost(queue.options.observer.context, loss);
+            var count: usize = 0;
+            for (queue.active.items) |entry| {
+                if (entry.inline_receipt == null) count += 1;
+            }
+            if (count != 0) {
+                const loss: Loss = .{ .code = code, .count = count };
+                lost = loss;
+                queue.options.observer.lost(queue.options.observer.context, loss);
+            }
         } else {
             for (queue.active.items) |entry| {
+                if (entry.inline_receipt != null) continue;
                 switch (entry.settled) {
                     .accepted => |seq| {
                         queue.floors.observe(io, entry.event.run_id, seq);
@@ -447,7 +458,12 @@ pub const Queue = struct {
         }
         for (queue.active.items) |entry| {
             queue.pending_bytes -= entry.cost;
-            if (failed_batch == null) {
+            if (entry.inline_receipt) |seq| {
+                if (entry.event.dedupe == .content) {
+                    queue.retain(entry, seq);
+                    continue;
+                }
+            } else if (failed_batch == null) {
                 switch (entry.settled) {
                     .accepted => |seq| {
                         queue.retain(entry, seq);
@@ -626,28 +642,25 @@ const Compaction = struct {
         var scratch: std.heap.ArenaAllocator = .init(request.allocator);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        var selected: std.ArrayList(*Entry) = .empty;
+        var protection: ?*InlineProtection = null;
         {
             try queue.mutex.lock(io);
             defer queue.mutex.unlock(io);
-            var protection: ?*InlineProtection = null;
             const active = if (queue.active_settled) &.{} else queue.active.items;
-            for ([_][]const *Entry{ active, queue.pending.items }, 0..) |entries, index| {
+            for ([_][]const *Entry{ active, queue.pending.items }) |entries| {
                 for (entries) |entry| {
-                    if (!equal(entry.event.run_id, request.runId())) continue;
-                    if (index == 1 and entry.pinned == null) {
-                        protection = protection orelse try InlineProtection.attach(queue, tx);
-                        entry.pinned = protection;
-                    }
-                    const copy = try Entry.create(arena, entry.event, entry.storage.len, entry.cost, .{
-                        .seq = entry.seq,
-                        .source_seq = entry.event.source_seq orelse return error.InvalidTransaction,
-                    });
-                    try selected.append(arena, copy);
+                    if (entry.inline_receipt != null or !equal(entry.event.run_id, request.runId())) continue;
+                    const batch = protection orelse try InlineProtection.attach(queue, tx);
+                    protection = batch;
+                    const pins = std.math.add(usize, entry.pins, 1) catch return error.OutOfMemory;
+                    try batch.staged.append(batch.allocator, .{ .entry = entry });
+                    entry.pins = pins;
                 }
             }
         }
-        for (selected.items) |entry| {
+        const batch = protection orelse return;
+        for (batch.staged.items) |*item| {
+            const entry = item.entry;
             const result = queue.store.stageReserved(tx, arena, entry.event, entry.seq, queue.services.digest) catch |err| switch (err) {
                 error.InvalidEvent, error.IdempotencyConflict => continue,
                 error.OutOfMemory, error.Canceled, error.Busy, error.Constraint, error.DatabaseIo, error.Schema, error.UnsupportedBackend, error.UnknownDatabaseFailure, error.RollbackFailed, error.PublicationFailed, error.InvalidStatement, error.InvalidTransaction => |cause| return cause,
@@ -656,6 +669,7 @@ const Compaction = struct {
             const seq = switch (result) {
                 .accepted, .duplicate => |receipt| receipt.seq,
             };
+            item.receipt = seq;
             queue.floors.observe(io, entry.event.run_id, seq);
             if (result == .accepted and queue.store.observesCommits()) try settlement.register(&queue.store, tx, entry.event.run_id, .unfenced);
         }
@@ -672,6 +686,7 @@ const Compaction = struct {
 const InlineProtection = struct {
     queue: *Queue,
     allocator: Allocator,
+    staged: std.ArrayList(struct { entry: *Entry, receipt: ?model.Seq = null }) = .empty,
 
     fn attach(queue: *Queue, tx: *Tx) database.DatabaseError!*InlineProtection {
         const total = std.math.add(usize, queue.protections, 1) catch return error.OutOfMemory;
@@ -680,21 +695,33 @@ const InlineProtection = struct {
         var attached = false;
         errdefer if (!attached) allocator.destroy(protection);
         protection.* = .{ .queue = queue, .allocator = allocator };
-        try tx.afterRollback(.{ .context = protection, .run = clear });
+        try tx.afterRollback(.{ .context = protection, .run = rollback });
         queue.protections = total;
         attached = true;
-        try tx.afterCommit(.{ .context = protection, .run = clear });
+        try tx.afterCommitLocked(.{ .context = protection, .run = commit });
         return protection;
     }
 
-    fn clear(context: ?*anyopaque, io: Io) database.DatabaseError!void {
+    fn rollback(context: ?*anyopaque, io: Io) database.DatabaseError!void {
         const protection: *InlineProtection = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        protection.clear(io, false);
+    }
+
+    fn commit(context: *anyopaque, io: Io) void {
+        const protection: *InlineProtection = @ptrCast(@alignCast(context));
+        protection.clear(io, true);
+    }
+
+    fn clear(protection: *InlineProtection, io: Io, committed: bool) void {
         defer protection.allocator.destroy(protection);
+        defer protection.staged.deinit(protection.allocator);
         const queue = protection.queue;
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
-        for (queue.pending.items) |entry| {
-            if (entry.pinned == protection) entry.pinned = null;
+        for (protection.staged.items) |item| {
+            const entry = item.entry;
+            if (committed and item.receipt != null) entry.inline_receipt = item.receipt;
+            entry.pins -= 1;
         }
         queue.protections -= 1;
     }
@@ -705,7 +732,8 @@ const Entry = struct {
     storage: []u8,
     cost: usize,
     seq: model.Seq,
-    pinned: ?*InlineProtection = null,
+    pins: usize = 0,
+    inline_receipt: ?model.Seq = null,
     settled: union(enum) { accepted: model.Seq, duplicate: model.Seq, lost: Loss } = .{ .lost = .{ .code = .sink_failed, .count = 1 } },
 
     fn create(allocator: Allocator, event: model.PreparedAppend, size: usize, cost: usize, reservation: reservations.Reservation) Allocator.Error!*Entry {

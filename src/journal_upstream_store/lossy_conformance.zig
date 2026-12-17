@@ -76,6 +76,7 @@ pub fn run(base: native.Store, allocator: Allocator) !void {
     try reportExternalCompaction(base, store, allocator);
     try dropOldest(store, allocator);
     try rollbackBatch(store, allocator);
+    try preserveInlineReceipt(base, store, allocator);
 }
 
 fn reportExternalCompaction(base: native.Store, store: native.Store, allocator: Allocator) !void {
@@ -591,6 +592,82 @@ fn rollbackBatch(store: native.Store, allocator: Allocator) !void {
         try testing.expectEqual(seq, row.seq);
         try testing.expectEqualStrings(label, row.event_type);
     }
+}
+
+fn preserveInlineReceipt(base: native.Store, store: native.Store, allocator: Allocator) !void {
+    const run_id = "lossy-inline-receipt";
+    const owner: model.OwnerId = .{ .host_id = "host", .pid = 42, .nonce = "lease" };
+    const Harness = struct {
+        queue: *native.LossyQueue,
+        allocator: Allocator,
+
+        fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
+            try dialect.trigger(tx, .{
+                .name = "lossy_fixture_reject_peer",
+                .table = "flows_journal_events",
+                .timing = .before,
+                .event = .insert,
+                .condition = dialect.TrustedSql.both("NEW.run_id = 'lossy-inline-reject'"),
+                .action = .{ .reject = "lossy fixture refused a peer" },
+            });
+            _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('lossy-inline-receipt','host',42,'lease')", &.{}, null);
+        }
+
+        fn compact(context: ?*anyopaque, tx: *Tx) Error!void {
+            const fixture: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            const result = fixture.queue.compactInTransaction(tx, fixture.allocator, .{ .run_id = run_id }, owner, .{ .clock = services.clock, .readers = .none, .digest = .standard }, null) catch |err| return asDatabase(err);
+            if (result.checkpoint_seq != 3 or result.deleted != 3) return error.InvalidTransaction;
+        }
+    };
+    const io = store.writer.io;
+    var sync: native.LossyQueue.testing.Sync = .{};
+    var observed: Observation = .{};
+    var queue = try native.LossyQueue.init(allocator, store, services, .{
+        .capacity = 2,
+        .batch_size = 2,
+        .observer = .{ .context = &observed, .lost = Observation.report },
+    });
+    defer queue.deinit() catch |err| std.log.err("inline receipt fixture cleanup failed: {t}", .{err});
+    try queue.start();
+    defer if (queue.close()) |loss| std.log.warn("inline receipt fixture closed with {d} losses", .{loss.count});
+    defer sync.write.set(io);
+    try store.writer.write(.{ .context = null, .run = Harness.seed });
+
+    var row = event("prime allocation", 0);
+    row.run_id = run_id;
+    _ = try queue.emitLossy(allocator, row);
+    try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
+    for (1..4) |sequence| {
+        row.source_seq = sequence;
+        _ = try base.append(allocator, row, .unfenced, services);
+    }
+    var checkpoint = try base.checkpoint(allocator, .{ .run_id = run_id, .seq = 3, .state_json = "{}" }, owner, services.clock, null);
+    defer checkpoint.deinit();
+
+    native.LossyQueue.testing.coordinate(&queue, &sync);
+    var blocker = event("park worker", 0);
+    blocker.run_id = "lossy-inline-blocker";
+    _ = try queue.emitLossy(allocator, blocker);
+    try native.LossyQueue.testing.waitForBatch(&queue, 1);
+    row.source_seq = 11;
+    const staged = try queue.emitLossy(allocator, row);
+    try testing.expectEqual(1, staged.accepted.seq);
+    var reject = event("trigger fails", 0);
+    reject.run_id = "lossy-inline-reject";
+    _ = try queue.emitLossy(allocator, reject);
+    var fixture: Harness = .{ .queue = &queue, .allocator = allocator };
+    try store.writer.write(.{ .context = &fixture, .run = Harness.compact });
+    const committed: native.LossyReceipt = .{ .duplicate = .{ .seq = 4, .source_seq = 11, .status = .committed } };
+    try testing.expectEqual(committed, try queue.emitLossy(allocator, row));
+    sync.write.set(io);
+    try testing.expectEqualDeep(@as(?native.LossyLoss, .{ .code = .sink_failed, .count = 1 }), try queue.flush());
+    try testing.expectEqual(1, observed.count);
+    try testing.expectEqual(committed, try queue.emitLossy(allocator, row));
+    var entries = try base.entries(allocator, .{ .run_id = run_id, .after = 3, .limit = 4 }, null);
+    defer entries.deinit();
+    try testing.expectEqual(1, entries.entries.len);
+    try testing.expectEqual(4, entries.entries[0].seq);
+    try testing.expectEqual(11, entries.entries[0].source_seq);
 }
 
 const Fixture = struct {
