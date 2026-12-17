@@ -176,6 +176,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "smithers-journal-policy-fuzz", .file = "test/fuzz/policy.zig" },
         .{ .name = "smithers-journal-reservation-fuzz", .file = "test/fuzz/reservations.zig" },
         .{ .name = "smithers-partition-lock-fuzz", .file = "test/fuzz/partition_locks.zig" },
+        .{ .name = "smithers-codemode-frame-fuzz", .file = "test/fuzz/codemode_frames.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{
