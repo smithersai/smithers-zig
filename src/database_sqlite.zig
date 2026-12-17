@@ -66,6 +66,7 @@ pub const Connection = struct {
     api: *const Api,
     handle: *Handle,
     read_only: bool,
+    metrics_sink: ?database.metrics.Sink = null,
 
     const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
 
@@ -75,6 +76,7 @@ pub const Connection = struct {
         busy_timeout_ms: u31 = 0,
         /// Refuse a database path containing a symlink. Requires SQLite 3.31.
         no_follow: bool = false,
+        metrics_sink: ?database.metrics.Sink = null,
     };
 
     pub fn open(library: *const Library, io: std.Io, path: [:0]const u8, options: Options) database.DatabaseError!Connection {
@@ -87,7 +89,7 @@ pub const Connection = struct {
         var raw: ?*Handle = null;
         const code = library.api.sqlite3_open_v2(path, &raw, flags, null);
         const handle = raw orelse return classify(code, "");
-        var connection: Connection = .{ .api = &library.api, .handle = handle, .read_only = options.read_only };
+        var connection: Connection = .{ .api = &library.api, .handle = handle, .read_only = options.read_only, .metrics_sink = options.metrics_sink };
         errdefer connection.close() catch |err| std.log.err("SQLite connection close failed: {s}", .{@errorName(err)});
         try connection.check(code);
         try connection.check(connection.api.sqlite3_busy_timeout(handle, options.busy_timeout_ms));
@@ -95,7 +97,7 @@ pub const Connection = struct {
     }
 
     pub fn service(connection: *Connection) database.SqlClient {
-        return .{ .context = connection, .vtable = &vtable, .dialect = .sqlite, .read_only = connection.read_only };
+        return .{ .context = connection, .vtable = &vtable, .dialect = .sqlite, .read_only = connection.read_only, .metrics_sink = connection.metrics_sink };
     }
 
     pub fn close(connection: *Connection) database.DatabaseError!void {

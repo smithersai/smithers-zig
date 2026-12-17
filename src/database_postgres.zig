@@ -51,6 +51,7 @@ pub const Options = struct {
     statement_timeout_ms: u32 = 30_000,
     cancellation_timeout_ms: u32 = 1_000,
     writer_lock_timeout_ms: u32 = 2_000,
+    metrics_sink: ?database.metrics.Sink = null,
 };
 
 const scope_sql = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)";
@@ -77,6 +78,7 @@ pub const Connection = struct {
     statement_timeout_ms: u32,
     cancellation_timeout_ms: u32,
     writer_lock_timeout_ms: u32,
+    metrics_sink: ?database.metrics.Sink,
     gate: Io.Mutex = .init,
 
     const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
@@ -107,11 +109,15 @@ pub const Connection = struct {
             .statement_timeout_ms = options.statement_timeout_ms,
             .cancellation_timeout_ms = options.cancellation_timeout_ms,
             .writer_lock_timeout_ms = @max(options.writer_lock_timeout_ms, 1),
+            .metrics_sink = options.metrics_sink,
         };
         errdefer connection.quarantine();
         const handle = connection.handle orelse return error.DatabaseIo;
         _ = library.api.PQsetNoticeReceiver(handle, discardNotice, null);
-        try connection.connect(io, handle, expiration(io, options.connect_timeout_ms));
+        connection.connect(io, handle, expiration(io, options.connect_timeout_ms)) catch |err| {
+            if (err != error.Canceled) database.metrics.Sink.emit(connection.metrics_sink, io, .login_failure);
+            return err;
+        };
         if (library.api.PQsetnonblocking(handle, 1) != 0) return error.DatabaseIo;
 
         var found = false;
@@ -130,7 +136,7 @@ pub const Connection = struct {
     }
 
     pub fn service(connection: *Connection) database.SqlClient {
-        return .{ .context = connection, .vtable = &vtable, .dialect = .postgres, .read_only = connection.read_only };
+        return .{ .context = connection, .vtable = &vtable, .dialect = .postgres, .read_only = connection.read_only, .metrics_sink = connection.metrics_sink };
     }
 
     fn connect(connection: *Connection, io: Io, handle: *native.Handle, deadline: Io.Clock.Timestamp) Error!void {
@@ -193,6 +199,7 @@ pub const Connection = struct {
 
     fn begin(connection: *Connection, io: Io, writer_lock: bool, partition: ?[]const u8) Error!void {
         if (try connection.state() != .idle) return error.InvalidTransaction;
+        const started: ?Io.Timestamp = if (connection.metrics_sink != null and writer_lock) Io.Clock.awake.now(io) else null;
         const allocator = connection.allocator;
         _ = connection.exchange(allocator, io, if (connection.read_only) read_begin else write_begin, &.{}, null, .ordinary) catch |err| {
             return connection.abort(io, err);
@@ -201,21 +208,29 @@ pub const Connection = struct {
         const timeout = std.fmt.bufPrint(&buffer, "{d}", .{connection.writer_lock_timeout_ms}) catch return error.InvalidTransaction;
         const scope: database.Value = .{ .text = connection.schema };
         _ = (if (partition) |name|
-            connection.exchange(allocator, io, partition_sql, &.{ scope, .{ .text = name }, .{ .text = timeout } }, null, .ordinary)
+            connection.exchange(allocator, io, partition_sql, &.{ scope, .{ .text = name }, .{ .text = timeout } }, null, .writer_lock)
         else if (writer_lock)
-            connection.exchange(allocator, io, lock_sql, &.{ scope, .{ .text = timeout } }, null, .ordinary)
+            connection.exchange(allocator, io, lock_sql, &.{ scope, .{ .text = timeout } }, null, .writer_lock)
         else
             connection.exchange(allocator, io, scope_sql, &.{scope}, null, .ordinary)) catch |err| return connection.abort(io, err);
+        connection.observeWait(io, started);
     }
 
     fn joinScope(connection: *Connection, io: Io, partition: ?[]const u8) Error!void {
         if (try connection.state() != .open) return error.InvalidTransaction;
+        const started: ?Io.Timestamp = if (connection.metrics_sink != null) Io.Clock.awake.now(io) else null;
         const schema: database.Value = .{ .text = connection.schema };
         if (partition) |name| {
-            _ = try connection.exchange(connection.allocator, io, join_sql, &.{ schema, .{ .text = name } }, null, .ordinary);
+            _ = try connection.exchange(connection.allocator, io, join_sql, &.{ schema, .{ .text = name } }, null, .writer_lock);
         } else {
-            _ = try connection.exchange(connection.allocator, io, widen_sql, &.{schema}, null, .ordinary);
+            _ = try connection.exchange(connection.allocator, io, widen_sql, &.{schema}, null, .writer_lock);
         }
+        connection.observeWait(io, started);
+    }
+
+    fn observeWait(connection: *Connection, io: Io, started: ?Io.Timestamp) void {
+        const start = started orelse return;
+        database.metrics.Sink.emit(connection.metrics_sink, io, .{ .writer_lock_wait = start.durationTo(Io.Clock.awake.now(io)) });
     }
 
     fn commit(connection: *Connection, io: Io) Error!void {
@@ -279,13 +294,16 @@ pub const Connection = struct {
         }
         var query: Query = .{};
         connection.finishQuery(io, allocator, handle, deadline, sink, &query) catch |err| {
-            const recovered = phase == .ordinary and (err == error.Canceled or err == error.DeadlineExceeded) and
+            const recovered = (phase == .ordinary or phase == .writer_lock) and (err == error.Canceled or err == error.DeadlineExceeded) and
                 connection.cancelAndDrain(io, allocator, handle, &query);
             if (!recovered) connection.quarantine();
             return mapWire(err);
         };
         if (query.row_failure) |err| return err;
-        if (query.server_failure) |err| return mapWire(err);
+        if (query.server_failure) |err| {
+            if (phase == .writer_lock and query.server_lock_timeout) database.metrics.Sink.emit(connection.metrics_sink, io, .writer_lock_timeout);
+            return mapWire(err);
+        }
         return query.final orelse error.UnsupportedBackend;
     }
 
@@ -320,7 +338,9 @@ pub const Connection = struct {
                     query.final = try commandOutcome(api, result);
                 },
                 .fatal, .nonfatal => {
-                    query.server_failure = classify(api.PQresultErrorField(result, 'C'));
+                    const code = api.PQresultErrorField(result, 'C');
+                    query.server_failure = classify(code);
+                    if (code) |value| query.server_lock_timeout = std.mem.eql(u8, std.mem.span(value), "55P03");
                     query.final = .{};
                 },
                 .empty => {
@@ -387,9 +407,10 @@ pub const Connection = struct {
     }
 };
 
-const Phase = enum { ordinary, commit, rollback };
+const Phase = enum { ordinary, writer_lock, commit, rollback };
 const Outcome = struct { affected: u64 = 0, command: enum { commit, rollback, other } = .other };
 const Query = struct {
+    server_lock_timeout: bool = false,
     final: ?Outcome = null,
     server_failure: ?WireError = null,
     row_failure: ?Error = null,

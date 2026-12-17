@@ -1,6 +1,7 @@
 //! Driver-neutral SQL execution and Smithers' serialized write boundary.
 const std = @import("std");
 const partition_locks = @import("database/partition_locks.zig");
+pub const metrics = @import("database/metrics.zig");
 
 pub const DatabaseErrorCode = enum { busy, constraint, io, schema, unsupported, unknown };
 pub const DatabaseError = std.mem.Allocator.Error || std.Io.Cancelable || error{
@@ -58,6 +59,7 @@ pub const SqlClient = struct {
     vtable: *const VTable,
     dialect: Dialect,
     read_only: bool = false,
+    metrics_sink: ?metrics.Sink = null,
 
     pub const VTable = struct {
         control: *const fn (*anyopaque, std.Io, Command) DatabaseError!void,
@@ -91,6 +93,7 @@ pub const SqlClient = struct {
 /// Null declares a schema-wide write. SQLite serializes either scope.
 pub const WriteOptions = struct {
     partition: ?[]const u8 = null,
+    tally: ?*metrics.Tally = null,
     /// An outer write signals settlement while it still owns the writer.
     /// The callback runs once across retries and must not use this writer.
     before_unlock: ?struct {
@@ -165,7 +168,10 @@ pub const DurableWriter = struct {
         if (writer.client.read_only) return error.UnsupportedBackend;
         if (options.partition) |partition| try validatePartition(partition);
         var scope = options;
-        if (writer.client.dialect == .sqlite) scope.partition = null;
+        if (writer.client.dialect == .sqlite) {
+            scope.partition = null;
+            scope.tally = null;
+        }
         return writer.transact(body, scope);
     }
 
@@ -185,12 +191,15 @@ pub const DurableWriter = struct {
         if (writer.failed_rollback) return error.RollbackFailed;
         var delay = @min(@max(writer.retry.delay_ms, 1), @max(writer.retry.max_delay_ms, 1));
         const max_attempts = @max(writer.retry.max_attempts, 1);
+        var lock_started: ?std.Io.Timestamp = null;
         for (0..max_attempts) |trial| {
-            var state: Transaction = .{ .writer = writer, .locks = .{ .root = options.partition } };
+            if (options.tally != null and lock_started == null) lock_started = std.Io.Clock.awake.now(writer.io);
+            var state: Transaction = .{ .writer = writer, .locks = .{ .root = options.partition }, .tally = options.tally };
             defer state.deinit();
-            writer.attempt(&state, body, options) catch |err| {
+            writer.attempt(&state, body, options, &lock_started) catch |err| {
                 if (err != error.Busy or trial + 1 == max_attempts) return err;
                 writer.observer.record(.retry, err);
+                metrics.Sink.emit(writer.client.metrics_sink, writer.io, .write_retry);
                 try writer.io.sleep(.fromMilliseconds(delay), .awake);
                 delay = @min(delay *| 2, @max(writer.retry.max_delay_ms, 1));
                 continue;
@@ -209,8 +218,15 @@ pub const DurableWriter = struct {
         writer.gate.unlock(writer.io);
     }
 
-    fn attempt(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {
+    fn attempt(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions, lock_started: *?std.Io.Timestamp) DatabaseError!void {
         try writer.client.control(writer.io, if (options.partition) |partition| .{ .begin_partition = partition } else .begin);
+        if (state.tally) |tally| {
+            if (lock_started.*) |start| {
+                const scope: metrics.Tally.Lock = if (options.partition == null) .schema else .partition;
+                tally.record(writer.io, scope, start.durationTo(std.Io.Clock.awake.now(writer.io)));
+                lock_started.* = null;
+            }
+        }
         body.run(body.context, state) catch |err| return state.abort(err);
         if (state.poisoned) return state.abort(error.InvalidTransaction);
         const protection = writer.io.swapCancelProtection(.blocked);
@@ -256,6 +272,8 @@ pub const DurableWriter = struct {
 pub const Transaction = struct {
     writer: *DurableWriter,
     locks: partition_locks.Locks = .{},
+    tally: ?*metrics.Tally = null,
+    widened: bool = false,
     publish: std.ArrayList(Callback) = .empty,
     undo: std.ArrayList(Callback) = .empty,
     height: u32 = 0,
@@ -283,7 +301,11 @@ pub const Transaction = struct {
     pub fn savepointWithOptions(tx: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {
         if (tx.writer.client.read_only) return error.UnsupportedBackend;
         if (options.partition) |partition| try validatePartition(partition);
-        if (tx.writer.client.dialect != .postgres or tx.locks.covers(options.partition)) return tx.nested(body, null);
+        if (tx.writer.client.dialect != .postgres) return tx.nested(body, null);
+        const tally = tx.tally;
+        if (options.tally) |scope| tx.tally = scope;
+        defer tx.tally = tally;
+        if (tx.locks.covers(options.partition)) return tx.nested(body, null);
         return tx.nested(body, options);
     }
 
@@ -314,7 +336,15 @@ pub const Transaction = struct {
         // Roll back an unsuccessful lock wait without aborting the parent.
         // A successful release transfers the new lock to the parent scope.
         try writer.client.control(writer.io, .{ .savepoint = tx.height });
+        const started: ?std.Io.Timestamp = if (tx.tally != null) std.Io.Clock.awake.now(writer.io) else null;
         writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
+        if (tx.tally) |tally| {
+            if (started) |start| {
+                const kind: metrics.Tally.Lock = if (scope.partition == null and !tx.widened) .widen else .join;
+                tally.record(writer.io, kind, start.durationTo(std.Io.Clock.awake.now(writer.io)));
+            }
+        }
+        if (scope.partition == null) tx.widened = true;
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
         tx.locks.acquire(owned, tx.height - 1);
     }
@@ -405,15 +435,21 @@ test "busy COMMIT rolls back local state and retries the whole write before publ
         }
     };
     var harness: Harness = .{};
+    var registry: metrics.Registry = .{};
     var writer: DurableWriter = .{
-        .client = .{ .context = &harness, .dialect = .sqlite, .vtable = &.{ .control = Harness.control, .execute = Harness.execute } },
+        .client = .{ .context = &harness, .dialect = .sqlite, .vtable = &.{ .control = Harness.control, .execute = Harness.execute }, .metrics_sink = registry.sink() },
         .io = std.testing.io,
         .allocator = std.testing.allocator,
         .observer = .{ .context = null, .event = Harness.event },
         .retry = .{ .max_attempts = 2, .delay_ms = 1 },
     };
-    try writer.write(.{ .context = &harness, .run = Harness.body });
+    var tally: metrics.Tally = .{};
+    try writer.writeWithOptions(.{ .context = &harness, .run = Harness.body }, .{ .tally = &tally });
     try std.testing.expectEqual(@as(u32, 2), harness.calls);
     try std.testing.expectEqual(@as(u32, 1), harness.tentative);
     try std.testing.expectEqual(@as(u32, 1), harness.published);
+    const observed = registry.snapshot(writer.io);
+    try std.testing.expectEqual(1, observed.write_retries);
+    try std.testing.expectEqual(0, observed.writer_lock_wait.count);
+    try std.testing.expectEqualDeep(metrics.WriteTally{}, tally.snapshot(writer.io));
 }

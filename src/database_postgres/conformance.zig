@@ -22,6 +22,11 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
     var setup = try postgres.Connection.open(&library, allocator, io, .system, options);
     defer setup.close();
     _ = try setup.service().execute(allocator, io, "CREATE SCHEMA \"fixture schema\"", &.{}, null);
+    var metrics: database.metrics.Registry = .{};
+    options.metrics_sink = metrics.sink();
+    var refused = options;
+    refused.database_name = "absent_fixture_database";
+    try testing.expectError(error.DatabaseIo, postgres.Connection.open(&library, allocator, io, .system, refused));
     options.schema = "fixture schema";
     var primary = try postgres.Connection.open(&library, allocator, io, .system, options);
     defer primary.close();
@@ -51,6 +56,11 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
     try client.control(io, .rollback);
     try competing.service().control(io, .begin);
     try competing.service().control(io, .rollback);
+    const observed = metrics.snapshot(io);
+    try testing.expectEqual(1, observed.login_failures);
+    try testing.expectEqual(1, observed.writer_lock_timeouts);
+    try testing.expectEqual(2, observed.writer_lock_wait.count);
+    try testing.expectEqual(0, observed.write_retries);
 
     var writer: database.DurableWriter = .{
         .client = client,
@@ -60,7 +70,14 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
         .retry = .{ .max_attempts = 1 },
     };
     var partitions: PartitionLocks = .{ .peer = competing.service() };
-    try writer.writeWithOptions(.{ .context = &partitions, .run = PartitionLocks.check }, .{ .partition = "run-a" });
+    var parent: database.metrics.Tally = .{};
+    var child: database.metrics.Tally = .{ .parent = &parent };
+    try writer.writeWithOptions(.{ .context = &partitions, .run = PartitionLocks.check }, .{ .partition = "run-a", .tally = &child });
+    const tallied = child.snapshot(io);
+    try testing.expectEqual(1, tallied.transactions);
+    try testing.expectEqual(1, tallied.schema_wide);
+    try testing.expect(tallied.lock_wait_ns > tallied.max_lock_wait_ns);
+    try testing.expectEqualDeep(tallied, parent.snapshot(io));
     var callbacks: Callbacks = .{};
     try writer.write(.{ .context = &callbacks, .run = withSavepoint });
     try testing.expectEqual(@as(usize, 1), callbacks.committed);
