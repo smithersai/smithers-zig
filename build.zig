@@ -36,12 +36,14 @@ pub fn build(b: *std.Build) void {
     const postgres_library = b.option([]const u8, "postgres-library", "Trusted libpq for integration tests");
     const postgres_socket = b.option([]const u8, "postgres-fixture-socket", "Private Unix socket directory of an isolated PostgreSQL test cluster");
     const postgres_port = b.option(u16, "postgres-fixture-port", "Socket port of an isolated PostgreSQL test cluster") orelse 5432;
+    const postgres_tls = b.option([]const u8, "postgres-fixture-cert-dir", "Certificate directory for the isolated PostgreSQL loopback TLS fixture");
     if (postgres_library != null and postgres_socket != null) {
         const options = b.addOptions();
         options.addOption([]const u8, "library", postgres_library.?);
         options.addOption([]const u8, "directory", postgres_socket.?);
         options.addOption(u16, "port", postgres_port);
         options.addOption(?[]const u8, "sqlite_library", sqlite_library);
+        options.addOption(?[]const u8, "cert_directory", postgres_tls);
         const postgres_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/postgres.zig"),

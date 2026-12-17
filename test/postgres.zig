@@ -14,6 +14,11 @@ test "local PostgreSQL driver scopes connections and fences uncertain commits" {
     try smithers.postgres.testing.run(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "PostgreSQL TCP requires the configured TLS authority and SCRAM credentials" {
+    const directory = options.cert_directory orelse return error.SkipZigTest;
+    try smithers.postgres.testing.runTcp(std.testing.allocator, std.testing.io, options.library, directory, options.port);
+}
+
 test "native Chain journal publication confirms immutable scoped evidence on PostgreSQL" {
     try smithers.chain.journal_projection.testing.runPostgres(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }

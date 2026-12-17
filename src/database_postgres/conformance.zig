@@ -407,3 +407,62 @@ fn abortedCommit(context: ?*anyopaque, txn: *database.Transaction) Error!void {
     };
     return error.UnknownDatabaseFailure;
 }
+pub fn runTcp(allocator: std.mem.Allocator, io: Io, path: []const u8, cert_directory: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(path);
+    defer library.close();
+    const trusted = try std.fs.path.join(allocator, &.{ cert_directory, "trusted.crt" });
+    defer allocator.free(trusted);
+    const untrusted = try std.fs.path.join(allocator, &.{ cert_directory, "untrusted.crt" });
+    defer allocator.free(untrusted);
+
+    var metrics: database.metrics.Registry = .{};
+    const tls: postgres.Tcp = .{
+        .hostname = "postgres-fixture.smithers.test",
+        .address = "127.0.0.1",
+        .root_cert = trusted,
+        .password = "synthetic-smithers-postgres-fixture",
+        .channel_binding = .require,
+    };
+    var options: postgres.Options = .{
+        .tcp = tls,
+        .port = port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+        .metrics_sink = metrics.sink(),
+    };
+    var client = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer client.close();
+    var encrypted: ?i64 = null;
+    _ = try client.service().execute(allocator, io, "SELECT CASE WHEN ssl THEN 1 ELSE 0 END FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()", &.{}, .{ .context = &encrypted, .row = oneNumber });
+    try testing.expectEqual(@as(?i64, 1), encrypted);
+
+    options.tcp.?.hostname = "different-host.smithers.test";
+    try rejectedTcp(allocator, io, &library, options);
+    options.tcp = tls;
+    options.tcp.?.root_cert = untrusted;
+    try rejectedTcp(allocator, io, &library, options);
+    options.tcp = tls;
+    options.tcp.?.password = "incorrect-fixture-password";
+    try rejectedTcp(allocator, io, &library, options);
+    try testing.expectEqual(3, metrics.snapshot(io).login_failures);
+
+    options.tcp = tls;
+    options.tcp.?.address = "postgres-fixture.smithers.test";
+    try testing.expectError(error.InvalidStatement, postgres.Connection.open(&library, allocator, io, .system, options));
+}
+
+fn rejectedTcp(allocator: std.mem.Allocator, io: Io, library: *const postgres.Library, options: postgres.Options) !void {
+    var connection = postgres.Connection.open(library, allocator, io, .system, options) catch |err| {
+        try testing.expectEqual(error.DatabaseIo, err);
+        return;
+    };
+    defer connection.close();
+    return error.UnexpectedTlsConnection;
+}
+
+fn oneNumber(context: ?*anyopaque, fields: []const database.Field) Error!void {
+    const result: *?i64 = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+    if (result.* != null or fields.len != 1 or fields[0].value != .integer) return error.Schema;
+    result.* = fields[0].value.integer;
+}

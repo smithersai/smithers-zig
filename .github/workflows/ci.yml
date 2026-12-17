@@ -45,7 +45,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
           printf '%s\n' 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf >/dev/null
-          sudo apt-get install -y -qq --no-install-recommends postgresql-18
+          sudo apt-get install -y -qq --no-install-recommends postgresql-18 libpq5
       - name: Native PostgreSQL transaction tests
         if: matrix.checks == 'debug'
         shell: bash
@@ -62,11 +62,25 @@ jobs:
           }
           trap cleanup EXIT
           mkdir -m 700 "$fixture/socket"
-          "$pg/initdb" -D "$fixture/data" --no-sync --username=fixture_admin --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
-          "$pg/pg_ctl" -D "$fixture/data" -l "$fixture/postgres.log" -o "-c listen_addresses= -k $fixture/socket" -w start >/dev/null
+          (
+            umask 077
+            printf '%s\n' synthetic-smithers-postgres-fixture > "$fixture/password"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+              -subj /CN=postgres-fixture.smithers.test -addext 'subjectAltName=DNS:postgres-fixture.smithers.test' \
+              -keyout "$fixture/trusted.key" -out "$fixture/trusted.crt" >/dev/null 2>&1
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=untrusted-fixture.smithers.test \
+              -keyout "$fixture/untrusted.key" -out "$fixture/untrusted.crt" >/dev/null 2>&1
+          )
+          "$pg/initdb" -D "$fixture/data" --no-sync --username=fixture_admin --encoding=UTF8 \
+            --auth-local=trust --auth-host=scram-sha-256 --pwfile="$fixture/password" >/dev/null
+          port=55419
+          "$pg/pg_ctl" -D "$fixture/data" -l "$fixture/postgres.log" \
+            -o "-c listen_addresses=127.0.0.1 -p $port -k $fixture/socket -c ssl=on -c ssl_cert_file=$fixture/trusted.crt -c ssl_key_file=$fixture/trusted.key" \
+            -w start >/dev/null
           started=1
           zig build test-postgres -Dpostgres-library=/lib/x86_64-linux-gnu/libpq.so.5 \
-            -Dpostgres-fixture-socket="$fixture/socket" -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+            -Dpostgres-fixture-socket="$fixture/socket" -Dpostgres-fixture-port="$port" -Dpostgres-fixture-cert-dir="$fixture" \
+            -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
       - name: Run Code Mode and installed sandbox workflows
         if: matrix.checks == 'debug'
         shell: bash

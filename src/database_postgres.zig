@@ -41,7 +41,8 @@ pub const Wait = struct {
 };
 
 pub const Options = struct {
-    socket_dir: []const u8,
+    socket_dir: []const u8 = "",
+    tcp: ?Tcp = null,
     port: u16 = 5432,
     database_name: []const u8,
     user: []const u8,
@@ -52,6 +53,17 @@ pub const Options = struct {
     cancellation_timeout_ms: u32 = 1_000,
     writer_lock_timeout_ms: u32 = 2_000,
     metrics_sink: ?database.metrics.Sink = null,
+};
+
+pub const Tcp = struct {
+    /// The trusted hostname used for certificate verification and SNI.
+    hostname: []const u8,
+    /// A numeric address selected by the caller's connection policy.
+    address: []const u8,
+    /// Absolute path to the operator's trust roots for this connection.
+    root_cert: []const u8,
+    password: [:0]const u8,
+    channel_binding: enum { prefer, require } = .prefer,
 };
 
 const scope_sql = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)";
@@ -90,19 +102,15 @@ pub const Connection = struct {
         // libpq interprets an explicit empty service as a service name. Refuse
         // an ambient service before libpq can load its connection parameters.
         if (std.c.getenv("PGSERVICE") != null) return error.UnsupportedBackend;
-        if (!std.fs.path.isAbsolute(options.socket_dir) or options.socket_dir.len > 90 or
-            std.mem.indexOfScalar(u8, options.socket_dir, ',') != null or !codec.validText(options.socket_dir) or
-            !identifier(options.database_name) or !identifier(options.user) or !identifier(options.schema) or
+        if (!identifier(options.database_name) or !identifier(options.user) or !identifier(options.schema) or
             options.port == 0 or options.connect_timeout_ms == 0 or options.statement_timeout_ms == 0 or
             options.cancellation_timeout_ms == 0) return error.InvalidStatement;
-        const conninfo = try information(allocator, options);
-        defer allocator.free(conninfo);
         const schema = try allocator.dupe(u8, options.schema);
         errdefer allocator.free(schema);
         var connection: Connection = .{
             .library = library,
             .allocator = allocator,
-            .handle = library.api.PQconnectStart(conninfo.ptr) orelse return error.DatabaseIo,
+            .handle = try startConnection(library, allocator, options),
             .schema = schema,
             .read_only = options.read_only,
             .wait = wait,
@@ -406,6 +414,46 @@ pub const Connection = struct {
         };
     }
 };
+
+fn startConnection(library: *const Library, allocator: Allocator, options: Options) Error!*native.Handle {
+    if (options.tcp) |tcp| {
+        if (options.socket_dir.len != 0) return error.InvalidStatement;
+        return startTcp(library, allocator, options, tcp);
+    }
+    if (!std.fs.path.isAbsolute(options.socket_dir) or options.socket_dir.len > 90 or
+        std.mem.indexOfScalar(u8, options.socket_dir, ',') != null or !codec.validText(options.socket_dir)) return error.InvalidStatement;
+    const conninfo = try information(allocator, options);
+    defer allocator.free(conninfo);
+    return library.api.PQconnectStart(conninfo.ptr) orelse error.DatabaseIo;
+}
+
+fn startTcp(library: *const Library, allocator: Allocator, options: Options, tcp: Tcp) Error!*native.Handle {
+    if (library.api.PQlibVersion() < 170000) return error.UnsupportedBackend;
+    Io.net.HostName.validate(tcp.hostname) catch return error.InvalidStatement;
+    _ = Io.net.IpAddress.parse(tcp.address, options.port) catch return error.InvalidStatement;
+    if (!std.fs.path.isAbsolute(tcp.root_cert) or tcp.root_cert.len > 4096 or !codec.validText(tcp.root_cert) or
+        tcp.password.len == 0 or tcp.password.len > 4096 or std.mem.findScalar(u8, tcp.password, 0) != null) return error.InvalidStatement;
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const CString = [*:0]const u8;
+    const missing = "/dev/null/smithers-no-file";
+    const keys = [_:null]?CString{
+        "host",                     "hostaddr",        "port",            "dbname",           "user",
+        "password",                 "passfile",        "sslmode",         "sslrootcert",      "sslcertmode",
+        "sslcert",                  "sslkey",          "sslcrl",          "sslcrldir",        "sslnegotiation",
+        "ssl_min_protocol_version", "gssencmode",      "channel_binding", "require_auth",     "target_session_attrs",
+        "replication",              "client_encoding", "options",         "application_name",
+    };
+    const values: [keys.len:null]?CString = .{
+        try arena.dupeSentinel(u8, tcp.hostname, 0), try arena.dupeSentinel(u8, tcp.address, 0), try std.fmt.allocPrintSentinel(arena, "{d}", .{options.port}, 0), try arena.dupeSentinel(u8, options.database_name, 0), try arena.dupeSentinel(u8, options.user, 0),
+        tcp.password.ptr,                            missing,                                    "verify-full",                                                    try arena.dupeSentinel(u8, tcp.root_cert, 0),         "disable",
+        missing,                                     missing,                                    missing,                                                          missing,                                              "postgres",
+        "TLSv1.2",                                   "disable",                                  if (tcp.channel_binding == .require) "require" else "prefer",     "scram-sha-256",                                      "any",
+        "false",                                     "UTF8",                                     "-c bytea_output=hex -c search_path=",                            "smithers-zig",
+    };
+    return library.api.PQconnectStartParams(&keys, &values, 0) orelse error.DatabaseIo;
+}
 
 const Phase = enum { ordinary, writer_lock, commit, rollback };
 const Outcome = struct { affected: u64 = 0, command: enum { commit, rollback, other } = .other };

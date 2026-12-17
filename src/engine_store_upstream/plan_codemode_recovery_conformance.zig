@@ -397,6 +397,7 @@ fn fresh(io: Io, parent: Dir, path: []const u8) !Dir {
 fn write(io: Io, dir: Dir, bytes: []const u8) !void {
     const file = try dir.createFile(io, "out.txt", .{ .permissions = .fromMode(0o644) });
     defer file.close(io);
+    try file.setPermissions(io, .fromMode(0o644));
     try file.writePositionalAll(io, bytes, 0);
 }
 

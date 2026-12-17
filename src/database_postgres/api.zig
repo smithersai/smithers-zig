@@ -22,7 +22,9 @@ pub const Status = enum(c_int) {
 };
 
 pub const Api = struct {
+    PQlibVersion: *const fn () callconv(.c) c_int,
     PQconnectStart: *const fn (CString) callconv(.c) ?*Handle,
+    PQconnectStartParams: *const fn ([*:null]const ?CString, [*:null]const ?CString, c_int) callconv(.c) ?*Handle,
     PQconnectPoll: *const fn (*Handle) callconv(.c) Poll,
     PQfinish: *const fn (*Handle) callconv(.c) void,
     PQsocket: *const fn (*const Handle) callconv(.c) c_int,
