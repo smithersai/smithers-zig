@@ -1,7 +1,9 @@
 //! Bounded ownerless admissions with a scoped background SQL writer.
 const std = @import("std");
+const builtin = @import("builtin");
 const database = @import("../database.zig");
 const model = @import("../journal/model.zig");
+const policy = @import("../journal/compaction_policy.zig");
 const native = @import("../journal_upstream_store.zig");
 const reservations = @import("reservations.zig");
 const settlement = @import("automatic.zig");
@@ -10,6 +12,7 @@ const maintenance = @import("maintenance.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Error = model.JournalError;
+const DrainError = Error || error{CompactionDrainTimedOut};
 const Tx = database.Transaction;
 
 pub const Receipt = union(enum) {
@@ -26,6 +29,7 @@ pub const Options = struct {
     batch_size: usize = 32,
     history_entries: usize = 256,
     history_bytes: usize = 8 * 1024 * 1024,
+    automatic_drain_timeout_ms: u32 = 5_000,
     overflow: enum { reject, drop_newest, drop_oldest } = .reject,
     observer: struct {
         context: ?*anyopaque = null,
@@ -59,10 +63,12 @@ pub const Queue = struct {
     active_settled: bool = false,
     compactions: usize = 0,
     protections: usize = 0,
+    test_sync: if (builtin.is_test) ?*testing.Sync else void = if (builtin.is_test) null else {},
 
     pub fn init(allocator: Allocator, store: native.Store, services: native.AppendServices, options: Options) Error!Queue {
         if (store.writer.client.read_only or options.capacity == 0 or options.capacity > 4096 or options.bytes == 0 or
-            options.batch_size == 0 or options.batch_size > 256 or options.history_entries > 4096) return error.InvalidEvent;
+            options.batch_size == 0 or options.batch_size > 256 or options.history_entries > 4096 or
+            options.automatic_drain_timeout_ms == 0 or options.automatic_drain_timeout_ms > 30_000) return error.InvalidEvent;
         const floors = store.reservations orelse return error.InvalidEvent;
         var pending: std.ArrayList(*Entry) = try .initCapacity(allocator, options.capacity);
         errdefer pending.deinit(allocator);
@@ -83,7 +89,8 @@ pub const Queue = struct {
     }
 
     /// Writes through this store also drain queued work before automatic
-    /// checkpoint retirement. Its services are borrowed until the queue closes.
+    /// checkpoint retirement. Join all uses of the returned store, including
+    /// enclosing write transactions, before closing and destroying the queue.
     pub fn coordinatedStore(queue: *Queue) native.Store {
         var store = queue.store;
         if (store.compaction) |*options| options.commit = .{ .context = queue, .run = Compaction.checkpoint };
@@ -210,7 +217,11 @@ pub const Queue = struct {
         if (detail) |out| out.* = .{};
         _ = try model.identifierLength(options.run_id);
         var request: Compaction = .{ .queue = queue, .allocator = allocator, .action = .{ .retire = options }, .owner = owner, .services = services, .detail = detail };
-        return (try request.run()).compacted;
+        const result = request.run() catch |err| switch (err) {
+            error.CompactionDrainTimedOut => return error.SinkFailed,
+            else => |cause| return cause,
+        };
+        return result.compacted;
     }
 
     /// Stages pending work and retirement in a savepoint of the caller's
@@ -247,13 +258,20 @@ pub const Queue = struct {
         queue.compactions -= 1;
     }
 
-    fn drainRun(queue: *Queue, run_id: model.RunId) Error!void {
+    fn drainRun(queue: *Queue, run_id: model.RunId, deadline: ?Io.Clock.Timestamp) DrainError!void {
         const io = queue.store.writer.io;
         try queue.mutex.lock(io);
         defer queue.mutex.unlock(io);
         while (queue.state == .open) {
+            if (deadline) |end| if (end.durationFromNow(io).raw.nanoseconds <= 0) return error.CompactionDrainTimedOut;
             if (queue.compacting == null and !queue.hasWork(run_id)) return;
-            try queue.condition.wait(io, &queue.mutex);
+            if (comptime builtin.is_test) if (queue.test_sync) |sync| sync.draining.set(io);
+            if (deadline) |end| {
+                queue.condition.waitTimeout(io, &queue.mutex, .{ .deadline = end }) catch |err| switch (err) {
+                    error.Timeout => return error.CompactionDrainTimedOut,
+                    error.Canceled => return error.Canceled,
+                };
+            } else try queue.condition.wait(io, &queue.mutex);
         }
         return error.JournalClosed;
     }
@@ -314,6 +332,7 @@ pub const Queue = struct {
 
     fn run(queue: *Queue) void {
         while (queue.takeBatch()) {
+            if (comptime builtin.is_test) testing.awaitPermission(queue);
             const result = queue.store.writer.writeWithOptions(.{ .context = queue, .run = persist }, .{
                 .partition = queue.batchPartition(),
                 .before_unlock = .{ .context = queue, .run = settleBatch },
@@ -447,7 +466,24 @@ pub const Queue = struct {
         queue.history.appendAssumeCapacity(entry);
     }
 
-    pub const testing = if (@import("builtin").is_test) struct {
+    pub const testing = if (builtin.is_test) struct {
+        pub const Sync = struct { write: Io.Event = .unset, draining: Io.Event = .unset };
+
+        pub fn coordinate(queue: *Queue, sync: *Sync) void {
+            const io = queue.store.writer.io;
+            queue.mutex.lockUncancelable(io);
+            defer queue.mutex.unlock(io);
+            queue.test_sync = sync;
+        }
+
+        fn awaitPermission(queue: *Queue) void {
+            const io = queue.store.writer.io;
+            queue.mutex.lockUncancelable(io);
+            const sync = queue.test_sync;
+            queue.mutex.unlock(io);
+            if (sync) |permit| permit.write.waitUncancelable(io);
+        }
+
         pub fn waitForBatch(queue: *Queue, count: usize) (Io.Cancelable || Io.Timeout.Error)!void {
             const io = queue.store.writer.io;
             const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) }) };
@@ -466,6 +502,8 @@ const Compaction = struct {
     services: native.CompactServices,
     detail: ?*model.ErrorDetail,
     scoped: bool = false,
+    registry: ?*native.ReaderRegistry = null,
+    deadline: ?Io.Clock.Timestamp = null,
     outcome: ?Outcome = null,
     refusal: ?Error = null,
 
@@ -477,13 +515,23 @@ const Compaction = struct {
         };
     }
 
-    fn checkpoint(context: *anyopaque, allocator: Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId, services: native.CompactServices) Error!void {
+    fn checkpoint(context: *anyopaque, allocator: Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId, services: native.CompactServices, registry: *native.ReaderRegistry) policy.Error!void {
         const queue: *Queue = @ptrCast(@alignCast(context));
-        var request: Compaction = .{ .queue = queue, .allocator = allocator, .action = .{ .checkpoint = snapshot }, .owner = owner, .services = services, .detail = null };
+        const deadline = Io.Clock.Timestamp.fromNow(queue.store.writer.io, .{ .clock = .awake, .raw = .fromMilliseconds(queue.options.automatic_drain_timeout_ms) });
+        var request: Compaction = .{
+            .queue = queue,
+            .allocator = allocator,
+            .action = .{ .checkpoint = snapshot },
+            .owner = owner,
+            .services = services,
+            .detail = null,
+            .registry = registry,
+            .deadline = deadline,
+        };
         _ = try request.run();
     }
 
-    fn run(request: *Compaction) Error!Outcome {
+    fn run(request: *Compaction) DrainError!Outcome {
         const queue = request.queue;
         try queue.beginCompaction();
         defer queue.endCompaction();
@@ -491,7 +539,10 @@ const Compaction = struct {
         const id = request.runId();
         const partition = if (store.consensus.run_partitioned) id else null;
         while (true) {
-            try queue.drainRun(id);
+            try queue.drainRun(id, request.deadline);
+            var lease = if (request.registry) |registry| try registry.guardCompaction(id) else null;
+            defer if (lease) |*reader| reader.close();
+            if (lease) |*reader| request.services.readers = reader.readerGuard();
             store.writer.writeWithOptions(.{ .context = request, .run = apply }, .{ .partition = partition }) catch |err| {
                 if (err == error.InvalidStatement) if (request.refusal) |refusal| return refusal;
                 return maintenance.mapWriteError(err);

@@ -17,7 +17,7 @@ pub const Options = struct {
 
 pub const Commit = struct {
     context: *anyopaque,
-    run: *const fn (*anyopaque, std.mem.Allocator, model.CheckpointOptions, model.OwnerId, native.CompactServices) model.JournalError!void,
+    run: *const fn (*anyopaque, std.mem.Allocator, model.CheckpointOptions, model.OwnerId, native.CompactServices, *native.ReaderRegistry) policy.Error!void,
 };
 
 const Target = struct {
@@ -40,18 +40,19 @@ const Target = struct {
         return seq;
     }
 
-    fn commit(context: *const anyopaque, allocator: std.mem.Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId) model.JournalError!void {
+    fn commit(context: *const anyopaque, allocator: std.mem.Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId) policy.Error!void {
         const target: *const Target = @ptrCast(@alignCast(context));
         try target.store.validateCompaction(snapshot, owner);
-        var lease = try target.options.readers.guardCompaction(snapshot.run_id);
-        defer lease.close();
-        const services: native.CompactServices = .{
+        var services: native.CompactServices = .{
             .clock = target.options.clock,
-            .readers = lease.readerGuard(),
+            .readers = .none,
             .digest = target.options.digest,
             .max_events = target.options.policy.options.max_retired_rows,
         };
-        if (target.options.commit) |service| return service.run(service.context, allocator, snapshot, owner, services);
+        if (target.options.commit) |service| return service.run(service.context, allocator, snapshot, owner, services, target.options.readers);
+        var lease = try target.options.readers.guardCompaction(snapshot.run_id);
+        defer lease.close();
+        services.readers = lease.readerGuard();
         maintenance.checkpointAndCompact(target.store.writer, null, snapshot, owner, target.store.consensus, try target.store.timestamp(services.clock), target.store.retirement(allocator, services)) catch |err| return maintenance.mapWriteError(err);
     }
 };

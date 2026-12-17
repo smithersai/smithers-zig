@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const capture_ceiling_ms = 30_000;
 
-pub const Error = model.JournalError || error{ CaptureTimedOut, CaptureUnavailable };
+pub const Error = model.JournalError || error{ CaptureTimedOut, CaptureUnavailable, CompactionDrainTimedOut };
 
 pub const Capture = struct {
     context: ?*anyopaque,
@@ -42,7 +42,7 @@ pub const Target = struct {
     io: Io,
     count: *const fn (*const anyopaque, model.RunId) model.JournalError!u64,
     candidate: *const fn (*const anyopaque, model.RunId, u32) model.JournalError!?model.Seq,
-    commit: *const fn (*const anyopaque, Allocator, model.CheckpointOptions, model.OwnerId) model.JournalError!void,
+    commit: *const fn (*const anyopaque, Allocator, model.CheckpointOptions, model.OwnerId) Error!void,
 };
 
 /// Keep one policy per journal service. The host joins its writers before

@@ -65,9 +65,13 @@ pub fn run(base: native.Store, allocator: Allocator) !void {
     try testing.expectEqualStrings("recovered", recovered.entries[0].event_type);
     try coldProducerFloor(base, store, allocator);
     try compactDrainsRun(base, store, allocator);
-    try compactInsideWriter(base, store, allocator, "lossy-compact-rolled-back", true);
-    try compactInsideWriter(base, store, allocator, "lossy-compact-committed", false);
-    try compactAutomatically(base, store, allocator);
+    try compactInsideWriter(base, store, allocator, "lossy-compact-rolled-back", .rollback);
+    try compactInsideWriter(base, store, allocator, "lossy-compact-parent-rollback", .rollback_savepoint);
+    try compactInsideWriter(base, store, allocator, "lossy-compact-committed", .commit);
+    try compactAutomatically(base, store, allocator, "lossy-compact-automatic", .complete);
+    try compactAutomatically(base, store, allocator, "lossy-compact-drain-timeout", .timeout);
+    try compactAutomatically(base, store, allocator, "lossy-compact-drain-cancel", .cancel);
+    try compactAutomatically(base, store, allocator, "lossy-compact-drain-close", .close);
     try reportExternalCompaction(base, store, allocator);
     try dropOldest(store, allocator);
     try rollbackBatch(store, allocator);
@@ -177,8 +181,9 @@ fn compactDrainsRun(base: native.Store, store: native.Store, allocator: Allocato
     try testing.expectEqual(19, entries.entries[0].source_seq);
 }
 
-fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, rollback: bool) !void {
+fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, stop: enum { commit, rollback, rollback_savepoint }) !void {
     const owner: model.OwnerId = .{ .host_id = "host", .pid = 42, .nonce = "lease" };
+    const rollback = stop != .commit;
     const Harness = struct {
         queue: *native.LossyQueue,
         allocator: Allocator,
@@ -214,6 +219,12 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
             const queued = state.queue.emitLossyInTransaction(tx, state.allocator, after) catch |err| return asDatabase(err);
             if (queued != .accepted or queued.accepted.seq != 6) return error.InvalidTransaction;
         }
+
+        fn parent(context: ?*anyopaque, tx: *Tx) Error!void {
+            if (tx.savepoint(.{ .context = context, .run = stage })) |_| {
+                return error.InvalidTransaction;
+            } else |err| if (err != error.Canceled) return err;
+        }
     };
     var observed: Observation = .{};
     var queue = try native.LossyQueue.init(allocator, store, services, .{
@@ -238,8 +249,9 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
     }
     var checkpoint = try base.checkpoint(allocator, .{ .run_id = run_id, .seq = 3, .state_json = "{}" }, owner, services.clock, null);
     defer checkpoint.deinit();
-    const result = store.writer.writeWithOptions(.{ .context = &state, .run = Harness.stage }, .{ .partition = run_id });
-    if (rollback) try testing.expectError(error.Canceled, result) else try result;
+    const body: database.Body = .{ .context = &state, .run = if (stop == .rollback_savepoint) Harness.parent else Harness.stage };
+    const result = store.writer.writeWithOptions(body, .{ .partition = run_id });
+    if (stop == .rollback) try testing.expectError(error.Canceled, result) else try result;
     try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
     var latest = (try store.latestCheckpoint(allocator, run_id)) orelse return error.MissingCheckpoint;
     defer latest.deinit();
@@ -253,74 +265,142 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
     }
 }
 
-fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allocator) !void {
-    const run_id = "lossy-compact-automatic";
+fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, completion: enum { complete, timeout, cancel, close }) !void {
     const owner: model.OwnerId = .{ .host_id = "host", .pid = 42, .nonce = "lease" };
     const Harness = struct {
         coordinated: native.Store,
         queue: *native.LossyQueue,
         allocator: Allocator,
-        failures: usize = 0,
+        run_id: model.RunId,
+        captures: usize = 0,
+        failure: ?journal.CompactionPolicyError = null,
 
-        fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
-            _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('lossy-compact-automatic','host',42,'lease')", &.{}, null);
+        fn seed(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            _ = try tx.execute(database.bindSql("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES (?1,'host',42,'lease')", tx.writer.client.dialect), &.{.{ .text = state.run_id }}, null);
+        }
+
+        fn trigger(state: *@This()) Error!void {
+            try state.coordinated.writer.writeWithOptions(.{ .context = state, .run = commitTrigger }, .{ .partition = state.run_id });
+            try state.coordinated.writer.io.checkCancel();
         }
 
         fn commitTrigger(context: ?*anyopaque, tx: *Tx) Error!void {
             const state: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
             var row = event("queued before automatic capture", 11);
-            row.run_id = run_id;
+            row.run_id = state.run_id;
             const receipt = state.queue.emitLossyInTransaction(tx, state.allocator, row) catch |err| return asDatabase(err);
-            if (receipt != .accepted or receipt.accepted.seq != 1) return error.InvalidTransaction;
+            if (receipt != .accepted or receipt.accepted.seq != 2) return error.InvalidTransaction;
             native.LossyQueue.testing.waitForBatch(state.queue, 1) catch |err| return if (err == error.Canceled) error.Canceled else error.Busy;
             row.source_seq = 12;
             row.event_type = "automatic capture trigger";
-            _ = state.coordinated.appendInTransaction(tx, state.allocator, row, .{ .owned = owner }, services) catch |err| return asDatabase(err);
+            const durable = state.coordinated.appendInTransaction(tx, state.allocator, row, .{ .owned = owner }, services) catch |err| return asDatabase(err);
+            if (durable != .accepted or durable.accepted.seq != 5) return error.InvalidTransaction;
         }
 
-        fn capture(_: ?*anyopaque, _: Allocator, _: std.Io, _: model.RunId, _: model.Seq, _: std.Io.Clock.Timestamp) journal.CompactionPolicyError![]const u8 {
+        fn capture(context: ?*anyopaque, _: Allocator, _: std.Io, id_read: model.RunId, seq: model.Seq, _: std.Io.Clock.Timestamp) journal.CompactionPolicyError![]const u8 {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidEvent));
+            if (!std.mem.eql(u8, state.run_id, id_read) or seq != 5) return error.CheckpointInvalid;
+            state.captures += 1;
             return "{\"automatic\":true}";
         }
 
-        fn failed(context: ?*anyopaque, _: journal.CompactionPolicyError) void {
+        fn failed(context: ?*anyopaque, err: journal.CompactionPolicyError) void {
             const state: *@This() = @ptrCast(@alignCast(context orelse return));
-            state.failures += 1;
+            state.failure = err;
         }
     };
-    var registry = try native.ReaderRegistry.init(allocator, store.writer.io, 4);
+    const io = store.writer.io;
+    var registry = try native.ReaderRegistry.init(allocator, io, 4);
     defer registry.deinit() catch |err| std.log.err("automatic compaction fixture reader cleanup failed: {t}", .{err});
     var fixture: Harness = undefined;
     var policy = try journal.CompactionPolicy.init(allocator, .{
-        .entry_threshold = 2,
-        .capture = .{ .context = null, .run = Harness.capture },
+        .entry_threshold = 3,
+        .capture = .{ .context = &fixture, .run = Harness.capture },
         .observer = .{ .context = &fixture, .failure = Harness.failed },
     });
     defer policy.deinit();
     var configured = store;
     configured.compaction = .{ .policy = &policy, .readers = &registry, .clock = services.clock, .digest = .standard };
     var observed: Observation = .{};
-    var queue = try native.LossyQueue.init(allocator, configured, services, .{ .observer = .{ .context = &observed, .lost = Observation.report } });
+    var sync: native.LossyQueue.testing.Sync = .{};
+    var queue = try native.LossyQueue.init(allocator, configured, services, .{
+        .observer = .{ .context = &observed, .lost = Observation.report },
+        .automatic_drain_timeout_ms = if (completion == .timeout) 500 else 5_000,
+    });
     defer queue.deinit() catch |err| std.log.err("automatic compaction fixture cleanup failed: {t}", .{err});
-    fixture = .{ .coordinated = queue.coordinatedStore(), .queue = &queue, .allocator = allocator };
+    fixture = .{ .coordinated = queue.coordinatedStore(), .queue = &queue, .allocator = allocator, .run_id = run_id };
     try queue.start();
     defer if (queue.close()) |loss| std.log.warn("automatic compaction fixture closed with {d} losses", .{loss.count});
-    try store.writer.write(.{ .context = null, .run = Harness.seed });
+    defer sync.write.set(io);
+    try store.writer.write(.{ .context = &fixture, .run = Harness.seed });
 
     var row = event("prime allocation", 0);
     row.run_id = run_id;
-    _ = try queue.emitLossy(allocator, row);
+    for (0..2) |sequence| {
+        row.source_seq = sequence;
+        _ = try queue.emitLossy(allocator, row);
+    }
     try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
-    for (1..4) |sequence| {
+    for (2..5) |sequence| {
         row.source_seq = sequence;
         _ = try base.append(allocator, row, .unfenced, services);
     }
-    try store.writer.writeWithOptions(.{ .context = &fixture, .run = Harness.commitTrigger }, .{ .partition = run_id });
+    native.LossyQueue.testing.coordinate(&queue, &sync);
+    var trigger = try io.concurrent(Harness.trigger, .{&fixture});
+    defer {
+        sync.write.set(io);
+        _ = trigger.cancel(io) catch |err| if (err != error.Canceled) std.log.err("automatic compaction fixture writer failed: {t}", .{err});
+    }
+    try sync.draining.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    var lease = try registry.guardCompaction(run_id);
+    lease.close();
+    try testing.expectEqual(@as(?model.Checkpoint, null), try base.latestCheckpoint(allocator, run_id));
+    switch (completion) {
+        .complete => {
+            sync.write.set(io);
+            try trigger.await(io);
+        },
+        .timeout => {
+            try trigger.await(io);
+            sync.write.set(io);
+        },
+        .cancel => {
+            try testing.expectError(error.Canceled, trigger.cancel(io));
+            sync.write.set(io);
+        },
+        .close => {
+            var closing = try io.concurrent(native.LossyQueue.close, .{&queue});
+            defer {
+                sync.write.set(io);
+                _ = closing.await(io);
+            }
+            try trigger.await(io);
+            sync.write.set(io);
+            try testing.expectEqual(@as(?native.LossyLoss, null), closing.await(io));
+        },
+    }
+    const failure: ?journal.CompactionPolicyError = switch (completion) {
+        .timeout => error.CompactionDrainTimedOut,
+        .close => error.JournalClosed,
+        .complete, .cancel => null,
+    };
+    try testing.expectEqual(failure, fixture.failure);
     try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
-    try testing.expectEqual(0, fixture.failures);
-    var latest = (try base.latestCheckpoint(allocator, run_id)) orelse return error.MissingCheckpoint;
-    defer latest.deinit();
-    try testing.expect(latest.compacted_at_ms != null);
-    try testing.expectEqualStrings("{\"automatic\":true}", latest.state_json);
+    try testing.expectEqual(1, fixture.captures);
+    if (try base.latestCheckpoint(allocator, run_id)) |checkpoint| {
+        var latest = checkpoint;
+        defer latest.deinit();
+        try testing.expect(completion == .complete);
+        try testing.expectEqual(5, latest.seq);
+        try testing.expect(latest.compacted_at_ms != null);
+        try testing.expectEqualStrings("{\"automatic\":true}", latest.state_json);
+    } else try testing.expect(completion != .complete);
+    var remaining = try base.entries(allocator, .{ .run_id = run_id, .after = 4, .limit = 3 }, null);
+    defer remaining.deinit();
+    try testing.expectEqual(2, remaining.entries.len);
+    try testing.expectEqual(12, remaining.entries[0].source_seq);
+    try testing.expectEqual(11, remaining.entries[1].source_seq);
     row.source_seq = 11;
     row.event_type = "queued before automatic capture";
     const saved = try base.append(allocator, row, .unfenced, services);
