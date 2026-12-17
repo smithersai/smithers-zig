@@ -11,6 +11,10 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [debug, release-safe]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,8 +31,10 @@ jobs:
           tar --extract --file "$archive" --directory "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Static checks, tests and native SQLite
+        if: matrix.checks == 'debug'
         run: zig build check test test-fuzz test-sqlite test-cli -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
       - name: Install PostgreSQL 18
+        if: matrix.checks == 'debug'
         shell: bash
         run: |
           set -euo pipefail
@@ -38,6 +44,7 @@ jobs:
           printf '%s\n' 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf >/dev/null
           sudo apt-get install -y -qq --no-install-recommends postgresql-18
       - name: Native PostgreSQL transaction tests
+        if: matrix.checks == 'debug'
         shell: bash
         run: |
           set -euo pipefail
@@ -58,6 +65,7 @@ jobs:
           zig build test-postgres -Dpostgres-library=/lib/x86_64-linux-gnu/libpq.so.5 \
             -Dpostgres-fixture-socket="$fixture/socket" -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
       - name: Run Code Mode and installed sandbox workflows
+        if: matrix.checks == 'debug'
         shell: bash
         run: |
           set -euo pipefail
@@ -73,7 +81,8 @@ jobs:
           fi
           zig build test-codemode test-cli-sandbox -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 \
             -Dcodemode-zig-root="$RUNNER_TEMP/zig-x86_64-linux-0.17.1" -Dcodemode-bubblewrap=/usr/bin/bwrap -j3 --summary all
-      - name: Coverage-guided journal fuzzing
+      - name: Coverage-guided fuzzing
+        if: matrix.checks == 'debug'
         shell: bash
         run: |
           set -euo pipefail
@@ -95,6 +104,8 @@ jobs:
           tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/lean-4.35.0-linux/bin" >> "$GITHUB_PATH"
       - name: Lean kernel audit and native differential checks
+        if: matrix.checks == 'debug'
         run: zig build verify-lean --summary all
       - name: ReleaseSafe tests
+        if: matrix.checks == 'release-safe'
         run: zig build test test-fuzz test-sqlite verify-lean -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 -Doptimize=ReleaseSafe -j2 --summary all
