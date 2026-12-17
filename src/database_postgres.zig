@@ -97,7 +97,14 @@ pub const Connection = struct {
     const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute };
 
     pub fn open(library: *const Library, allocator: Allocator, io: Io, wait: Wait, options: Options) Error!Connection {
+        return openWithin(library, allocator, io, wait, options, null);
+    }
+
+    /// Applies an optional absolute awake-clock deadline to connection and
+    /// initial schema verification. Standalone queries keep their own budget.
+    pub fn openWithin(library: *const Library, allocator: Allocator, io: Io, wait: Wait, options: Options, limit: ?Io.Timestamp) Error!Connection {
         try io.checkCancel();
+        if (limit) |at| check(io, .{ .clock = .awake, .raw = at }) catch |err| return mapWire(err);
         if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedBackend;
         if (comptime !builtin.link_libc) return error.UnsupportedBackend;
         // libpq interprets an explicit empty service as a service name. Refuse
@@ -123,17 +130,17 @@ pub const Connection = struct {
         errdefer connection.quarantine();
         const handle = connection.handle orelse return error.DatabaseIo;
         _ = library.api.PQsetNoticeReceiver(handle, discardNotice, null);
-        connection.connect(io, handle, expiration(io, options.connect_timeout_ms)) catch |err| {
+        connection.connect(io, handle, capExpiration(io, options.connect_timeout_ms, limit)) catch |err| {
             if (err != error.Canceled) database.metrics.Sink.emit(connection.metrics_sink, io, .login_failure);
             return err;
         };
         if (library.api.PQsetnonblocking(handle, 1) != 0) return error.DatabaseIo;
 
         var found = false;
-        _ = try connection.exchange(allocator, io, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", &.{.{ .text = schema }}, .{
+        _ = try connection.exchangeWithin(allocator, io, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", &.{.{ .text = schema }}, .{
             .context = &found,
             .row = foundSchema,
-        }, .ordinary);
+        }, .opening, limit);
         if (!found) return error.Schema;
         return connection;
     }
@@ -153,6 +160,38 @@ pub const Connection = struct {
         const status = connection.state() catch return false;
         return status == .idle;
     }
+
+    /// Checks the nonblocking socket before an idle session is handed out.
+    pub fn checkIdle(connection: *Connection) bool {
+        if (!connection.reusable()) return false;
+        const handle = connection.handle orelse return false;
+        if (!IdleInput.healthy(&connection.library.api, handle)) {
+            connection.quarantine();
+            return false;
+        }
+        return connection.reusable();
+    }
+
+    const IdleInput = struct {
+        api: *const native.Api,
+        terminated: bool = false,
+
+        fn healthy(api: *const native.Api, handle: *native.Handle) bool {
+            var input: IdleInput = .{ .api = api };
+            _ = api.PQsetNoticeReceiver(handle, report, &input);
+            defer _ = api.PQsetNoticeReceiver(handle, discardNotice, null);
+            if (api.PQconsumeInput(handle) != 1) return false;
+            // libpq reports an idle backend's fatal response as a notice.
+            // PQisBusy parses buffered messages without waiting for data.
+            return api.PQisBusy(handle) == 0 and !input.terminated;
+        }
+
+        fn report(context: ?*anyopaque, result: *const native.Result) callconv(.c) void {
+            const input: *IdleInput = @ptrCast(@alignCast(context orelse return));
+            const severity = std.mem.span(input.api.PQresultErrorField(result, 'V') orelse return);
+            if (std.mem.eql(u8, severity, "FATAL") or std.mem.eql(u8, severity, "PANIC")) input.terminated = true;
+        }
+    };
 
     fn connect(connection: *Connection, io: Io, handle: *native.Handle, deadline: Io.Clock.Timestamp) Error!void {
         var interest: Interest = .write;
@@ -293,12 +332,16 @@ pub const Connection = struct {
     }
 
     fn exchange(connection: *Connection, allocator: Allocator, io: Io, sql: []const u8, args: []const database.Value, sink: ?database.RowSink, phase: Phase) Error!Outcome {
+        return connection.exchangeWithin(allocator, io, sql, args, sink, phase, null);
+    }
+
+    fn exchangeWithin(connection: *Connection, allocator: Allocator, io: Io, sql: []const u8, args: []const database.Value, sink: ?database.RowSink, phase: Phase, limit: ?Io.Timestamp) Error!Outcome {
         const handle = connection.handle orelse return error.DatabaseIo;
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const bound = try codec.Bindings.make(arena.allocator(), sql, args);
         const milliseconds = if (phase == .rollback) connection.cancellation_timeout_ms else connection.statement_timeout_ms;
-        const deadline = expiration(io, milliseconds);
+        const deadline = capExpiration(io, milliseconds, limit);
         check(io, deadline) catch |err| return mapWire(err);
         const api = &connection.library.api;
         if (api.PQsendQueryParams(handle, bound.sql.ptr, @intCast(args.len), bound.types.ptr, bound.values.ptr, bound.lengths.ptr, bound.formats.ptr, 0) != 1 or
@@ -462,7 +505,7 @@ fn startTcp(library: *const Library, allocator: Allocator, options: Options, tcp
     return library.api.PQconnectStartParams(&keys, &values, 0) orelse error.DatabaseIo;
 }
 
-const Phase = enum { ordinary, writer_lock, commit, rollback };
+const Phase = enum { opening, ordinary, writer_lock, commit, rollback };
 const Outcome = struct { affected: u64 = 0, command: enum { commit, rollback, other } = .other };
 const Query = struct {
     server_lock_timeout: bool = false,
@@ -550,6 +593,12 @@ fn check(io: Io, deadline: Io.Clock.Timestamp) WaitError!void {
 
 fn expiration(io: Io, milliseconds: u32) Io.Clock.Timestamp {
     return .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(milliseconds) });
+}
+
+fn capExpiration(io: Io, milliseconds: u32, limit: ?Io.Timestamp) Io.Clock.Timestamp {
+    const natural = expiration(io, milliseconds);
+    if (limit) |cutoff| if (cutoff.nanoseconds < natural.raw.nanoseconds) return .{ .clock = .awake, .raw = cutoff };
+    return natural;
 }
 
 fn mapWire(err: WireError) Error {

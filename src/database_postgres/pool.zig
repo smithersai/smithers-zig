@@ -5,11 +5,12 @@ const postgres = @import("../database_postgres.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-pub const Error = database.DatabaseError || error{PoolClosed};
+pub const Error = database.DatabaseError || error{ PoolClosed, AcquisitionTimedOut };
 
 pub const Connector = struct {
     context: *const anyopaque,
-    open: *const fn (*const anyopaque, Allocator, Io) database.DatabaseError!postgres.Connection,
+    /// The optional timestamp caps acquisition on the awake clock.
+    open: *const fn (*const anyopaque, Allocator, Io, ?Io.Timestamp) database.DatabaseError!postgres.Connection,
     read_only: bool = false,
 };
 
@@ -22,9 +23,9 @@ pub const Configuration = struct {
         return .{ .context = config, .open = open, .read_only = config.options.read_only };
     }
 
-    fn open(context: *const anyopaque, allocator: Allocator, io: Io) database.DatabaseError!postgres.Connection {
+    fn open(context: *const anyopaque, allocator: Allocator, io: Io, limit: ?Io.Timestamp) database.DatabaseError!postgres.Connection {
         const config: *const Configuration = @ptrCast(@alignCast(context));
-        return postgres.Connection.open(config.library, allocator, io, config.wait, config.options);
+        return postgres.Connection.openWithin(config.library, allocator, io, config.wait, config.options, limit);
     }
 };
 
@@ -36,6 +37,7 @@ pub const Options = struct {
     /// Retire an expired session when its current lease ends. Zero permits
     /// one lease for each newly opened session.
     session_lifetime_ms: ?u32 = null,
+    acquisition_timeout_ms: ?u32 = null,
     warning_after_ms: u32 = 10_000,
     metrics_sink: ?database.metrics.Sink = null,
     /// Called once while capacity is exhausted. The observer must return
@@ -62,6 +64,8 @@ pub const Pool = struct {
     retirement: ?Io.Future(void) = null,
 
     const Slot = struct {
+        pool: ?*Pool = null,
+        use: Io.Mutex = .init,
         connection: ?postgres.Connection = null,
         state: enum { free, leased, returning } = .free,
         generation: u64 = 0,
@@ -80,22 +84,30 @@ pub const Pool = struct {
         const io = pool.io;
         try io.checkCancel();
         const started = Io.Clock.awake.now(io);
-        var lease = try pool.reserve(started);
+        const limit = if (pool.options.acquisition_timeout_ms) |ms| started.addDuration(.fromMilliseconds(ms)) else null;
+        var lease = try pool.reserve(started, limit);
         errdefer lease.release();
         const slot = &pool.slots[lease.index];
-        if (slot.idle_until) |deadline| if (due(deadline, Io.Clock.awake.now(io))) {
-            if (slot.connection) |*connection| connection.close();
-            slot.connection = null;
-        };
+        if (slot.connection) |*connection| {
+            const expired = if (slot.idle_until) |deadline| due(deadline, Io.Clock.awake.now(io)) else false;
+            if (expired or !connection.checkIdle()) {
+                connection.close();
+                slot.connection = null;
+            }
+        }
         slot.idle_until = null;
         if (slot.connection == null) {
-            var connection = try pool.connector.open(pool.connector.context, pool.allocator, io);
+            var connection = pool.connector.open(pool.connector.context, pool.allocator, io, limit) catch |err| {
+                if (err != error.Canceled) try checkDeadline(io, limit);
+                return err;
+            };
             errdefer connection.close();
             if (connection.read_only != pool.connector.read_only) return error.InvalidTransaction;
             slot.connection = connection;
             slot.opened = Io.Clock.awake.now(io);
         }
         try io.checkCancel();
+        try checkDeadline(io, limit);
         database.metrics.Sink.emit(pool.options.metrics_sink, io, .{ .connection_wait = started.durationTo(Io.Clock.awake.now(io)) });
         return lease;
     }
@@ -128,7 +140,7 @@ pub const Pool = struct {
         const pool: *Pool = @ptrCast(@alignCast(context));
         if (io.vtable != pool.io.vtable or io.userdata != pool.io.userdata) return error.InvalidTransaction;
         var lease = pool.acquire() catch |err| switch (err) {
-            error.PoolClosed => return error.DatabaseIo,
+            error.PoolClosed, error.AcquisitionTimedOut => return error.DatabaseIo,
             else => |cause| return cause,
         };
         errdefer lease.release();
@@ -144,11 +156,12 @@ pub const Pool = struct {
         lease.returnSlot(discard);
     }
 
-    fn reserve(pool: *Pool, started: Io.Timestamp) Error!Lease {
+    fn reserve(pool: *Pool, started: Io.Timestamp, limit: ?Io.Timestamp) Error!Lease {
         const io = pool.io;
         try pool.mutex.lock(io);
         defer pool.mutex.unlock(io);
         if (pool.state != .open) return error.PoolClosed;
+        try checkDeadline(io, limit);
         if (pool.retirement == null and ((pool.options.idle_timeout_ms orelse 0) != 0 or (pool.options.session_lifetime_ms orelse 0) != 0)) {
             pool.retirement = io.concurrent(retireIdle, .{pool}) catch return error.DatabaseIo;
         }
@@ -158,27 +171,34 @@ pub const Pool = struct {
             if (pool.state == .closing) pool.changed.broadcast(io);
         }
         var warning = pool.options.observer;
+        const warn_at = started.addDuration(.fromMilliseconds(pool.options.warning_after_ms));
         while (pool.state == .open) {
+            try checkDeadline(io, limit);
             if (pool.available()) |index| {
                 const slot = &pool.slots[index];
                 slot.generation = std.math.add(u64, slot.generation, 1) catch return error.InvalidTransaction;
+                if (slot.pool == null) slot.pool = pool;
                 slot.state = .leased;
                 pool.borrowed += 1;
                 return .{ .pool = pool, .index = index, .generation = slot.generation };
             }
+            var wake = limit;
             if (warning) |observer| {
-                const at: Io.Clock.Timestamp = .{
-                    .raw = started.addDuration(.fromMilliseconds(pool.options.warning_after_ms)),
-                    .clock = .awake,
-                };
-                pool.changed.waitTimeout(io, &pool.mutex, .{ .deadline = at }) catch |err| switch (err) {
+                const now = Io.Clock.awake.now(io);
+                if (due(warn_at, now)) {
+                    pool.mutex.unlock(io);
+                    observer.waiting(observer.context, started.durationTo(now));
+                    pool.mutex.lockUncancelable(io);
+                    warning = null;
+                    try io.checkCancel();
+                    continue;
+                }
+                if (wake == null or due(warn_at, wake.?)) wake = warn_at;
+            }
+            if (wake) |at| {
+                pool.changed.waitTimeout(io, &pool.mutex, .{ .deadline = .{ .raw = at, .clock = .awake } }) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
-                    error.Timeout => {
-                        pool.mutex.unlock(io);
-                        observer.waiting(observer.context, started.durationTo(Io.Clock.awake.now(io)));
-                        pool.mutex.lockUncancelable(io);
-                        warning = null;
-                    },
+                    error.Timeout => continue,
                 };
             } else try pool.changed.wait(io, &pool.mutex);
         }
@@ -197,6 +217,10 @@ pub const Pool = struct {
 
     fn due(deadline: Io.Timestamp, now: Io.Timestamp) bool {
         return deadline.nanoseconds <= now.nanoseconds;
+    }
+
+    fn checkDeadline(io: Io, limit: ?Io.Timestamp) Error!void {
+        if (limit) |deadline| if (due(deadline, Io.Clock.awake.now(io))) return error.AcquisitionTimedOut;
     }
 
     fn idleDeadline(pool: *const Pool, slot: *const Slot, now: Io.Timestamp) ?Io.Timestamp {
@@ -281,14 +305,33 @@ pub const Lease = struct {
     index: usize,
     generation: u64,
 
-    /// The caller finishes all statements or transactions before releasing.
+    /// The caller keeps the pool alive through every use of the client.
+    /// A client retained after lease release cannot start another statement.
     pub fn client(lease: *const Lease) database.DatabaseError!database.SqlClient {
         const pool = lease.pool;
         try pool.mutex.lock(pool.io);
         defer pool.mutex.unlock(pool.io);
         const slot = lease.current() orelse return error.InvalidTransaction;
         const connection = if (slot.connection) |*value| value else return error.DatabaseIo;
-        return connection.service();
+        var client_service = connection.service();
+        client_service.use_guard = .{ .context = slot, .generation = lease.generation, .enter = enter, .leave = leave };
+        return client_service;
+    }
+
+    fn enter(context: *anyopaque, generation: u64, io: Io) database.DatabaseError!void {
+        const slot: *Pool.Slot = @ptrCast(@alignCast(context));
+        const pool = slot.pool orelse return error.InvalidTransaction;
+        if (io.vtable != pool.io.vtable or io.userdata != pool.io.userdata) return error.InvalidTransaction;
+        try slot.use.lock(io);
+        errdefer slot.use.unlock(io);
+        try pool.mutex.lock(io);
+        defer pool.mutex.unlock(io);
+        if (slot.state != .leased or slot.generation != generation) return error.InvalidTransaction;
+    }
+
+    fn leave(context: *anyopaque, io: Io) void {
+        const slot: *Pool.Slot = @ptrCast(@alignCast(context));
+        slot.use.unlock(io);
     }
 
     pub fn release(lease: *Lease) void {
@@ -298,8 +341,12 @@ pub const Lease = struct {
     fn returnSlot(lease: *Lease, discard: bool) void {
         const pool = lease.pool;
         const io = pool.io;
+        if (lease.index >= pool.slots.len) return;
+        const reserved = &pool.slots[lease.index];
+        reserved.use.lockUncancelable(io);
         pool.mutex.lockUncancelable(io);
         const slot = lease.current() orelse {
+            reserved.use.unlock(io);
             pool.mutex.unlock(io);
             return;
         };
@@ -318,6 +365,7 @@ pub const Lease = struct {
         defer pool.mutex.unlock(io);
         slot.idle_until = if (slot.connection != null) deadline else null;
         slot.state = .free;
+        reserved.use.unlock(io);
         pool.borrowed -= 1;
         pool.changed.broadcast(io);
     }

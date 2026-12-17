@@ -60,6 +60,15 @@ pub const SqlClient = struct {
     dialect: Dialect,
     read_only: bool = false,
     metrics_sink: ?metrics.Sink = null,
+    use_guard: ?UseGuard = null,
+
+    /// A borrowed driver may fence every call against its live reservation.
+    pub const UseGuard = struct {
+        context: *anyopaque,
+        generation: u64,
+        enter: *const fn (*anyopaque, u64, std.Io) DatabaseError!void,
+        leave: *const fn (*anyopaque, std.Io) void,
+    };
 
     pub const VTable = struct {
         control: *const fn (*anyopaque, std.Io, Command) DatabaseError!void,
@@ -80,6 +89,8 @@ pub const SqlClient = struct {
         };
         if ((command == .begin_partition or command == .write_scope) and client.read_only) return error.UnsupportedBackend;
         if (selected) |partition| try validatePartition(partition);
+        if (client.use_guard) |guard| try guard.enter(guard.context, guard.generation, io);
+        defer if (client.use_guard) |guard| guard.leave(guard.context, io);
         return client.vtable.control(client.context, io, command);
     }
 
@@ -91,6 +102,8 @@ pub const SqlClient = struct {
         args: []const Value,
         sink: ?RowSink,
     ) DatabaseError!u64 {
+        if (client.use_guard) |guard| try guard.enter(guard.context, guard.generation, io);
+        defer if (client.use_guard) |guard| guard.leave(guard.context, io);
         return client.vtable.execute(client.context, allocator, io, sql, args, sink);
     }
 };
