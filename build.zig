@@ -115,6 +115,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(cli);
+    addNpmPackage(b, cli, target);
     if (sqlite_library) |path| {
         const test_cli = b.step("test-cli", "Run the installed CLI against disposable databases and loopback services");
         const executable: std.Build.LazyPath = .{ .relative = .{
@@ -157,7 +158,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&tests.step);
     check.dependOn(ffi_checks.compile);
     check.dependOn(&cli.step);
-    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi") }, .check = true }).step);
+    check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi"), b.path("npm") }, .check = true }).step);
     const test_fuzz = b.step("test-fuzz", "Replay test seeds or run the native coverage-guided fuzzers");
     const partition_locks = b.createModule(.{ .root_source_file = b.path("src/database/partition_locks.zig"), .target = target, .optimize = optimize });
     const suites = [_]struct { name: []const u8, file: []const u8 }{
@@ -183,6 +184,75 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&fuzz.step);
         test_fuzz.dependOn(&b.addRunArtifact(fuzz).step);
     }
+}
+
+fn addNpmPackage(b: *std.Build, cli: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    const platform = switch (target.result.os.tag) {
+        .linux => "linux",
+        .macos => "darwin",
+        else => return,
+    };
+    const cpu = switch (target.result.cpu.arch) {
+        .x86_64 => "x64",
+        .aarch64 => "arm64",
+        else => return,
+    };
+    const version = @import("build.zig.zon").version;
+    const root = "npm/smthrs";
+    const executables = "./smthrs.mjs";
+    const files = b.addWriteFiles();
+    const manifest = std.json.Stringify.valueAlloc(b.allocator, .{
+        .name = "smthrs",
+        .version = version,
+        .private = true,
+        .description = "Migration notice and native CLI for the Smithers Zig experiment",
+        .license = "MIT",
+        .type = "module",
+        .sideEffects = true,
+        .os = .{platform},
+        .cpu = .{cpu},
+        .engines = .{ .node = ">=22.19.0" },
+        .bin = .{ .smthrs = executables, .smithers = executables },
+        .exports = .{ .@"." = .{
+            .import = .{ .types = "./index.d.ts", .default = "./index.mjs" },
+            .require = .{ .types = "./index.d.cts", .default = "./index.cjs" },
+        } },
+        .files = .{ "bin", "index.cjs", "index.mjs", "index.d.ts", "index.d.cts", "notice.wasm", "smthrs.mjs" },
+    }, .{ .whitespace = .indent_2 }) catch @panic("out of memory building the npm manifest");
+    const package = b.addSystemCommand(&.{ "npm", "pack", "--offline", "--ignore-scripts", "--pack-destination" });
+    package.addFileArg2(.{ .relative = .{ .base = .install_prefix, .sub_path = "npm" } }, .{ .make_absolute = true });
+    package.addFileArg2(.{ .relative = .{ .base = .install_prefix, .sub_path = root } }, .{ .make_absolute = true });
+    package.step.dependOn(&b.addInstallFileWithDir(files.add("package.json", manifest), .prefix, root ++ "/package.json").step);
+    for ([_][]const u8{ "index.cjs", "index.mjs", "index.d.ts", "smthrs.mjs" }) |file| {
+        package.step.dependOn(&b.addInstallFileWithDir(b.path(b.fmt("npm/{s}", .{file})), .prefix, b.fmt("{s}/{s}", .{ root, file })).step);
+    }
+    package.step.dependOn(&b.addInstallFileWithDir(b.path("npm/index.d.ts"), .prefix, root ++ "/index.d.cts").step);
+    package.step.dependOn(&b.addInstallFileWithDir(b.path("LICENSE"), .prefix, root ++ "/LICENSE").step);
+    package.step.dependOn(&b.addInstallArtifact(cli, .{ .dest_dir = .{ .override = .{ .custom = root ++ "/bin" } } }).step);
+
+    const wasm = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const deprecation = b.createModule(.{ .root_source_file = b.path("src/deprecation.zig"), .target = wasm, .optimize = .ReleaseSmall });
+    const notice = b.addExecutable(.{
+        .name = "notice",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("npm/migration_notice.zig"),
+            .target = wasm,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "deprecation", .module = deprecation }},
+        }),
+    });
+    notice.entry = .disabled;
+    notice.rdynamic = true;
+    notice.export_memory = true;
+    package.step.dependOn(&b.addInstallArtifact(notice, .{ .dest_dir = .{ .override = .{ .custom = root } } }).step);
+    b.step("package-npm", "Pack the local Smithers migration notice and native CLI").dependOn(&package.step);
+
+    const smoke = b.addSystemCommand(&.{"node"});
+    smoke.addFileArg(b.path("test/npm_install.mjs"));
+    smoke.addFileArg2(.{ .relative = .{ .base = .install_prefix, .sub_path = b.fmt("npm/smthrs-{s}.tgz", .{version}) } }, .{ .make_absolute = true });
+    smoke.addArg(version);
+    smoke.step.dependOn(&package.step);
+    b.step("test-npm", "Verify both npm import conditions and execute the packed CLI aliases").dependOn(&smoke.step);
 }
 
 fn addCliTest(b: *std.Build, step: *std.Build.Step, executable: std.Build.LazyPath, sqlite_library: []const u8, script: []const u8, extra: []const []const u8) void {

@@ -31,6 +31,8 @@ The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fix
 
 Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
 
+On Linux or macOS, `zig build package-npm` builds the local `smthrs` experiment tarball under `zig-out/npm/`. It includes the compiled migration notice and the platform's native CLI. Run `zig build test-npm` with Node 22.19 or later to test both module formats and both command aliases using an offline install.
+
 CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. The pinned memory search migration uses the `pg_c_utf8` collation available in PostgreSQL 17 and later.
 
 ## Target inspection
