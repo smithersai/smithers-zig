@@ -156,10 +156,19 @@ pub const Store = struct {
     /// coordinate forward. An admission overtaken by the retention floor is
     /// refused with InvalidEvent. The queue publishes after the outer commit.
     pub fn stageReserved(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, seq: model.Seq, digest: crypto.Digest) TransactionError!StagedReceipt {
+        return store.stageReservedWithDetail(tx, allocator, event, seq, digest, null) catch |err| switch (err) {
+            error.Compacted => error.InvalidEvent,
+            else => |cause| cause,
+        };
+    }
+
+    /// Returns the retained checkpoint when a cursor has been overtaken.
+    pub fn stageReservedWithDetail(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, seq: model.Seq, digest: crypto.Digest, detail: ?*model.ErrorDetail) TransactionError!StagedReceipt {
+        if (detail) |out| out.* = .{};
         try store.validateScope(tx);
         try store.validatePrepared(allocator, event, .unfenced);
         if (event.source_seq == null or seq > model.max_sequence) return error.InvalidEvent;
-        const options: write.Options = .{ .consensus = store.consensus, .digest = digest, .queued_sequence = seq };
+        const options: write.Options = .{ .consensus = store.consensus, .digest = digest, .queued_sequence = seq, .detail = detail };
         return write.inTransaction(tx, allocator, event, .unfenced, options);
     }
 
@@ -230,11 +239,23 @@ pub const Store = struct {
     /// Retires a bounded event range and advances the floor in one transaction.
     /// The caller owns the reader-registration exclusion described by ReaderGuard.
     pub fn compact(store: Store, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) Error!model.Compacted {
+        return store.compactScoped(null, allocator, options, owner, services, detail) catch |err| return maintenance.mapWriteError(err);
+    }
+
+    /// Stages retirement in the caller's transaction. The reader-registration
+    /// exclusion must cover settlement of the enclosing transaction.
+    pub fn compactInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) TransactionError!model.Compacted {
+        if (detail) |out| out.* = .{};
+        try store.validateScope(tx);
+        return store.compactScoped(tx, allocator, options, owner, services, detail);
+    }
+
+    fn compactScoped(store: Store, tx: ?*database.Transaction, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) TransactionError!model.Compacted {
         if (detail) |out| out.* = .{};
         try store.validateLimits();
         try validateMaintenance(options.run_id, options.up_to, owner);
         if (services.max_events >= std.math.maxInt(i32)) return error.InvalidEvent;
-        return maintenance.compact(store.writer, options, owner, store.consensus, try store.timestamp(services.clock), store.retirement(allocator, services), detail);
+        return maintenance.compact(store.writer, tx, options, owner, store.consensus, try store.timestamp(services.clock), store.retirement(allocator, services), detail);
     }
 
     pub fn retirement(store: Store, allocator: Allocator, services: CompactServices) maintenance.Retirement {

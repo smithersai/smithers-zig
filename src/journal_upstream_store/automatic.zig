@@ -12,6 +12,12 @@ pub const Options = struct {
     readers: *native.ReaderRegistry,
     clock: native.Clock,
     digest: crypto.Digest,
+    commit: ?Commit = null,
+};
+
+pub const Commit = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, std.mem.Allocator, model.CheckpointOptions, model.OwnerId, native.CompactServices) model.JournalError!void,
 };
 
 const Target = struct {
@@ -45,7 +51,8 @@ const Target = struct {
             .digest = target.options.digest,
             .max_events = target.options.policy.options.max_retired_rows,
         };
-        try maintenance.checkpointAndCompact(target.store.writer, snapshot, owner, target.store.consensus, try target.store.timestamp(services.clock), target.store.retirement(allocator, services));
+        if (target.options.commit) |service| return service.run(service.context, allocator, snapshot, owner, services);
+        maintenance.checkpointAndCompact(target.store.writer, null, snapshot, owner, target.store.consensus, try target.store.timestamp(services.clock), target.store.retirement(allocator, services)) catch |err| return maintenance.mapWriteError(err);
     }
 };
 

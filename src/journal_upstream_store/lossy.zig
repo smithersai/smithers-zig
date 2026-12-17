@@ -5,6 +5,7 @@ const model = @import("../journal/model.zig");
 const native = @import("../journal_upstream_store.zig");
 const reservations = @import("reservations.zig");
 const settlement = @import("automatic.zig");
+const maintenance = @import("maintenance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -17,7 +18,7 @@ pub const Receipt = union(enum) {
     dropped: model.Accepted,
 };
 
-pub const Loss = struct { code: model.JournalErrorCode, count: usize };
+pub const Loss = struct { code: model.JournalErrorCode, count: usize, checkpoint_seq: ?model.Seq = null };
 
 pub const Options = struct {
     capacity: usize = 256,
@@ -35,8 +36,9 @@ pub const Options = struct {
 };
 
 /// Keep the queue at a stable address from start through close. Call close
-/// and join its producers before deinit. The writer and reservations outlive
-/// it. The queue shares its allocator between admissions and settlement.
+/// and join its producers and any enclosing compaction transactions before
+/// deinit. The writer and reservations outlive it. The queue shares its
+/// allocator between admissions and settlement.
 pub const Queue = struct {
     allocator: Allocator,
     store: native.Store,
@@ -53,6 +55,10 @@ pub const Queue = struct {
     pending_bytes: usize = 0,
     retained_bytes: usize = 0,
     loss: ?Loss = null,
+    compacting: ?model.RunId = null,
+    active_settled: bool = false,
+    compactions: usize = 0,
+    protections: usize = 0,
 
     pub fn init(allocator: Allocator, store: native.Store, services: native.AppendServices, options: Options) Error!Queue {
         if (store.writer.client.read_only or options.capacity == 0 or options.capacity > 4096 or options.bytes == 0 or
@@ -76,6 +82,14 @@ pub const Queue = struct {
         queue.state = .open;
     }
 
+    /// Writes through this store also drain queued work before automatic
+    /// checkpoint retirement. Its services are borrowed until the queue closes.
+    pub fn coordinatedStore(queue: *Queue) native.Store {
+        var store = queue.store;
+        if (store.compaction) |*options| options.commit = .{ .context = queue, .run = Compaction.checkpoint };
+        return store;
+    }
+
     pub fn emitLossy(queue: *Queue, allocator: Allocator, input: model.Input) Error!Receipt {
         return queue.admit(null, allocator, input);
     }
@@ -91,7 +105,7 @@ pub const Queue = struct {
         var scratch: std.heap.ArenaAllocator = .init(allocator);
         defer scratch.deinit();
         const event = try queue.store.prepare(scratch.allocator(), input, .unfenced, queue.services);
-        if (try queue.indexed(event)) |result| return result;
+        if (try queue.indexed(event, tx != null)) |result| return result;
         const io = queue.store.writer.io;
         const durable = (try queue.floors.cachedFloors(io, event.run_id, event.source_id, event.source_seq)) orelse
             queue.store.allocationFloors(tx, event) catch |err| switch (err) {
@@ -101,7 +115,7 @@ pub const Queue = struct {
 
         try queue.mutex.lock(io);
         defer queue.mutex.unlock(io);
-        if (queue.state != .open) return error.JournalClosed;
+        try queue.waitAdmission(event.run_id, tx != null);
         if (try queue.lookup(event)) |result| return result;
         const allocation = try queue.floors.reserve(io, event.run_id, event.source_id, event.source_seq, durable);
         const size = event.run_id.len + event.source_id.len + event.event_type.len + event.payload_json.len + event.meta_json.len;
@@ -109,38 +123,61 @@ pub const Queue = struct {
         if (cost > queue.options.bytes) return error.QueueOverflow;
         const full = queue.pending.items.len == queue.options.capacity;
         const available = queue.options.bytes - queue.pending_bytes;
-        var evicted = false;
+        var eviction: ?usize = null;
         if (full or cost > available) {
             switch (queue.options.overflow) {
                 .reject => return error.QueueOverflow,
                 .drop_newest => return .{ .dropped = .{ .seq = allocation.seq, .source_seq = allocation.source_seq } },
                 .drop_oldest => {
-                    if (queue.pending.items.len == 0 or cost > available + queue.pending.items[0].cost) {
+                    const index = queue.oldestEvictable() orelse return .{ .dropped = .{ .seq = allocation.seq, .source_seq = allocation.source_seq } };
+                    if (cost > available + queue.pending.items[index].cost) {
                         return .{ .dropped = .{ .seq = allocation.seq, .source_seq = allocation.source_seq } };
                     }
-                    evicted = true;
+                    eviction = index;
                 },
             }
         }
 
         const entry = try Entry.create(queue.allocator, event, size, cost, allocation);
-        if (evicted) {
-            const discarded = queue.pending.orderedRemove(0);
+        if (eviction) |index| {
+            const discarded = queue.pending.orderedRemove(index);
             queue.pending_bytes -= discarded.cost;
             discarded.destroy(queue.allocator);
         }
         queue.pending.appendAssumeCapacity(entry);
         queue.pending_bytes += cost;
         queue.condition.broadcast(io);
-        return .{ .accepted = .{ .seq = allocation.seq, .source_seq = allocation.source_seq, .evicted = evicted } };
+        return .{ .accepted = .{ .seq = allocation.seq, .source_seq = allocation.source_seq, .evicted = eviction != null } };
     }
 
-    fn indexed(queue: *Queue, event: model.PreparedAppend) Error!?Receipt {
+    fn oldestEvictable(queue: *const Queue) ?usize {
+        for (queue.pending.items, 0..) |entry, index| {
+            if (entry.pinned == null) return index;
+        }
+        return null;
+    }
+
+    fn indexed(queue: *Queue, event: model.PreparedAppend, scoped: bool) Error!?Receipt {
         const io = queue.store.writer.io;
         try queue.mutex.lock(io);
         defer queue.mutex.unlock(io);
-        if (queue.state != .open) return error.JournalClosed;
+        try queue.waitAdmission(event.run_id, scoped);
         return queue.lookup(event);
+    }
+
+    fn waitAdmission(queue: *Queue, run_id: model.RunId, scoped: bool) Error!void {
+        const io = queue.store.writer.io;
+        while (queue.state == .open) {
+            if (queue.compacting) |id| {
+                if (equal(run_id, id)) {
+                    if (scoped) return error.ReaderBehind;
+                    try queue.condition.wait(io, &queue.mutex);
+                    continue;
+                }
+            }
+            return;
+        }
+        return error.JournalClosed;
     }
 
     fn lookup(queue: *const Queue, event: model.PreparedAppend) Error!?Receipt {
@@ -165,6 +202,66 @@ pub const Queue = struct {
         defer queue.mutex.unlock(io);
         while (queue.pending.items.len != 0 or queue.active.items.len != 0) try queue.condition.wait(io, &queue.mutex);
         return queue.takeLoss();
+    }
+
+    /// Drains admitted events in this run before advancing its retention floor.
+    /// Call outside a writer transaction so the queued batch can acquire SQL.
+    pub fn compact(queue: *Queue, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: native.CompactServices, detail: ?*model.ErrorDetail) Error!model.Compacted {
+        if (detail) |out| out.* = .{};
+        _ = try model.identifierLength(options.run_id);
+        var request: Compaction = .{ .queue = queue, .allocator = allocator, .action = .{ .retire = options }, .owner = owner, .services = services, .detail = detail };
+        return (try request.run()).compacted;
+    }
+
+    /// Stages pending work and retirement in a savepoint of the caller's
+    /// writer. The background worker settles the same identities afterward.
+    /// The caller keeps reader-registration exclusion through settlement.
+    pub fn compactInTransaction(queue: *Queue, tx: *Tx, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: native.CompactServices, detail: ?*model.ErrorDetail) native.TransactionError!model.Compacted {
+        if (detail) |out| out.* = .{};
+        if (tx.writer != queue.store.writer or tx.poisoned) return error.InvalidTransaction;
+        _ = try model.identifierLength(options.run_id);
+        try queue.beginCompaction();
+        defer queue.endCompaction();
+        const partition = if (queue.store.consensus.run_partitioned) options.run_id else null;
+        var request: Compaction = .{ .queue = queue, .allocator = allocator, .action = .{ .retire = options }, .owner = owner, .services = services, .detail = detail, .scoped = true };
+        tx.savepointWithOptions(.{ .context = &request, .run = Compaction.apply }, .{ .partition = partition }) catch |err| {
+            if (err == error.InvalidStatement) if (request.refusal) |refusal| return refusal;
+            return err;
+        };
+        const result = request.outcome orelse return error.InvalidTransaction;
+        return result.compacted;
+    }
+
+    fn beginCompaction(queue: *Queue) Error!void {
+        const io = queue.store.writer.io;
+        try queue.mutex.lock(io);
+        defer queue.mutex.unlock(io);
+        if (queue.state != .open) return error.JournalClosed;
+        queue.compactions = std.math.add(usize, queue.compactions, 1) catch return error.QueueOverflow;
+    }
+
+    fn endCompaction(queue: *Queue) void {
+        const io = queue.store.writer.io;
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        queue.compactions -= 1;
+    }
+
+    fn drainRun(queue: *Queue, run_id: model.RunId) Error!void {
+        const io = queue.store.writer.io;
+        try queue.mutex.lock(io);
+        defer queue.mutex.unlock(io);
+        while (queue.state == .open) {
+            if (queue.compacting == null and !queue.hasWork(run_id)) return;
+            try queue.condition.wait(io, &queue.mutex);
+        }
+        return error.JournalClosed;
+    }
+
+    fn hasWork(queue: *const Queue, run_id: model.RunId) bool {
+        for (queue.active.items) |entry| if (equal(run_id, entry.event.run_id)) return true;
+        for (queue.pending.items) |entry| if (equal(run_id, entry.event.run_id)) return true;
+        return false;
     }
 
     /// Drains admitted work and joins the worker before releasing the
@@ -198,7 +295,7 @@ pub const Queue = struct {
         const io = queue.store.writer.io;
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
-        if (queue.state == .open or queue.state == .closing) return error.ReaderBehind;
+        if (queue.state == .open or queue.state == .closing or queue.compactions != 0 or queue.protections != 0) return error.ReaderBehind;
         for (queue.history.items) |entry| entry.destroy(queue.allocator);
         queue.history.deinit(queue.allocator);
         queue.active.deinit(queue.allocator);
@@ -217,13 +314,23 @@ pub const Queue = struct {
 
     fn run(queue: *Queue) void {
         while (queue.takeBatch()) {
-            const result = queue.store.writer.writeWithOptions(.{ .context = queue, .run = persist }, .{ .partition = queue.batchPartition() });
+            const result = queue.store.writer.writeWithOptions(.{ .context = queue, .run = persist }, .{
+                .partition = queue.batchPartition(),
+                .before_unlock = .{ .context = queue, .run = settleBatch },
+            });
             if (result) |_| {
                 queue.finish(null);
             } else |err| {
                 queue.finish(if (err == error.Canceled) .journal_closed else .sink_failed);
             }
         }
+    }
+
+    fn settleBatch(context: *anyopaque, io: Io) void {
+        const queue: *Queue = @ptrCast(@alignCast(context));
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        queue.active_settled = true;
     }
 
     fn batchPartition(queue: *const Queue) ?model.RunId {
@@ -241,7 +348,10 @@ pub const Queue = struct {
             queue.condition.waitUncancelable(io, &queue.mutex);
         }
         const count = @min(queue.options.batch_size, queue.pending.items.len);
-        queue.active.appendSliceAssumeCapacity(queue.pending.items[0..count]);
+        const selected = queue.pending.items[0..count];
+        for (selected) |entry| entry.pinned = null;
+        queue.active_settled = false;
+        queue.active.appendSliceAssumeCapacity(selected);
         const rest = queue.pending.items[count..];
         std.mem.copyForwards(*Entry, queue.pending.items[0..rest.len], rest);
         queue.pending.items.len = rest.len;
@@ -252,12 +362,18 @@ pub const Queue = struct {
     fn persist(context: ?*anyopaque, tx: *Tx) database.DatabaseError!void {
         const queue: *Queue = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         for (queue.active.items) |entry| {
-            const result = queue.store.stageReserved(tx, queue.allocator, entry.event, entry.seq, queue.services.digest) catch |err| {
+            var detail: model.ErrorDetail = .{};
+            const result = queue.store.stageReservedWithDetail(tx, queue.allocator, entry.event, entry.seq, queue.services.digest, &detail) catch |err| {
                 switch (err) {
-                    error.InvalidEvent => entry.settled = .{ .lost = .invalid_event },
-                    error.IdempotencyConflict => entry.settled = .{ .lost = .idempotency_conflict },
+                    error.Compacted => {
+                        const floor = detail.checkpoint_seq orelse return error.InvalidTransaction;
+                        queue.floors.observe(tx.writer.io, entry.event.run_id, floor);
+                        entry.settled = .{ .lost = .{ .code = .compacted, .count = 1, .checkpoint_seq = floor } };
+                    },
+                    error.InvalidEvent => entry.settled = .{ .lost = .{ .code = .invalid_event, .count = 1 } },
+                    error.IdempotencyConflict => entry.settled = .{ .lost = .{ .code = .idempotency_conflict, .count = 1 } },
                     error.OutOfMemory, error.Canceled, error.Busy, error.Constraint, error.DatabaseIo, error.Schema, error.UnsupportedBackend, error.UnknownDatabaseFailure, error.RollbackFailed, error.PublicationFailed, error.InvalidStatement, error.InvalidTransaction => |cause| return cause,
-                    else => entry.settled = .{ .lost = .sink_failed },
+                    else => entry.settled = .{ .lost = .{ .code = .sink_failed, .count = 1 } },
                 }
                 continue;
             };
@@ -283,9 +399,9 @@ pub const Queue = struct {
                         settlement.notify(queue.store, entry.event.run_id, 1, .unfenced);
                     },
                     .duplicate => |seq| queue.floors.observe(io, entry.event.run_id, seq),
-                    .lost => |code| {
-                        queue.options.observer.lost(queue.options.observer.context, .{ .code = code, .count = 1 });
-                        if (lost) |*earlier| earlier.count += 1 else lost = .{ .code = code, .count = 1 };
+                    .lost => |loss| {
+                        queue.options.observer.lost(queue.options.observer.context, loss);
+                        if (lost) |*earlier| earlier.count += 1 else lost = loss;
                     },
                 }
             }
@@ -342,12 +458,191 @@ pub const Queue = struct {
     } else void;
 };
 
+const Compaction = struct {
+    queue: *Queue,
+    allocator: Allocator,
+    action: union(enum) { retire: model.CompactOptions, checkpoint: model.CheckpointOptions },
+    owner: model.OwnerId,
+    services: native.CompactServices,
+    detail: ?*model.ErrorDetail,
+    scoped: bool = false,
+    outcome: ?Outcome = null,
+    refusal: ?Error = null,
+
+    const Outcome = union(enum) { compacted: model.Compacted, checkpointed };
+
+    fn runId(request: *const Compaction) model.RunId {
+        return switch (request.action) {
+            inline else => |options| options.run_id,
+        };
+    }
+
+    fn checkpoint(context: *anyopaque, allocator: Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId, services: native.CompactServices) Error!void {
+        const queue: *Queue = @ptrCast(@alignCast(context));
+        var request: Compaction = .{ .queue = queue, .allocator = allocator, .action = .{ .checkpoint = snapshot }, .owner = owner, .services = services, .detail = null };
+        _ = try request.run();
+    }
+
+    fn run(request: *Compaction) Error!Outcome {
+        const queue = request.queue;
+        try queue.beginCompaction();
+        defer queue.endCompaction();
+        const store = queue.store;
+        const id = request.runId();
+        const partition = if (store.consensus.run_partitioned) id else null;
+        while (true) {
+            try queue.drainRun(id);
+            store.writer.writeWithOptions(.{ .context = request, .run = apply }, .{ .partition = partition }) catch |err| {
+                if (err == error.InvalidStatement) if (request.refusal) |refusal| return refusal;
+                return maintenance.mapWriteError(err);
+            };
+            if (request.outcome) |result| return result;
+        }
+    }
+
+    fn apply(context: ?*anyopaque, tx: *Tx) database.DatabaseError!void {
+        const request: *Compaction = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        request.outcome = null;
+        request.refusal = null;
+        const queue = request.queue;
+        const io = tx.writer.io;
+        {
+            try queue.mutex.lock(io);
+            defer queue.mutex.unlock(io);
+            if (queue.state != .open) {
+                request.refusal = error.JournalClosed;
+                return error.InvalidStatement;
+            }
+            if (queue.compacting != null) {
+                if (!request.scoped) return;
+                request.refusal = error.ReaderBehind;
+                return error.InvalidStatement;
+            }
+            if (!request.scoped and queue.hasWork(request.runId())) return;
+            // Recheck after acquiring SQL. A racing batch otherwise waits
+            // for the compactor's write and can be overtaken by its new floor.
+            queue.compacting = request.runId();
+        }
+        defer release(queue, io);
+        if (request.scoped) try request.stagePending(tx);
+        try request.retire(tx);
+    }
+
+    fn retire(request: *Compaction, tx: *Tx) database.DatabaseError!void {
+        const outcome = request.mutate(tx) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Busy, error.Constraint, error.DatabaseIo, error.Schema, error.UnsupportedBackend, error.UnknownDatabaseFailure, error.RollbackFailed, error.PublicationFailed, error.InvalidStatement, error.InvalidTransaction => |cause| return cause,
+            else => |cause| {
+                request.refusal = cause;
+                return error.InvalidStatement;
+            },
+        };
+        const floor = switch (outcome) {
+            .compacted => |success| success.checkpoint_seq,
+            .checkpointed => request.action.checkpoint.seq,
+        };
+        request.queue.floors.observe(tx.writer.io, request.runId(), floor);
+        request.outcome = outcome;
+    }
+
+    fn mutate(request: *const Compaction, tx: *Tx) native.TransactionError!Outcome {
+        const store = request.queue.store;
+        switch (request.action) {
+            .retire => |options| return .{ .compacted = try store.compactInTransaction(tx, request.allocator, options, request.owner, request.services, request.detail) },
+            .checkpoint => |snapshot| {
+                const millis = try store.timestamp(request.services.clock);
+                try maintenance.checkpointAndCompact(store.writer, tx, snapshot, request.owner, store.consensus, millis, store.retirement(request.allocator, request.services));
+                return .checkpointed;
+            },
+        }
+    }
+
+    fn stagePending(request: *const Compaction, tx: *Tx) database.DatabaseError!void {
+        const queue = request.queue;
+        const io = tx.writer.io;
+        var scratch: std.heap.ArenaAllocator = .init(request.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var selected: std.ArrayList(*Entry) = .empty;
+        {
+            try queue.mutex.lock(io);
+            defer queue.mutex.unlock(io);
+            var protection: ?*InlineProtection = null;
+            const active = if (queue.active_settled) &.{} else queue.active.items;
+            for ([_][]const *Entry{ active, queue.pending.items }, 0..) |entries, index| {
+                for (entries) |entry| {
+                    if (!equal(entry.event.run_id, request.runId())) continue;
+                    if (index == 1 and entry.pinned == null) {
+                        protection = protection orelse try InlineProtection.attach(queue, tx);
+                        entry.pinned = protection;
+                    }
+                    const copy = try Entry.create(arena, entry.event, entry.storage.len, entry.cost, .{
+                        .seq = entry.seq,
+                        .source_seq = entry.event.source_seq orelse return error.InvalidTransaction,
+                    });
+                    try selected.append(arena, copy);
+                }
+            }
+        }
+        for (selected.items) |entry| {
+            const result = queue.store.stageReserved(tx, arena, entry.event, entry.seq, queue.services.digest) catch |err| switch (err) {
+                error.InvalidEvent, error.IdempotencyConflict => continue,
+                error.OutOfMemory, error.Canceled, error.Busy, error.Constraint, error.DatabaseIo, error.Schema, error.UnsupportedBackend, error.UnknownDatabaseFailure, error.RollbackFailed, error.PublicationFailed, error.InvalidStatement, error.InvalidTransaction => |cause| return cause,
+                else => return error.UnknownDatabaseFailure,
+            };
+            const seq = switch (result) {
+                .accepted, .duplicate => |receipt| receipt.seq,
+            };
+            queue.floors.observe(io, entry.event.run_id, seq);
+            if (result == .accepted and queue.store.observesCommits()) try settlement.register(&queue.store, tx, entry.event.run_id, .unfenced);
+        }
+    }
+
+    fn release(queue: *Queue, io: Io) void {
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        queue.compacting = null;
+        queue.condition.broadcast(io);
+    }
+};
+
+const InlineProtection = struct {
+    queue: *Queue,
+    allocator: Allocator,
+
+    fn attach(queue: *Queue, tx: *Tx) database.DatabaseError!*InlineProtection {
+        const total = std.math.add(usize, queue.protections, 1) catch return error.OutOfMemory;
+        const allocator = tx.writer.allocator;
+        const protection = try allocator.create(InlineProtection);
+        var attached = false;
+        errdefer if (!attached) allocator.destroy(protection);
+        protection.* = .{ .queue = queue, .allocator = allocator };
+        try tx.afterRollback(.{ .context = protection, .run = clear });
+        queue.protections = total;
+        attached = true;
+        try tx.afterCommit(.{ .context = protection, .run = clear });
+        return protection;
+    }
+
+    fn clear(context: ?*anyopaque, io: Io) database.DatabaseError!void {
+        const protection: *InlineProtection = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        defer protection.allocator.destroy(protection);
+        const queue = protection.queue;
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        for (queue.pending.items) |entry| {
+            if (entry.pinned == protection) entry.pinned = null;
+        }
+        queue.protections -= 1;
+    }
+};
+
 const Entry = struct {
     event: model.PreparedAppend,
     storage: []u8,
     cost: usize,
     seq: model.Seq,
-    settled: union(enum) { accepted: model.Seq, duplicate: model.Seq, lost: model.JournalErrorCode } = .{ .lost = .sink_failed },
+    pinned: ?*InlineProtection = null,
+    settled: union(enum) { accepted: model.Seq, duplicate: model.Seq, lost: Loss } = .{ .lost = .{ .code = .sink_failed, .count = 1 } },
 
     fn create(allocator: Allocator, event: model.PreparedAppend, size: usize, cost: usize, reservation: reservations.Reservation) Allocator.Error!*Entry {
         const entry = try allocator.create(Entry);

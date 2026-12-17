@@ -89,7 +89,15 @@ pub const SqlClient = struct {
 
 /// The named partition owns every row used for a write or its decisions.
 /// Null declares a schema-wide write. SQLite serializes either scope.
-pub const WriteOptions = struct { partition: ?[]const u8 = null };
+pub const WriteOptions = struct {
+    partition: ?[]const u8 = null,
+    /// An outer write signals settlement while it still owns the writer.
+    /// The callback runs once across retries and must not use this writer.
+    before_unlock: ?struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque, std.Io) void,
+    } = null,
+};
 
 fn validatePartition(partition: []const u8) DatabaseError!void {
     if (partition.len > 4096 or std.mem.findScalar(u8, partition, 0) != null or !std.unicode.utf8ValidateSlice(partition)) return error.InvalidStatement;
@@ -156,7 +164,9 @@ pub const DurableWriter = struct {
     pub fn writeWithOptions(writer: *DurableWriter, body: Body, options: WriteOptions) DatabaseError!void {
         if (writer.client.read_only) return error.UnsupportedBackend;
         if (options.partition) |partition| try validatePartition(partition);
-        return writer.transact(body, if (writer.client.dialect == .postgres) options else .{});
+        var scope = options;
+        if (writer.client.dialect == .sqlite) scope.partition = null;
+        return writer.transact(body, scope);
     }
 
     /// Run a consistent set of reads on a connection the driver opened
@@ -171,7 +181,7 @@ pub const DurableWriter = struct {
         defer if (interrupted) writer.io.recancel();
         try writer.gate.lock(writer.io);
         var held = true;
-        defer if (held) writer.gate.unlock(writer.io);
+        defer if (held) writer.unlock(options);
         if (writer.failed_rollback) return error.RollbackFailed;
         var delay = @min(@max(writer.retry.delay_ms, 1), @max(writer.retry.max_delay_ms, 1));
         const max_attempts = @max(writer.retry.max_attempts, 1);
@@ -186,12 +196,17 @@ pub const DurableWriter = struct {
                 continue;
             };
             // A publication can perform a fresh write and must not retain this permit.
-            writer.gate.unlock(writer.io);
+            writer.unlock(options);
             held = false;
             if (writer.runCallbacks(state.publish.items, .publication_failed, false, &interrupted)) return error.PublicationFailed;
             return;
         }
         return error.Busy;
+    }
+
+    fn unlock(writer: *DurableWriter, options: WriteOptions) void {
+        if (options.before_unlock) |completion| completion.run(completion.context, writer.io);
+        writer.gate.unlock(writer.io);
     }
 
     fn attempt(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {

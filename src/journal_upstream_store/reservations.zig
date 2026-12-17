@@ -86,12 +86,12 @@ pub const Reservations = struct {
         return .{ .seq = run.next, .source_seq = producer.next };
     }
 
-    /// A queued event may commit at a higher sequence after a peer overtakes
-    /// it. The allocation lock is independent of the writer's commit boundary.
-    pub fn observe(state: *Reservations, io: std.Io, id: model.RunId, committed: model.Seq) void {
+    /// A staged write or a retained checkpoint can overtake a cached floor.
+    /// Like reservations, observing a sequence is independent of rollback.
+    pub fn observe(state: *Reservations, io: std.Io, id: model.RunId, sequence: model.Seq) void {
         state.mutex.lockUncancelable(io);
         defer state.mutex.unlock(io);
-        if (state.runs.getPtr(id)) |run| run.next = @max(run.next, committed +| 1);
+        if (state.runs.getPtr(id)) |run| run.next = @max(run.next, sequence +| 1);
     }
 
     /// SQL reads happen before this call. The mutex covers only the map

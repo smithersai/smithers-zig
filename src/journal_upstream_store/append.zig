@@ -24,6 +24,7 @@ pub const Options = struct {
     settlement: ?Settlement = null,
     reservations: ?*reservations.Reservations = null,
     queued_sequence: ?model.Seq = null,
+    detail: ?*model.ErrorDetail = null,
 };
 
 /// A consensus guard joins the append's transaction and must serialize with its lease mutations.
@@ -70,7 +71,7 @@ pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.Prepar
     };
 }
 
-const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed, QueueOverflow };
+const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed, QueueOverflow, Compacted };
 const Request = struct {
     allocator: Allocator,
     input: model.PreparedAppend,
@@ -87,8 +88,9 @@ const Request = struct {
         const request: *Request = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
         request.refusal = null;
         request.receipt = null;
+        if (request.options.detail) |detail| detail.* = .{};
         const receipt = request.write(tx) catch |err| switch (err) {
-            error.FenceLost, error.InvalidEvent, error.IdempotencyConflict, error.SinkFailed, error.QueueOverflow => |cause| {
+            error.FenceLost, error.InvalidEvent, error.IdempotencyConflict, error.SinkFailed, error.QueueOverflow, error.Compacted => |cause| {
                 request.refusal = cause;
                 return error.InvalidStatement;
             },
@@ -126,7 +128,10 @@ const Request = struct {
 
         const seq = if (request.options.queued_sequence) |provisional| rebased: {
             if (try number(tx, query.compaction_floor, &.{run})) |floor| {
-                if (provisional <= floor) return error.InvalidEvent;
+                if (provisional <= floor) {
+                    if (request.options.detail) |detail| detail.checkpoint_seq = floor;
+                    return error.Compacted;
+                }
             }
             break :rebased @max(provisional, try next(tx, query.run_tail, &.{run}));
         } else if (reserved) |claimed| claimed.seq else try next(tx, query.run_tail, &.{run});

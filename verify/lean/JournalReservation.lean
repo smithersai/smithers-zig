@@ -63,6 +63,23 @@ theorem automatic_retry_does_not_reuse_coordinates (ceiling : Nat) (cached durab
   have producer := automatic_producer_respects_durable_floor ceiling earlier.next durable later retry
   omega
 
+def observe (floors : Floors) (sequence : Nat) : Floors :=
+  { floors with seq := max floors.seq (sequence + 1) }
+
+theorem reservation_after_observation (ceiling sequence : Nat) (cached durable : Floors)
+    (supplied : Option Nat) (allocation : Allocation)
+    (h : allocate ceiling (observe cached sequence) durable supplied = some allocation) :
+    sequence < allocation.reserved.seq := by
+  have bound := (admitted_advances_floors ceiling (observe cached sequence) durable supplied allocation h).1
+  simp only [observe] at bound
+  omega
+
+theorem observed_ceiling_exhausts_run (ceiling : Nat) (cached durable : Floors) (supplied : Option Nat) :
+    allocate ceiling (observe cached ceiling) durable supplied = none := by
+  apply refused_when_sequence_exhausted
+  simp only [observe]
+  omega
+
 end SmithersReservation
 
 open Lean Elab Command in
@@ -75,6 +92,8 @@ elab "#audit_reservation" : command => do
     , ``SmithersReservation.automatic_producer_respects_durable_floor
     , ``SmithersReservation.refused_when_sequence_exhausted
     , ``SmithersReservation.automatic_retry_does_not_reuse_coordinates
+    , ``SmithersReservation.reservation_after_observation
+    , ``SmithersReservation.observed_ceiling_exhausts_run
     ]
   for anchor in anchors do
     unless (env.find? anchor).any (fun info => match info with
@@ -106,3 +125,11 @@ def main : IO Unit := do
             | none => IO.println s!"{input} -"
             | some result =>
               IO.println s!"{input} {result.reserved.seq} {result.reserved.producer} {result.next.seq} {result.next.producer}"
+  for cached in points.drop 1 do
+    for seen in points do
+      for durable in points do
+        let row := s!"O {cached} {seen} {durable}"
+        let floors := SmithersReservation.observe ⟨cached, 1⟩ seen
+        match SmithersReservation.allocate maxSequence floors ⟨durable, 0⟩ (some 0) with
+        | none => IO.println s!"{row} -"
+        | some result => IO.println s!"{row} {result.reserved.seq}"

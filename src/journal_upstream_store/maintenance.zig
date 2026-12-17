@@ -52,7 +52,7 @@ pub fn checkpoint(writer: *db.DurableWriter, tx: ?*Tx, allocator: Allocator, opt
     return .{ .arena = arena, .run_id = run, .seq = options.seq, .state_json = state, .created_at_ms = now };
 }
 
-pub fn compact(writer: *db.DurableWriter, options: model.CompactOptions, owner: model.OwnerId, consensus: append.Consensus, now: model.TimestampMs, retirement: Retirement, detail: ?*model.ErrorDetail) Error!model.Compacted {
+pub fn compact(writer: *db.DurableWriter, tx: ?*Tx, options: model.CompactOptions, owner: model.OwnerId, consensus: append.Consensus, now: model.TimestampMs, retirement: Retirement, detail: ?*model.ErrorDetail) (DbError || Error)!model.Compacted {
     var request: Mutation = .{
         .run = options.run_id,
         .owner = owner,
@@ -61,11 +61,11 @@ pub fn compact(writer: *db.DurableWriter, options: model.CompactOptions, owner: 
         .detail = detail,
         .action = .{ .compact = .{ .up_to = options.up_to, .retirement = retirement } },
     };
-    request.perform(writer, null) catch |err| return mapWriteError(err);
-    return request.compacted orelse error.SinkFailed;
+    try request.perform(writer, tx);
+    return request.compacted orelse error.InvalidTransaction;
 }
 
-pub fn checkpointAndCompact(writer: *db.DurableWriter, snapshot: model.CheckpointOptions, owner: model.OwnerId, consensus: append.Consensus, now: model.TimestampMs, retirement: Retirement) Error!void {
+pub fn checkpointAndCompact(writer: *db.DurableWriter, tx: ?*Tx, snapshot: model.CheckpointOptions, owner: model.OwnerId, consensus: append.Consensus, now: model.TimestampMs, retirement: Retirement) (DbError || Error)!void {
     var request: Mutation = .{
         .run = snapshot.run_id,
         .owner = owner,
@@ -74,7 +74,7 @@ pub fn checkpointAndCompact(writer: *db.DurableWriter, snapshot: model.Checkpoin
         .detail = null,
         .action = .{ .checkpoint = .{ .seq = snapshot.seq, .json = snapshot.state_json, .retirement = retirement } },
     };
-    request.perform(writer, null) catch |err| return mapWriteError(err);
+    try request.perform(writer, tx);
 }
 
 pub fn count(writer: *db.DurableWriter, run: model.RunId) Error!u64 {

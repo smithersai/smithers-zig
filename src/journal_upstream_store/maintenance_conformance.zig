@@ -95,6 +95,10 @@ pub fn run(allocator: Allocator, writer: *db.DurableWriter) !void {
 
     clock_state = 303;
     deps.digest = .standard;
+    try testing.expectError(error.Canceled, writer.writeWithOptions(.{ .context = &harness, .run = rollBackCompaction }, .{ .partition = run_id }));
+    try count(writer, "SELECT count(*) FROM flows_journal_dedup WHERE run_id='transactional-fixture'", 0);
+    try count(writer, "SELECT count(*) FROM flows_journal_events WHERE run_id='transactional-fixture'", 20);
+    try count(writer, "SELECT count(*) FROM flows_journal_checkpoints WHERE run_id='transactional-fixture' AND compacted_at_ms IS NOT NULL", 0);
     try testing.expectEqualDeep(model.Compacted{ .checkpoint_seq = 19, .deleted = 19 }, try store.compact(allocator, compact_options, owner, deps, &detail));
     try count(writer, "SELECT count(*) FROM flows_journal_dedup WHERE run_id='transactional-fixture'", 19);
     try count(writer, "SELECT count(*) FROM flows_journal_checkpoints WHERE run_id='transactional-fixture'", 1);
@@ -138,6 +142,14 @@ const Harness = struct {
         state.published += 1;
     }
 };
+
+fn rollBackCompaction(context: ?*anyopaque, tx: *Tx) Error!void {
+    const state = fromContext(context) orelse return error.InvalidStatement;
+    const services: native.CompactServices = .{ .clock = state.clock, .digest = .standard, .readers = .none, .max_events = 19 };
+    const compacted = state.store.compactInTransaction(tx, state.allocator, .{ .run_id = run_id }, owner, services, null) catch |err| return map(err);
+    if (compacted.checkpoint_seq != 19 or compacted.deleted != 19) return error.InvalidTransaction;
+    return error.Canceled;
+}
 
 fn rollbackRoot(context: ?*anyopaque, tx: *Tx) Error!void {
     const state = fromContext(context) orelse return error.InvalidStatement;
