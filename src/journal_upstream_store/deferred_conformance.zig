@@ -137,6 +137,7 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     try testing.expectError(error.QueueOverflow, tiny.emitDeferred(allocator, input(run_b, "over bytes", null), owner));
     try automaticContract(store, allocator);
     try reservationContract(store, allocator);
+    try @import("lossy_conformance.zig").run(store, allocator);
 }
 
 fn reservationContract(base: native.Store, allocator: Allocator) !void {

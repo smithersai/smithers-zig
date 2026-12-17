@@ -72,6 +72,23 @@ pub const Reservations = struct {
         entry.value.deinit(state.allocator);
     }
 
+    /// Returns both relevant cache floors if the admission can avoid SQL.
+    pub fn cachedFloors(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq) Error!?Floors {
+        try state.mutex.lock(io);
+        defer state.mutex.unlock(io);
+        const run = state.runs.getPtr(id) orelse return null;
+        const producer = if (explicit == null) run.sources.get(source) orelse return null else 0;
+        return .{ .seq = run.next, .source_seq = producer };
+    }
+
+    /// A queued event may commit at a higher sequence after a peer overtakes
+    /// it. The allocation lock is independent of the writer's commit boundary.
+    pub fn observe(state: *Reservations, io: std.Io, id: model.RunId, committed: model.Seq) void {
+        state.mutex.lockUncancelable(io);
+        defer state.mutex.unlock(io);
+        if (state.runs.getPtr(id)) |run| run.next = @max(run.next, committed +| 1);
+    }
+
     /// SQL reads happen before this call. The mutex covers only the map
     /// and is never held while waiting for a connection or transaction.
     pub fn reserve(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq, durable: Floors) Error!Reservation {

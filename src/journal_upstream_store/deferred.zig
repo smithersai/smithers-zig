@@ -276,26 +276,18 @@ const Batch = struct {
     representative: ?*Entry = null,
 
     fn stage(batch: *Batch, tx: *Tx) DbError!void {
-        // The owned batch reports one committed count after its outer commit.
-        var store = batch.queue.store;
-        store.compaction = null;
-        store.wakes = null;
         for (batch.items, 0..) |*item, index| {
             const entry = item.entry;
             if (!try batch.guard(tx, index, entry)) {
                 item.disposition = .stale;
                 continue;
             }
-            var event = entry.event;
-            event.source_seq = (try batch.queue.reserve(tx, entry)) orelse {
-                item.disposition = .{ .loss = .invalid_event };
-                continue;
-            };
-            const receipt = store.appendPreparedInTransaction(tx, batch.queue.allocator, event, .unfenced, batch.queue.append.digest) catch |err| {
+            const receipt = batch.stageEntry(tx, entry) catch |err| {
                 switch (err) {
                     error.InvalidEvent => item.disposition = .{ .loss = .invalid_event },
                     error.IdempotencyConflict => item.disposition = .{ .loss = .idempotency_conflict },
                     error.SinkFailed => item.disposition = .{ .loss = .sink_failed },
+                    error.QueueOverflow => item.disposition = .{ .loss = .queue_overflow },
                     else => return databaseCause(err),
                 }
                 continue;
@@ -306,6 +298,25 @@ const Batch = struct {
             }
             item.disposition = .committed;
         }
+    }
+
+    fn stageEntry(batch: *Batch, tx: *Tx, entry: *Entry) native.TransactionError!native.StagedReceipt {
+        const queue = batch.queue;
+        var event = entry.event;
+        if (queue.store.reservations) |cache| {
+            event.source_seq = entry.assigned orelse event.source_seq;
+            const durable = try queue.store.allocationFloors(tx, event);
+            const coordinate = try cache.reserve(tx.writer.io, event.run_id, event.source_id, event.source_seq, durable);
+            entry.assigned = coordinate.source_seq;
+            event.source_seq = coordinate.source_seq;
+            return queue.store.stageReserved(tx, queue.allocator, event, coordinate.seq, queue.append.digest);
+        }
+        event.source_seq = (try queue.reserve(tx, entry)) orelse return error.InvalidEvent;
+        // The owned batch reports one committed count after its outer commit.
+        var store = queue.store;
+        store.compaction = null;
+        store.wakes = null;
+        return store.appendPreparedInTransaction(tx, queue.allocator, event, .unfenced, queue.append.digest);
     }
 
     fn guard(batch: *const Batch, tx: *Tx, index: usize, entry: *const Entry) DbError!bool {

@@ -13,6 +13,7 @@ const deferred = @import("journal_upstream_store/deferred.zig");
 const automatic = @import("journal_upstream_store/automatic.zig");
 const reservations = @import("journal_upstream_store/reservations.zig");
 const wake = @import("journal_upstream_store/wake.zig");
+const lossy = @import("journal_upstream_store/lossy.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
@@ -35,6 +36,10 @@ pub const AutomaticCompaction = automatic.Options;
 pub const Reservations = reservations.Reservations;
 pub const ReservationLimits = reservations.Limits;
 pub const WakeHub = wake.Hub;
+pub const LossyQueue = lossy.Queue;
+pub const LossyOptions = lossy.Options;
+pub const LossyReceipt = lossy.Receipt;
+pub const LossyLoss = lossy.Loss;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -138,6 +143,23 @@ pub const Store = struct {
 
     pub fn observesCommits(store: Store) bool {
         return store.compaction != null or store.wakes != null;
+    }
+
+    /// Supplies floors to a cold queued producer. A caller-owned transaction
+    /// provides its own snapshot so admission never waits on its writer gate.
+    pub fn allocationFloors(store: Store, tx: ?*database.Transaction, event: model.PreparedAppend) TransactionError!reservations.Floors {
+        if (tx) |scope| try store.validateScope(scope);
+        return write.floors(store.writer, tx, event);
+    }
+
+    /// Uses an already-admitted producer identity and may move only the run
+    /// coordinate forward. Its queue owns publication after the outer commit.
+    pub fn stageReserved(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, seq: model.Seq, digest: crypto.Digest) TransactionError!StagedReceipt {
+        try store.validateScope(tx);
+        try store.validatePrepared(allocator, event, .unfenced);
+        if (event.source_seq == null or seq > model.max_sequence) return error.InvalidEvent;
+        const options: write.Options = .{ .consensus = store.consensus, .digest = digest, .queued_sequence = seq };
+        return write.inTransaction(tx, allocator, event, .unfenced, options);
     }
 
     fn validatePrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence) Error!void {
@@ -259,6 +281,10 @@ fn validateIdentity(run: model.RunId, source: model.SourceId, event_type: []cons
     _ = try model.identifierLength(event_type);
     if (sequence) |seq| if (seq > model.max_sequence) return error.InvalidEvent;
     if (fence == .owned) try validateOwner(fence.owned);
+}
+
+test {
+    _ = wake;
 }
 
 fn validateMaintenance(run: model.RunId, sequence: ?model.Seq, owner: model.OwnerId) Error!void {

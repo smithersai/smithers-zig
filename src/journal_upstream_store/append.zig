@@ -23,6 +23,7 @@ pub const Options = struct {
     digest: crypto.Digest,
     settlement: ?Settlement = null,
     reservations: ?*reservations.Reservations = null,
+    queued_sequence: ?model.Seq = null,
 };
 
 /// A consensus guard joins the append's transaction and must serialize with its lease mutations.
@@ -117,7 +118,12 @@ const Request = struct {
         const identity: [4]Value = .{ .{ .text = event_id }, run, source, .{ .integer = @intCast(source_seq) } };
         if (try request.duplicate(tx, scratch, query.existing, identity, source_seq)) |receipt| return receipt;
 
-        const seq = if (reserved) |claimed| claimed.seq else try next(tx, query.run_tail, &.{run});
+        const seq = if (request.options.queued_sequence) |provisional| rebased: {
+            if (try number(tx, query.compaction_floor, &.{run})) |floor| {
+                if (provisional <= floor) return error.InvalidEvent;
+            }
+            break :rebased @max(provisional, try next(tx, query.run_tail, &.{run}));
+        } else if (reserved) |claimed| claimed.seq else try next(tx, query.run_tail, &.{run});
         if (seq > model.max_sequence) return error.InvalidEvent;
         const inserted = try number(tx, query.insert, &.{
             run,                           .{ .integer = @intCast(seq) },   identity[0],
@@ -156,7 +162,7 @@ pub fn contentFingerprint(allocator: Allocator, digest: crypto.Digest, event_typ
     return digest.digest(output.written()) catch return error.SinkFailed;
 }
 
-const Statements = struct { guard: []const u8, source_tail: []const u8, run_tail: []const u8, existing: []const u8, insert: []const u8 };
+const Statements = struct { guard: []const u8, source_tail: []const u8, run_tail: []const u8, compaction_floor: []const u8, existing: []const u8, insert: []const u8 };
 const sqlite = statements("?");
 const postgres = statements("$");
 
@@ -172,6 +178,7 @@ fn statements(comptime p: []const u8) Statements {
             " UNION ALL SELECT MAX(source_seq) AS tail FROM flows_journal_dedup WHERE " ++ sql_source ++ ") AS sequences",
         .run_tail = "SELECT MAX(tail) FROM (SELECT MAX(seq) AS tail FROM flows_journal_events WHERE " ++ sql_run ++
             " UNION ALL SELECT MAX(seq) AS tail FROM flows_journal_checkpoints WHERE " ++ sql_run ++ " AND compacted_at_ms IS NOT NULL) AS sequences",
+        .compaction_floor = "SELECT MAX(seq) FROM flows_journal_checkpoints WHERE " ++ sql_run ++ " AND compacted_at_ms IS NOT NULL",
         .existing = "SELECT seq, CASE WHEN " ++ sql_identity ++ " THEN 1 ELSE 0 END, CASE WHEN event_type = " ++ p ++ "5 AND payload_json = " ++ p ++ "6 AND meta_json = " ++ p ++ "7 THEN 1 ELSE 0 END, NULL FROM flows_journal_events" ++ matches ++
             " UNION ALL SELECT seq, CASE WHEN " ++ sql_identity ++ " THEN 1 ELSE 0 END, 0, CASE WHEN length(content_hash) = 64 THEN content_hash ELSE 'invalid' END FROM flows_journal_dedup" ++ matches ++
             " ORDER BY 1 ASC LIMIT 2",
@@ -219,13 +226,25 @@ const Number = struct {
 };
 
 fn number(tx: *Transaction, query: []const u8, args: []const Value) DbError!?u64 {
+    return readNumber(tx.writer, tx, query, args);
+}
+
+fn readNumber(writer: *database.DurableWriter, tx: ?*Transaction, query: []const u8, args: []const Value) DbError!?u64 {
     var result: Number = .{};
-    _ = try tx.execute(query, args, .{ .context = &result, .row = Number.read });
+    try writer.queryScoped(tx, query, args, .{ .context = &result, .row = Number.read });
     return result.value;
 }
 
 fn next(tx: *Transaction, query: []const u8, args: []const Value) DbError!u64 {
     return if (try number(tx, query, args)) |tail| tail + 1 else 0;
+}
+
+pub fn floors(writer: *database.DurableWriter, tx: ?*Transaction, event: model.PreparedAppend) DbError!reservations.Floors {
+    const query = if (writer.client.dialect == .postgres) postgres else sqlite;
+    const run: Value = .{ .text = event.run_id };
+    const last = try readNumber(writer, tx, query.run_tail, &.{run});
+    const producer = if (event.source_seq == null) try readNumber(writer, tx, query.source_tail, &.{ run, .{ .text = event.source_id } }) else null;
+    return .{ .seq = if (last) |seq| seq + 1 else 0, .source_seq = if (producer) |seq| seq + 1 else 0 };
 }
 
 fn safeNumber(value: Value) DbError!u64 {

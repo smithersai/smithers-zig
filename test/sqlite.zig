@@ -96,7 +96,7 @@ test "SQLite journal atomically fences writes, compacts and follows across conne
     try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
 
-test "upstream SQLite journal settles deferred compaction after the outer commit" {
+test "upstream SQLite journal preserves deferred and lossy commit boundaries" {
     try smithers.journal_upstream_store.deferred_testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
 

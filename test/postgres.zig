@@ -122,7 +122,7 @@ test "upstream journal follower observes peer commits and handles durable cursor
     try smithers.journal_upstream_store.follower_testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
 
-test "upstream journal deferred writes preserve committed loss and sticky producer identity" {
+test "upstream deferred and lossy writes preserve commit boundaries on both databases" {
     const sqlite = options.sqlite_library orelse return error.SkipZigTest;
     try smithers.journal_upstream_store.deferred_testing.run(std.testing.allocator, std.testing.io, sqlite, options.library, options.directory, options.port);
 }
