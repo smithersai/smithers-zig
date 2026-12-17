@@ -1,6 +1,6 @@
 # Smithers Zig
 
-A native Zig port of the headless Smithers packages. [PORTING.md](PORTING.md) pins the upstream sources and records package-level parity.
+This is an experiment in porting the headless Smithers packages to Zig. The port is incomplete. [PORTING.md](PORTING.md) pins the upstream sources and tracks parity by package.
 
 ## Build
 
