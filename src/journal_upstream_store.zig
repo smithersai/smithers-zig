@@ -147,13 +147,14 @@ pub const Store = struct {
 
     /// Supplies floors to a cold queued producer. A caller-owned transaction
     /// provides its own snapshot so admission never waits on its writer gate.
-    pub fn allocationFloors(store: Store, tx: ?*database.Transaction, event: model.PreparedAppend) TransactionError!reservations.Floors {
+    pub fn allocationFloors(store: Store, tx: ?*database.Transaction, event: model.PreparedAppend) TransactionError!reservations.LowerBounds {
         if (tx) |scope| try store.validateScope(scope);
         return write.floors(store.writer, tx, event);
     }
 
     /// Uses an already-admitted producer identity and may move only the run
-    /// coordinate forward. Its queue owns publication after the outer commit.
+    /// coordinate forward. An admission overtaken by the retention floor is
+    /// refused with InvalidEvent. The queue publishes after the outer commit.
     pub fn stageReserved(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, seq: model.Seq, digest: crypto.Digest) TransactionError!StagedReceipt {
         try store.validateScope(tx);
         try store.validatePrepared(allocator, event, .unfenced);

@@ -128,10 +128,15 @@ pub const Queue = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const partitions = try queue.runs(arena.allocator());
+        var failure: ?DbError = null;
         for (partitions) |run| {
             var op: Partition = .{ .queue = queue, .run = run };
-            try queue.store.writer.write(.{ .context = &op, .run = Partition.apply });
+            queue.store.writer.write(.{ .context = &op, .run = Partition.apply }) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                if (failure == null) failure = err;
+            };
         }
+        if (failure) |err| return err;
     }
 
     /// Stops admission and drains the queue. A failed drain can be retried.
@@ -287,7 +292,7 @@ const Batch = struct {
                     error.InvalidEvent => item.disposition = .{ .loss = .invalid_event },
                     error.IdempotencyConflict => item.disposition = .{ .loss = .idempotency_conflict },
                     error.SinkFailed => item.disposition = .{ .loss = .sink_failed },
-                    error.QueueOverflow => item.disposition = .{ .loss = .queue_overflow },
+                    error.QueueOverflow => return error.Busy,
                     else => return databaseCause(err),
                 }
                 continue;
@@ -329,20 +334,25 @@ const Batch = struct {
 
     fn commit(context: ?*anyopaque, _: std.Io) DbError!void {
         const batch: *Batch = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-        batch.finish(true);
+        try batch.finish(true);
     }
 
     fn rollback(context: ?*anyopaque, _: std.Io) DbError!void {
         const batch: *Batch = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
-        batch.finish(false);
+        try batch.finish(false);
     }
 
-    fn finish(batch: *Batch, committed: bool) void {
+    fn finish(batch: *Batch, committed: bool) DbError!void {
         const queue = batch.queue;
-        const io = queue.store.writer.io;
         const representative = if (committed and queue.store.observesCommits()) batch.representative else null;
         batch.settleEntries(committed, representative);
-        if (representative) |entry| automatic.notify(queue.store, entry.event.run_id, batch.accepted, .{ .owned = entry.owner });
+        defer batch.release(representative);
+        if (representative) |entry| try automatic.notifyCancellable(queue.store, entry.event.run_id, batch.accepted, .{ .owned = entry.owner });
+    }
+
+    fn release(batch: *Batch, representative: ?*Entry) void {
+        const queue = batch.queue;
+        const io = queue.store.writer.io;
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
         if (representative) |entry| queue.releaseEntry(entry);
@@ -392,10 +402,10 @@ const Partition = struct {
         const operation: *Partition = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
         if (try operation.queue.batchOf(operation.run)) |batch| {
             tx.afterRollback(.{ .context = batch, .run = Batch.rollback }) catch |err| {
-                batch.finish(false);
+                try batch.finish(false);
                 return err;
             };
-            try tx.afterCommit(.{ .context = batch, .run = Batch.commit });
+            try tx.afterCommit(.{ .context = batch, .run = Batch.commit, .cancellable = true });
             try batch.stage(tx);
         }
         if (operation.body) |body| try body.run(body.context, tx);

@@ -80,6 +80,9 @@ pub const SqlClient = struct {
 pub const Callback = struct {
     context: ?*anyopaque,
     run: *const fn (?*anyopaque, std.Io) DatabaseError!void,
+    /// A post-commit callback can honor the writer's original cancellation
+    /// policy. It still owns mandatory cleanup before returning Canceled.
+    cancellable: bool = false,
 };
 
 pub const Body = struct {
@@ -141,6 +144,8 @@ pub const DurableWriter = struct {
     }
 
     fn transact(writer: *DurableWriter, body: Body) DatabaseError!void {
+        var interrupted = false;
+        defer if (interrupted) writer.io.recancel();
         try writer.gate.lock(writer.io);
         var held = true;
         defer if (held) writer.gate.unlock(writer.io);
@@ -160,7 +165,7 @@ pub const DurableWriter = struct {
             // A publication can perform a fresh write and must not retain this permit.
             writer.gate.unlock(writer.io);
             held = false;
-            if (writer.runCallbacks(state.publish.items, .publication_failed, false)) return error.PublicationFailed;
+            if (writer.runCallbacks(state.publish.items, .publication_failed, false, &interrupted)) return error.PublicationFailed;
             return;
         }
         return error.Busy;
@@ -175,18 +180,38 @@ pub const DurableWriter = struct {
         writer.client.control(writer.io, .commit) catch |err| return state.abort(err);
     }
 
-    fn runCallbacks(writer: *DurableWriter, callbacks: []const Callback, event: WriteObserver.Event, reverse: bool) bool {
+    fn runCallbacks(writer: *DurableWriter, callbacks: []const Callback, event: WriteObserver.Event, reverse: bool, interrupted: ?*bool) bool {
         const protection = writer.io.swapCancelProtection(.blocked);
         defer _ = writer.io.swapCancelProtection(protection);
         var failed = false;
         for (0..callbacks.len) |i| {
             const callback = callbacks[if (reverse) callbacks.len - 1 - i else i];
-            callback.run(callback.context, writer.io) catch |err| {
+            const result = if (callback.cancellable and interrupted != null)
+                writer.runCancellable(callback, protection, interrupted.?)
+            else
+                callback.run(callback.context, writer.io);
+            result catch |err| {
                 writer.observer.record(event, err);
                 failed = true;
             };
         }
         return failed;
+    }
+
+    fn runCancellable(writer: *DurableWriter, callback: Callback, original: std.Io.CancelProtection, interrupted: *bool) DatabaseError!void {
+        const masked = writer.io.swapCancelProtection(original);
+        defer _ = writer.io.swapCancelProtection(masked);
+        if (interrupted.*) {
+            writer.io.recancel();
+            interrupted.* = false;
+        }
+        defer writer.io.checkCancel() catch {
+            interrupted.* = true;
+        };
+        callback.run(callback.context, writer.io) catch |err| switch (err) {
+            error.Canceled => interrupted.* = true,
+            else => |cause| return cause,
+        };
     }
 };
 
@@ -233,7 +258,7 @@ pub const Transaction = struct {
         writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
         tx.publish.items.len = publish_count;
-        const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true);
+        const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true, null);
         tx.undo.items.len = undo_count;
         return if (failed) tx.poison(error.RollbackFailed) else cause;
     }
@@ -250,10 +275,10 @@ pub const Transaction = struct {
         defer _ = writer.io.swapCancelProtection(protection);
         writer.client.control(writer.io, .rollback) catch |err| {
             writer.failed_rollback = true;
-            _ = writer.runCallbacks(tx.undo.items, .rollback_failed, true);
+            _ = writer.runCallbacks(tx.undo.items, .rollback_failed, true, null);
             return tx.poison(err);
         };
-        const failed = writer.runCallbacks(tx.undo.items, .rollback_failed, true);
+        const failed = writer.runCallbacks(tx.undo.items, .rollback_failed, true, null);
         return if (failed) error.RollbackFailed else cause;
     }
 

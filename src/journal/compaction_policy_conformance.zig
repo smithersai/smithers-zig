@@ -215,3 +215,66 @@ test "a slow capture releases journal admission and a second commit can settle" 
     try std.testing.expectEqual(1, saved.seq);
     try std.testing.expect(saved.compacted_at_ms != null);
 }
+
+test "a blocked retained count leaves another run's maintenance admission available" {
+    const Fixture = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fast_done: std.Io.Event = .unset,
+        failures: std.atomic.Value(usize) = .init(0),
+        io: std.Io,
+
+        fn count(context: *const anyopaque, run: journal.RunId) journal.JournalError!u64 {
+            const fixture: *@This() = @ptrCast(@alignCast(@constCast(context)));
+            if (std.mem.eql(u8, "slow", run)) {
+                fixture.entered.set(fixture.io);
+                try fixture.release.wait(fixture.io);
+            }
+            return 1;
+        }
+
+        fn capture(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: journal.RunId, _: journal.Seq, _: std.Io.Clock.Timestamp) compaction.Error![]const u8 {
+            return error.InvalidEvent;
+        }
+
+        fn target(_: *const anyopaque, _: journal.RunId, _: u32) journal.JournalError!?journal.Seq {
+            return error.InvalidEvent;
+        }
+
+        fn commit(_: *const anyopaque, _: std.mem.Allocator, _: journal.CheckpointOptions, _: journal.OwnerId) journal.JournalError!void {
+            return error.InvalidEvent;
+        }
+
+        fn failure(context: ?*anyopaque, _: compaction.Error) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
+            _ = fixture.failures.fetchAdd(1, .monotonic);
+        }
+
+        fn note(fixture: *@This(), policy: *journal.CompactionPolicy, id: journal.RunId, done: bool) void {
+            policy.noteThrough(.{ .context = fixture, .io = fixture.io, .count = count, .candidate = target, .commit = commit }, id, 1, .unfenced);
+            if (done) fixture.fast_done.set(fixture.io);
+        }
+    };
+    const io = std.testing.io;
+    var fixture: Fixture = .{ .io = io };
+    var policy = try journal.CompactionPolicy.init(std.testing.allocator, .{
+        .entry_threshold = 2,
+        .capture = .{ .context = null, .run = Fixture.capture },
+        .observer = .{ .context = &fixture, .failure = Fixture.failure },
+    });
+    defer policy.deinit();
+    var slow = try io.concurrent(Fixture.note, .{ &fixture, &policy, @as(journal.RunId, "slow"), false });
+    defer {
+        fixture.release.set(io);
+        slow.await(io);
+    }
+    const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+    try fixture.entered.waitTimeout(io, timeout);
+    var fast = try io.concurrent(Fixture.note, .{ &fixture, &policy, @as(journal.RunId, "fast"), true });
+    defer {
+        fixture.release.set(io);
+        fast.cancel(io);
+    }
+    try fixture.fast_done.waitTimeout(io, timeout);
+    try std.testing.expectEqual(0, fixture.failures.load(.monotonic));
+}

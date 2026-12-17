@@ -50,10 +50,14 @@ const Target = struct {
 };
 
 pub fn notify(store: native.Store, id: model.RunId, count: u64, fence: model.Fence) void {
+    notifyCancellable(store, id, count, fence) catch store.writer.io.recancel();
+}
+
+pub fn notifyCancellable(store: native.Store, id: model.RunId, count: u64, fence: model.Fence) std.Io.Cancelable!void {
     if (store.wakes) |hub| hub.notify(id);
     const options = store.compaction orelse return;
     const target: Target = .{ .store = store, .options = options };
-    options.policy.noteThrough(.{ .context = &target, .io = store.writer.io, .count = Target.count, .candidate = Target.candidate, .commit = Target.commit }, id, count, fence);
+    try options.policy.noteCancellable(.{ .context = &target, .io = store.writer.io, .count = Target.count, .candidate = Target.candidate, .commit = Target.commit }, id, count, fence);
 }
 
 /// The caller registers inside the same savepoint as the receipt it reports.
@@ -76,7 +80,7 @@ pub fn register(context: *const anyopaque, tx: *database.Transaction, id: model.
     notice.* = .{ .arena = arena, .store = store.*, .run = run, .fence = detached };
     try tx.afterRollback(.{ .context = notice, .run = Notice.rollback });
     attached = true;
-    try tx.afterCommit(.{ .context = notice, .run = Notice.commit });
+    try tx.afterCommit(.{ .context = notice, .run = Notice.commit, .cancellable = true });
 }
 
 const Notice = struct {
@@ -88,7 +92,7 @@ const Notice = struct {
     fn commit(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {
         const notice: *Notice = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
         defer notice.release();
-        notify(notice.store, notice.run, 1, notice.fence);
+        try notifyCancellable(notice.store, notice.run, 1, notice.fence);
     }
 
     fn rollback(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {

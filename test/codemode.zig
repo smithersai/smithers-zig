@@ -21,6 +21,24 @@ test "native harness version probes execute the pinned binary in Bubblewrap" {
     var root = try smithers.platform_node.LocalFileSystem.init(allocator, io, buffer[0..size], .{});
     defer root.deinit();
     var sandbox: detection.LinuxVersionSandbox = .{ .bubblewrap = options.bubblewrap };
+    const program = try std.fs.path.join(allocator, &.{ root.rootPath(), ".local/bin/claude" });
+    defer allocator.free(program);
+    const file = try root.resolveForRead(allocator, io, program);
+    defer file.release(file.context, io);
+    const cwd = try root.resolveForRead(allocator, io, root.rootPath());
+    defer cwd.release(cwd.context, io);
+    const process = sandbox.service();
+    const direct = try process.run(process.context, allocator, io, file, cwd, .{
+        .argv = &.{ program, "--version" },
+        .stdout_limit = detection.version_max_output,
+        .stderr_limit = 0,
+        .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) }) },
+    });
+    defer allocator.free(direct.stdout);
+    defer allocator.free(direct.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, direct.term);
+    try std.testing.expectEqualStrings("\x1b[32mfixture v6.5.4\x1b[0m\n", direct.stdout);
+    try std.testing.expectEqualStrings("", direct.stderr);
     var host: detection.NativeHost = .{
         .allocator = allocator,
         .roots = &.{&root},
@@ -29,7 +47,7 @@ test "native harness version probes execute the pinned binary in Bubblewrap" {
             .{ .name = "SMITHERS_CLOUD_TOKEN", .value = "synthetic token" },
             .{ .name = "OPENAI_API_KEY", .value = "synthetic key" },
         },
-        .process = sandbox.service(),
+        .process = process,
         .probe_directory = root.rootPath(),
     };
     var detected = try detection.detectHarnessesWith(allocator, io, host.service());

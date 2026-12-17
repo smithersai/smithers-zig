@@ -101,7 +101,7 @@ const Request = struct {
         const source: Value = .{ .text = event.source_id };
         const reserved = if (request.options.reservations) |cache| claim: {
             const run_floor = try next(tx, query.run_tail, &.{run});
-            const source_floor = if (event.source_seq == null) try next(tx, query.source_tail, &.{ run, source }) else 0;
+            const source_floor = if (event.source_seq == null) try next(tx, query.source_tail, &.{ run, source }) else null;
             break :claim try cache.reserve(tx.writer.io, event.run_id, event.source_id, event.source_seq, .{ .seq = run_floor, .source_seq = source_floor });
         } else null;
         const consensus = request.options.consensus;
@@ -239,12 +239,12 @@ fn next(tx: *Transaction, query: []const u8, args: []const Value) DbError!u64 {
     return if (try number(tx, query, args)) |tail| tail + 1 else 0;
 }
 
-pub fn floors(writer: *database.DurableWriter, tx: ?*Transaction, event: model.PreparedAppend) DbError!reservations.Floors {
+pub fn floors(writer: *database.DurableWriter, tx: ?*Transaction, event: model.PreparedAppend) DbError!reservations.LowerBounds {
     const query = if (writer.client.dialect == .postgres) postgres else sqlite;
     const run: Value = .{ .text = event.run_id };
     const last = try readNumber(writer, tx, query.run_tail, &.{run});
     const producer = if (event.source_seq == null) try readNumber(writer, tx, query.source_tail, &.{ run, .{ .text = event.source_id } }) else null;
-    return .{ .seq = if (last) |seq| seq + 1 else 0, .source_seq = if (producer) |seq| seq + 1 else 0 };
+    return .{ .seq = if (last) |seq| seq + 1 else 0, .source_seq = if (event.source_seq == null) if (producer) |seq| seq + 1 else 0 else null };
 }
 
 fn safeNumber(value: Value) DbError!u64 {

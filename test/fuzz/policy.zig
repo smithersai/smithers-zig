@@ -160,3 +160,12 @@ test "policy-enabled journal traces retain committed fences and protect follower
     };
     try std.testing.fuzz({}, generated, .{ .corpus = seeds });
 }
+
+test "journal policy mixes ownership, followers and capture refusals across fixed seeds" {
+    var seed = std.Random.DefaultPrng.init(0x20261218);
+    var bytes: [64]u8 = undefined;
+    for (0..64) |_| {
+        seed.random().bytes(&bytes);
+        try trace(&bytes);
+    }
+}

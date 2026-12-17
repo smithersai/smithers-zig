@@ -23,6 +23,7 @@ const noop: db.Body = .{ .context = null, .run = nothing };
 const run_a = "deferred-a";
 const run_b = "deferred-b";
 const run_sql = "deferred-sql";
+const run_healthy = "deferred-healthy";
 
 pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path: []const u8, socket_dir: []const u8, port: u16) !void {
     try runSqlite(allocator, io, sqlite_path);
@@ -106,9 +107,11 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     try writer.write(.{ .context = null, .run = rejectSecond });
     _ = try queue.emitDeferred(allocator, input(run_sql, "first before constraint", null), owner);
     _ = try queue.emitDeferred(allocator, input(run_sql, "reject on append", null), owner);
+    _ = try queue.emitDeferred(allocator, input(run_healthy, "independent commit", null), owner);
     try testing.expectError(error.Constraint, queue.flush(allocator));
     try testing.expectEqual(@as(usize, 2), queue.pendingCount());
     try expectEntries(allocator, store, run_sql, &.{}, &.{});
+    try expectEntries(allocator, store, run_healthy, &.{"independent commit"}, &.{0});
     try writer.write(.{ .context = null, .run = allowSecond });
     try testing.expectEqual(@as(?deferred.Loss, null), try queue.flush(allocator));
     try expectEntries(allocator, store, run_sql, &.{ "first before constraint", "reject on append" }, &.{ 0, 1 });
@@ -136,8 +139,88 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     defer tiny.deinit() catch |err| std.log.err("fixture tiny queue cleanup failed: {s}", .{@errorName(err)});
     try testing.expectError(error.QueueOverflow, tiny.emitDeferred(allocator, input(run_b, "over bytes", null), owner));
     try automaticContract(store, allocator);
+    try scopedCancellation(store, allocator);
     try reservationContract(store, allocator);
+    try reservationCapacity(store, allocator);
     try @import("lossy_conformance.zig").run(store, allocator);
+}
+
+fn scopedCancellation(base: native.Store, allocator: Allocator) !void {
+    const id = "deferred-cancel";
+    const Cancellation = struct {
+        allocator: Allocator,
+        store: native.Store,
+        entered: Io.Event = .unset,
+        stopped: Io.Event = .unset,
+        failure: ?public_journal.CompactionPolicyError = null,
+
+        fn capture(context: ?*anyopaque, _: Allocator, io: Io, _: model.RunId, _: model.Seq, _: Io.Clock.Timestamp) public_journal.CompactionPolicyError![]const u8 {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidEvent));
+            state.entered.set(io);
+            defer state.stopped.set(io);
+            try io.sleep(.fromSeconds(4), .awake);
+            return "null";
+        }
+
+        fn failed(context: ?*anyopaque, cause: public_journal.CompactionPolicyError) void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return));
+            state.failure = cause;
+        }
+
+        fn write(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            const staged = state.store.appendInTransaction(tx, state.allocator, input(id, "must stay committed", null), .{ .owned = owner }, services) catch |err| return toDb(err);
+            if (staged != .accepted) return error.InvalidStatement;
+        }
+
+        fn request(state: *@This()) Error!bool {
+            const writer = state.store.writer;
+            try writer.write(.{ .context = state, .run = write });
+            writer.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const io = base.writer.io;
+    var registry = try native.ReaderRegistry.init(allocator, io, 2);
+    defer registry.deinit() catch |err| std.log.err("canceled fixture registry cleanup failed: {t}", .{err});
+    var state: Cancellation = .{ .store = base, .allocator = allocator };
+    var policy = try public_journal.CompactionPolicy.init(allocator, .{
+        .entry_threshold = 1,
+        .capture_timeout_ms = 3000,
+        .capture = .{ .context = &state, .run = Cancellation.capture },
+        .observer = .{ .context = &state, .failure = Cancellation.failed },
+    });
+    defer policy.deinit();
+    state.store.compaction = .{ .policy = &policy, .readers = &registry, .clock = services.clock, .digest = .standard };
+    var task = try io.concurrent(Cancellation.request, .{&state});
+    errdefer _ = task.cancel(io) catch |err| std.log.warn("canceled fixture ended with {t}", .{err});
+    try state.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try testing.expect(try task.cancel(io));
+    try testing.expect(state.stopped.isSet());
+    try testing.expect(state.failure == null);
+    try testing.expect(try base.latestCheckpoint(allocator, id) == null);
+    try expectEntries(allocator, base, id, &.{"must stay committed"}, &.{0});
+}
+
+fn reservationCapacity(base: native.Store, allocator: Allocator) !void {
+    const run_first = "capacity-first";
+    const run_second = "capacity-second";
+    var floor = try native.Reservations.init(allocator, .{ .runs = 1, .producers = 1 });
+    defer floor.deinit();
+    var store = base;
+    store.reservations = &floor;
+    var queue = try native.DeferredQueue.init(allocator, store, services, .{});
+    defer queue.deinit() catch |err| std.log.err("reservation capacity fixture cleanup failed: {t}", .{err});
+    _ = try queue.emitDeferred(allocator, input(run_first, "consumes capacity", null), owner);
+    _ = try queue.emitDeferred(allocator, input(run_second, "stays pending", null), owner);
+    try testing.expectError(error.Busy, queue.flush(allocator));
+    try testing.expectEqual(1, queue.pendingCount());
+    try testing.expect(queue.takeLoss() == null);
+    try expectEntries(allocator, store, run_first, &.{"consumes capacity"}, &.{0});
+    try expectEntries(allocator, store, run_second, &.{}, &.{});
+    floor.forget(store.writer.io, run_first);
+    try testing.expectEqual(@as(?deferred.Loss, null), try queue.flush(allocator));
+    try expectEntries(allocator, store, run_second, &.{"stays pending"}, &.{0});
 }
 
 fn reservationContract(base: native.Store, allocator: Allocator) !void {
@@ -233,6 +316,16 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
             @memset(&source, 'x');
             if (state.roll_back) return error.Canceled;
         }
+
+        fn rejectBelowFloor(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            var arena: std.heap.ArenaAllocator = .init(state.allocator);
+            defer arena.deinit();
+            const prepared = state.store.prepare(arena.allocator(), input(run_id, "overtaken by compaction", 3), .unfenced, services) catch |err| return toDb(err);
+            if (state.store.stageReserved(tx, arena.allocator(), prepared, 1, .standard)) |_| {
+                return error.InvalidStatement;
+            } else |err| if (err != error.InvalidEvent) return toDb(err);
+        }
     };
     const writer = base.writer;
     var registry = try native.ReaderRegistry.init(allocator, writer.io, 4);
@@ -284,6 +377,7 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
     try testing.expectEqualStrings("2", checkpoint.state_json);
     try testing.expectEqual(@as(?u64, 103), checkpoint.compacted_at_ms);
     try testing.expectError(error.Compacted, fixture.store.entries(allocator, .{ .run_id = run_id, .limit = 1 }, null));
+    try writer.write(.{ .context = &fixture, .run = Fixture.rejectBelowFloor });
     try testing.expect(try fixture.store.append(allocator, input(run_id, "queued first", 1), .{ .owned = owner }, services) == .duplicate);
     try testing.expectEqual(1, fixture.captures);
     try testing.expect(!native.WakeHub.testing.pending(&wakes, run_id));
@@ -380,7 +474,10 @@ fn readCount(context: ?*anyopaque, fields: []const db.Field) Error!void {
 }
 
 fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
-    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease'),('deferred-auto','fixture-host',7,'lease'),('deferred-auto-scoped','fixture-host',7,'lease'),('reservation-run','fixture-host',7,'lease')", &.{}, null);
+    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES " ++
+        "('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease')," ++
+        "('deferred-healthy','fixture-host',7,'lease'),('deferred-auto','fixture-host',7,'lease'),('deferred-auto-scoped','fixture-host',7,'lease')," ++
+        "('reservation-run','fixture-host',7,'lease'),('capacity-first','fixture-host',7,'lease'),('capacity-second','fixture-host',7,'lease'),('deferred-cancel','fixture-host',7,'lease')", &.{}, null);
 }
 
 fn rejectSecond(_: ?*anyopaque, tx: *Tx) Error!void {

@@ -62,8 +62,35 @@ pub fn run(base: native.Store, allocator: Allocator) !void {
     try testing.expectEqual(1, recovered.entries.len);
     try testing.expectEqual(7, recovered.entries[0].seq);
     try testing.expectEqualStrings("recovered", recovered.entries[0].event_type);
+    try coldProducerFloor(base, store, allocator);
     try dropOldest(store, allocator);
     try rollbackBatch(store, allocator);
+}
+
+fn coldProducerFloor(base: native.Store, store: native.Store, allocator: Allocator) !void {
+    var original = event("earlier durable identity", 3);
+    original.run_id = "lossy-cold-producer";
+    _ = try base.append(allocator, original, .unfenced, services);
+    var latest = original;
+    latest.source_seq = 49;
+    _ = try base.append(allocator, latest, .unfenced, services);
+    try testing.expectEqual(model.DurableReceipt{ .duplicate = .{ .seq = 0, .source_seq = 3 } }, try store.append(allocator, original, .unfenced, services));
+
+    var observed: Observation = .{};
+    var queue = try native.LossyQueue.init(allocator, store, services, .{ .observer = .{ .context = &observed, .lost = Observation.report } });
+    defer queue.deinit() catch |err| std.log.err("cold producer fixture cleanup failed: {t}", .{err});
+    try queue.start();
+    defer if (queue.close()) |loss| std.log.warn("cold producer fixture closed with {d} losses", .{loss.count});
+    var next = original;
+    next.source_seq = null;
+    next.event_type = "new cold producer event";
+    try testing.expectEqual(native.LossyReceipt{ .accepted = .{ .seq = 3, .source_seq = 50 } }, try queue.emitLossy(allocator, next));
+    try testing.expectEqual(@as(?native.LossyLoss, null), queue.flush());
+    var saved = try store.entries(allocator, .{ .run_id = original.run_id, .after = 2, .limit = 4 }, null);
+    defer saved.deinit();
+    try testing.expectEqual(1, saved.entries.len);
+    try testing.expectEqualStrings(next.event_type, saved.entries[0].event_type);
+    try testing.expectEqual(50, saved.entries[0].source_seq);
 }
 
 fn dropOldest(store: native.Store, allocator: Allocator) !void {

@@ -11,6 +11,7 @@ pub const Limits = struct {
 };
 
 pub const Floors = struct { seq: model.Seq, source_seq: model.SourceSeq };
+pub const LowerBounds = struct { seq: model.Seq, source_seq: ?model.SourceSeq };
 pub const Reservation = struct { seq: model.Seq, source_seq: model.SourceSeq };
 pub const Allocation = struct { reserved: Reservation, next: Floors };
 
@@ -36,7 +37,7 @@ pub const Reservations = struct {
 
     const Run = struct {
         next: model.Seq = 0,
-        sources: std.StringHashMapUnmanaged(model.SourceSeq) = .empty,
+        sources: std.StringHashMapUnmanaged(Source) = .empty,
 
         fn deinit(run: *Run, allocator: Allocator) void {
             var keys = run.sources.keyIterator();
@@ -44,6 +45,8 @@ pub const Reservations = struct {
             run.sources.deinit(allocator);
         }
     };
+
+    const Source = struct { next: model.SourceSeq, seeded: bool };
 
     pub fn init(allocator: Allocator, limits: Limits) Error!Reservations {
         if (limits.runs == 0 or limits.runs > 65_536 or limits.producers == 0 or limits.producers > 262_144) return error.InvalidEvent;
@@ -73,12 +76,14 @@ pub const Reservations = struct {
     }
 
     /// Returns both relevant cache floors if the admission can avoid SQL.
-    pub fn cachedFloors(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq) Error!?Floors {
+    pub fn cachedFloors(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq) Error!?LowerBounds {
         try state.mutex.lock(io);
         defer state.mutex.unlock(io);
         const run = state.runs.getPtr(id) orelse return null;
-        const producer = if (explicit == null) run.sources.get(source) orelse return null else 0;
-        return .{ .seq = run.next, .source_seq = producer };
+        if (explicit != null) return .{ .seq = run.next, .source_seq = null };
+        const producer = run.sources.get(source) orelse return null;
+        if (!producer.seeded) return null;
+        return .{ .seq = run.next, .source_seq = producer.next };
     }
 
     /// A queued event may commit at a higher sequence after a peer overtakes
@@ -91,7 +96,7 @@ pub const Reservations = struct {
 
     /// SQL reads happen before this call. The mutex covers only the map
     /// and is never held while waiting for a connection or transaction.
-    pub fn reserve(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq, durable: Floors) Error!Reservation {
+    pub fn reserve(state: *Reservations, io: std.Io, id: model.RunId, source: model.SourceId, explicit: ?model.SourceSeq, durable: LowerBounds) Error!Reservation {
         _ = model.identifierLength(id) catch return error.InvalidEvent;
         _ = model.identifierLength(source) catch return error.InvalidEvent;
         try state.mutex.lock(io);
@@ -108,16 +113,21 @@ pub const Reservations = struct {
         return coordinates;
     }
 
-    fn claim(state: *Reservations, run: *Run, source: model.SourceId, explicit: ?model.SourceSeq, durable: Floors) Error!Reservation {
+    fn claim(state: *Reservations, run: *Run, source: model.SourceId, explicit: ?model.SourceSeq, durable: LowerBounds) Error!Reservation {
         const cached = run.sources.getPtr(source);
-        const allocation = try allocate(.{ .seq = run.next, .source_seq = if (cached) |next| next.* else 0 }, durable, explicit);
+        const trusted = durable.source_seq != null or (if (cached) |value| value.seeded else false);
+        if (explicit == null and !trusted) return error.InvalidEvent;
+        const allocation = try allocate(.{ .seq = run.next, .source_seq = if (cached) |value| value.next else 0 }, .{
+            .seq = durable.seq,
+            .source_seq = durable.source_seq orelse 0,
+        }, explicit);
         if (cached) |value| {
-            value.* = allocation.next.source_seq;
+            value.* = .{ .next = allocation.next.source_seq, .seeded = trusted };
         } else {
             if (state.producers == state.limits.producers) return error.QueueOverflow;
             const key = try state.allocator.dupe(u8, source);
             errdefer state.allocator.free(key);
-            try run.sources.putNoClobber(state.allocator, key, allocation.next.source_seq);
+            try run.sources.putNoClobber(state.allocator, key, .{ .next = allocation.next.source_seq, .seeded = trusted });
             state.producers += 1;
         }
         run.next = allocation.next.seq;

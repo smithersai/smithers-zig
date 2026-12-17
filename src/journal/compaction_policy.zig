@@ -46,7 +46,8 @@ pub const Target = struct {
 };
 
 /// Keep one policy per journal service. The host joins its writers before
-/// calling deinit. Journal stores continue to own all durable state.
+/// calling deinit. A shared policy uses a thread-safe allocator. Journal
+/// stores continue to own all durable state.
 pub const Policy = struct {
     allocator: Allocator,
     options: Options,
@@ -80,9 +81,15 @@ pub const Policy = struct {
 
     /// A Target and its borrowed identifiers are used only for this call.
     pub fn noteThrough(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) void {
+        policy.noteCancellable(target, id, committed, fence) catch target.io.recancel();
+    }
+
+    /// A scoped writer can handle cancellation after releasing its publication
+    /// state. Maintenance failures still go to the injected observer.
+    pub fn noteCancellable(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) Io.Cancelable!void {
         if (committed == 0) return;
         policy.maintain(target, id, committed, fence) catch |err| switch (err) {
-            error.Canceled => target.io.recancel(),
+            error.Canceled => return error.Canceled,
             else => policy.options.observer.failure(policy.options.observer.context, err),
         };
     }
@@ -94,34 +101,40 @@ pub const Policy = struct {
         // flight. Keep the caller's work bounded during sustained writes.
         for (0..2) |index| {
             const changed = policy.attempt(target, id, owner) catch |err| {
-                policy.dampen(target.io, id);
+                policy.finishFailure(target.io, id, err);
                 return err;
             };
-            if (!try policy.settle(target, id, changed and index == 0)) return;
+            const again = policy.settle(target, id, changed and index == 0) catch |err| {
+                policy.finishFailure(target.io, id, err);
+                return err;
+            };
+            if (!again) return;
         }
     }
 
     fn claim(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) Error!?model.OwnerId {
+        {
+            try policy.mutex.lock(target.io);
+            defer policy.mutex.unlock(target.io);
+            if (policy.counts.getPtr(id)) |known| return policy.add(known, committed, fence);
+        }
+        const actual = try target.count(target.context, id);
         try policy.mutex.lock(target.io);
         defer policy.mutex.unlock(target.io);
+        if (policy.counts.getPtr(id)) |known| return policy.add(known, committed, fence);
+        if (policy.counts.count() == policy.options.max_tracked_runs) try policy.evictIdle();
+        const owned = try policy.allocator.dupe(u8, id);
+        errdefer policy.allocator.free(owned);
+        const entry = try policy.counts.getOrPut(policy.allocator, owned);
+        entry.value_ptr.* = .{ .commits = actual };
+        return policy.choose(entry.value_ptr, fence);
+    }
 
-        const tally = if (policy.counts.getPtr(id)) |known| existing: {
-            known.commits +|= committed;
-            known.cooldown -|= committed;
-            if (known.active) return null;
-            break :existing known;
-        } else fresh: {
-            const actual = try target.count(target.context, id);
-            if (policy.counts.count() == policy.options.max_tracked_runs) try policy.evictIdle();
-            const owned = try policy.allocator.dupe(u8, id);
-            errdefer policy.allocator.free(owned);
-            const entry = try policy.counts.getOrPut(policy.allocator, owned);
-            entry.value_ptr.* = .{ .commits = actual };
-            break :fresh entry.value_ptr;
-        };
-        // A first observation counts the just-committed rows through the
-        // durable read. Later observations add the receipt's committed count.
-        return policy.choose(tally, fence);
+    fn add(policy: *Policy, known: *Tally, committed: u64, fence: model.Fence) ?model.OwnerId {
+        known.commits +|= committed;
+        known.cooldown -|= committed;
+        if (known.active) return null;
+        return policy.choose(known, fence);
     }
 
     fn evictIdle(policy: *Policy) Error!void {
@@ -159,22 +172,30 @@ pub const Policy = struct {
     }
 
     fn settle(policy: *Policy, target: Target, id: model.RunId, retry: bool) Error!bool {
+        const before = read: {
+            policy.mutex.lockUncancelable(target.io);
+            defer policy.mutex.unlock(target.io);
+            break :read (policy.counts.get(id) orelse return error.InvalidEvent).commits;
+        };
+        const actual = try target.count(target.context, id);
         policy.mutex.lockUncancelable(target.io);
         defer policy.mutex.unlock(target.io);
         const tally = policy.counts.getPtr(id) orelse return error.InvalidEvent;
-        tally.active = false;
-        tally.commits = try target.count(target.context, id);
+        // Receipts reported during the durable count may already be included
+        // in it. Keeping that overlap can trigger one extra attempt, while a
+        // subsequent recount reconciles it.
+        tally.commits = actual +| (tally.commits -| before);
         // The retained checkpoint alone cannot benefit from another attempt.
         tally.active = retry and tally.commits > 1 and tally.commits >= policy.options.entry_threshold;
         return tally.active;
     }
 
-    fn dampen(policy: *Policy, io: Io, id: model.RunId) void {
+    fn finishFailure(policy: *Policy, io: Io, id: model.RunId, failure: Error) void {
         policy.mutex.lockUncancelable(io);
         defer policy.mutex.unlock(io);
         const tally = policy.counts.getPtr(id) orelse return;
         tally.active = false;
-        tally.cooldown = policy.options.entry_threshold;
+        if (failure != error.Canceled) tally.cooldown = policy.options.entry_threshold;
     }
 
     fn snapshot(policy: *Policy, allocator: Allocator, io: Io, id: model.RunId, seq: model.Seq) Error![]const u8 {

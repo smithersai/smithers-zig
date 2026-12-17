@@ -35,7 +35,8 @@ pub const Options = struct {
 };
 
 /// Keep the queue at a stable address from start through close. Call close
-/// and join its producers before deinit. The writer and reservations outlive it.
+/// and join its producers before deinit. The writer and reservations outlive
+/// it. The queue shares its allocator between admissions and settlement.
 pub const Queue = struct {
     allocator: Allocator,
     store: native.Store,
@@ -166,11 +167,17 @@ pub const Queue = struct {
         return queue.takeLoss();
     }
 
-    /// One lifecycle owner calls close. It drains admitted work and joins
-    /// the worker before releasing the injected writer or reservations.
+    /// Drains admitted work and joins the worker before releasing the
+    /// injected writer or reservations. Concurrent callers share the join.
     pub fn close(queue: *Queue) ?Loss {
         const io = queue.store.writer.io;
         queue.mutex.lockUncancelable(io);
+        while (queue.state == .closing) queue.condition.waitUncancelable(io, &queue.mutex);
+        if (queue.state == .closed) {
+            const loss = queue.takeLoss();
+            queue.mutex.unlock(io);
+            return loss;
+        }
         const worker = queue.worker;
         queue.worker = null;
         queue.state = .closing;
@@ -183,6 +190,7 @@ pub const Queue = struct {
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
         queue.state = .closed;
+        queue.condition.broadcast(io);
         return queue.takeLoss();
     }
 
