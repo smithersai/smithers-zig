@@ -8,7 +8,7 @@ def firstNeeded (after : Option Nat) : Nat :=
   | none => 0
   | some seq => seq + 1
 
-/-- Every sequence below the floor was retired. -/
+/-- The requested interval includes a sequence below the retention floor. -/
 def Missing (after : Option Nat) (floor : Nat) : Prop :=
   ∃ seq, firstNeeded after ≤ seq ∧ seq < floor
 

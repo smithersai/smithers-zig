@@ -104,6 +104,11 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     var followed = (try tail.next(allocator, .none, null)).?;
     defer followed.deinit();
     try std.testing.expectEqual(@as(u64, 3), followed.entries[0].seq);
+    var newest = try remote.entries(allocator, .{ .run_id = id, .order = .desc, .limit = 1 });
+    defer newest.deinit();
+    try std.testing.expectEqual(@as(u64, 3), newest.entries[0].seq);
+    try std.testing.expect(newest.has_more);
+    try std.testing.expectError(error.Compacted, remote.entries(allocator, .{ .run_id = id, .order = .desc, .limit = 2 }));
 
     var read_connection = try sqlite.Connection.open(&library, io, filename, .{ .read_only = true });
     defer read_connection.close() catch |err| std.log.err("closing read-only journal connection: {t}", .{err});
@@ -128,4 +133,40 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     defer queued_events.deinit();
     try std.testing.expectEqual(@as(usize, 1), queued_events.entries.len);
     try std.testing.expectEqualStrings(notifications.admitted_event_type, queued_events.entries[0].event_type);
+
+    const Maintenance = struct {
+        failure: ?@import("compaction_policy.zig").Error = null,
+
+        fn capture(_: ?*anyopaque, scratch: std.mem.Allocator, _: std.Io, _: journal.RunId, seq: journal.Seq, _: std.Io.Clock.Timestamp) @import("compaction_policy.zig").Error![]const u8 {
+            return try std.fmt.allocPrint(scratch, "{d}", .{seq});
+        }
+
+        fn failed(context: ?*anyopaque, err: @import("compaction_policy.zig").Error) void {
+            const check: *@This() = @ptrCast(@alignCast(context orelse return));
+            check.failure = err;
+        }
+    };
+    const maintained = "journal-maintenance-fixture";
+    try run_store.create(maintained, "{}");
+    try std.testing.expectEqual(.activated, try run_store.claimAndOwn(maintained, .{}, .{ .host_id = owner.host_id, .pid = owner.pid, .nonce = owner.nonce }, 60, null));
+    const recorded: journal.Input = .{ .run_id = maintained, .source_id = "test", .event_type = "fixture.progress", .payload = .null };
+    _ = try remote.emitDurableUnfenced(allocator, recorded);
+    _ = try remote.emitDurableUnfenced(allocator, recorded);
+    var maintenance: Maintenance = .{};
+    var policy = try journal.CompactionPolicy.init(allocator, .{
+        .entry_threshold = 3,
+        .capture = .{ .context = null, .run = Maintenance.capture },
+        .observer = .{ .context = &maintenance, .failure = Maintenance.failed },
+    });
+    defer policy.deinit();
+    var automatic = runtime;
+    automatic.compaction = &policy;
+    const committed = try automatic.emitDurable(allocator, recorded, owner);
+    try std.testing.expectEqual(2, committed.accepted.seq);
+    try std.testing.expectEqual(null, maintenance.failure);
+    var replay = (try remote.latestCheckpoint(allocator, maintained)).?;
+    defer replay.deinit();
+    try std.testing.expectEqualStrings("2", replay.state_json);
+    try std.testing.expect(replay.compacted_at_ms != null);
+    try std.testing.expectError(error.Compacted, remote.entries(allocator, .{ .run_id = maintained, .limit = 1 }));
 }

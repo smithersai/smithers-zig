@@ -27,6 +27,7 @@ pub const redactTokenSpans = redaction.redactTokenSpans;
 pub const redactText = redaction.redactText;
 pub const LineRedactor = lines.LineRedactor;
 pub const LineRedactionPolicy = lines.Policy;
+pub const CompactionPolicy = @import("journal/compaction_policy.zig").Policy;
 pub const JsonStringLimits = redaction.JsonStringLimits;
 pub const redactJsonString = redaction.redactJsonString;
 pub const RunId = model.RunId;
@@ -83,6 +84,7 @@ pub const Journal = struct {
     redactor: Redactor,
     digest: crypto.Digest,
     max_entry_bytes: usize = model.default_max_entry_bytes,
+    compaction: ?*CompactionPolicy = null,
 
     pub fn emitDurable(journal: Journal, allocator: std.mem.Allocator, input: Input, owner: OwnerId) JournalError!DurableReceipt {
         return journal.emit(allocator, input, .{ .owned = owner });
@@ -97,7 +99,11 @@ pub const Journal = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const event = try journal.prepare(arena.allocator(), input);
-        return journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
+        const receipt = try journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
+        if (journal.compaction) |policy| {
+            if (receipt == .accepted) policy.noteCommitted(journal, input.run_id, 1, fence);
+        }
+        return receipt;
     }
 
     /// Prepares an event for a caller-owned transaction. Input identifiers
@@ -262,6 +268,7 @@ test {
     _ = @import("journal/conformance.zig");
     _ = redaction;
     _ = lines;
+    _ = @import("journal/compaction_policy_conformance.zig");
     _ = engine_event;
     _ = engine_projection.testing;
     _ = engine_supervisor.testing;

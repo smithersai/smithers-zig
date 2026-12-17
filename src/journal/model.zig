@@ -242,6 +242,7 @@ pub const Store = struct {
         append: *const fn (*anyopaque, std.Io, PreparedAppend, Fence, Fingerprint) JournalError!DurableReceipt,
         entries: *const fn (*anyopaque, std.Io, std.mem.Allocator, EntriesOptions, ?*ErrorDetail) JournalError!EntriesPage,
         head: *const fn (*anyopaque, std.Io, RunId) JournalError!Head,
+        retained_count: ?*const fn (*anyopaque, std.Io, RunId) JournalError!u64 = null,
         checkpoint: *const fn (
             *anyopaque,
             std.Io,

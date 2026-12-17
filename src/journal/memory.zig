@@ -117,6 +117,7 @@ const vtable: model.Store.Vtable = .{
     .append = append,
     .entries = entries,
     .head = head,
+    .retained_count = retainedCount,
     .checkpoint = checkpoint,
     .latest_checkpoint = latestCheckpoint,
     .compact = compact,
@@ -354,12 +355,24 @@ fn unsubscribe(context: *anyopaque, io: std.Io, handle: *anyopaque) void {
     }
 }
 
+fn retainedCount(context: *anyopaque, io: std.Io, id: model.RunId) Error!u64 {
+    const memory: *MemoryStore = @ptrCast(@alignCast(context));
+    try memory.mutex.lock(io);
+    defer memory.mutex.unlock(io);
+    const run = memory.runs.getPtr(id) orelse return 0;
+    return @as(u64, @intCast(run.rows.items.len)) -| (run.floor orelse 0);
+}
+
 fn head(context: *anyopaque, io: std.Io, run_id: model.RunId) Error!model.Head {
     const memory: *MemoryStore = @ptrCast(@alignCast(context));
     try memory.mutex.lock(io);
     defer memory.mutex.unlock(io);
     const run = memory.runs.getPtr(run_id) orelse return .{};
-    return .{ .max_seq = if (run.rows.items.len != 0) run.rows.items.len - 1 else null };
+    const floor = run.floor orelse 0;
+    return .{
+        .after_seq = if (floor == 0) null else floor - 1,
+        .max_seq = if (run.rows.items.len != 0) run.rows.items.len - 1 else null,
+    };
 }
 
 fn checkpoint(

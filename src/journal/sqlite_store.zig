@@ -28,6 +28,7 @@ pub const SqliteStore = struct {
         .append = append,
         .entries = entries,
         .head = head,
+        .retained_count = retainedCount,
         .checkpoint = checkpoint,
         .latest_checkpoint = latestCheckpoint,
         .compact = compact,
@@ -85,6 +86,15 @@ pub const SqliteStore = struct {
     fn head(context: *anyopaque, _: Io, id: model.RunId) Error!model.Head {
         const store: *SqliteStore = @ptrCast(@alignCast(context));
         return store.transact(.read, headTx, .{id}, error.ReadFailed, null);
+    }
+
+    fn retainedCount(context: *anyopaque, _: Io, id: model.RunId) Error!u64 {
+        const store: *SqliteStore = @ptrCast(@alignCast(context));
+        return store.transact(.read, retainedCountTx, .{id}, error.ReadFailed, null);
+    }
+
+    fn retainedCountTx(rows: *Rows, id: model.RunId) Error!u64 {
+        return (try rows.maximum("SELECT COUNT(*) FROM flows_journal_events WHERE run_id = ?1", &.{.{ .text = id }}, error.ReadFailed)) orelse error.ReadFailed;
     }
 
     fn headTx(rows: *Rows, id: model.RunId) Error!model.Head {
