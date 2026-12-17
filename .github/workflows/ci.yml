@@ -123,6 +123,11 @@ jobs:
       - name: Lean kernel audit and native differential checks
         if: matrix.checks == 'debug'
         run: zig build verify-lean --summary all
+      - name: Install Z3
+        if: matrix.checks == 'release-safe'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends z3
       - name: ReleaseSafe tests
         if: matrix.checks == 'release-safe'
-        run: zig build test test-fuzz test-sqlite verify-lean -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 -Doptimize=ReleaseSafe -j2 --summary all
+        run: zig build test test-fuzz test-sqlite verify-lean verify-smt -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 -Doptimize=ReleaseSafe -j2 --summary all

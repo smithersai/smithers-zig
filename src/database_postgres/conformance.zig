@@ -235,6 +235,110 @@ pub fn runPoolWaiting(allocator: Allocator, io: Io, library_path: []const u8, so
     try testing.expectError(error.PoolClosed, pool.acquire());
 }
 
+pub fn runPooledWriter(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(library_path);
+    defer library.close();
+    var metrics: database.metrics.Registry = .{};
+    const options: postgres.Options = .{
+        .socket_dir = socket_dir,
+        .port = port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+        .writer_lock_timeout_ms = 40,
+        .metrics_sink = metrics.sink(),
+    };
+    var holder = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer holder.close();
+    const config: postgres.pool.Configuration = .{ .library = &library, .options = options };
+    var pool = try postgres.pool.Pool.init(allocator, io, config.connector(), .{ .capacity = 1, .metrics_sink = metrics.sink() });
+    defer pool.deinit();
+    const client = pool.service();
+    const initial = try backendPid(client, allocator, io);
+    try holder.service().control(io, .begin);
+    const Fixture = struct {
+        io: Io,
+        pool: *postgres.pool.Pool,
+        allocator: Allocator,
+        retrying: Io.Event = .unset,
+        allow_retry: Io.Event = .unset,
+        inspected: Io.Event = .unset,
+        finished: Io.Event = .unset,
+        transaction_pid: ?i64 = null,
+        published_pid: ?i64 = null,
+
+        fn schedule(state: *@This()) Error!void {
+            defer state.finished.set(state.io);
+            var writer: database.DurableWriter = .{
+                .client = state.pool.service(),
+                .allocator = state.allocator,
+                .io = state.io,
+                .observer = .{ .context = state, .event = observed },
+                .retry = .{ .max_attempts = 2, .delay_ms = 1 },
+            };
+            try writer.write(.{ .context = state, .run = transact });
+        }
+
+        fn transact(context: ?*anyopaque, tx: *database.Transaction) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            try tx.savepoint(.{ .context = state, .run = capture });
+            try tx.afterCommit(.{ .context = state, .run = publish, .cancellable = true });
+        }
+
+        fn capture(context: ?*anyopaque, tx: *database.Transaction) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            _ = try tx.execute("SELECT pg_catalog.pg_backend_pid()", &.{}, .{ .context = &state.transaction_pid, .row = oneNumber });
+        }
+
+        fn publish(context: ?*anyopaque, io_runtime: Io) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            state.published_pid = try backendPid(state.pool.service(), state.allocator, io_runtime);
+        }
+
+        fn inspect(state: *@This()) Error!i64 {
+            defer state.inspected.set(state.io);
+            return backendPid(state.pool.service(), state.allocator, state.io);
+        }
+
+        fn observed(context: ?*anyopaque, kind: database.WriteObserver.Event, err: Error) void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return));
+            if (kind == .retry and err == error.Busy) {
+                state.retrying.set(state.io);
+                state.allow_retry.waitUncancelable(state.io);
+            }
+        }
+    };
+    var fixture: Fixture = .{ .io = io, .pool = &pool, .allocator = allocator };
+    var job = try io.concurrent(Fixture.schedule, .{&fixture});
+    defer {
+        fixture.allow_retry.set(io);
+        job.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => std.log.err("synthetic pooled write: {s}", .{@errorName(err)}),
+        };
+    }
+    const bound: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    try fixture.retrying.waitTimeout(io, bound);
+    // Even at capacity one, another query can use the session during backoff.
+    var inspection = try io.concurrent(Fixture.inspect, .{&fixture});
+    defer _ = inspection.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("synthetic pooled inspection: {s}", .{@errorName(err)}),
+    };
+    try fixture.inspected.waitTimeout(io, bound);
+    try testing.expectEqual(initial, try inspection.await(io));
+    try holder.service().control(io, .rollback);
+    fixture.allow_retry.set(io);
+    try fixture.finished.waitTimeout(io, bound);
+    try job.await(io);
+    try testing.expectEqual(@as(?i64, initial), fixture.transaction_pid);
+    try testing.expectEqual(@as(?i64, initial), fixture.published_pid);
+    const observed = metrics.snapshot(io);
+    try testing.expectEqual(1, observed.write_retries);
+    try testing.expectEqual(1, observed.writer_lock_timeouts);
+    try testing.expectEqual(5, observed.connection_wait.count);
+}
+
 fn finishPoolWait(pending: *Io.Future(postgres.pool.Error!i64), io: Io) void {
     _ = pending.cancel(io) catch |err| switch (err) {
         error.Canceled, error.PoolClosed => {},

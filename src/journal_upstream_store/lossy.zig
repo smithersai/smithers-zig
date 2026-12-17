@@ -284,8 +284,8 @@ pub const Queue = struct {
         try queue.mutex.lock(io);
         defer queue.mutex.unlock(io);
         while (queue.state == .open) {
-            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.CompactionDrainTimedOut;
             if (queue.compacting == null and !queue.hasWork(run_id)) return;
+            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.CompactionDrainTimedOut;
             if (comptime builtin.is_test) if (queue.test_sync) |sync| sync.draining.set(io);
             queue.condition.waitTimeout(io, &queue.mutex, .{ .deadline = deadline }) catch |err| switch (err) {
                 error.Timeout => return error.CompactionDrainTimedOut,
@@ -302,7 +302,8 @@ pub const Queue = struct {
     }
 
     /// Drains admitted work and joins the worker before releasing the
-    /// injected writer or reservations. Concurrent callers share the join.
+    /// injected writer or reservations. Call outside the writer while work
+    /// remains queued. Concurrent callers share the join.
     pub fn close(queue: *Queue) ?Loss {
         const io = queue.store.writer.io;
         queue.mutex.lockUncancelable(io);
@@ -424,6 +425,13 @@ pub const Queue = struct {
 
     fn finish(queue: *Queue, failed_batch: ?model.JournalErrorCode) void {
         const io = queue.store.writer.io;
+        {
+            queue.mutex.lockUncancelable(io);
+            defer queue.mutex.unlock(io);
+            // Acquisition can fail before the writer's settlement hook runs.
+            queue.active_settled = true;
+            while (queue.activeHasPins()) queue.condition.waitUncancelable(io, &queue.mutex);
+        }
         var lost: ?Loss = null;
         if (failed_batch) |code| {
             var count: usize = 0;
@@ -480,6 +488,11 @@ pub const Queue = struct {
         }
         queue.active.clearRetainingCapacity();
         queue.condition.broadcast(io);
+    }
+
+    fn activeHasPins(queue: *const Queue) bool {
+        for (queue.active.items) |entry| if (entry.pins != 0) return true;
+        return false;
     }
 
     fn retain(queue: *Queue, entry: *Entry, seq: model.Seq) void {
@@ -724,6 +737,7 @@ const InlineProtection = struct {
             entry.pins -= 1;
         }
         queue.protections -= 1;
+        queue.condition.broadcast(io);
     }
 };
 

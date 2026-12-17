@@ -7,6 +7,10 @@ const model = @import("../journal/model.zig");
 const native = @import("../journal_upstream_store.zig");
 const maintenance = @import("maintenance.zig");
 
+/// Direct stores retire through SQL and the reader registry. A writer that
+/// shares a lossy queue uses Queue.coordinatedStore to drain local admissions
+/// before automatic retirement. Unfenced wake notifications from the queue
+/// cannot initiate retirement.
 pub const Options = struct {
     policy: *policy.Policy,
     readers: *native.ReaderRegistry,

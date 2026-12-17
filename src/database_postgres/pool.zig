@@ -10,6 +10,7 @@ pub const Error = database.DatabaseError || error{PoolClosed};
 pub const Connector = struct {
     context: *const anyopaque,
     open: *const fn (*const anyopaque, Allocator, Io) database.DatabaseError!postgres.Connection,
+    read_only: bool = false,
 };
 
 pub const Configuration = struct {
@@ -18,7 +19,7 @@ pub const Configuration = struct {
     wait: postgres.Wait = .system,
 
     pub fn connector(config: *const Configuration) Connector {
-        return .{ .context = config, .open = open };
+        return .{ .context = config, .open = open, .read_only = config.options.read_only };
     }
 
     fn open(context: *const anyopaque, allocator: Allocator, io: Io) database.DatabaseError!postgres.Connection {
@@ -74,11 +75,58 @@ pub const Pool = struct {
         errdefer lease.release();
         const slot = &pool.slots[lease.index];
         if (slot.connection == null) {
-            slot.connection = try pool.connector.open(pool.connector.context, pool.allocator, io);
+            var connection = try pool.connector.open(pool.connector.context, pool.allocator, io);
+            errdefer connection.close();
+            if (connection.read_only != pool.connector.read_only) return error.InvalidTransaction;
+            slot.connection = connection;
         }
         try io.checkCancel();
         database.metrics.Sink.emit(pool.options.metrics_sink, io, .{ .connection_wait = started.durationTo(Io.Clock.awake.now(io)) });
         return lease;
+    }
+
+    /// Provides standalone statements and reservations for DurableWriter.
+    /// Callers reserve an exclusive session before sending transaction control.
+    pub fn service(pool: *Pool) database.SqlClient {
+        return .{
+            .context = pool,
+            .vtable = &vtable,
+            .dialect = .postgres,
+            .read_only = pool.connector.read_only,
+            .metrics_sink = pool.options.metrics_sink,
+        };
+    }
+
+    const vtable: database.SqlClient.VTable = .{ .control = control, .execute = execute, .reserve = reserveClient };
+
+    fn control(_: *anyopaque, _: Io, _: database.Command) database.DatabaseError!void {
+        return error.InvalidTransaction;
+    }
+
+    fn execute(context: *anyopaque, allocator: Allocator, io: Io, sql: []const u8, args: []const database.Value, sink: ?database.RowSink) database.DatabaseError!u64 {
+        var lease = try reserveClient(context, io);
+        defer lease.release(false);
+        return lease.client.execute(allocator, io, sql, args, sink);
+    }
+
+    fn reserveClient(context: *anyopaque, io: Io) database.DatabaseError!database.SqlLease {
+        const pool: *Pool = @ptrCast(@alignCast(context));
+        if (io.vtable != pool.io.vtable or io.userdata != pool.io.userdata) return error.InvalidTransaction;
+        var lease = pool.acquire() catch |err| switch (err) {
+            error.PoolClosed => return error.DatabaseIo,
+            else => |cause| return cause,
+        };
+        errdefer lease.release();
+        return .{
+            .client = try lease.client(),
+            .finalizer = .{ .context = pool, .index = lease.index, .generation = lease.generation, .release = releaseClient },
+        };
+    }
+
+    fn releaseClient(context: *anyopaque, index: usize, generation: u64, discard: bool) void {
+        const pool: *Pool = @ptrCast(@alignCast(context));
+        var lease: Lease = .{ .pool = pool, .index = index, .generation = generation };
+        lease.returnSlot(discard);
     }
 
     fn reserve(pool: *Pool, started: Io.Timestamp) Error!Lease {
@@ -160,7 +208,7 @@ pub const Lease = struct {
     generation: u64,
 
     /// The caller finishes all statements or transactions before releasing.
-    pub fn client(lease: *const Lease) Error!database.SqlClient {
+    pub fn client(lease: *const Lease) database.DatabaseError!database.SqlClient {
         const pool = lease.pool;
         try pool.mutex.lock(pool.io);
         defer pool.mutex.unlock(pool.io);
@@ -170,6 +218,10 @@ pub const Lease = struct {
     }
 
     pub fn release(lease: *Lease) void {
+        lease.returnSlot(false);
+    }
+
+    fn returnSlot(lease: *Lease, discard: bool) void {
         const pool = lease.pool;
         const io = pool.io;
         pool.mutex.lockUncancelable(io);
@@ -181,7 +233,7 @@ pub const Lease = struct {
         pool.mutex.unlock(io);
 
         if (slot.connection) |*connection| {
-            if (!connection.reusable()) {
+            if (discard or !connection.reusable()) {
                 connection.close();
                 slot.connection = null;
             }

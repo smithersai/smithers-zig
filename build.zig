@@ -21,6 +21,16 @@ pub fn build(b: *std.Build) void {
     inventory_run.addDirectoryArg(b.path("src"));
     b.step("test-inventory", "Check that inline tests register in the compiled suite").dependOn(&inventory_run.step);
     addLeanVerification(b, target, optimize, library);
+    const z3 = b.option([]const u8, "z3", "Z3 for checking SMT-LIB proofs") orelse "z3";
+    const verify_smt = b.step("verify-smt", "Check bounded host, journal and PostgreSQL transitions in Z3");
+    const transitions = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
+    transitions.addFileArg(b.path("verify/smt/bounded_transitions.smt2"));
+    transitions.expectStdOutEqual("code-mode ordinal\nunsat\njournal reservation floors\nunsat\npostgres lease generation\nunsat\n");
+    verify_smt.dependOn(&transitions.step);
+    const capacity = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
+    capacity.addFileArg(b.path("verify/smt/lossy_capacity.smt2"));
+    capacity.expectStdOutEqual("unsat\n");
+    verify_smt.dependOn(&capacity.step);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
     const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
@@ -171,16 +181,18 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi"), b.path("npm") }, .check = true }).step);
     const test_fuzz = b.step("test-fuzz", "Replay test seeds or run the native coverage-guided fuzzers");
     const partition_locks = b.createModule(.{ .root_source_file = b.path("src/database/partition_locks.zig"), .target = target, .optimize = optimize });
-    const suites = [_]struct { name: []const u8, file: []const u8 }{
+    const suites = [_]struct { name: []const u8, file: []const u8, filters: []const []const u8 = &.{} }{
         .{ .name = "smithers-journal-fuzz", .file = "test/fuzz/journal.zig" },
         .{ .name = "smithers-journal-policy-fuzz", .file = "test/fuzz/policy.zig" },
         .{ .name = "smithers-journal-reservation-fuzz", .file = "test/fuzz/reservations.zig" },
         .{ .name = "smithers-partition-lock-fuzz", .file = "test/fuzz/partition_locks.zig" },
-        .{ .name = "smithers-codemode-frame-fuzz", .file = "test/fuzz/codemode_frames.zig" },
+        .{ .name = "smithers-codemode-trace-fuzz", .file = "test/fuzz/codemode_frames.zig", .filters = &.{"frame traces match"} },
+        .{ .name = "smithers-codemode-byte-fuzz", .file = "test/fuzz/codemode_frames.zig", .filters = &.{"arbitrary Code Mode frames"} },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{
             .name = suite.name,
+            .filters = suite.filters,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(suite.file),
                 .target = target,

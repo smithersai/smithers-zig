@@ -31,6 +31,8 @@ The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fix
 
 `zig build test-fuzz` replays journal history, reservation and database savepoint traces against independent models. It also checks Code Mode frame parsing, tool-call limits and terminal settlement with an in-memory handler. On Linux, `zig build test-fuzz --fuzz=20000` enables bounded coverage-guided fuzzing. `zig build verify-lean` audits Lean 4.35.0 proofs for journal cursors, compaction ranges, sequence reservations and partition lock accounting, then compares the executable models with the Zig implementations over 29,512 cases. Pass `-Dlean=/absolute/path/to/lean` to select a toolchain explicitly.
 
+`zig build verify-smt` checks four arithmetic invariants with Z3. They cover Code Mode ordinals, journal reservation floors, lossy queue byte accounting and stale PostgreSQL leases. Pass `-Dz3=/absolute/path/to/z3` to select the solver explicitly.
+
 Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
 
 On Linux or macOS, `zig build package-npm` builds the local `smthrs` experiment tarball under `zig-out/npm/`. It includes the compiled migration notice and the platform's native CLI. Run `zig build test-npm` with Node 22.19 or later to test both module formats and both command aliases using an offline install.

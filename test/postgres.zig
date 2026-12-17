@@ -22,6 +22,10 @@ test "PostgreSQL pool warns, cancels and joins blocked acquisitions" {
     try smithers.postgres.testing.runPoolWaiting(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
 }
 
+test "PostgreSQL durable writer returns pooled sessions before retry and publication" {
+    try smithers.postgres.testing.runPooledWriter(std.testing.allocator, std.testing.io, options.library, options.directory, options.port);
+}
+
 test "PostgreSQL TCP requires the configured TLS authority and SCRAM credentials" {
     const directory = options.cert_directory orelse return error.SkipZigTest;
     try smithers.postgres.testing.runTcp(std.testing.allocator, std.testing.io, options.library, directory, options.port);

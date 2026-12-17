@@ -221,6 +221,17 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
             after.run_id = state.run_id;
             const queued = state.queue.emitLossyInTransaction(tx, state.allocator, after) catch |err| return asDatabase(err);
             if (queued != .accepted or queued.accepted.seq != 6) return error.InvalidTransaction;
+            if (tx.savepoint(.{ .context = context, .run = compactAndRollback })) |_| {
+                return error.InvalidTransaction;
+            } else |err| if (err != error.Canceled) return err;
+        }
+
+        fn compactAndRollback(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            const deps: native.CompactServices = .{ .clock = services.clock, .readers = .none, .digest = .standard };
+            const result = state.queue.compactInTransaction(tx, state.allocator, .{ .run_id = state.run_id }, owner, deps, null) catch |err| return asDatabase(err);
+            if (result.checkpoint_seq != 3 or result.deleted != 0) return error.InvalidTransaction;
+            return error.Canceled;
         }
 
         fn parent(context: ?*anyopaque, tx: *Tx) Error!void {

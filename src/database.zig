@@ -64,7 +64,13 @@ pub const SqlClient = struct {
     pub const VTable = struct {
         control: *const fn (*anyopaque, std.Io, Command) DatabaseError!void,
         execute: *const fn (*anyopaque, std.mem.Allocator, std.Io, []const u8, []const Value, ?RowSink) DatabaseError!u64,
+        reserve: ?*const fn (*anyopaque, std.Io) DatabaseError!SqlLease = null,
     };
+
+    pub fn reserve(client: SqlClient, io: std.Io) DatabaseError!SqlLease {
+        if (client.vtable.reserve) |acquire| return acquire(client.context, io);
+        return .{ .client = client };
+    }
 
     pub fn control(client: SqlClient, io: std.Io, command: Command) DatabaseError!void {
         const selected = switch (command) {
@@ -86,6 +92,24 @@ pub const SqlClient = struct {
         sink: ?RowSink,
     ) DatabaseError!u64 {
         return client.vtable.execute(client.context, allocator, io, sql, args, sink);
+    }
+};
+
+/// An exclusive session for one operation. An injected pool receives the
+/// lease back before a retry or any publication outside the writer gate.
+pub const SqlLease = struct {
+    client: SqlClient,
+    finalizer: ?struct {
+        context: *anyopaque,
+        index: usize,
+        generation: u64,
+        release: *const fn (*anyopaque, usize, u64, bool) void,
+    } = null,
+
+    pub fn release(lease: *SqlLease, discard: bool) void {
+        const finalizer = lease.finalizer orelse return;
+        lease.finalizer = null;
+        finalizer.release(finalizer.context, finalizer.index, finalizer.generation, discard);
     }
 };
 
@@ -199,9 +223,9 @@ pub const DurableWriter = struct {
         var lock_started: ?std.Io.Timestamp = null;
         for (0..max_attempts) |trial| {
             if (options.tally != null and lock_started == null) lock_started = std.Io.Clock.awake.now(writer.io);
-            var state: Transaction = .{ .writer = writer, .locks = .{ .root = options.partition }, .tally = options.tally };
+            var state: Transaction = .{ .writer = writer, .client = writer.client, .locks = .{ .root = options.partition }, .tally = options.tally };
             defer state.deinit();
-            writer.attempt(&state, body, options, &lock_started) catch |err| {
+            writer.transactOnLease(&state, body, options, &lock_started) catch |err| {
                 if (err != error.Busy or trial + 1 == max_attempts) return err;
                 writer.observer.record(.retry, err);
                 metrics.Sink.emit(writer.client.metrics_sink, writer.io, .write_retry);
@@ -209,7 +233,6 @@ pub const DurableWriter = struct {
                 delay = @min(delay *| 2, @max(writer.retry.max_delay_ms, 1));
                 continue;
             };
-            for (state.locked_commit.items) |observer| observer.run(observer.context, writer.io);
             // A publication can perform a fresh write and must not retain this permit.
             writer.unlock(options);
             held = false;
@@ -219,13 +242,22 @@ pub const DurableWriter = struct {
         return error.Busy;
     }
 
+    fn transactOnLease(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions, lock_started: *?std.Io.Timestamp) DatabaseError!void {
+        var lease = try writer.client.reserve(writer.io);
+        defer lease.release(state.discard_session);
+        state.client = lease.client;
+        state.replaceable_session = lease.finalizer != null;
+        try writer.attempt(state, body, options, lock_started);
+        for (state.locked_commit.items) |observer| observer.run(observer.context, writer.io);
+    }
+
     fn unlock(writer: *DurableWriter, options: WriteOptions) void {
         if (options.before_unlock) |completion| completion.run(completion.context, writer.io);
         writer.gate.unlock(writer.io);
     }
 
     fn attempt(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions, lock_started: *?std.Io.Timestamp) DatabaseError!void {
-        try writer.client.control(writer.io, if (options.partition) |partition| .{ .begin_partition = partition } else .begin);
+        try state.client.control(writer.io, if (options.partition) |partition| .{ .begin_partition = partition } else .begin);
         if (state.tally) |tally| {
             if (lock_started.*) |start| {
                 const scope: metrics.Tally.Lock = if (options.partition == null) .schema else .partition;
@@ -237,7 +269,7 @@ pub const DurableWriter = struct {
         if (state.poisoned) return state.abort(error.InvalidTransaction);
         const protection = writer.io.swapCancelProtection(.blocked);
         defer _ = writer.io.swapCancelProtection(protection);
-        writer.client.control(writer.io, .commit) catch |err| return state.abort(err);
+        state.client.control(writer.io, .commit) catch |err| return state.abort(err);
     }
 
     fn runCallbacks(writer: *DurableWriter, callbacks: []const Callback, event: WriteObserver.Event, reverse: bool, interrupted: ?*bool) bool {
@@ -277,6 +309,7 @@ pub const DurableWriter = struct {
 
 pub const Transaction = struct {
     writer: *DurableWriter,
+    client: SqlClient,
     locks: partition_locks.Locks = .{},
     tally: ?*metrics.Tally = null,
     widened: bool = false,
@@ -285,10 +318,12 @@ pub const Transaction = struct {
     undo: std.ArrayList(Callback) = .empty,
     height: u32 = 0,
     poisoned: bool = false,
+    replaceable_session: bool = false,
+    discard_session: bool = false,
 
     pub fn execute(tx: *Transaction, sql: []const u8, args: []const Value, sink: ?RowSink) DatabaseError!u64 {
         if (tx.poisoned) return error.InvalidTransaction;
-        return tx.writer.client.execute(tx.writer.allocator, tx.writer.io, sql, args, sink);
+        return tx.client.execute(tx.writer.allocator, tx.writer.io, sql, args, sink);
     }
 
     pub fn afterCommit(tx: *Transaction, callback: Callback) DatabaseError!void {
@@ -331,11 +366,11 @@ pub const Transaction = struct {
         if (options) |scope| {
             try tx.acquireScope(scope, callbacks);
         }
-        try writer.client.control(writer.io, .{ .savepoint = tx.height });
+        try tx.client.control(writer.io, .{ .savepoint = tx.height });
         body.run(body.context, tx) catch |err| {
             return tx.undoSavepoint(callbacks, err);
         };
-        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| {
+        tx.client.control(writer.io, .{ .release = tx.height }) catch |err| {
             return tx.undoSavepoint(callbacks, err);
         };
         tx.locks.release(tx.height);
@@ -349,9 +384,9 @@ pub const Transaction = struct {
         errdefer if (owned) |name| writer.allocator.free(name);
         // Roll back an unsuccessful lock wait without aborting the parent.
         // A successful release transfers the new lock to the parent scope.
-        try writer.client.control(writer.io, .{ .savepoint = tx.height });
+        try tx.client.control(writer.io, .{ .savepoint = tx.height });
         const started: ?std.Io.Timestamp = if (tx.tally != null) std.Io.Clock.awake.now(writer.io) else null;
-        writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(callbacks, err);
+        tx.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(callbacks, err);
         if (tx.tally) |tally| {
             if (started) |start| {
                 const kind: metrics.Tally.Lock = if (scope.partition == null and !tx.widened) .widen else .join;
@@ -359,7 +394,7 @@ pub const Transaction = struct {
             }
         }
         if (scope.partition == null) tx.widened = true;
-        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(callbacks, err);
+        tx.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(callbacks, err);
         tx.locks.acquire(owned, tx.height - 1);
     }
 
@@ -367,8 +402,8 @@ pub const Transaction = struct {
         const writer = tx.writer;
         const protection = writer.io.swapCancelProtection(.blocked);
         defer _ = writer.io.swapCancelProtection(protection);
-        writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
-        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
+        tx.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
+        tx.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
         tx.locks.rollback(writer.allocator, tx.height);
         tx.locked_commit.items.len = callbacks.locked_commit;
         tx.publish.items.len = callbacks.publish;
@@ -387,8 +422,8 @@ pub const Transaction = struct {
         const writer = tx.writer;
         const protection = writer.io.swapCancelProtection(.blocked);
         defer _ = writer.io.swapCancelProtection(protection);
-        writer.client.control(writer.io, .rollback) catch |err| {
-            writer.failed_rollback = true;
+        tx.client.control(writer.io, .rollback) catch |err| {
+            if (tx.replaceable_session) tx.discard_session = true else writer.failed_rollback = true;
             _ = writer.runCallbacks(tx.undo.items, .rollback_failed, true, null);
             return tx.poison(err);
         };
@@ -420,6 +455,8 @@ test "busy COMMIT rolls back local state and retries the whole write before publ
         calls: u32 = 0,
         tentative: u32 = 0,
         published: u32 = 0,
+        locked: u32 = 0,
+        nested_locked: u32 = 0,
 
         fn control(context: *anyopaque, _: std.Io, command: Command) DatabaseError!void {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -437,7 +474,26 @@ test "busy COMMIT rolls back local state and retries the whole write before publ
             self.calls += 1;
             try tx.afterRollback(.{ .context = self, .run = undo });
             self.tentative += 1;
+            try tx.afterCommitLocked(.{ .context = self, .run = settled });
+            if (tx.savepoint(.{ .context = self, .run = rolledBackChild })) |_| {
+                return error.InvalidTransaction;
+            } else |err| if (err != error.InvalidStatement) return err;
             try tx.afterCommit(.{ .context = self, .run = publish });
+        }
+
+        fn rolledBackChild(context: ?*anyopaque, tx: *Transaction) DatabaseError!void {
+            try tx.afterCommitLocked(.{ .context = context orelse return error.InvalidTransaction, .run = settledChild });
+            return error.InvalidStatement;
+        }
+
+        fn settled(context: *anyopaque, _: std.Io) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.locked += 1;
+        }
+
+        fn settledChild(context: *anyopaque, _: std.Io) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.nested_locked += 1;
         }
 
         fn undo(context: ?*anyopaque, _: std.Io) DatabaseError!void {
@@ -447,6 +503,7 @@ test "busy COMMIT rolls back local state and retries the whole write before publ
 
         fn publish(context: ?*anyopaque, _: std.Io) DatabaseError!void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.locked != 1 or self.nested_locked != 0) return error.InvalidTransaction;
             self.published += 1;
         }
     };
