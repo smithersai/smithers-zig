@@ -6,8 +6,10 @@ const sqlite = @import("../database_sqlite.zig");
 const postgres = @import("../database_postgres.zig");
 const journal = @import("../journal_upstream_sql.zig");
 const native = @import("../journal_upstream_store.zig");
+const public_journal = @import("../journal.zig");
 const model = @import("../journal/model.zig");
 const deferred = @import("deferred.zig");
+const maintenance = @import("maintenance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -23,12 +25,7 @@ const run_b = "deferred-b";
 const run_sql = "deferred-sql";
 
 pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path: []const u8, socket_dir: []const u8, port: u16) !void {
-    var library = try sqlite.Library.open(sqlite_path);
-    defer library.close();
-    var memory = try sqlite.Connection.open(&library, io, ":memory:", .{});
-    defer memory.close() catch |err| std.log.err("fixture SQLite close failed: {s}", .{@errorName(err)});
-    try contract(allocator, io, memory.service());
-
+    try runSqlite(allocator, io, sqlite_path);
     var pg_library = try postgres.Library.open(postgres_path);
     defer pg_library.close();
     var options: postgres.Options = .{ .socket_dir = socket_dir, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
@@ -41,6 +38,14 @@ pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path:
     var connection = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer connection.close();
     try contract(allocator, io, connection.service());
+}
+
+pub fn runSqlite(allocator: Allocator, io: Io, sqlite_path: []const u8) !void {
+    var library = try sqlite.Library.open(sqlite_path);
+    defer library.close();
+    var memory = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer memory.close() catch |err| std.log.err("fixture SQLite close failed: {s}", .{@errorName(err)});
+    try contract(allocator, io, memory.service());
 }
 
 fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
@@ -130,6 +135,109 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     var tiny = try native.DeferredQueue.init(allocator, store, services, .{ .bytes = 1 });
     defer tiny.deinit() catch |err| std.log.err("fixture tiny queue cleanup failed: {s}", .{@errorName(err)});
     try testing.expectError(error.QueueOverflow, tiny.emitDeferred(allocator, input(run_b, "over bytes", null), owner));
+    try automaticContract(store, allocator);
+}
+
+fn automaticContract(base: native.Store, allocator: Allocator) !void {
+    const run_id = "deferred-auto";
+    const run_scoped = "deferred-auto-scoped";
+    const Fixture = struct {
+        store: native.Store,
+        queue: *native.DeferredQueue,
+        allocator: Allocator,
+        captures: usize = 0,
+        failure: ?public_journal.CompactionPolicyError = null,
+        roll_back: bool = false,
+
+        fn capture(context: ?*anyopaque, scratch: Allocator, _: Io, id: model.RunId, seq: model.Seq, _: Io.Clock.Timestamp) public_journal.CompactionPolicyError![]const u8 {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidEvent));
+            // Reacquiring the writer must see committed rows from the outer write.
+            const rows = maintenance.count(state.store.writer, id) catch return error.ProjectionFailed;
+            if (rows < 3) return error.ProjectionFailed;
+            state.captures += 1;
+            return try std.fmt.allocPrint(scratch, "{d}", .{seq});
+        }
+
+        fn failureObserved(context: ?*anyopaque, cause: public_journal.CompactionPolicyError) void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return));
+            state.failure = cause;
+        }
+
+        fn writeBatch(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            state.queue.writeRunInTransaction(tx, run_id, noop) catch |err| return toDb(err);
+            state.queue.writeRunInTransaction(tx, run_id, noop) catch |err| return toDb(err);
+            if (try size(tx, run_id) != 3 or state.captures != 0 or state.failure != null) return error.Schema;
+            if (state.roll_back) return error.Canceled;
+        }
+
+        fn writeScoped(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            var source = "producer".*;
+            var event = input(run_scoped, "staged", 2);
+            var name = "deferred-auto-scoped".*;
+            event.run_id = &name;
+            event.source_id = &source;
+            const receipt = state.store.appendInTransaction(tx, state.allocator, event, .{ .owned = owner }, services) catch |err| return toDb(err);
+            if (receipt != .accepted or receipt.accepted.seq != 2 or state.captures != 1) return error.Schema;
+            @memset(&name, 'x');
+            @memset(&source, 'x');
+            if (state.roll_back) return error.Canceled;
+        }
+    };
+    const writer = base.writer;
+    var registry = try native.ReaderRegistry.init(allocator, writer.io, 4);
+    defer registry.deinit() catch |err| std.log.err("fixture registry cleanup failed: {t}", .{err});
+    var queue: native.DeferredQueue = undefined;
+    var fixture: Fixture = .{ .queue = &queue, .store = base, .allocator = allocator };
+    var policy = try public_journal.CompactionPolicy.init(allocator, .{
+        .entry_threshold = 3,
+        .capture = .{ .context = &fixture, .run = Fixture.capture },
+        .observer = .{ .context = &fixture, .failure = Fixture.failureObserved },
+    });
+    defer policy.deinit();
+    fixture.store.compaction = .{ .policy = &policy, .readers = &registry, .clock = services.clock, .digest = .standard };
+    queue = try native.DeferredQueue.init(allocator, fixture.store, services, .{});
+    defer queue.deinit() catch |err| std.log.err("fixture automatic queue cleanup failed: {t}", .{err});
+
+    _ = try fixture.store.append(allocator, input(run_id, "already committed", 0), .{ .owned = owner }, services);
+    _ = try queue.emitDeferred(allocator, input(run_id, "already committed", 0), owner);
+    _ = try queue.emitDeferred(allocator, input(run_id, "queued first", 1), owner);
+    _ = try queue.emitDeferred(allocator, input(run_id, "queued second", 2), owner);
+    _ = try queue.emitDeferred(allocator, input(run_id, "owner lost", 3), stale);
+    fixture.roll_back = true;
+    try testing.expectError(error.Canceled, writer.write(.{ .context = &fixture, .run = Fixture.writeBatch }));
+    try testing.expectEqual(4, queue.pendingCount());
+    try testing.expectEqual(0, fixture.captures);
+    try testing.expect(try fixture.store.latestCheckpoint(allocator, run_id) == null);
+    fixture.roll_back = false;
+    try writer.write(.{ .context = &fixture, .run = Fixture.writeBatch });
+    try testing.expectEqual(0, queue.pendingCount());
+    try testing.expectEqual(1, fixture.captures);
+    try testing.expectEqual(null, fixture.failure);
+    var checkpoint = (try fixture.store.latestCheckpoint(allocator, run_id)).?;
+    defer checkpoint.deinit();
+    try testing.expectEqual(2, checkpoint.seq);
+    try testing.expectEqualStrings("2", checkpoint.state_json);
+    try testing.expectEqual(@as(?u64, 103), checkpoint.compacted_at_ms);
+    try testing.expectError(error.Compacted, fixture.store.entries(allocator, .{ .run_id = run_id, .limit = 1 }, null));
+    try testing.expect(try fixture.store.append(allocator, input(run_id, "queued first", 1), .{ .owned = owner }, services) == .duplicate);
+    try testing.expectEqual(1, fixture.captures);
+
+    _ = try fixture.store.append(allocator, input(run_scoped, "direct", 0), .{ .owned = owner }, services);
+    _ = try fixture.store.append(allocator, input(run_scoped, "direct", 1), .{ .owned = owner }, services);
+    fixture.roll_back = true;
+    try testing.expectError(error.Canceled, writer.write(.{ .context = &fixture, .run = Fixture.writeScoped }));
+    try testing.expectEqual(1, fixture.captures);
+    try testing.expect(try fixture.store.latestCheckpoint(allocator, run_scoped) == null);
+    fixture.roll_back = false;
+    try writer.write(.{ .context = &fixture, .run = Fixture.writeScoped });
+    try testing.expectEqual(2, fixture.captures);
+    try testing.expectEqual(null, fixture.failure);
+    var scoped = (try fixture.store.latestCheckpoint(allocator, run_scoped)).?;
+    defer scoped.deinit();
+    try testing.expectEqual(2, scoped.seq);
+    try testing.expectEqual(@as(?u64, 103), scoped.compacted_at_ms);
 }
 
 const Harness = struct {
@@ -205,7 +313,7 @@ fn readCount(context: ?*anyopaque, fields: []const db.Field) Error!void {
 }
 
 fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
-    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease')", &.{}, null);
+    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease'),('deferred-auto','fixture-host',7,'lease'),('deferred-auto-scoped','fixture-host',7,'lease')", &.{}, null);
 }
 
 fn rejectSecond(_: ?*anyopaque, tx: *Tx) Error!void {

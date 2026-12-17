@@ -10,6 +10,7 @@ const page = @import("journal_upstream_store/page.zig");
 const maintenance = @import("journal_upstream_store/maintenance.zig");
 const follower = @import("journal_upstream_store/follower.zig");
 const deferred = @import("journal_upstream_store/deferred.zig");
+const automatic = @import("journal_upstream_store/automatic.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
@@ -28,6 +29,7 @@ pub const FollowerWait = follower.Wait;
 pub const DeferredQueue = deferred.Queue;
 pub const DeferredLimits = deferred.Limits;
 pub const DeferredLoss = deferred.Loss;
+pub const AutomaticCompaction = automatic.Options;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -62,12 +64,17 @@ pub const Store = struct {
     max_entry_bytes: usize = model.default_max_entry_bytes,
     max_page_bytes: usize = 64 * 1024 * 1024,
     max_checkpoint_bytes: usize = 16 * 1024 * 1024,
+    compaction: ?AutomaticCompaction = null,
 
     pub fn append(store: Store, allocator: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.DurableReceipt {
-        var arena: std.heap.ArenaAllocator = .init(allocator);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        return write.append(store.writer, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+        const receipt = append_row: {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            break :append_row try write.append(store.writer, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+        };
+        if (receipt == .accepted) automatic.notify(store, input.run_id, 1, fence);
+        return receipt;
     }
 
     /// Admits an event in a savepoint. Settle its receipt only after outer COMMIT.
@@ -76,7 +83,7 @@ pub const Store = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+        return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest, settlement(&store));
     }
 
     /// Prepares redacted persisted bytes in the caller's scratch allocator.
@@ -101,14 +108,21 @@ pub const Store = struct {
     /// Consumes trusted, already-redacted JSON in its persisted byte representation.
     pub fn appendPrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) Error!model.DurableReceipt {
         try store.validatePrepared(allocator, event, fence);
-        return write.append(store.writer, allocator, event, fence, store.consensus, digest);
+        const receipt = try write.append(store.writer, allocator, event, fence, store.consensus, digest);
+        if (receipt == .accepted) automatic.notify(store, event.run_id, 1, fence);
+        return receipt;
     }
 
     /// Consumes trusted, already-redacted JSON and admits it in the caller's savepoint.
     pub fn appendPreparedInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) TransactionError!StagedReceipt {
         try store.validateScope(tx);
         try store.validatePrepared(allocator, event, fence);
-        return write.inTransaction(tx, allocator, event, fence, store.consensus, digest);
+        return write.inTransaction(tx, allocator, event, fence, store.consensus, digest, settlement(&store));
+    }
+
+    fn settlement(store: *const Store) ?write.Settlement {
+        if (store.compaction == null) return null;
+        return .{ .context = store, .attach = automatic.register };
     }
 
     fn validatePrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence) Error!void {
@@ -175,22 +189,33 @@ pub const Store = struct {
         try store.validateLimits();
         try validateMaintenance(options.run_id, options.up_to, owner);
         if (services.max_events >= std.math.maxInt(i32)) return error.InvalidEvent;
+        return maintenance.compact(store.writer, options, owner, store.consensus, try store.timestamp(services.clock), store.retirement(allocator, services), detail);
+    }
+
+    pub fn retirement(store: Store, allocator: Allocator, services: CompactServices) maintenance.Retirement {
         const row_bytes = @min(store.max_page_bytes, store.max_entry_bytes +| 4 * model.max_identifier_length * 3);
-        return maintenance.compact(store.writer, options, owner, store.consensus, try store.timestamp(services.clock), .{
+        return .{
             .allocator = allocator,
             .readers = services.readers,
             .digest = services.digest,
             .max_events = services.max_events,
             .max_row_bytes = row_bytes,
             .page_rows = @min(16, store.max_page_bytes / row_bytes),
-        }, detail);
+        };
+    }
+
+    pub fn validateCompaction(store: Store, snapshot: model.CheckpointOptions, owner: model.OwnerId) Error!void {
+        try store.validateLimits();
+        try store.validateCheckpointLimit();
+        try validateMaintenance(snapshot.run_id, snapshot.seq, owner);
+        if (snapshot.state_json.len > store.max_checkpoint_bytes) return error.CheckpointInvalid;
     }
 
     fn validateScope(store: Store, tx: *const database.Transaction) database.DatabaseError!void {
         if (tx.writer != store.writer or store.writer.client.read_only or tx.poisoned) return error.InvalidTransaction;
     }
 
-    fn timestamp(store: Store, clock: Clock) Error!model.TimestampMs {
+    pub fn timestamp(store: Store, clock: Clock) Error!model.TimestampMs {
         const millis = try clock.now(clock.context, store.writer.io);
         if (millis > model.max_timestamp) return error.InvalidEvent;
         return millis;

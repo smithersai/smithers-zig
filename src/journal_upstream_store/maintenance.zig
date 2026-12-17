@@ -65,6 +65,38 @@ pub fn compact(writer: *db.DurableWriter, options: model.CompactOptions, owner: 
     return request.compacted orelse error.SinkFailed;
 }
 
+pub fn checkpointAndCompact(writer: *db.DurableWriter, snapshot: model.CheckpointOptions, owner: model.OwnerId, consensus: append.Consensus, now: model.TimestampMs, retirement: Retirement) Error!void {
+    var request: Mutation = .{
+        .run = snapshot.run_id,
+        .owner = owner,
+        .consensus = consensus,
+        .now = now,
+        .detail = null,
+        .action = .{ .checkpoint = .{ .seq = snapshot.seq, .json = snapshot.state_json, .retirement = retirement } },
+    };
+    request.perform(writer, null) catch |err| return mapWriteError(err);
+}
+
+pub fn count(writer: *db.DurableWriter, run: model.RunId) Error!u64 {
+    const sql = if (writer.client.dialect == .postgres) pg_queries else sqlite_queries;
+    return (try readNumber(writer, sql.count, &.{.{ .text = run }})) orelse error.ReadFailed;
+}
+
+pub fn candidate(writer: *db.DurableWriter, run: model.RunId, limit: u32) Error!?model.Seq {
+    const sql = if (writer.client.dialect == .postgres) pg_queries else sqlite_queries;
+    return readNumber(writer, sql.candidate, &.{ .{ .text = run }, .{ .integer = @as(i64, limit) + 1 } });
+}
+
+fn readNumber(writer: *db.DurableWriter, sql: []const u8, args: []const Value) Error!?u64 {
+    var value: Scalar = .{};
+    writer.query(sql, args, .{ .context = &value, .row = Scalar.read }) catch |err| return switch (err) {
+        error.OutOfMemory, error.Canceled => |cause| cause,
+        else => error.ReadFailed,
+    };
+    if (!value.seen) return error.ReadFailed;
+    return value.value;
+}
+
 pub fn mapWriteError(err: (DbError || Error)) Error {
     return switch (err) {
         error.OutOfMemory, error.Canceled, error.FenceLost, error.CheckpointInvalid, error.ReaderBehind, error.DecodeFailed, error.ReadFailed, error.InvalidEvent => |cause| cause,
@@ -79,7 +111,7 @@ const Mutation = struct {
     now: model.TimestampMs,
     detail: ?*model.ErrorDetail,
     action: union(enum) {
-        checkpoint: struct { seq: model.Seq, json: []const u8 },
+        checkpoint: struct { seq: model.Seq, json: []const u8, retirement: ?Retirement = null },
         compact: struct { up_to: ?model.Seq, retirement: Retirement },
     },
     refusal: ?Refusal = null,
@@ -117,6 +149,11 @@ const Mutation = struct {
         switch (request.action) {
             .checkpoint => |save| {
                 const target: [2]Value = .{ run, .{ .integer = @intCast(save.seq) } };
+                const existing = if (save.retirement != null) try findTarget(tx, sql, run, save.seq) else null;
+                if (existing) |checkpoint_value| if (checkpoint_value.compacted) return;
+                if (save.retirement) |options| {
+                    if (!try options.readers.check(options.readers.context, tx.writer.io, request.run, save.seq)) return error.ReaderBehind;
+                }
                 if (try scalar(tx, sql.entry, &target) == null) return error.CheckpointInvalid;
                 if (try scalar(tx, sql.floor, &.{run})) |floor| {
                     if (save.seq <= floor) {
@@ -124,8 +161,11 @@ const Mutation = struct {
                         return error.CheckpointInvalid;
                     }
                 }
-                const saved = try scalar(tx, sql.save, &.{ target[0], target[1], .{ .text = save.json }, .{ .integer = @intCast(request.now) } });
-                if (saved != save.seq) return error.CheckpointInvalid;
+                if (existing == null) {
+                    const saved = try scalar(tx, sql.save, &.{ target[0], target[1], .{ .text = save.json }, .{ .integer = @intCast(request.now) } });
+                    if (saved != save.seq) return error.CheckpointInvalid;
+                }
+                if (save.retirement) |options| _ = try retire(tx, sql, run, save.seq, request.now, options);
             },
             .compact => |trim| {
                 const selected = (try findTarget(tx, sql, run, trim.up_to)) orelse return error.CheckpointInvalid;
@@ -307,6 +347,8 @@ const Retiring = struct {
 const Queries = struct {
     entry: []const u8,
     floor: []const u8,
+    count: []const u8,
+    candidate: []const u8,
     save: []const u8,
     latest: []const u8,
     at: []const u8,
@@ -327,11 +369,14 @@ fn queries(comptime backend: db.Dialect) Queries {
     const at_seq = for_run ++ " AND seq = " ++ p ++ "2";
     const before_seq = for_run ++ " AND seq < " ++ p ++ "2";
     const target = "SELECT seq, compacted_at_ms FROM flows_journal_checkpoints";
+    const floor = "SELECT MAX(seq) FROM flows_journal_checkpoints" ++ for_run ++ " AND compacted_at_ms IS NOT NULL";
     const row_width = width(backend, "event_id") ++ " + " ++ width(backend, "source_id") ++ " + " ++ width(backend, "event_type") ++
         " + " ++ width(backend, "payload_json") ++ " + " ++ width(backend, "meta_json");
     return .{
         .entry = "SELECT 1 FROM flows_journal_events" ++ at_seq,
-        .floor = "SELECT MAX(seq) FROM flows_journal_checkpoints" ++ for_run ++ " AND compacted_at_ms IS NOT NULL",
+        .floor = floor,
+        .count = "SELECT COUNT(*) FROM flows_journal_events" ++ for_run,
+        .candidate = "SELECT MAX(seq) FROM (SELECT seq FROM flows_journal_events" ++ for_run ++ " ORDER BY seq ASC LIMIT " ++ p ++ "2) AS bounded WHERE seq > COALESCE((" ++ floor ++ "), -1)",
         .save = "INSERT INTO flows_journal_checkpoints (run_id,seq,state_json,created_at_ms) VALUES (" ++ p ++ "1," ++ p ++ "2," ++ p ++ "3," ++ p ++ "4) " ++
             "ON CONFLICT (run_id,seq) DO UPDATE SET state_json=excluded.state_json, created_at_ms=excluded.created_at_ms " ++
             "WHERE flows_journal_checkpoints.compacted_at_ms IS NULL RETURNING seq",

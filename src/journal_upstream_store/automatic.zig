@@ -1,0 +1,102 @@
+//! Bind post-commit compaction to the pinned SQLite and PostgreSQL schema.
+const std = @import("std");
+const database = @import("../database.zig");
+const crypto = @import("../crypto.zig");
+const policy = @import("../journal/compaction_policy.zig");
+const model = @import("../journal/model.zig");
+const native = @import("../journal_upstream_store.zig");
+const maintenance = @import("maintenance.zig");
+
+pub const Options = struct {
+    policy: *policy.Policy,
+    readers: *native.ReaderRegistry,
+    clock: native.Clock,
+    digest: crypto.Digest,
+};
+
+const Target = struct {
+    store: native.Store,
+    options: Options,
+
+    fn count(context: *const anyopaque, id: model.RunId) model.JournalError!u64 {
+        const target: *const Target = @ptrCast(@alignCast(context));
+        return maintenance.count(target.store.writer, id);
+    }
+
+    fn candidate(context: *const anyopaque, id: model.RunId, limit: u32) model.JournalError!?model.Seq {
+        const target: *const Target = @ptrCast(@alignCast(context));
+        const seq = (try maintenance.candidate(target.store.writer, id, limit)) orelse return null;
+        var lease = try target.options.readers.guardCompaction(id);
+        defer lease.close();
+        const guard = lease.readerGuard();
+        const ready = guard.check(guard.context, target.store.writer.io, id, seq) catch |err| return maintenance.mapWriteError(err);
+        if (!ready) return error.ReaderBehind;
+        return seq;
+    }
+
+    fn commit(context: *const anyopaque, allocator: std.mem.Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId) model.JournalError!void {
+        const target: *const Target = @ptrCast(@alignCast(context));
+        try target.store.validateCompaction(snapshot, owner);
+        var lease = try target.options.readers.guardCompaction(snapshot.run_id);
+        defer lease.close();
+        const services: native.CompactServices = .{
+            .clock = target.options.clock,
+            .readers = lease.readerGuard(),
+            .digest = target.options.digest,
+            .max_events = target.options.policy.options.max_retired_rows,
+        };
+        try maintenance.checkpointAndCompact(target.store.writer, snapshot, owner, target.store.consensus, try target.store.timestamp(services.clock), target.store.retirement(allocator, services));
+    }
+};
+
+pub fn notify(store: native.Store, id: model.RunId, count: u64, fence: model.Fence) void {
+    const options = store.compaction orelse return;
+    const target: Target = .{ .store = store, .options = options };
+    options.policy.noteThrough(.{ .context = &target, .io = store.writer.io, .count = Target.count, .candidate = Target.candidate, .commit = Target.commit }, id, count, fence);
+}
+
+/// The caller registers inside the same savepoint as the receipt it reports.
+pub fn register(context: *const anyopaque, tx: *database.Transaction, id: model.RunId, fence: model.Fence) database.DatabaseError!void {
+    const store: *const native.Store = @ptrCast(@alignCast(context));
+    var arena: std.heap.ArenaAllocator = .init(tx.writer.allocator);
+    var attached = false;
+    errdefer if (!attached) arena.deinit();
+    const allocator = arena.allocator();
+    const notice = try allocator.create(Notice);
+    const run = try allocator.dupe(u8, id);
+    const detached: model.Fence = switch (fence) {
+        .unfenced => .unfenced,
+        .owned => |owner| .{ .owned = .{
+            .host_id = try allocator.dupe(u8, owner.host_id),
+            .pid = owner.pid,
+            .nonce = try allocator.dupe(u8, owner.nonce),
+        } },
+    };
+    notice.* = .{ .arena = arena, .store = store.*, .run = run, .fence = detached };
+    try tx.afterRollback(.{ .context = notice, .run = Notice.rollback });
+    attached = true;
+    try tx.afterCommit(.{ .context = notice, .run = Notice.commit });
+}
+
+const Notice = struct {
+    arena: std.heap.ArenaAllocator,
+    store: native.Store,
+    run: model.RunId,
+    fence: model.Fence,
+
+    fn commit(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {
+        const notice: *Notice = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        defer notice.release();
+        notify(notice.store, notice.run, 1, notice.fence);
+    }
+
+    fn rollback(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {
+        const notice: *Notice = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        notice.release();
+    }
+
+    fn release(notice: *Notice) void {
+        var arena = notice.arena;
+        arena.deinit();
+    }
+};

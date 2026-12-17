@@ -12,6 +12,11 @@ const Transaction = database.Transaction;
 /// The outer transaction owns settlement. Receipt identities can still roll back.
 pub const StagedReceipt = union(enum) { accepted: model.Accepted, duplicate: model.Accepted };
 
+pub const Settlement = struct {
+    context: *const anyopaque,
+    attach: *const fn (*const anyopaque, *Transaction, model.RunId, model.Fence) DbError!void,
+};
+
 /// A consensus guard joins the append's transaction and must serialize with its lease mutations.
 pub const Consensus = struct {
     context: ?*anyopaque,
@@ -39,8 +44,8 @@ pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: mode
     return request.receipt orelse error.SinkFailed;
 }
 
-pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest) (DbError || Error)!StagedReceipt {
-    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest };
+pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest, settlement: ?Settlement) (DbError || Error)!StagedReceipt {
+    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest, .settlement = settlement };
     tx.savepoint(.{ .context = &request, .run = Request.apply }) catch |err| {
         if (err == error.InvalidStatement) {
             if (request.refusal) |cause| return cause;
@@ -61,6 +66,7 @@ const Request = struct {
     fence: model.Fence,
     consensus: Consensus,
     digest: crypto.Digest,
+    settlement: ?Settlement = null,
     receipt: ?model.DurableReceipt = null,
     refusal: ?Refusal = null,
 
@@ -75,6 +81,9 @@ const Request = struct {
             },
             else => |cause| return cause,
         };
+        if (request.receipt.? == .accepted) {
+            if (request.settlement) |settlement| try settlement.attach(settlement.context, tx, request.input.run_id, request.fence);
+        }
     }
 
     fn write(request: *const Request, tx: *Transaction) (DbError || Refusal)!model.DurableReceipt {

@@ -12,18 +12,6 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
     test_step.dependOn(&run.step);
-    const fuzz = b.addTest(.{
-        .name = "smithers-journal-fuzz",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/fuzz/journal.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "smithers", .module = library }},
-        }),
-        .use_llvm = true,
-    });
-    const test_fuzz = b.step("test-fuzz", "Replay journal seeds or run the native coverage-guided fuzzer");
-    test_fuzz.dependOn(&b.addRunArtifact(fuzz).step);
     addLeanVerification(b, target, optimize);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
@@ -136,10 +124,28 @@ pub fn build(b: *std.Build) void {
     }
     const check = b.step("check", "Check formatting and compile the tests");
     check.dependOn(&tests.step);
-    check.dependOn(&fuzz.step);
     check.dependOn(ffi_checks.compile);
     check.dependOn(&cli.step);
     check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi") }, .check = true }).step);
+    const test_fuzz = b.step("test-fuzz", "Replay journal seeds or run the native coverage-guided fuzzers");
+    const suites = [_]struct { name: []const u8, file: []const u8 }{
+        .{ .name = "smithers-journal-fuzz", .file = "test/fuzz/journal.zig" },
+        .{ .name = "smithers-journal-policy-fuzz", .file = "test/fuzz/policy.zig" },
+    };
+    for (suites) |suite| {
+        const fuzz = b.addTest(.{
+            .name = suite.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(suite.file),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "smithers", .module = library }},
+            }),
+            .use_llvm = true,
+        });
+        check.dependOn(&fuzz.step);
+        test_fuzz.dependOn(&b.addRunArtifact(fuzz).step);
+    }
 }
 
 fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
@@ -159,7 +165,7 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
         }),
     });
     tests.root_module.addAnonymousImport("lean_vectors", .{ .root_source_file = verify.captureStdOut(.{}) });
-    b.step("verify-lean", "Audit Lean proofs and check the native cursor against the executable model").dependOn(&b.addRunArtifact(tests).step);
+    b.step("verify-lean", "Audit Lean proofs and compare journal retention logic with the executable model").dependOn(&b.addRunArtifact(tests).step);
 }
 
 const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };

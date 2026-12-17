@@ -3,6 +3,7 @@ const std = @import("std");
 const db = @import("../database.zig");
 const model = @import("../journal/model.zig");
 const native = @import("../journal_upstream_store.zig");
+const automatic = @import("automatic.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
@@ -271,8 +272,13 @@ const Item = struct {
 const Batch = struct {
     queue: *Queue,
     items: []Item,
+    accepted: u64 = 0,
+    representative: ?*Entry = null,
 
     fn stage(batch: *Batch, tx: *Tx) DbError!void {
+        // The owned batch reports one committed count after its outer commit.
+        var store = batch.queue.store;
+        store.compaction = null;
         for (batch.items, 0..) |*item, index| {
             const entry = item.entry;
             if (!try batch.guard(tx, index, entry)) {
@@ -284,7 +290,7 @@ const Batch = struct {
                 item.disposition = .{ .loss = .invalid_event };
                 continue;
             };
-            _ = batch.queue.store.appendPreparedInTransaction(tx, batch.queue.allocator, event, .unfenced, batch.queue.append.digest) catch |err| {
+            const receipt = store.appendPreparedInTransaction(tx, batch.queue.allocator, event, .unfenced, batch.queue.append.digest) catch |err| {
                 switch (err) {
                     error.InvalidEvent => item.disposition = .{ .loss = .invalid_event },
                     error.IdempotencyConflict => item.disposition = .{ .loss = .idempotency_conflict },
@@ -293,6 +299,10 @@ const Batch = struct {
                 }
                 continue;
             };
+            if (receipt == .accepted) {
+                batch.accepted += 1;
+                batch.representative = entry;
+            }
             item.disposition = .committed;
         }
     }
@@ -318,6 +328,20 @@ const Batch = struct {
     fn finish(batch: *Batch, committed: bool) void {
         const queue = batch.queue;
         const io = queue.store.writer.io;
+        const representative = if (committed and queue.store.compaction != null) batch.representative else null;
+        batch.settleEntries(committed, representative);
+        if (representative) |entry| automatic.notify(queue.store, entry.event.run_id, batch.accepted, .{ .owned = entry.owner });
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        if (representative) |entry| queue.releaseEntry(entry);
+        queue.inflight -= 1;
+        queue.allocator.free(batch.items);
+        queue.allocator.destroy(batch);
+    }
+
+    fn settleEntries(batch: *Batch, committed: bool, representative: ?*Entry) void {
+        const queue = batch.queue;
+        const io = queue.store.writer.io;
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
         if (committed) {
@@ -332,7 +356,7 @@ const Batch = struct {
                         if (item.disposition == .loss and queue.first_loss == null) {
                             queue.first_loss = .{ .ticket = entry.ticket, .code = item.disposition.loss };
                         }
-                        queue.releaseEntry(entry);
+                        if (representative != entry) queue.releaseEntry(entry);
                         continue;
                     }
                     entry.batch = null;
@@ -344,9 +368,6 @@ const Batch = struct {
         } else {
             for (batch.items) |item| item.entry.batch = null;
         }
-        queue.inflight -= 1;
-        queue.allocator.free(batch.items);
-        queue.allocator.destroy(batch);
     }
 };
 

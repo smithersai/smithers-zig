@@ -36,6 +36,15 @@ pub const Options = struct {
     max_tracked_runs: usize = 1024,
 };
 
+/// Supplies the committed view and the atomic retirement for one journal.
+pub const Target = struct {
+    context: *const anyopaque,
+    io: Io,
+    count: *const fn (*const anyopaque, model.RunId) model.JournalError!u64,
+    candidate: *const fn (*const anyopaque, model.RunId, u32) model.JournalError!?model.Seq,
+    commit: *const fn (*const anyopaque, Allocator, model.CheckpointOptions, model.OwnerId) model.JournalError!void,
+};
+
 /// Keep one policy per journal service. The host joins its writers before
 /// calling deinit. Journal stores continue to own all durable state.
 pub const Policy = struct {
@@ -65,30 +74,36 @@ pub const Policy = struct {
     /// Report only fresh commits, after the transaction has settled. Batch
     /// callers can report a committed count through the same service.
     pub fn noteCommitted(policy: *Policy, log: journal.Journal, id: model.RunId, committed: u64, fence: model.Fence) void {
+        const target: Target = .{ .context = &log, .io = log.io, .count = Native.count, .candidate = Native.candidate, .commit = Native.commit };
+        policy.noteThrough(target, id, committed, fence);
+    }
+
+    /// A Target and its borrowed identifiers are used only for this call.
+    pub fn noteThrough(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) void {
         if (committed == 0) return;
-        policy.maintain(log, id, committed, fence) catch |err| switch (err) {
-            error.Canceled => log.io.recancel(),
+        policy.maintain(target, id, committed, fence) catch |err| switch (err) {
+            error.Canceled => target.io.recancel(),
             else => policy.options.observer.failure(policy.options.observer.context, err),
         };
     }
 
-    fn maintain(policy: *Policy, log: journal.Journal, id: model.RunId, committed: u64, fence: model.Fence) Error!void {
+    fn maintain(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) Error!void {
         _ = try model.identifierLength(id);
-        const owner = (try policy.claim(log, id, committed, fence)) orelse return;
+        const owner = (try policy.claim(target, id, committed, fence)) orelse return;
         // One follow-up handles a threshold crossed while capture was in
         // flight. Keep the caller's work bounded during sustained writes.
         for (0..2) |index| {
-            const changed = policy.attempt(log, id, owner) catch |err| {
-                policy.dampen(log.io, id);
+            const changed = policy.attempt(target, id, owner) catch |err| {
+                policy.dampen(target.io, id);
                 return err;
             };
-            if (!try policy.settle(log, id, changed and index == 0)) return;
+            if (!try policy.settle(target, id, changed and index == 0)) return;
         }
     }
 
-    fn claim(policy: *Policy, log: journal.Journal, id: model.RunId, committed: u64, fence: model.Fence) Error!?model.OwnerId {
-        try policy.mutex.lock(log.io);
-        defer policy.mutex.unlock(log.io);
+    fn claim(policy: *Policy, target: Target, id: model.RunId, committed: u64, fence: model.Fence) Error!?model.OwnerId {
+        try policy.mutex.lock(target.io);
+        defer policy.mutex.unlock(target.io);
 
         const tally = if (policy.counts.getPtr(id)) |known| existing: {
             known.commits +|= committed;
@@ -96,7 +111,7 @@ pub const Policy = struct {
             if (known.active) return null;
             break :existing known;
         } else fresh: {
-            const actual = try count(log, id);
+            const actual = try target.count(target.context, id);
             if (policy.counts.count() == policy.options.max_tracked_runs) try policy.evictIdle();
             const owned = try policy.allocator.dupe(u8, id);
             errdefer policy.allocator.free(owned);
@@ -132,24 +147,23 @@ pub const Policy = struct {
         }
     }
 
-    fn attempt(policy: *Policy, log: journal.Journal, id: model.RunId, owner: model.OwnerId) Error!bool {
-        const storage = log.store.vtable.automatic_compaction orelse return error.CaptureUnavailable;
-        const target = (try storage.candidate(log.store.context, log.io, id, policy.options.max_retired_rows)) orelse return false;
+    fn attempt(policy: *Policy, target: Target, id: model.RunId, owner: model.OwnerId) Error!bool {
+        const seq = (try target.candidate(target.context, id, policy.options.max_retired_rows)) orelse return false;
         var arena: std.heap.ArenaAllocator = .init(policy.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const state = try policy.snapshot(allocator, log.io, id, target);
+        const state = try policy.snapshot(allocator, target.io, id, seq);
         if (state.len > policy.options.max_snapshot_bytes or !try std.json.validate(allocator, state)) return error.CheckpointInvalid;
-        _ = try storage.commit(log.store.context, log.io, allocator, .{ .run_id = id, .seq = target, .state_json = state }, owner, try log.currentTime(), log.fingerprint());
+        try target.commit(target.context, allocator, .{ .run_id = id, .seq = seq, .state_json = state }, owner);
         return true;
     }
 
-    fn settle(policy: *Policy, log: journal.Journal, id: model.RunId, retry: bool) Error!bool {
-        policy.mutex.lockUncancelable(log.io);
-        defer policy.mutex.unlock(log.io);
+    fn settle(policy: *Policy, target: Target, id: model.RunId, retry: bool) Error!bool {
+        policy.mutex.lockUncancelable(target.io);
+        defer policy.mutex.unlock(target.io);
         const tally = policy.counts.getPtr(id) orelse return error.InvalidEvent;
         tally.active = false;
-        tally.commits = try count(log, id);
+        tally.commits = try target.count(target.context, id);
         // The retained checkpoint alone cannot benefit from another attempt.
         tally.active = retry and tally.commits > 1 and tally.commits >= policy.options.entry_threshold;
         return tally.active;
@@ -188,9 +202,24 @@ pub const Policy = struct {
             },
         }
     }
+};
 
-    fn count(log: journal.Journal, id: model.RunId) Error!u64 {
+const Native = struct {
+    fn count(context: *const anyopaque, id: model.RunId) model.JournalError!u64 {
+        const log: *const journal.Journal = @ptrCast(@alignCast(context));
         const query = log.store.vtable.retained_count orelse return error.ReadFailed;
         return query(log.store.context, log.io, id);
+    }
+
+    fn candidate(context: *const anyopaque, id: model.RunId, limit: u32) model.JournalError!?model.Seq {
+        const log: *const journal.Journal = @ptrCast(@alignCast(context));
+        const storage = log.store.vtable.automatic_compaction orelse return error.ReadFailed;
+        return storage.candidate(log.store.context, log.io, id, limit);
+    }
+
+    fn commit(context: *const anyopaque, allocator: Allocator, snapshot: model.CheckpointOptions, owner: model.OwnerId) model.JournalError!void {
+        const log: *const journal.Journal = @ptrCast(@alignCast(context));
+        const storage = log.store.vtable.automatic_compaction orelse return error.SinkFailed;
+        _ = try storage.commit(log.store.context, log.io, allocator, snapshot, owner, try log.currentTime(), log.fingerprint());
     }
 };
