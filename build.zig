@@ -106,6 +106,28 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(cli);
+    if (sqlite_library) |path| {
+        const test_cli = b.step("test-cli", "Run the installed CLI against disposable databases and loopback services");
+        const executable: std.Build.LazyPath = .{ .relative = .{
+            .base = .install_bin,
+            .sub_path = if (target.result.os.tag == .windows) "smithers-zig.exe" else "smithers-zig",
+        } };
+        const scripts = [_][]const u8{
+            "test/alerts_cli.py",
+            "test/disaster_recovery_cli.py",
+            "test/evaluation_cli.py",
+            "test/project_gc_cli.py",
+            "test/serve_action_fact_watch_cli.py",
+            "test/serve_cache_cli.py",
+        };
+        for (scripts) |script| addCliTest(b, test_cli, executable, path, script, &.{});
+        if (sandbox_zig != null and bubblewrap != null) {
+            const test_cli_sandbox = b.step("test-cli-sandbox", "Run installed eval and gateway workflows through Zig Code Mode");
+            const sandbox = [_][]const u8{ sandbox_zig.?, bubblewrap.? };
+            addCliTest(b, test_cli_sandbox, executable, path, "test/evaluation_sandbox_cli.py", &sandbox);
+            addCliTest(b, test_cli_sandbox, executable, path, "test/serve_markdown_cli.py", &sandbox);
+        }
+    }
     const seat = b.addExecutable(.{
         .name = "smithers-terminal-seat",
         .root_module = b.createModule(.{
@@ -146,6 +168,17 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&fuzz.step);
         test_fuzz.dependOn(&b.addRunArtifact(fuzz).step);
     }
+}
+
+fn addCliTest(b: *std.Build, step: *std.Build.Step, executable: std.Build.LazyPath, sqlite_library: []const u8, script: []const u8, extra: []const []const u8) void {
+    const command = b.addSystemCommand(&.{"python3"});
+    command.setCwd(b.path("."));
+    command.addFileArg(b.path(script));
+    command.addFileArg2(executable, .{ .make_absolute = true });
+    command.addArg(sqlite_library);
+    command.addArgs(extra);
+    command.step.dependOn(b.getInstallStep());
+    step.dependOn(&command.step);
 }
 
 fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, library: *std.Build.Module) void {

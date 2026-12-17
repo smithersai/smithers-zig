@@ -29,6 +29,8 @@ The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fix
 
 `zig build test-fuzz` replays generated and fixed journal traces against history and retention models. On Linux, `zig build test-fuzz --fuzz=20000` enables bounded coverage-guided fuzzing. `zig build verify-lean` audits Lean 4.35.0 proofs for journal cursors, compaction ranges and sequence reservations, then compares the executable models with the Zig implementations over 13,780 cases. Pass `-Dlean=/absolute/path/to/lean` to select a toolchain explicitly.
 
+Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
+
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.

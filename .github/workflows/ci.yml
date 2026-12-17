@@ -27,7 +27,27 @@ jobs:
           tar --extract --file "$archive" --directory "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Static checks, tests and native SQLite
-        run: zig build check test test-fuzz test-sqlite -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+        run: zig build check test test-fuzz test-sqlite test-cli -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+      - name: Native PostgreSQL transaction tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg=/usr/lib/postgresql/16/bin
+          fixture=$(mktemp -d "$RUNNER_TEMP/smithers-postgres.XXXXXXXX")
+          started=0
+          cleanup() {
+            if [[ $started == 1 ]]; then
+              "$pg/pg_ctl" -D "$fixture/data" -m fast -w stop >/dev/null
+            fi
+            rm -rf -- "$fixture"
+          }
+          trap cleanup EXIT
+          mkdir -m 700 "$fixture/socket"
+          "$pg/initdb" -D "$fixture/data" --no-sync --username=fixture_admin --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+          "$pg/pg_ctl" -D "$fixture/data" -l "$fixture/postgres.log" -o "-c listen_addresses= -k $fixture/socket" -w start >/dev/null
+          started=1
+          zig build test-postgres -Dpostgres-library=/lib/x86_64-linux-gnu/libpq.so.5 \
+            -Dpostgres-fixture-socket="$fixture/socket" -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
       - name: Coverage-guided journal fuzzing
         run: zig build test-fuzz --fuzz=20000 --summary all
       - name: Install Lean 4.35.0
