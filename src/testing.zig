@@ -1,6 +1,7 @@
 //! Deterministic test services for Smithers' native runtime and model ports.
 pub const clock = @import("testing/clock.zig");
 pub const divergence = @import("testing/divergence.zig");
+pub const faults = @import("testing/faults.zig");
 pub const journal_assertions = @import("testing/journal_assertions.zig");
 pub const plan_assertions = @import("testing/plan_assertions.zig");
 pub const plan_view = @import("testing/plan_view.zig");
@@ -31,6 +32,7 @@ pub const UnscriptedModelError = scripted_model.UnscriptedModelError;
 test {
     _ = @import("testing/conformance.zig");
     _ = divergence;
+    _ = faults;
     _ = journal_assertions;
     _ = plan_assertions;
     _ = plan_view;
