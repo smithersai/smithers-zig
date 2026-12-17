@@ -32,7 +32,7 @@ pub fn firstDivergence(expected: []const journal.Entry, actual: []const journal.
             .{ .kind = .{ .expected = left.kind, .actual = right.kind } }
         else if (left.outcome != right.outcome)
             .{ .outcome = .{ .expected = left.outcome, .actual = right.outcome } }
-        else if (!structural.same(left.value, right.value))
+        else if (!structural.sameBounded(left.value, right.value))
             .{ .value = .{ .expected = left.value, .actual = right.value } }
         else
             continue;
@@ -64,6 +64,9 @@ test "journal divergence preserves ordered positions and first field precedence"
     const missing = firstDivergence(&.{ first, second }, &.{first}).?;
     try testing.expectEqual(12, missing.index);
     try testing.expectEqual(null, missing.field.entry.actual);
+    const extra = firstDivergence(&.{first}, &.{ first, second }).?;
+    try testing.expectEqual(12, extra.index);
+    try testing.expectEqual(null, extra.field.entry.expected);
     try assertNoDivergence(&.{first}, &.{first}, &detail);
     try testing.expectEqual(null, detail);
 }
@@ -87,4 +90,8 @@ test "journal divergence ignores object field order and preserves absence" {
     const mismatch = firstDivergence(&.{first}, &.{second}).?;
     try testing.expectEqual(1, mismatch.index);
     try testing.expectEqual(null, mismatch.field.value.actual);
+    var large = first;
+    large.value = .{ .integer = 9_007_199_254_740_993 };
+    second.value = .{ .integer = 9_007_199_254_740_992 };
+    try testing.expect(firstDivergence(&.{large}, &.{second}).?.field == .value);
 }

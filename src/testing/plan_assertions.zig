@@ -41,7 +41,7 @@ pub const SnapshotMismatch = struct {
     expected: []const u8,
     actual: []u8,
 
-    pub fn diff(snapshot: SnapshotMismatch, allocator: Allocator) (Allocator.Error || std.Io.Writer.Error)![]u8 {
+    pub fn diff(snapshot: SnapshotMismatch, allocator: Allocator) Allocator.Error![]u8 {
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
         var left = std.mem.splitScalar(u8, snapshot.expected, '\n');
@@ -60,10 +60,10 @@ pub const SnapshotMismatch = struct {
         return output.toOwnedSlice();
     }
 
-    fn diffLine(output: *std.Io.Writer.Allocating, prefix: []const u8, line: []const u8) std.Io.Writer.Error!void {
-        if (output.written().len != 0) try output.writer.writeByte('\n');
-        try output.writer.writeAll(prefix);
-        try output.writer.writeAll(line);
+    fn diffLine(output: *std.Io.Writer.Allocating, prefix: []const u8, line: []const u8) Allocator.Error!void {
+        if (output.written().len != 0) output.writer.writeByte('\n') catch return error.OutOfMemory;
+        output.writer.writeAll(prefix) catch return error.OutOfMemory;
+        output.writer.writeAll(line) catch return error.OutOfMemory;
     }
 };
 
@@ -102,11 +102,11 @@ pub const PlanAssertions = struct {
         return null;
     }
 
-    pub fn envelope(assertions: PlanAssertions, expected: ?std.json.ObjectMap) ?PlanAssertionError {
+    pub fn envelope(assertions: PlanAssertions, allocator: Allocator, expected: ?std.json.ObjectMap) Allocator.Error!?PlanAssertionError {
         const actual = assertions.plan.envelope;
         const left: ?std.json.Value = if (expected) |value| .{ .object = value } else null;
         const right: ?std.json.Value = if (actual) |value| .{ .object = value } else null;
-        return if (structural.same(left, right)) null else .{ .envelope_mismatch = .{ .expected = expected, .actual = actual } };
+        return if (try structural.same(allocator, left, right)) null else .{ .envelope_mismatch = .{ .expected = expected, .actual = actual } };
     }
 
     pub fn matchesSnapshot(assertions: PlanAssertions, allocator: Allocator, expected: []const u8) view.RenderError!?PlanAssertionError {
@@ -139,9 +139,9 @@ pub const NodeAssertions = struct {
         return .{ .key_mismatch = .{ .id = assertions.id, .values = .{ .expected = expected, .actual = found.key } } };
     }
 
-    pub fn placement(assertions: NodeAssertions, expected: ?PlacementExpectation) ?PlanAssertionError {
+    pub fn placement(assertions: NodeAssertions, allocator: Allocator, expected: ?PlacementExpectation) Allocator.Error!?PlanAssertionError {
         const found = assertions.actual orelse return .{ .missing_node = assertions.id };
-        if (placementMatches(expected, found.placement)) return null;
+        if (try placementMatches(allocator, expected, found.placement)) return null;
         return .{ .placement_mismatch = .{ .id = assertions.id, .expected = expected, .actual = found.placement } };
     }
 
@@ -174,12 +174,12 @@ pub const NodeAssertions = struct {
     }
 };
 
-fn placementMatches(expected: ?PlacementExpectation, actual: ?view.Placement) bool {
+fn placementMatches(allocator: Allocator, expected: ?PlacementExpectation, actual: ?view.Placement) Allocator.Error!bool {
     const left = expected orelse return actual == null;
     const right = actual orelse return false;
     if (!std.mem.eql(u8, left.tag, right.tag)) return false;
     const options = left.options orelse return true;
-    return structural.same(.{ .object = options }, .{ .object = right.options });
+    return structural.same(allocator, .{ .object = options }, .{ .object = right.options });
 }
 
 fn optionalTextEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -215,14 +215,20 @@ fn glob(id: []const u8, pattern: []const u8) bool {
     const last = std.mem.lastIndexOfScalar(u8, pattern, '*').?;
     const suffix = pattern[last + 1 ..];
     if (first + suffix.len > id.len or !std.mem.startsWith(u8, id, pattern[0..first]) or !std.mem.endsWith(u8, id, suffix)) return false;
-    if (first == last) return true;
     var rest = id[first .. id.len - suffix.len];
+    if (first == last) return !hasLineTerminator(rest);
     var parts = std.mem.tokenizeScalar(u8, pattern[first + 1 .. last], '*');
     while (parts.next()) |part| {
         const offset = std.mem.indexOf(u8, rest, part) orelse return false;
+        if (hasLineTerminator(rest[0..offset])) return false;
         rest = rest[offset + part.len ..];
     }
-    return true;
+    return !hasLineTerminator(rest);
+}
+
+fn hasLineTerminator(text: []const u8) bool {
+    return std.mem.findAny(u8, text, "\r\n") != null or std.mem.indexOf(u8, text, "\u{2028}") != null or
+        std.mem.indexOf(u8, text, "\u{2029}") != null;
 }
 
 test "plan assertions distinguish edge pairs with the same display label" {
@@ -253,16 +259,72 @@ test "plan assertions preserve optional placement, effects, coverage and readabl
     const plan: view.PlanLike = .{ .nodes = &.{node} };
     const assertions: PlanAssertions = .{ .plan = plan };
     try testing.expectEqual(null, assertions.nodeCount(1));
-    try testing.expectEqual(null, assertions.node("test/unit").placement(.{ .tag = "host" }));
-    try testing.expectEqualStrings("test/unit", assertions.node("test/unit").placement(null).?.placement_mismatch.id);
+    try testing.expectEqual(null, try assertions.node("test/unit").placement(allocator, .{ .tag = "host" }));
+    try testing.expectEqualStrings("test/unit", (try assertions.node("test/unit").placement(allocator, null)).?.placement_mismatch.id);
     try testing.expectEqual(null, try assertions.node("test/unit").declaresEffects(allocator, &.{ "read:in", "read:in", "write:out" }));
     try testing.expect((try assertions.node("test/unit").declaresEffects(allocator, &.{ "read:in", "write:out" })).?.declared_effect_mismatch.field == .effects);
     try testing.expectEqual(null, try covers(allocator, &.{plan}, &.{ "test/unit", "test/linux/integration" }, &.{"test/*/integ*ion"}));
     try testing.expectEqualStrings("test/missing", (try covers(allocator, &.{plan}, &.{"test/missing"}, &.{"test/*/integration"})).?.coverage_mismatch);
+    try testing.expect((try covers(allocator, &.{}, &.{"a\u{2028}line"}, &.{"a*line"})).? == .coverage_mismatch);
+    try testing.expectEqual(null, try covers(allocator, &.{}, &.{"a\nline"}, &.{"*\n*"}));
     var mismatch = (try assertions.matchesSnapshot(allocator, "obsolete snapshot")).?;
     defer mismatch.deinit(allocator);
     const diff = try mismatch.snapshot_mismatch.diff(allocator);
     defer allocator.free(diff);
     try testing.expect(std.mem.startsWith(u8, diff, "- obsolete snapshot\n+ node test/unit"));
     try testing.expectEqual(null, try assertions.matchesSnapshot(allocator, mismatch.snapshot_mismatch.actual));
+    try testing.expectError(error.OutOfMemory, mismatch.snapshot_mismatch.diff(testing.failing_allocator));
+}
+
+test "plan assertions report every key, tier, mode and envelope refusal" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const item: view.Node = .{ .id = "check", .key = "fixture", .kind = "step", .mode = "hard", .tier = "sealed", .sealed = true };
+    const node_key: KeyExpectation = .{ .id = "check", .key = "fixture" };
+    const wrong_key: KeyExpectation = .{ .id = "check", .key = "wrong" };
+    const assertions: PlanAssertions = .{ .plan = .{ .nodes = &.{item}, .envelope = .empty } };
+    try testing.expectEqual(null, assertions.contains("check"));
+    try testing.expectEqualStrings("absent", assertions.contains("absent").?.missing_node);
+    try testing.expectEqual(null, assertions.keys(&.{node_key}));
+    const mismatch = assertions.keys(&.{wrong_key}).?.key_mismatch;
+    try testing.expectEqualStrings("wrong", mismatch.values.expected);
+    try testing.expectEqualStrings("fixture", mismatch.values.actual);
+    try testing.expectEqualStrings("absent", assertions.node("absent").key("fixture").?.missing_node);
+    try testing.expectEqual(null, assertions.node("check").mode("hard"));
+    try testing.expectEqualStrings("hard", assertions.node("check").mode(null).?.declared_effect_mismatch.field.mode.actual.?);
+    try testing.expectEqual(null, assertions.node("check").tier("sealed"));
+    try testing.expectEqualStrings("sealed", assertions.node("check").tier("irreversible").?.declared_effect_mismatch.field.tier.actual);
+    try testing.expectEqual(null, try assertions.envelope(allocator, .empty));
+    try testing.expect((try assertions.envelope(allocator, null)).?.envelope_mismatch.actual != null);
+    try testing.expectEqual(null, try expectKeyGoldens(allocator, &.{node_key}, &.{node_key}));
+    try testing.expectEqualStrings("fixture", (try expectKeyGoldens(allocator, &.{node_key}, &.{wrong_key})).?.key_golden_mismatch.actual.?);
+    try testing.expectEqual(null, (try expectKeyGoldens(allocator, &.{}, &.{node_key})).?.key_golden_mismatch.actual);
+}
+
+test "placement and envelope assertions compare contents past the diagnostic depth" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const Json = std.json.Value;
+    var left: [structural.maximum_depth + 12]Json = undefined;
+    var right: [left.len]Json = undefined;
+    left[left.len - 1] = .{ .integer = 1 };
+    right[right.len - 1] = .{ .integer = 1 };
+    var index: usize = left.len - 1;
+    while (index > 0) : (index -= 1) {
+        left[index - 1] = .{ .array = .{ .items = left[index .. index + 1], .capacity = 1, .allocator = allocator, .pointer_stability = .{} } };
+        right[index - 1] = .{ .array = .{ .items = right[index .. index + 1], .capacity = 1, .allocator = allocator, .pointer_stability = .{} } };
+    }
+    var want: std.json.ObjectMap = .empty;
+    defer want.deinit(allocator);
+    try want.put(allocator, "nested", left[0]);
+    var got: std.json.ObjectMap = .empty;
+    defer got.deinit(allocator);
+    try got.put(allocator, "nested", right[0]);
+    const item: view.Node = .{ .id = "check", .key = "fixture", .kind = "step", .tier = "sealed", .sealed = true, .placement = .{ .tag = "host", .options = got } };
+    const assertions: PlanAssertions = .{ .plan = .{ .nodes = &.{item}, .envelope = got } };
+    try testing.expectEqual(null, try assertions.envelope(allocator, want));
+    try testing.expectEqual(null, try assertions.node("check").placement(allocator, .{ .tag = "host", .options = want }));
+    right[right.len - 1] = .{ .integer = 2 };
+    try testing.expect((try assertions.envelope(allocator, want)).? == .envelope_mismatch);
+    try testing.expect((try assertions.node("check").placement(allocator, .{ .tag = "host", .options = want })).? == .placement_mismatch);
 }

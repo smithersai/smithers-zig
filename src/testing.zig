@@ -13,6 +13,7 @@ pub const scripted_model = @import("testing/scripted_model.zig");
 pub const seeded_random = @import("testing/seeded_random.zig");
 pub const settled_clock = @import("testing/settled_clock.zig");
 pub const settlement = @import("testing/settlement.zig");
+pub const structural = @import("testing/structural.zig");
 pub const test_layers = @import("testing/test_layers.zig");
 pub const test_host = @import("testing/test_host.zig");
 pub const test_process = @import("testing/test_process.zig");
@@ -45,6 +46,7 @@ test {
     _ = test_host;
     _ = settled_clock;
     _ = settlement;
+    _ = structural;
     _ = test_layers;
     _ = test_process;
 }

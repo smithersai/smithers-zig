@@ -48,6 +48,13 @@ pub const PlanLike = struct {
 
     /// Allocates stable, line-oriented text without changing the built plan.
     pub fn render(plan: PlanLike, allocator: Allocator) RenderError![]u8 {
+        return plan.renderAlloc(allocator) catch |err| switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => |cause| cause,
+        };
+    }
+
+    fn renderAlloc(plan: PlanLike, allocator: Allocator) RenderError![]u8 {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -273,6 +280,8 @@ test "plan view renders stable node, edge, effect and placement order" {
     );
     try testing.expectEqualStrings("review", nodes[0].id);
     try testing.expectEqualStrings("write:result", nodes[1].effects[0]);
+    const bare: PlanLike = .{ .nodes = &.{}, .digest = "fixture" };
+    try testing.expectError(error.OutOfMemory, bare.render(testing.failing_allocator));
 }
 
 test "plan projection rekeys ordinal parents and their dependent content keys" {
@@ -298,6 +307,8 @@ test "plan projection rekeys ordinal parents and their dependent content keys" {
     defer other.deinit();
     try testing.expectEqualStrings(&compiled.nodes[0].key.text(), projected.view.node("read").?.key);
     const review = projected.view.node("review").?;
+    // SHA-256 of the pinned Plan.ts ordinal object in RFC 8785 key order.
+    // The runId field is the only difference between these two vectors.
     try testing.expectEqualStrings("key1_73e04ab178d669a18a1f8763fa5f0f9f696dafff647bb79348c95795c89cc04b", review.key);
     try testing.expectEqualStrings("key1_d07eb76a9186ee2ec895c47776725386fa45941feeeda3acbe0e7475a5b46ee0", other.view.node("review").?.key);
     try testing.expect(!std.mem.eql(u8, projected.view.node("publish").?.key, other.view.node("publish").?.key));
@@ -346,4 +357,5 @@ test "planOf decodes input before planning and owns the result through assertion
     const snapshot = try result.projection.view.render(allocator);
     defer allocator.free(snapshot);
     try testing.expect(std.mem.startsWith(u8, snapshot, "node defaulted key=key1_"));
+    try testing.expectEqualStrings(&result.compiled.nodes[0].key.text(), result.projection.view.node("defaulted").?.key);
 }

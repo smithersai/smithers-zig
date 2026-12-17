@@ -153,6 +153,9 @@ test "journal assertions use stable recorded order and allow intervening entries
     try testing.expectEqual(3, prefix.len);
     try testing.expectEqualStrings("review", prefix[1].step_key);
     try testing.expectEqualStrings("retry", prefix[2].step_key);
+    var empty = try JournalExpectations.init(testing.allocator, &.{});
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqual(null, empty.terminal(.aborted).?.terminal_status_mismatch.actual);
 }
 
 test "journal assertions distinguish effect kinds, absence and duplicate deliveries" {
