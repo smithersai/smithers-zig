@@ -8,8 +8,10 @@ const model = @import("model.zig");
 pub const Sink = struct {
     context: ?*anyopaque,
     record: *const fn (?*anyopaque, *db.Transaction, []const u8, model.Fact, model.OwnerId, ?i64) db.DatabaseError!void,
+    /// Uses the current run's partition and acquires any additional scope.
+    run_partitioned: bool = false,
 
-    pub const none: Sink = .{ .context = null, .record = ignore };
+    pub const none: Sink = .{ .context = null, .record = ignore, .run_partitioned = true };
 
     fn ignore(_: ?*anyopaque, _: *db.Transaction, _: []const u8, _: model.Fact, _: model.OwnerId, _: ?i64) db.DatabaseError!void {}
 };
@@ -19,7 +21,7 @@ pub const Companion = struct {
     services: upstream.AppendServices,
 
     pub fn service(companion: *const Companion) Sink {
-        return .{ .context = @constCast(companion), .record = record };
+        return .{ .context = @constCast(companion), .record = record, .run_partitioned = true };
     }
 
     fn record(context: ?*anyopaque, tx: *db.Transaction, run: []const u8, fact: model.Fact, owner: model.OwnerId, grant: ?i64) db.DatabaseError!void {

@@ -30,8 +30,10 @@ pub const Options = struct {
 pub const Consensus = struct {
     context: ?*anyopaque,
     guard: *const fn (?*anyopaque, *Transaction, model.RunId, model.OwnerId) DbError!bool,
+    /// The strategy reads only the named run's lease rows.
+    run_partitioned: bool = false,
 
-    pub const sql: Consensus = .{ .context = null, .guard = sqlGuard };
+    pub const sql: Consensus = .{ .context = null, .guard = sqlGuard, .run_partitioned = true };
 
     fn sqlGuard(_: ?*anyopaque, tx: *Transaction, id: model.RunId, owner: model.OwnerId) DbError!bool {
         if (owner.pid > model.max_timestamp) return false;
@@ -43,7 +45,7 @@ pub const Consensus = struct {
 
 pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) Error!model.DurableReceipt {
     var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
-    writer.writeWithOptions(.{ .context = &request, .run = Request.apply }, .{ .partition = input.run_id }) catch |err| {
+    writer.writeWithOptions(.{ .context = &request, .run = Request.apply }, request.writeOptions()) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.Canceled => |cause| cause,
             error.InvalidStatement => request.refusal orelse error.SinkFailed,
@@ -55,7 +57,7 @@ pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: mode
 
 pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) (DbError || Error)!StagedReceipt {
     var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
-    tx.savepointWithOptions(.{ .context = &request, .run = Request.apply }, .{ .partition = input.run_id }) catch |err| {
+    tx.savepointWithOptions(.{ .context = &request, .run = Request.apply }, request.writeOptions()) catch |err| {
         if (err == error.InvalidStatement) {
             if (request.refusal) |cause| return cause;
         }
@@ -76,6 +78,10 @@ const Request = struct {
     options: Options,
     receipt: ?model.DurableReceipt = null,
     refusal: ?Refusal = null,
+
+    fn writeOptions(request: *const Request) database.WriteOptions {
+        return .{ .partition = if (request.fence == .unfenced or request.options.consensus.run_partitioned) request.input.run_id else null };
+    }
 
     fn apply(context: ?*anyopaque, tx: *Transaction) DbError!void {
         const request: *Request = @ptrCast(@alignCast(context orelse return error.InvalidStatement));

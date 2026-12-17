@@ -202,12 +202,22 @@ pub const Store = struct {
         }
         var request: Operation = .{ .store = store, .run_id = id, .command = command, .now = millis };
         const body: db.Body = .{ .context = &request, .run = Operation.apply };
-        const outcome = if (tx) |scope| scope.savepoint(body) else store.writer.write(body);
+        const options: db.WriteOptions = .{ .partition = store.writePartition(id, command) };
+        const outcome = if (tx) |scope| scope.savepointWithOptions(body, options) else store.writer.writeWithOptions(body, options);
         outcome catch |err| {
             if (err == error.InvalidStatement) if (request.refusal) |cause| return cause;
             return err;
         };
         return request.result orelse error.InvalidTransaction;
+    }
+
+    fn writePartition(store: Store, id: []const u8, command: Command) ?[]const u8 {
+        return switch (command) {
+            .request_cancel_lineage => null,
+            .create, .request_cancel => id,
+            .create_with_options => |input| if (input.options.parent_run_id == null and input.options.lineage_id == null) id else null,
+            else => if (store.consensus.run_partitioned and store.transitions.run_partitioned) id else null,
+        };
     }
 
     fn admit(store: Store, id: []const u8, command: Command) RunStoreError!i64 {

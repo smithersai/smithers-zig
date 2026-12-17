@@ -90,7 +90,7 @@ pub const Queue = struct {
         const prepared = try queue.store.prepare(scratch, input, .{ .owned = owner }, queue.append);
         var immediate: Immediate = .{ .queue = queue, .allocator = scratch, .event = prepared, .owner = owner };
         var op: Partition = .{ .queue = queue, .run = prepared.run_id, .body = .{ .context = &immediate, .run = Immediate.apply } };
-        tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = prepared.run_id }) catch |err| {
+        tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, queue.writeOptions(prepared.run_id)) catch |err| {
             if (err == error.InvalidStatement) {
                 if (immediate.refusal) |cause| return cause;
             }
@@ -105,7 +105,7 @@ pub const Queue = struct {
         _ = try model.identifierLength(run);
         try queue.checkOpen();
         var op: Partition = .{ .queue = queue, .run = run, .body = body };
-        try queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run });
+        try queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, queue.writeOptions(run));
     }
 
     /// Flushes this run ahead of the host body in one savepoint of its writer.
@@ -115,7 +115,7 @@ pub const Queue = struct {
         try queue.checkOpen();
         try queue.validateTx(tx);
         var op: Partition = .{ .queue = queue, .run = run, .body = body };
-        try tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run });
+        try tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, queue.writeOptions(run));
     }
 
     /// Pumps the runs present at entry, in first-admission order. Each uses its
@@ -133,12 +133,16 @@ pub const Queue = struct {
         var failure: ?DbError = null;
         for (partitions) |run| {
             var op: Partition = .{ .queue = queue, .run = run };
-            queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run }) catch |err| {
+            queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, queue.writeOptions(run)) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 if (failure == null) failure = err;
             };
         }
         if (failure) |err| return err;
+    }
+
+    fn writeOptions(queue: *const Queue, run: model.RunId) db.WriteOptions {
+        return .{ .partition = if (queue.store.consensus.run_partitioned) run else null };
     }
 
     /// Stops admission and drains the queue. A failed drain can be retried.

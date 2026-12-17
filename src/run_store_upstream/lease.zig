@@ -19,6 +19,8 @@ pub const Recovery = struct { claimant: Owner, stamp: i64, observer: Owner, now:
 pub const Consensus = struct {
     context: ?*anyopaque,
     vtable: *const Vtable,
+    /// All queries use the named run's lease partition.
+    run_partitioned: bool = false,
 
     pub const Vtable = struct {
         claim: *const fn (?*anyopaque, *Tx, []const u8, Owner, i64) Error!Grant,
@@ -30,7 +32,7 @@ pub const Consensus = struct {
         recover: ?*const fn (?*anyopaque, *Tx, []const u8, Recovery) Error!RecoveryOutcome = null,
     };
 
-    pub const sql: Consensus = .{ .context = null, .vtable = &.{ .claim = claim, .steal = steal, .activate = activate, .renew = renew, .release = release, .guard = guard, .recover = recover } };
+    pub const sql: Consensus = .{ .context = null, .vtable = &.{ .claim = claim, .steal = steal, .activate = activate, .renew = renew, .release = release, .guard = guard, .recover = recover }, .run_partitioned = true };
 };
 
 fn claim(_: ?*anyopaque, tx: *Tx, run: []const u8, owner: Owner, now: i64) Error!Grant {

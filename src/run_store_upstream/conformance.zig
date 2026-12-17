@@ -51,6 +51,12 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     var connection = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer connection.close();
     try contract(allocator, io, connection.service());
+    options.writer_lock_timeout_ms = 100;
+    {
+        var peer = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
+        defer peer.close();
+        try partitionTransactions(allocator, io, connection.service(), peer.service());
+    }
     options.writer_lock_timeout_ms = 10_000;
     var peer = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer peer.close();
@@ -59,6 +65,49 @@ pub fn runPostgres(allocator: Allocator, io: Io, library: []const u8, socket_dir
     defer inspector.close();
     try lineage.competing(allocator, io, connection.service(), peer.service(), inspector.service());
 }
+
+fn partitionTransactions(allocator: Allocator, io: Io, client: db.SqlClient, peer: db.SqlClient) !void {
+    const observer: db.WriteObserver = .{ .context = null, .event = observe };
+    var primary: db.DurableWriter = .{ .client = client, .io = io, .allocator = allocator, .observer = observer };
+    var secondary: db.DurableWriter = .{ .client = peer, .io = io, .allocator = allocator, .observer = observer, .retry = .{ .max_attempts = 1 } };
+    var clock: i64 = 100;
+    const store: native.Store = .{ .writer = &secondary, .clock = .{ .context = &clock, .now_ms = now }, .consensus = .sql, .transitions = .none };
+    var fixture: Partition = .{
+        .peer = store,
+        .log = .{ .writer = &primary, .consensus = .sql },
+        .services = .{ .clock = .{ .context = &clock, .now = journalTime }, .redactor = .structural, .digest = .standard },
+    };
+    try expect(&store, Partition.run_id, .{ .create = "{}" }, .created);
+    try expect(&store, Partition.other, .{ .create = "{}" }, .created);
+    try expect(&store, Partition.run_id, .{ .claim_and_own = .{ .claim = .{ .expected = initial, .claimant = owner, .now_ms = clock } } }, .{ .claim_and_own = .activated });
+    try primary.writeWithOptions(.{ .context = &fixture, .run = Partition.check }, .{ .partition = Partition.run_id });
+    try expect(&store, Partition.run_id, .{ .release = .{ .owner = owner, .to = .completed } }, .{ .release = .transitioned });
+    try testing.expectError(error.FenceLost, fixture.log.append(allocator, Partition.event, .{ .owned = owner }, fixture.services));
+}
+
+const Partition = struct {
+    peer: native.Store,
+    log: live_journal.Store,
+    services: live_journal.AppendServices,
+
+    const run_id = "partition-fenced-run";
+    const other = "partition-independent-run";
+    const event: journal.Input = .{ .run_id = run_id, .source_id = "fixture", .event_type = "partition_event", .payload = .null };
+
+    fn check(context: ?*anyopaque, tx: *Tx) Error!void {
+        const fixture: *const Partition = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+        const outcome = fixture.peer.apply(other, .{ .request_cancel = 100 }) catch return error.InvalidTransaction;
+        if (outcome != .request_cancel or outcome.request_cancel != .requested) return error.InvalidTransaction;
+        try blocked(fixture.peer.apply(other, .{ .request_cancel_lineage = 100 }));
+        try blocked(fixture.peer.apply(run_id, .{ .release = .{ .owner = owner, .to = .completed } }));
+        const receipt = fixture.log.appendInTransaction(tx, tx.writer.allocator, event, .{ .owned = owner }, fixture.services) catch return error.InvalidTransaction;
+        if (receipt != .accepted) return error.InvalidTransaction;
+    }
+
+    fn blocked(outcome: native.RunStoreError!native.Outcome) Error!void {
+        if (outcome) |_| return error.InvalidTransaction else |err| if (err != error.PersistenceFailed) return error.InvalidTransaction;
+    }
+};
 
 fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     var writer: db.DurableWriter = .{ .client = client, .io = io, .allocator = allocator, .observer = .{ .context = null, .event = observe } };

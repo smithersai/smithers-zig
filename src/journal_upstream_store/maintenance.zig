@@ -119,7 +119,7 @@ const Mutation = struct {
 
     fn perform(request: *Mutation, writer: *db.DurableWriter, tx: ?*Tx) (DbError || Refusal)!void {
         const op: db.Body = .{ .context = request, .run = apply };
-        const options: db.WriteOptions = .{ .partition = request.run };
+        const options: db.WriteOptions = .{ .partition = if (request.consensus.run_partitioned) request.run else null };
         const result = if (tx) |scope| scope.savepointWithOptions(op, options) else writer.writeWithOptions(op, options);
         result catch |err| {
             if (err == error.InvalidStatement) {

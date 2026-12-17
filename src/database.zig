@@ -155,7 +155,8 @@ pub const DurableWriter = struct {
 
     pub fn writeWithOptions(writer: *DurableWriter, body: Body, options: WriteOptions) DatabaseError!void {
         if (writer.client.read_only) return error.UnsupportedBackend;
-        return writer.transact(body, options);
+        if (options.partition) |partition| try validatePartition(partition);
+        return writer.transact(body, if (writer.client.dialect == .postgres) options else .{});
     }
 
     /// Run a consistent set of reads on a connection the driver opened
