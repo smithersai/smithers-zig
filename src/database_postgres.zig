@@ -11,6 +11,7 @@ const Error = database.DatabaseError;
 pub const WaitError = Io.Cancelable || error{ DeadlineExceeded, SocketUnavailable };
 const WireError = Error || WaitError || error{ BrokenConnection, ServerCanceled, UnsupportedResult };
 pub const Library = native.Library;
+pub const pool = @import("database_postgres/pool.zig");
 pub const testing = @import("database_postgres/conformance.zig");
 
 pub const Interest = enum { read, write };
@@ -145,6 +146,12 @@ pub const Connection = struct {
 
     pub fn service(connection: *Connection) database.SqlClient {
         return .{ .context = connection, .vtable = &vtable, .dialect = .postgres, .read_only = connection.read_only, .metrics_sink = connection.metrics_sink };
+    }
+
+    /// Called by the exclusive borrower after settling its last statement.
+    pub fn reusable(connection: *Connection) bool {
+        const status = connection.state() catch return false;
+        return status == .idle;
     }
 
     fn connect(connection: *Connection, io: Io, handle: *native.Handle, deadline: Io.Clock.Timestamp) Error!void {

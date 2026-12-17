@@ -111,6 +111,149 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
     try uncertainCommit(allocator, io, &library, options, client);
 }
 
+pub fn runPool(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(library_path);
+    defer library.close();
+    var metrics: database.metrics.Registry = .{};
+    const config: postgres.pool.Configuration = .{ .library = &library, .options = .{
+        .socket_dir = socket_dir,
+        .port = port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+        .metrics_sink = metrics.sink(),
+    } };
+    const Connector = struct {
+        config: *const postgres.pool.Configuration,
+        fail: bool = true,
+
+        fn open(context: *const anyopaque, memory: Allocator, runtime: Io) Error!postgres.Connection {
+            const fixture: *const @This() = @ptrCast(@alignCast(context));
+            if (fixture.fail) return error.DatabaseIo;
+            const connector = fixture.config.connector();
+            return connector.open(connector.context, memory, runtime);
+        }
+    };
+    var connector: Connector = .{ .config = &config };
+    var pool = try postgres.pool.Pool.init(allocator, io, .{ .context = &connector, .open = Connector.open }, .{
+        .capacity = 2,
+        .metrics_sink = metrics.sink(),
+    });
+    defer pool.deinit();
+    try testing.expectError(error.DatabaseIo, pool.acquire());
+    connector.fail = false;
+    var first = try pool.acquire();
+    defer first.release();
+    var second = try pool.acquire();
+    defer second.release();
+    const first_pid = try backendPid(try first.client(), allocator, io);
+    const second_pid = try backendPid(try second.client(), allocator, io);
+    try testing.expect(first_pid != second_pid);
+    first.release();
+
+    var reused = try pool.acquire();
+    defer reused.release();
+    try testing.expectEqual(first_pid, try backendPid(try reused.client(), allocator, io));
+    try testing.expectError(error.InvalidTransaction, first.client());
+    first.release();
+    try (try reused.client()).control(io, .begin);
+    reused.release();
+    var replacement = try pool.acquire();
+    defer replacement.release();
+    const replacement_pid = try backendPid(try replacement.client(), allocator, io);
+    try testing.expect(replacement_pid != first_pid and replacement_pid != second_pid);
+    try testing.expectEqual(4, metrics.snapshot(io).connection_wait.count);
+}
+
+pub fn runPoolWaiting(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(library_path);
+    defer library.close();
+    var metrics: database.metrics.Registry = .{};
+    const config: postgres.pool.Configuration = .{ .library = &library, .options = .{
+        .socket_dir = socket_dir,
+        .port = port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+    } };
+    const Waiting = struct {
+        io: Io,
+        noticed: Io.Event = .unset,
+        elapsed: Io.Duration = .zero,
+
+        fn warn(context: ?*anyopaque, elapsed: Io.Duration) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context.?));
+            fixture.elapsed = elapsed;
+            fixture.noticed.set(fixture.io);
+        }
+    };
+    var waiting: Waiting = .{ .io = io };
+    var pool = try postgres.pool.Pool.init(allocator, io, config.connector(), .{
+        .capacity = 1,
+        .warning_after_ms = 10,
+        .metrics_sink = metrics.sink(),
+        .observer = .{ .context = &waiting, .waiting = Waiting.warn },
+    });
+    defer pool.deinit();
+    const bound: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    var held = try pool.acquire();
+    defer held.release();
+    const original_pid = try backendPid(try held.client(), allocator, io);
+    {
+        var pending = try io.concurrent(pooledPid, .{ &pool, allocator, io });
+        defer finishPoolWait(&pending, io);
+        try waiting.noticed.waitTimeout(io, bound);
+        try testing.expect(waiting.elapsed.nanoseconds >= Io.Duration.fromMilliseconds(10).nanoseconds);
+        try testing.expectError(error.Canceled, pending.cancel(io));
+    }
+    waiting.noticed.reset();
+    {
+        var pending = try io.concurrent(pooledPid, .{ &pool, allocator, io });
+        defer finishPoolWait(&pending, io);
+        try waiting.noticed.waitTimeout(io, bound);
+        held.release();
+        try testing.expectEqual(original_pid, try pending.await(io));
+    }
+    const observed = metrics.snapshot(io).connection_wait;
+    try testing.expectEqual(2, observed.count);
+    try testing.expect(observed.max_ns >= Io.Duration.fromMilliseconds(10).nanoseconds);
+
+    held = try pool.acquire();
+    waiting.noticed.reset();
+    var pending = try io.concurrent(pooledPid, .{ &pool, allocator, io });
+    defer finishPoolWait(&pending, io);
+    try waiting.noticed.waitTimeout(io, bound);
+    var closed = try io.concurrent(postgres.pool.Pool.close, .{&pool});
+    defer {
+        held.release();
+        closed.await(io);
+    }
+    try testing.expectError(error.PoolClosed, pending.await(io));
+    try testing.expectEqual(original_pid, try backendPid(try held.client(), allocator, io));
+    held.release();
+    closed.await(io);
+    try testing.expectError(error.PoolClosed, pool.acquire());
+}
+
+fn finishPoolWait(pending: *Io.Future(postgres.pool.Error!i64), io: Io) void {
+    _ = pending.cancel(io) catch |err| switch (err) {
+        error.Canceled, error.PoolClosed => {},
+        else => std.log.err("synthetic PostgreSQL pool wait: {s}", .{@errorName(err)}),
+    };
+}
+
+fn pooledPid(pool: *postgres.pool.Pool, allocator: Allocator, io: Io) postgres.pool.Error!i64 {
+    var lease = try pool.acquire();
+    defer lease.release();
+    return backendPid(try lease.client(), allocator, io);
+}
+
+fn backendPid(client: database.SqlClient, allocator: Allocator, io: Io) Error!i64 {
+    var result: ?i64 = null;
+    _ = try client.execute(allocator, io, "SELECT pg_catalog.pg_backend_pid()", &.{}, .{ .context = &result, .row = oneNumber });
+    return result orelse error.Schema;
+}
+
 const PartitionLocks = struct {
     peer: database.SqlClient,
 

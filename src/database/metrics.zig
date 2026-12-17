@@ -7,6 +7,7 @@ pub const Event = union(enum) {
     write_retry,
     writer_lock_wait: Io.Duration,
     writer_lock_timeout,
+    connection_wait: Io.Duration,
     login_failure,
 
     pub fn name(event: Event) []const u8 {
@@ -14,6 +15,7 @@ pub const Event = union(enum) {
             .write_retry => "flows_db_write_retries",
             .writer_lock_wait => "flows_db_writer_lock_wait",
             .writer_lock_timeout => "flows_db_writer_lock_timeouts",
+            .connection_wait => "flows_db_connection_wait",
             .login_failure => "flows_db_login_failures",
         };
     }
@@ -62,6 +64,7 @@ pub const Snapshot = struct {
     writer_lock_timeouts: u64 = 0,
     login_failures: u64 = 0,
     writer_lock_wait: Histogram = .{},
+    connection_wait: Histogram = .{},
 };
 
 pub const Registry = struct {
@@ -87,6 +90,7 @@ pub const Registry = struct {
             .writer_lock_timeout => registry.totals.writer_lock_timeouts +|= 1,
             .login_failure => registry.totals.login_failures +|= 1,
             .writer_lock_wait => |wait| registry.totals.writer_lock_wait.add(wait),
+            .connection_wait => |wait| registry.totals.connection_wait.add(wait),
         }
     }
 };
