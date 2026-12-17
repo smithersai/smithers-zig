@@ -409,8 +409,8 @@ const Walker = struct {
         if (walker.policy == .ordinary) {
             const size = encodedStringBytes(key, walker.limits.max_key_bytes orelse std.math.maxInt(usize)) orelse
                 return walker.refuse(.key, edge, null, "contains an unbounded or ill-formed object key");
-            try walker.addBytes(size, edge);
-            try walker.addBytes(1, edge);
+            const member_bytes = std.math.add(usize, size, 1) catch return walker.budgetRefusal(.bytes, null);
+            try walker.addBytes(member_bytes, null);
         }
         return .{ .value = source.values()[source_index], .edge = edge };
     }

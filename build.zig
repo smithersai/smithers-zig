@@ -301,6 +301,17 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const partitions = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
     partitions.setCwd(b.path("verify/lean"));
     partitions.addFileArg(b.path("verify/lean/PartitionLocks.lean"));
+    const canonical_vectors = b.addSystemCommand(&.{"python3"});
+    canonical_vectors.addFileArg(b.path("verify/lean/canonical/run.py"));
+    canonical_vectors.addArg(lean);
+    canonical_vectors.addFileArg(b.path("verify/lean/canonical/Vectors.lean"));
+    for ([_][]const u8{
+        "verify/lean/canonical/CanonicalSpec/Basic.lean",
+        "verify/lean/canonical/CanonicalSpec/Canonical.lean",
+        "verify/lean/canonical/CanonicalSpec/Bounded.lean",
+        "verify/lean/canonical/CanonicalSpec/Theorems.lean",
+        "verify/lean/canonical/CanonicalSpec.lean",
+    }) |source| canonical_vectors.addFileArg(b.path(source));
 
     const model = b.createModule(.{ .root_source_file = b.path("src/journal/model.zig"), .target = target, .optimize = optimize });
     const tests = b.addTest(.{
@@ -334,10 +345,21 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
         }),
     });
     partition_tests.root_module.addAnonymousImport("lean_partitions", .{ .root_source_file = partitions.captureStdOut(.{}) });
-    const step = b.step("verify-lean", "Audit Lean proofs and compare native journal and database invariants");
+    const canonical_tests = b.addTest(.{
+        .name = "smithers-lean-canonical-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/canonical_lean_diff.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "smithers", .module = library }},
+        }),
+    });
+    canonical_tests.root_module.addAnonymousImport("lean_canonical", .{ .root_source_file = canonical_vectors.captureStdOut(.{}) });
+    const step = b.step("verify-lean", "Audit Lean proofs and compare native journal, database and canonical JSON invariants");
     step.dependOn(&b.addRunArtifact(tests).step);
     step.dependOn(&b.addRunArtifact(reservation_tests).step);
     step.dependOn(&b.addRunArtifact(partition_tests).step);
+    step.dependOn(&b.addRunArtifact(canonical_tests).step);
 }
 
 const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };

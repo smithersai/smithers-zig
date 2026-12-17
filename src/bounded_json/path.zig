@@ -1,4 +1,5 @@
 const std = @import("std");
+const unicode = @import("../canonical/unicode.zig");
 
 pub const Segment = union(enum) {
     key: []const u8,
@@ -17,12 +18,10 @@ pub fn write(writer: *std.Io.Writer, segment: Segment) std.Io.Writer.Error!void 
                 return;
             }
             try writer.writeByte('[');
-            if (std.unicode.utf8ValidateSlice(key)) {
-                try std.json.Stringify.encodeJsonString(key, .{}, writer);
-            } else {
-                // Native malformed UTF-8 has no exact JSON string representation.
+            const encoding = unicode.kind(key);
+            if (encoding == .invalid) {
                 try writer.writeAll("\"\\uFFFD\"");
-            }
+            } else try unicode.writeString(writer, key, encoding);
             try writer.writeByte(']');
         },
     }
