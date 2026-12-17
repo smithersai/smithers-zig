@@ -127,11 +127,11 @@ pub fn runPool(allocator: Allocator, io: Io, library_path: []const u8, socket_di
         config: *const postgres.pool.Configuration,
         fail: bool = true,
 
-        fn open(context: *const anyopaque, memory: Allocator, runtime: Io, limit: ?Io.Timestamp) Error!postgres.Connection {
+        fn open(context: *const anyopaque, memory: Allocator, runtime: Io, opening: postgres.pool.Opening) Error!postgres.Connection {
             const fixture: *const @This() = @ptrCast(@alignCast(context));
             if (fixture.fail) return error.DatabaseIo;
             const connector = fixture.config.connector();
-            return connector.open(connector.context, memory, runtime, limit);
+            return connector.open(connector.context, memory, runtime, opening);
         }
     };
     var connector: Connector = .{ .config = &config };
@@ -202,6 +202,7 @@ pub fn runPoolWaiting(allocator: Allocator, io: Io, library_path: []const u8, so
     var held = try pool.acquire();
     defer held.release();
     const original_pid = try backendPid(try held.client(), allocator, io);
+    waiting.noticed.reset();
     {
         var pending = try io.concurrent(pooledPid, .{ &pool, allocator, io });
         defer finishPoolWait(&pending, io);
@@ -407,6 +408,7 @@ pub fn runPoolAcquisitionDeadline(allocator: Allocator, io: Io, library_path: []
     const Setup = struct {
         stall: bool = true,
         remaining: ?Io.Duration = null,
+        warnings: usize = 0,
 
         fn ready(context: ?*anyopaque, runtime: Io, descriptor: c_int, interest: postgres.Interest, deadline: Io.Clock.Timestamp) postgres.WaitError!void {
             const state: *@This() = @ptrCast(@alignCast(context.?));
@@ -417,8 +419,14 @@ pub fn runPoolAcquisitionDeadline(allocator: Allocator, io: Io, library_path: []
             }
             return postgres.Wait.system.ready(postgres.Wait.system.context, runtime, descriptor, interest, deadline);
         }
+
+        fn warned(context: ?*anyopaque, _: Io.Duration) void {
+            const state: *@This() = @ptrCast(@alignCast(context.?));
+            state.warnings += 1;
+        }
     };
     var setup: Setup = .{};
+    var metrics: database.metrics.Registry = .{};
     const config: postgres.pool.Configuration = .{
         .library = &library,
         .options = .{
@@ -428,18 +436,21 @@ pub fn runPoolAcquisitionDeadline(allocator: Allocator, io: Io, library_path: []
             .user = "fixture_admin",
             .schema = "public",
             .connect_timeout_ms = 5_000,
+            .metrics_sink = metrics.sink(),
         },
         .wait = .{ .context = &setup, .ready = Setup.ready },
     };
-    var metrics: database.metrics.Registry = .{};
     var pool = try postgres.pool.Pool.init(allocator, io, config.connector(), .{
         .capacity = 1,
         .idle_timeout_ms = null,
+        .warning_after_ms = 30,
         .acquisition_timeout_ms = 250,
         .metrics_sink = metrics.sink(),
+        .observer = .{ .context = &setup, .waiting = Setup.warned },
     });
     defer pool.deinit();
     try testing.expectError(error.AcquisitionTimedOut, pool.acquire());
+    try testing.expectEqual(1, setup.warnings);
     const remaining = setup.remaining orelse return error.FixtureHandshakeDidNotStart;
     try testing.expect(remaining.nanoseconds <= Io.Duration.fromMilliseconds(250).nanoseconds);
     setup.stall = false;
@@ -447,11 +458,15 @@ pub fn runPoolAcquisitionDeadline(allocator: Allocator, io: Io, library_path: []
     var held = try pool.acquire();
     defer held.release();
     const pid = try backendPid(try held.client(), allocator, io);
+    const warned_before_wait = setup.warnings;
     try testing.expectError(error.AcquisitionTimedOut, pool.acquire());
+    try testing.expectEqual(warned_before_wait + 1, setup.warnings);
     try testing.expectEqual(pid, try backendPid(try held.client(), allocator, io));
     held.release();
     try testing.expectEqual(pid, try backendPid(pool.service(), allocator, io));
-    try testing.expectEqual(2, metrics.snapshot(io).connection_wait.count);
+    const observed = metrics.snapshot(io);
+    try testing.expectEqual(2, observed.connection_wait.count);
+    try testing.expectEqual(0, observed.login_failures);
 }
 
 fn finishPoolWait(pending: *Io.Future(postgres.pool.Error!i64), io: Io) void {

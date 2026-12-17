@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const database = @import("database.zig");
+pub const workspace = @import("database_sqlite_workspace.zig");
 
 const Handle = opaque {};
 const Statement = opaque {};
@@ -13,6 +14,7 @@ const Api = struct {
     sqlite3_close_v2: *const fn (*Handle) callconv(.c) c_int,
     sqlite3_busy_timeout: *const fn (*Handle, c_int) callconv(.c) c_int,
     sqlite3_get_autocommit: *const fn (*Handle) callconv(.c) c_int,
+    sqlite3_extended_errcode: *const fn (*Handle) callconv(.c) c_int,
     sqlite3_errmsg: *const fn (*Handle) callconv(.c) [*:0]const u8,
     sqlite3_prepare_v2: *const fn (*Handle, [*]const u8, c_int, *?*Statement, *?[*]const u8) callconv(.c) c_int,
     sqlite3_finalize: *const fn (*Statement) callconv(.c) c_int,
@@ -98,6 +100,12 @@ pub const Connection = struct {
 
     pub fn service(connection: *Connection) database.SqlClient {
         return .{ .context = connection, .vtable = &vtable, .dialect = .sqlite, .read_only = connection.read_only, .metrics_sink = connection.metrics_sink };
+    }
+
+    /// Inspect the last failure on a handle held exclusively by its caller.
+    pub fn fileLockIoFailed(connection: *const Connection) bool {
+        const sqlite_ioerr_lock = 3850;
+        return connection.api.sqlite3_extended_errcode(connection.handle) == sqlite_ioerr_lock;
     }
 
     pub fn close(connection: *Connection) database.DatabaseError!void {

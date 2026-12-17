@@ -39,7 +39,8 @@ pub const NativeRead = struct {
     pub fn openExisting(native: *const NativeRead, allocator: std.mem.Allocator, io: std.Io, file: []const u8, read_only: bool) !smithers.sqlite.Connection {
         const path = try allocator.dupeSentinel(u8, file, 0);
         defer allocator.free(path);
-        return smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = read_only, .create = false });
+        if (read_only) return smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = true, .create = false });
+        return smithers.sqlite.workspace.openExisting(&native.library, allocator, io, path, .{}, .{ .context = null, .retry = openRetried });
     }
 
     pub fn require(native: *NativeRead, sql: []const u8) !void {
@@ -111,4 +112,8 @@ fn noRows(_: ?*anyopaque, _: []const smithers.database.Field) smithers.database.
 
 fn databaseFailure(_: ?*anyopaque, event: smithers.database.WriteObserver.Event, err: smithers.database.DatabaseError) void {
     std.log.warn("state database {t} {t}", .{ event, err });
+}
+
+fn openRetried(_: ?*anyopaque, phase: smithers.sqlite.workspace.RetryObserver.Phase, attempt: usize) void {
+    std.log.warn("SQLite workspace open retry during {t} after attempt {d}", .{ phase, attempt });
 }

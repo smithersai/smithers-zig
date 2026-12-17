@@ -7,10 +7,20 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 pub const Error = database.DatabaseError || error{ PoolClosed, AcquisitionTimedOut };
 
+pub const WaitObserver = struct {
+    context: ?*anyopaque,
+    waiting: *const fn (?*anyopaque, Io.Duration) void,
+};
+
+pub const Opening = struct {
+    limit: ?Io.Timestamp,
+    warning: ?struct { observer: WaitObserver, started: Io.Timestamp, at: Io.Timestamp },
+};
+
 pub const Connector = struct {
     context: *const anyopaque,
-    /// The optional timestamp caps acquisition on the awake clock.
-    open: *const fn (*const anyopaque, Allocator, Io, ?Io.Timestamp) database.DatabaseError!postgres.Connection,
+    /// The optional limit caps acquisition on the awake clock.
+    open: *const fn (*const anyopaque, Allocator, Io, Opening) database.DatabaseError!postgres.Connection,
     read_only: bool = false,
 };
 
@@ -23,9 +33,36 @@ pub const Configuration = struct {
         return .{ .context = config, .open = open, .read_only = config.options.read_only };
     }
 
-    fn open(context: *const anyopaque, allocator: Allocator, io: Io, limit: ?Io.Timestamp) database.DatabaseError!postgres.Connection {
+    fn open(context: *const anyopaque, allocator: Allocator, io: Io, opening: Opening) database.DatabaseError!postgres.Connection {
         const config: *const Configuration = @ptrCast(@alignCast(context));
-        return postgres.Connection.openWithin(config.library, allocator, io, config.wait, config.options, limit);
+        if (opening.warning == null) return postgres.Connection.openWithin(config.library, allocator, io, config.wait, config.options, opening.limit);
+        var waiting: OpeningWait = .{ .driver = config.wait, .warning = opening.warning };
+        var connection = try postgres.Connection.openWithin(config.library, allocator, io, .{ .context = &waiting, .ready = OpeningWait.ready }, config.options, opening.limit);
+        connection.wait = config.wait;
+        return connection;
+    }
+};
+
+const OpeningWait = struct {
+    driver: postgres.Wait,
+    warning: @FieldType(Opening, "warning"),
+
+    fn ready(context: ?*anyopaque, io: Io, descriptor: c_int, interest: postgres.Interest, deadline: Io.Clock.Timestamp) postgres.WaitError!void {
+        const waiting: *OpeningWait = @ptrCast(@alignCast(context orelse return error.SocketUnavailable));
+        const driver = waiting.driver;
+        if (waiting.warning) |warning| if (warning.at.nanoseconds < deadline.raw.nanoseconds) {
+            if (!Pool.due(warning.at, Io.Clock.awake.now(io))) {
+                const threshold: Io.Clock.Timestamp = .{ .clock = .awake, .raw = warning.at };
+                if (driver.ready(driver.context, io, descriptor, interest, threshold)) |_| return else |err| {
+                    if (err != error.DeadlineExceeded) return err;
+                }
+            }
+            const now = Io.Clock.awake.now(io);
+            if (Pool.due(deadline.raw, now)) return error.DeadlineExceeded;
+            waiting.warning = null;
+            warning.observer.waiting(warning.observer.context, warning.started.durationTo(now));
+        };
+        return driver.ready(driver.context, io, descriptor, interest, deadline);
     }
 };
 
@@ -40,12 +77,9 @@ pub const Options = struct {
     acquisition_timeout_ms: ?u32 = null,
     warning_after_ms: u32 = 10_000,
     metrics_sink: ?database.metrics.Sink = null,
-    /// Called once while capacity is exhausted. The observer must return
+    /// Called once during a slow checkout. The observer must return
     /// promptly and cannot call back into the pool.
-    observer: ?struct {
-        context: ?*anyopaque,
-        waiting: *const fn (?*anyopaque, Io.Duration) void,
-    } = null,
+    observer: ?WaitObserver = null,
 };
 
 /// Keep the pool and its connector stable. Stop starting new calls and join
@@ -85,7 +119,9 @@ pub const Pool = struct {
         try io.checkCancel();
         const started = Io.Clock.awake.now(io);
         const limit = if (pool.options.acquisition_timeout_ms) |ms| started.addDuration(.fromMilliseconds(ms)) else null;
-        var lease = try pool.reserve(started, limit);
+        const warn_at = started.addDuration(.fromMilliseconds(pool.options.warning_after_ms));
+        var warning = pool.options.observer;
+        var lease = try pool.reserve(started, limit, warn_at, &warning);
         errdefer lease.release();
         const slot = &pool.slots[lease.index];
         if (slot.connection) |*connection| {
@@ -97,7 +133,11 @@ pub const Pool = struct {
         }
         slot.idle_until = null;
         if (slot.connection == null) {
-            var connection = pool.connector.open(pool.connector.context, pool.allocator, io, limit) catch |err| {
+            const opening: Opening = .{
+                .limit = limit,
+                .warning = if (warning) |observer| .{ .observer = observer, .started = started, .at = warn_at } else null,
+            };
+            var connection = pool.connector.open(pool.connector.context, pool.allocator, io, opening) catch |err| {
                 if (err != error.Canceled) try checkDeadline(io, limit);
                 return err;
             };
@@ -156,7 +196,7 @@ pub const Pool = struct {
         lease.returnSlot(discard);
     }
 
-    fn reserve(pool: *Pool, started: Io.Timestamp, limit: ?Io.Timestamp) Error!Lease {
+    fn reserve(pool: *Pool, started: Io.Timestamp, limit: ?Io.Timestamp, warn_at: Io.Timestamp, warning: *?WaitObserver) Error!Lease {
         const io = pool.io;
         try pool.mutex.lock(io);
         defer pool.mutex.unlock(io);
@@ -170,8 +210,6 @@ pub const Pool = struct {
             pool.acquiring -= 1;
             if (pool.state == .closing) pool.changed.broadcast(io);
         }
-        var warning = pool.options.observer;
-        const warn_at = started.addDuration(.fromMilliseconds(pool.options.warning_after_ms));
         while (pool.state == .open) {
             try checkDeadline(io, limit);
             if (pool.available()) |index| {
@@ -183,13 +221,13 @@ pub const Pool = struct {
                 return .{ .pool = pool, .index = index, .generation = slot.generation };
             }
             var wake = limit;
-            if (warning) |observer| {
+            if (warning.*) |observer| {
                 const now = Io.Clock.awake.now(io);
                 if (due(warn_at, now)) {
                     pool.mutex.unlock(io);
                     observer.waiting(observer.context, started.durationTo(now));
                     pool.mutex.lockUncancelable(io);
-                    warning = null;
+                    warning.* = null;
                     try io.checkCancel();
                     continue;
                 }

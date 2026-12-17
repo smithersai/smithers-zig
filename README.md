@@ -12,7 +12,7 @@ zig build test
 zig build
 ```
 
-`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux CI runs the inventory with the unit tests.
+`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux and macOS CI run the inventory with the unit tests.
 
 ```sh
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
@@ -90,7 +90,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
   --sqlite-library /path/to/libsqlite3.so --otlp-ip 127.0.0.1
 ```
 
-With `SMITHERS_TOKEN` set, `--write-control` enables the `Cancel` RPC on an existing native database. It records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution. An existing migrated Control ledger also enables Steer. Steering notifications commit with their journal events and receipts, and are delivered by the driving host at turn boundaries. Signal uses the migrated inbox. The gateway admits commands under the authenticated principal, and the injected driver binds and settles them.
+With `SMITHERS_TOKEN` set, `--write-control` opens an existing native database in WAL mode and enables the `Cancel` RPC. An existing database with tables must have a Smithers migration ledger. Startup retries transient SQLite lock failures during inspection and WAL conversion. Cancel records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution. An existing migrated Control ledger also enables Steer. Steering notifications commit with their journal events and receipts, and are delivered by the driving host at turn boundaries. Signal uses the migrated inbox. The gateway admits commands under the authenticated principal, and the injected driver binds and settles them.
 
 `--flow-root /absolute/path/to/flows` enables `List` with `_tag` set to `flows`. The native scanner reads metadata from Markdown flows with JSON or bounded YAML frontmatter and includes discovery warnings in the response. YAML preserves unquoted scalar text and supports block mappings, sequences, inline collections, bounded backward aliases, and folded or literal strings. With a writable migrated Control ledger, the authenticated `Plan` RPC also compiles a native review graph from the measured Markdown source and stores the review and its approval token. A new review requires the source bytes to match the discovery snapshot. Add `--allow-plan-decisions` to explicitly delegate Plan approvals and denials to the configured gateway bearer. This option requires `--write-control` and a migrated plan ledger.
 

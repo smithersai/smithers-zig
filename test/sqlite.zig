@@ -4,6 +4,10 @@ const db = smithers.database;
 const sqlite = smithers.sqlite;
 const lib = @import("sqlite_options").path;
 
+test "SQLite workspace opens reject legacy files and retry contended WAL conversion" {
+    try sqlite.workspace.testing.run(std.testing.allocator, std.testing.io, lib);
+}
+
 test "Score observations migrate and commit idempotent claims on SQLite" {
     try smithers.scorers.ScoreStore.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }

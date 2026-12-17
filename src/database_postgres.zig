@@ -131,7 +131,8 @@ pub const Connection = struct {
         const handle = connection.handle orelse return error.DatabaseIo;
         _ = library.api.PQsetNoticeReceiver(handle, discardNotice, null);
         connection.connect(io, handle, capExpiration(io, options.connect_timeout_ms, limit)) catch |err| {
-            if (err != error.Canceled) database.metrics.Sink.emit(connection.metrics_sink, io, .login_failure);
+            const expired = if (limit) |at| at.nanoseconds <= Io.Clock.awake.now(io).nanoseconds else false;
+            if (err != error.Canceled and !expired) database.metrics.Sink.emit(connection.metrics_sink, io, .login_failure);
             return err;
         };
         if (library.api.PQsetnonblocking(handle, 1) != 0) return error.DatabaseIo;
@@ -188,8 +189,14 @@ pub const Connection = struct {
 
         fn report(context: ?*anyopaque, result: *const native.Result) callconv(.c) void {
             const input: *IdleInput = @ptrCast(@alignCast(context orelse return));
-            const severity = std.mem.span(input.api.PQresultErrorField(result, 'V') orelse return);
-            if (std.mem.eql(u8, severity, "FATAL") or std.mem.eql(u8, severity, "PANIC")) input.terminated = true;
+            const severity = if (input.api.PQresultErrorField(result, 'V') orelse input.api.PQresultErrorField(result, 'S')) |field| std.mem.span(field) else "";
+            const sqlstate = if (input.api.PQresultErrorField(result, 'C')) |field| std.mem.span(field) else "";
+            if (terminal(severity, sqlstate)) input.terminated = true;
+        }
+
+        fn terminal(severity: []const u8, sqlstate: []const u8) bool {
+            for ([_][]const u8{ "57P01", "57P02", "57P03" }) |shutdown| if (std.mem.eql(u8, sqlstate, shutdown)) return true;
+            return std.mem.eql(u8, severity, "FATAL") or std.mem.eql(u8, severity, "PANIC");
         }
     };
 
@@ -617,6 +624,13 @@ test "PostgreSQL SQLSTATE distinguishes retryable aborts from uncertain transpor
     try std.testing.expectEqual(error.Constraint, classify("23505"));
     try std.testing.expectEqual(error.Schema, classify("42P01"));
     try std.testing.expectEqual(error.ServerCanceled, classify("57014"));
+}
+
+test "PostgreSQL idle notices recognize shutdown without a fatal severity field" {
+    try std.testing.expect(Connection.IdleInput.terminal("", "57P01"));
+    try std.testing.expect(Connection.IdleInput.terminal("WARNING", "57P02"));
+    try std.testing.expect(Connection.IdleInput.terminal("FATAL", ""));
+    try std.testing.expect(!Connection.IdleInput.terminal("WARNING", "01000"));
 }
 
 test "libpq options quote socket and user values without consulting defaults" {

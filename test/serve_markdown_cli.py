@@ -206,6 +206,15 @@ def exercise(args, server):
             "--allow-plan-decisions", "--run-markdown",
             "--allow-node-decisions",
         ]
+        legacy = root / "legacy.sqlite"
+        with contextlib.closing(sqlite3.connect(legacy)) as connection:
+            connection.execute("CREATE TABLE legacy_runs (id TEXT PRIMARY KEY)")
+        obsolete = command.copy()
+        obsolete[obsolete.index("--state") + 1] = str(legacy)
+        unsupported = subprocess.run(obsolete, capture_output=True, text=True, env=environment, timeout=5)
+        assert unsupported.returncode != 0 and "UnsupportedDatabaseFile" in unsupported.stderr
+        with contextlib.closing(sqlite3.connect(legacy)) as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         bad = subprocess.run(command + ["--listen"], capture_output=True, text=True, env=environment, timeout=5)
         assert bad.returncode != 0 and "InvalidArguments" in bad.stderr
         public_scratch = root / "public-scratch"
@@ -216,6 +225,8 @@ def exercise(args, server):
         })
         assert rejected.returncode != 0 and "listening" not in rejected.stdout and server.calls == 0
         with gateway(command, environment) as port:
+            with contextlib.closing(sqlite3.connect(workspace)) as connection:
+                assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
             card = call(port, "Plan", {"flowId": FLOW_ID, "idempotencyKey": "p", "input": {"args": "test"}})
             request = {"_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"], "idempotencyKey": "run"}
             assert call(port, "Run", request)["_tag"] == "Parked"

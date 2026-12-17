@@ -131,3 +131,24 @@ jobs:
       - name: ReleaseSafe tests
         if: matrix.checks == 'release-safe'
         run: zig build test test-fuzz test-sqlite verify-lean verify-smt -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 -Doptimize=ReleaseSafe -j2 --summary all
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Zig 0.17.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig-aarch64-macos-0.17.1.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz --output "$archive"
+          printf '%s  %s\n' 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d "$archive" \
+            | shasum -a 256 --check --status
+          tar --extract --file "$archive" --directory "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+      - name: Unit tests, native SQLite and installed CLI
+        run: zig build check test test-inventory test-sqlite test-cli -Dsqlite-library=/usr/lib/libsqlite3.dylib -j1 --summary all
