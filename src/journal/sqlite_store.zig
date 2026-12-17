@@ -141,7 +141,7 @@ pub const SqliteStore = struct {
         defer saved.deinit();
         if (saved.compacted_at_ms != null) return .{ .checkpoint_seq = saved.seq, .deleted = 0 };
         for (store.readers.items) |reader| {
-            if (!std.mem.eql(u8, options.run_id, reader.options.run_id) or !sql.behind(reader.options.after, saved.seq)) continue;
+            if (!std.mem.eql(u8, options.run_id, reader.options.run_id) or !model.cursorBehind(reader.options.after, saved.seq)) continue;
             if (detail) |out| out.checkpoint_seq = saved.seq;
             return error.ReaderBehind;
         }
@@ -155,7 +155,7 @@ pub const SqliteStore = struct {
         defer store.reader_mutex.unlock(io);
         if (store.readers.items.len >= std.math.maxInt(u16)) return error.QueueOverflow;
         const boundary = try store.transact(.read, Rows.floor, .{options.run_id}, error.ReadFailed, null);
-        try sql.checkFloor(boundary, options.after_sequence, detail);
+        try model.requirePageHistory(boundary, options.after_sequence, .asc, false, detail);
         const reader = try allocator.create(Reader);
         errdefer allocator.destroy(reader);
         const id = try allocator.dupe(u8, options.run_id);

@@ -27,6 +27,8 @@ The native `jj_wasm.simple.native_engine.Root` service accepts a preopened POSIX
 
 The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fixture role `fixture_admin`. Supply `-Dpostgres-library`, `-Dpostgres-fixture-socket`, and `-Dpostgres-fixture-port` to `zig build test-postgres`. Include `-Dsqlite-library` to exercise the shared trigger contract across both engines.
 
+`zig build test-fuzz` replays generated and fixed journal traces against an independent history model. On Linux, `zig build test-fuzz --fuzz=20000` enables bounded coverage-guided fuzzing. `zig build verify-lean` uses Lean 4.35.0 for the journal cursor proofs and compares the executable model with the production cursor guard across 1,936 cases. Pass `-Dlean=/absolute/path/to/lean` to select a toolchain explicitly.
+
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.

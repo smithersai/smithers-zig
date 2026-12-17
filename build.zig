@@ -12,6 +12,19 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
     test_step.dependOn(&run.step);
+    const fuzz = b.addTest(.{
+        .name = "smithers-journal-fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzz/journal.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "smithers", .module = library }},
+        }),
+        .use_llvm = true,
+    });
+    const test_fuzz = b.step("test-fuzz", "Replay journal seeds or run the native coverage-guided fuzzer");
+    test_fuzz.dependOn(&b.addRunArtifact(fuzz).step);
+    addLeanVerification(b, target, optimize);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
     const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
@@ -123,9 +136,30 @@ pub fn build(b: *std.Build) void {
     }
     const check = b.step("check", "Check formatting and compile the tests");
     check.dependOn(&tests.step);
+    check.dependOn(&fuzz.step);
     check.dependOn(ffi_checks.compile);
     check.dependOn(&cli.step);
     check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi") }, .check = true }).step);
+}
+
+fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const lean = b.option([]const u8, "lean", "Pinned Lean 4.35.0 executable") orelse "lean";
+    const verify = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
+    verify.setCwd(b.path("verify/lean"));
+    verify.addFileArg(b.path("verify/lean/JournalCursor.lean"));
+
+    const model = b.createModule(.{ .root_source_file = b.path("src/journal/model.zig"), .target = target, .optimize = optimize });
+    const tests = b.addTest(.{
+        .name = "smithers-lean-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/journal_lean_diff.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "journal_model", .module = model }},
+        }),
+    });
+    tests.root_module.addAnonymousImport("lean_vectors", .{ .root_source_file = verify.captureStdOut(.{}) });
+    b.step("verify-lean", "Audit Lean proofs and check the native cursor against the executable model").dependOn(&b.addRunArtifact(tests).step);
 }
 
 const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };

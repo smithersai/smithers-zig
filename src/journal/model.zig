@@ -171,6 +171,20 @@ pub const StreamOptions = struct {
 /// Compaction and read refusals can report the relevant checkpoint atomically.
 pub const ErrorDetail = struct { checkpoint_seq: ?Seq = null };
 
+/// The sequence following an exclusive cursor is the first one it needs.
+pub fn cursorBehind(after: ?Seq, floor: Seq) bool {
+    const next = if (after) |seq| seq +| 1 else 0;
+    return next < floor;
+}
+
+/// A newest-first page with more retained matches has not reached the floor.
+pub fn requirePageHistory(floor: ?Seq, after: ?Seq, order: EntriesOrder, has_more: bool, detail: ?*ErrorDetail) JournalError!void {
+    const boundary = floor orelse return;
+    if ((order == .desc and has_more) or !cursorBehind(after, boundary)) return;
+    if (detail) |out| out.checkpoint_seq = boundary;
+    return error.Compacted;
+}
+
 pub const CheckpointOptions = struct { run_id: RunId, seq: Seq, state_json: []const u8 };
 pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,

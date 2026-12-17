@@ -81,7 +81,7 @@ pub const Rows = struct {
 
     pub fn pageFrom(rows: *Rows, allocator: Allocator, options: model.EntriesOptions, compacted: ?model.Seq, detail: ?*model.ErrorDetail) Error!model.EntriesPage {
         try options.validate();
-        if (options.order == .asc) try checkFloor(compacted, options.after, detail);
+        if (options.order == .asc) try model.requirePageHistory(compacted, options.after, .asc, false, detail);
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const scratch = arena.allocator();
@@ -103,7 +103,7 @@ pub const Rows = struct {
         var reader: PageReader = .{ .allocator = scratch };
         _ = try rows.execute(query.written(), args.items, .{ .context = &reader, .row = PageReader.read }, error.ReadFailed);
         const more = reader.rows.items.len > options.limit;
-        if (options.order == .desc and !more) try checkFloor(compacted, options.after, detail);
+        if (options.order == .desc) try model.requirePageHistory(compacted, options.after, .desc, more, detail);
         return .{ .arena = arena, .entries = reader.rows.items[0..@min(reader.rows.items.len, options.limit)], .has_more = more };
     }
 
@@ -175,17 +175,6 @@ pub const Rows = struct {
         return .{ .checkpoint_seq = checkpoint.seq, .deleted = deleted };
     }
 };
-
-pub fn checkFloor(floor: ?model.Seq, after: ?model.Seq, detail: ?*model.ErrorDetail) Error!void {
-    const boundary = floor orelse return;
-    if (!behind(after, boundary)) return;
-    if (detail) |out| out.checkpoint_seq = boundary;
-    return error.Compacted;
-}
-
-pub fn behind(after: ?model.Seq, floor: model.Seq) bool {
-    return (if (after) |sequence| sequence + 1 else 0) < floor;
-}
 
 pub fn mapError(err: db.DatabaseError, fallback: Error) Error {
     return switch (err) {

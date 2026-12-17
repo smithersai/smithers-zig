@@ -273,7 +273,7 @@ fn readPage(
     options: model.EntriesOptions,
     detail: ?*model.ErrorDetail,
 ) Error!model.EntriesPage {
-    if (options.order == .asc) try checkFloor(run.floor, options.after, detail);
+    if (options.order == .asc) try model.requirePageHistory(run.floor, options.after, options.order, false, detail);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const scratch = arena.allocator();
@@ -290,21 +290,8 @@ fn readPage(
         }
         try page.append(scratch, try row.live.clone(scratch));
     }
-    if (options.order == .desc and !has_more) try checkFloor(run.floor, options.after, detail);
+    if (options.order == .desc) try model.requirePageHistory(run.floor, options.after, .desc, has_more, detail);
     return .{ .arena = arena, .entries = page.items, .has_more = has_more };
-}
-
-fn checkFloor(floor: ?model.Seq, after: ?model.Seq, detail: ?*model.ErrorDetail) Error!void {
-    const seq = floor orelse return;
-    if (cursorBehind(after, seq)) {
-        if (detail) |out| out.checkpoint_seq = seq;
-        return error.Compacted;
-    }
-}
-
-fn cursorBehind(after: ?model.Seq, floor: model.Seq) bool {
-    const next = if (after) |seq| seq + 1 else 0;
-    return next < floor;
 }
 
 fn subscribe(context: *anyopaque, io: std.Io, options: model.StreamOptions, detail: ?*model.ErrorDetail) Error!*anyopaque {
@@ -313,7 +300,7 @@ fn subscribe(context: *anyopaque, io: std.Io, options: model.StreamOptions, deta
     defer memory.mutex.unlock(io);
     if (memory.subscribers == std.math.maxInt(u16)) return error.QueueOverflow;
     const run = try memory.getRun(options.run_id);
-    try checkFloor(run.floor, options.after_sequence, detail);
+    try model.requirePageHistory(run.floor, options.after_sequence, .asc, false, detail);
     const reader = try memory.allocator.create(Reader);
     errdefer memory.allocator.destroy(reader);
     reader.* = .{ .options = options.entries() };
@@ -441,7 +428,7 @@ fn compact(
     const saved = run.checkpoints.items[index];
     if (saved.compacted_at_ms != null) return .{ .checkpoint_seq = saved.seq, .deleted = 0 };
     for (run.readers.items) |reader| {
-        if (cursorBehind(reader.options.after, saved.seq)) {
+        if (model.cursorBehind(reader.options.after, saved.seq)) {
             if (detail) |out| out.checkpoint_seq = saved.seq;
             return error.ReaderBehind;
         }

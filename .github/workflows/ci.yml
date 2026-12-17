@@ -10,7 +10,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,6 +27,21 @@ jobs:
           tar --extract --file "$archive" --directory "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Static checks, tests and native SQLite
-        run: zig build check test test-sqlite -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+        run: zig build check test test-fuzz test-sqlite -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+      - name: Coverage-guided journal fuzzing
+        run: zig build test-fuzz --fuzz=20000 --summary all
+      - name: Install Lean 4.35.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/lean-4.35.0-linux.tar.zst"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst --output "$archive"
+          printf '%s  %s\n' 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d "$archive" \
+            | sha256sum --check --status
+          tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/lean-4.35.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Lean kernel audit and native differential checks
+        run: zig build verify-lean --summary all
       - name: ReleaseSafe tests
-        run: zig build test -Doptimize=ReleaseSafe --summary all
+        run: zig build test test-fuzz -Doptimize=ReleaseSafe --summary all
