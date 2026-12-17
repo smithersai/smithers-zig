@@ -12,6 +12,8 @@ zig build test
 zig build
 ```
 
+`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux CI runs the inventory with the unit tests.
+
 ```sh
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key

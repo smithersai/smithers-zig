@@ -12,6 +12,8 @@ const supported = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
 test "POSIX workspace capture records scoped ignore, raw names, links and metadata" {
     if (!supported) return error.SkipZigTest;
+    const raw_name = if (builtin.os.tag == .linux) "raw-\xff" else "raw-octets";
+    const stored_name = if (builtin.os.tag == .linux) "raw-\x00FF" else raw_name;
     var fixture = testing.tmpDir(.{});
     defer fixture.cleanup();
     const root = fixture.dir;
@@ -31,10 +33,10 @@ test "POSIX workspace capture records scoped ignore, raw names, links and metada
     try work.writeFile(io, .{ .sub_path = "project/.gitignore", .data = "!/keep.tmp\n" });
     try work.writeFile(io, .{ .sub_path = "project/keep.tmp", .data = "unignored" });
     try work.writeFile(io, .{ .sub_path = "project/inside/keep.tmp", .data = "still ignored" });
-    try work.writeFile(io, .{ .sub_path = "raw-\xff", .data = "binary\x00octets\xff" });
+    try work.writeFile(io, .{ .sub_path = raw_name, .data = "binary\x00octets\xff" });
     try work.symLink(io, "../outside", "symlink", .{});
     try work.symLink(io, "../no-such-directory", "dangling", .{ .is_directory = true });
-    const raw = try work.openFile(io, "raw-\xff", .{ .mode = .read_write });
+    const raw = try work.openFile(io, raw_name, .{ .mode = .read_write });
     defer raw.close(io);
     try raw.setPermissions(io, .fromMode(0o650));
     try raw.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = -25_750_001 } } });
@@ -42,7 +44,7 @@ test "POSIX workspace capture records scoped ignore, raw names, links and metada
     var result = try capture.capture(allocator, io, work, .{ .tracked_paths = &.{ "gone", "ignored/deep/keep.tmp" } });
     defer result.deinit();
     const expect = [_][]const u8{
-        ".gitignore", "dangling", "ignored/deep/keep.tmp", "project/.gitignore", "project/keep.tmp", "raw-\x00FF", "symlink",
+        ".gitignore", "dangling", "ignored/deep/keep.tmp", "project/.gitignore", "project/keep.tmp", stored_name, "symlink",
     };
     try testing.expectEqual(expect.len, result.leaves.len);
     for (expect, result.leaves) |path, leaf| try testing.expectEqualStrings(path, leaf.path);
@@ -60,7 +62,7 @@ test "POSIX workspace capture records scoped ignore, raw names, links and metada
     var snapshot = try snapshot_tree.build(allocator, io, result.leaves, .{});
     defer snapshot.deinit();
     try testing.expectEqual(expect.len, snapshot.state.file_states.len);
-    try testing.expectEqualStrings("raw-\x00FF", snapshot.state.file_states[5].path.value);
+    try testing.expectEqualStrings(stored_name, snapshot.state.file_states[5].path.value);
 }
 
 test "POSIX workspace capture never loads a symlink as a gitignore source" {

@@ -1,7 +1,9 @@
 //! Explicit collector authority for the native serve command.
 const std = @import("std");
-const smithers = @import("smithers");
-const observation = smithers.observability;
+const gateway = @import("gateway.zig");
+const journal = @import("journal.zig");
+const observation = @import("observability.zig");
+const secrets = @import("secrets.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const maximum_trust_bytes = 1024 * 1024;
@@ -54,7 +56,7 @@ pub const Session = struct {
     configuration: ?Configuration,
     roots: std.crypto.Certificate.Bundle = .empty,
     trust_lock: Io.RwLock = .init,
-    redactor: smithers.journal.Redactor = .structural,
+    redactor: journal.Redactor = .structural,
     registry: observation.metric.Registry = .{},
     runtime: ?*observation.otlp_runtime.Runtime = null,
 
@@ -85,7 +87,7 @@ pub const Session = struct {
         });
     }
 
-    pub fn tracing(session: *Session) ?smithers.gateway.http.Tracing {
+    pub fn tracing(session: *Session) ?gateway.http.Tracing {
         const runtime = session.runtime orelse return null;
         return .{ .tracer = runtime.tracer(.standard, .standard, .{}) };
     }
@@ -118,7 +120,7 @@ pub const Session = struct {
 const Pin = @typeInfo(@FieldType(observation.otlp_runtime.Authority, "pin")).pointer.child;
 const PinResult = @typeInfo(Pin).@"fn".return_type.?;
 
-fn pinCollector(context: ?*anyopaque, io: Io, redacted: smithers.secrets.binding.Redacted, method: observation.otlp_runtime.AuthorityMethod, _: Io.Clock.Timestamp) PinResult {
+fn pinCollector(context: ?*anyopaque, io: Io, redacted: secrets.binding.Redacted, method: observation.otlp_runtime.AuthorityMethod, _: Io.Clock.Timestamp) PinResult {
     try io.checkCancel();
     const session: *const Session = @ptrCast(@alignCast(context orelse return null));
     const configuration = session.configuration orelse return null;

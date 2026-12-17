@@ -12,6 +12,14 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
     test_step.dependOn(&run.step);
+    const inventory = b.addTest(.{
+        .name = "smithers-unit-inventory",
+        .root_module = library,
+        .test_runner = .{ .path = b.path("test/unit_inventory.zig"), .mode = .simple },
+    });
+    const inventory_run = b.addRunArtifact(inventory);
+    inventory_run.addDirectoryArg(b.path("src"));
+    b.step("test-inventory", "Check that inline tests register in the compiled suite").dependOn(&inventory_run.step);
     addLeanVerification(b, target, optimize, library);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);

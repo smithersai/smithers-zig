@@ -32,7 +32,7 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Static checks, tests and native SQLite
         if: matrix.checks == 'debug'
-        run: zig build check test test-fuzz test-sqlite test-cli -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+        run: zig build check test test-inventory test-fuzz test-sqlite test-cli -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
       - name: Installed npm compatibility package
         if: matrix.checks == 'debug'
         run: zig build test-npm --summary all

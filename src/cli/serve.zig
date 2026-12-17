@@ -3,7 +3,7 @@ const std = @import("std");
 const smithers = @import("smithers");
 const native_read = @import("native_read.zig");
 const flow_discovery = @import("flow_discovery.zig");
-const telemetry = @import("serve_telemetry.zig");
+const telemetry = smithers.serve_telemetry;
 const shutdown = @import("serve_shutdown.zig");
 const markdown_host = @import("serve_markdown.zig");
 const gateway_actor: smithers.control.protocol.Actor = .{ .id = "gateway", .kind = "bearer" };

@@ -65,6 +65,7 @@ pub fn run(base: native.Store, allocator: Allocator) !void {
     try testing.expectEqualStrings("recovered", recovered.entries[0].event_type);
     try coldProducerFloor(base, store, allocator);
     try compactDrainsRun(base, store, allocator);
+    try interruptManualDrain(store, allocator);
     try compactInsideWriter(base, store, allocator, "lossy-compact-rolled-back", .rollback);
     try compactInsideWriter(base, store, allocator, "lossy-compact-parent-rollback", .rollback_savepoint);
     try compactInsideWriter(base, store, allocator, "lossy-compact-committed", .commit);
@@ -265,6 +266,70 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
         try testing.expectEqual(4 + index, entry.seq);
         try testing.expectEqual(11 + index, entry.source_seq);
     }
+}
+
+fn interruptManualDrain(store: native.Store, allocator: Allocator) !void {
+    const run_id = "lossy-manual-drain-interrupted";
+    const Task = struct {
+        fn run(queue: *native.LossyQueue, memory: Allocator) native.LossyCompactionError!model.Compacted {
+            return queue.compact(memory, .{ .run_id = run_id }, .{ .host_id = "host", .pid = 42, .nonce = "lease" }, .{
+                .clock = services.clock,
+                .readers = .none,
+                .digest = .standard,
+            }, null);
+        }
+
+        fn finish(task: *std.Io.Future(native.LossyCompactionError!model.Compacted), io: std.Io) void {
+            _ = task.cancel(io) catch |err| switch (err) {
+                error.Canceled, error.CompactionDrainTimedOut, error.JournalClosed => {},
+                else => std.log.err("manual compaction fixture failed: {t}", .{err}),
+            };
+        }
+    };
+    const io = store.writer.io;
+    const guard: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+    var sync: native.LossyQueue.testing.Sync = .{};
+    var observed: Observation = .{};
+    var queue = try native.LossyQueue.init(allocator, store, services, .{
+        .drain_timeout_ms = 500,
+        .observer = .{ .context = &observed, .lost = Observation.report },
+    });
+    defer queue.deinit() catch |err| std.log.err("manual compaction fixture cleanup failed: {t}", .{err});
+    native.LossyQueue.testing.coordinate(&queue, &sync);
+    try queue.start();
+    defer if (queue.close()) |loss| std.log.warn("manual compaction fixture closed with {d} losses", .{loss.count});
+    defer sync.write.set(io);
+    var row = event("parked during manual drain", 0);
+    row.run_id = run_id;
+    _ = try queue.emitLossy(allocator, row);
+    try native.LossyQueue.testing.waitForBatch(&queue, 1);
+
+    try testing.expectError(error.CompactionDrainTimedOut, Task.run(&queue, allocator));
+    try testing.expect(sync.draining.isSet());
+    sync.draining.reset();
+    {
+        var task = try io.concurrent(Task.run, .{ &queue, allocator });
+        defer Task.finish(&task, io);
+        try sync.draining.waitTimeout(io, guard);
+        try testing.expectError(error.Canceled, task.cancel(io));
+    }
+    sync.draining.reset();
+    var task = try io.concurrent(Task.run, .{ &queue, allocator });
+    defer Task.finish(&task, io);
+    try sync.draining.waitTimeout(io, guard);
+    var closing = try io.concurrent(native.LossyQueue.close, .{&queue});
+    defer {
+        sync.write.set(io);
+        _ = closing.await(io);
+    }
+    try testing.expectError(error.JournalClosed, task.await(io));
+    sync.write.set(io);
+    try testing.expectEqual(@as(?native.LossyLoss, null), closing.await(io));
+    try testing.expectEqual(0, observed.count);
+    var rows = try store.entries(allocator, .{ .run_id = run_id, .limit = 1 }, null);
+    defer rows.deinit();
+    try testing.expectEqual(1, rows.entries.len);
+    try testing.expectEqualStrings(row.event_type, rows.entries[0].event_type);
 }
 
 fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, completion: enum { complete, timeout, cancel, close, live_notice }) !void {
