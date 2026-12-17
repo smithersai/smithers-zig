@@ -2,6 +2,7 @@ const std = @import("std");
 const database = @import("../database.zig");
 const model = @import("../journal/model.zig");
 const crypto = @import("../crypto.zig");
+const reservations = @import("reservations.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
@@ -15,6 +16,13 @@ pub const StagedReceipt = union(enum) { accepted: model.Accepted, duplicate: mod
 pub const Settlement = struct {
     context: *const anyopaque,
     attach: *const fn (*const anyopaque, *Transaction, model.RunId, model.Fence) DbError!void,
+};
+
+pub const Options = struct {
+    consensus: Consensus,
+    digest: crypto.Digest,
+    settlement: ?Settlement = null,
+    reservations: ?*reservations.Reservations = null,
 };
 
 /// A consensus guard joins the append's transaction and must serialize with its lease mutations.
@@ -32,8 +40,8 @@ pub const Consensus = struct {
     }
 };
 
-pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest) Error!model.DurableReceipt {
-    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest };
+pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) Error!model.DurableReceipt {
+    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
     writer.write(.{ .context = &request, .run = Request.apply }) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.Canceled => |cause| cause,
@@ -44,8 +52,8 @@ pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: mode
     return request.receipt orelse error.SinkFailed;
 }
 
-pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, consensus: Consensus, digest: crypto.Digest, settlement: ?Settlement) (DbError || Error)!StagedReceipt {
-    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .consensus = consensus, .digest = digest, .settlement = settlement };
+pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) (DbError || Error)!StagedReceipt {
+    var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
     tx.savepoint(.{ .context = &request, .run = Request.apply }) catch |err| {
         if (err == error.InvalidStatement) {
             if (request.refusal) |cause| return cause;
@@ -59,14 +67,12 @@ pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.Prepar
     };
 }
 
-const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed };
+const Refusal = error{ FenceLost, InvalidEvent, IdempotencyConflict, SinkFailed, QueueOverflow };
 const Request = struct {
     allocator: Allocator,
     input: model.PreparedAppend,
     fence: model.Fence,
-    consensus: Consensus,
-    digest: crypto.Digest,
-    settlement: ?Settlement = null,
+    options: Options,
     receipt: ?model.DurableReceipt = null,
     refusal: ?Refusal = null,
 
@@ -74,16 +80,17 @@ const Request = struct {
         const request: *Request = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
         request.refusal = null;
         request.receipt = null;
-        request.receipt = request.write(tx) catch |err| switch (err) {
-            error.FenceLost, error.InvalidEvent, error.IdempotencyConflict, error.SinkFailed => |cause| {
+        const receipt = request.write(tx) catch |err| switch (err) {
+            error.FenceLost, error.InvalidEvent, error.IdempotencyConflict, error.SinkFailed, error.QueueOverflow => |cause| {
                 request.refusal = cause;
                 return error.InvalidStatement;
             },
             else => |cause| return cause,
         };
-        if (request.receipt.? == .accepted) {
-            if (request.settlement) |settlement| try settlement.attach(settlement.context, tx, request.input.run_id, request.fence);
+        if (receipt == .accepted) {
+            if (request.options.settlement) |settlement| try settlement.attach(settlement.context, tx, request.input.run_id, request.fence);
         }
+        request.receipt = receipt;
     }
 
     fn write(request: *const Request, tx: *Transaction) (DbError || Refusal)!model.DurableReceipt {
@@ -91,11 +98,14 @@ const Request = struct {
         const event = request.input;
         const run: Value = .{ .text = event.run_id };
         const source: Value = .{ .text = event.source_id };
-        if (request.fence == .owned and !try request.consensus.guard(request.consensus.context, tx, event.run_id, request.fence.owned)) return error.FenceLost;
-        const source_seq = event.source_seq orelse blk: {
-            const last = try number(tx, query.source_tail, &.{ run, source });
-            break :blk if (last) |seq| seq + 1 else 0;
-        };
+        const reserved = if (request.options.reservations) |cache| claim: {
+            const run_floor = try next(tx, query.run_tail, &.{run});
+            const source_floor = if (event.source_seq == null) try next(tx, query.source_tail, &.{ run, source }) else 0;
+            break :claim try cache.reserve(tx.writer.io, event.run_id, event.source_id, event.source_seq, .{ .seq = run_floor, .source_seq = source_floor });
+        } else null;
+        const consensus = request.options.consensus;
+        if (request.fence == .owned and !try consensus.guard(consensus.context, tx, event.run_id, request.fence.owned)) return error.FenceLost;
+        const source_seq = if (reserved) |claimed| claimed.source_seq else event.source_seq orelse try next(tx, query.source_tail, &.{ run, source });
         if (source_seq > model.max_sequence) return error.InvalidEvent;
         var arena: std.heap.ArenaAllocator = .init(request.allocator);
         defer arena.deinit();
@@ -107,8 +117,7 @@ const Request = struct {
         const identity: [4]Value = .{ .{ .text = event_id }, run, source, .{ .integer = @intCast(source_seq) } };
         if (try request.duplicate(tx, scratch, query.existing, identity, source_seq)) |receipt| return receipt;
 
-        const prior = try number(tx, query.run_tail, &.{run});
-        const seq = if (prior) |last| last + 1 else 0;
+        const seq = if (reserved) |claimed| claimed.seq else try next(tx, query.run_tail, &.{run});
         if (seq > model.max_sequence) return error.InvalidEvent;
         const inserted = try number(tx, query.insert, &.{
             run,                           .{ .integer = @intCast(seq) },   identity[0],
@@ -132,7 +141,7 @@ const Request = struct {
         if (seq > model.max_sequence or !found.same_identity or found.ambiguous) return error.IdempotencyConflict;
         if (input.dedupe == .content) {
             if (found.has_hash) {
-                const digest = try contentFingerprint(scratch, request.digest, input.event_type, input.payload_json, input.meta_json);
+                const digest = try contentFingerprint(scratch, request.options.digest, input.event_type, input.payload_json, input.meta_json);
                 if (!std.mem.eql(u8, &digest, &found.hash)) return error.IdempotencyConflict;
             } else if (!found.same_content) return error.IdempotencyConflict;
         }
@@ -213,6 +222,10 @@ fn number(tx: *Transaction, query: []const u8, args: []const Value) DbError!?u64
     var result: Number = .{};
     _ = try tx.execute(query, args, .{ .context = &result, .row = Number.read });
     return result.value;
+}
+
+fn next(tx: *Transaction, query: []const u8, args: []const Value) DbError!u64 {
+    return if (try number(tx, query, args)) |tail| tail + 1 else 0;
 }
 
 fn safeNumber(value: Value) DbError!u64 {

@@ -136,6 +136,54 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     defer tiny.deinit() catch |err| std.log.err("fixture tiny queue cleanup failed: {s}", .{@errorName(err)});
     try testing.expectError(error.QueueOverflow, tiny.emitDeferred(allocator, input(run_b, "over bytes", null), owner));
     try automaticContract(store, allocator);
+    try reservationContract(store, allocator);
+}
+
+fn reservationContract(base: native.Store, allocator: Allocator) !void {
+    const id = "reservation-run";
+    const Fixture = struct {
+        store: native.Store,
+        allocator: Allocator,
+
+        fn abandon(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            const admitted = state.store.appendInTransaction(tx, state.allocator, input(id, "abandoned", 20), .{ .owned = owner }, services) catch |err| return toDb(err);
+            if (admitted != .accepted or admitted.accepted.seq != 4) return error.Schema;
+            return error.Canceled;
+        }
+    };
+    var reservations = try native.Reservations.init(allocator, .{ .runs = 1, .producers = 1 });
+    defer reservations.deinit();
+    var store = base;
+    store.reservations = &reservations;
+    const initial = input(id, "initial", null);
+    const first = try store.append(allocator, initial, .{ .owned = owner }, services);
+    try testing.expectEqual(model.DurableReceipt{ .accepted = .{ .seq = 0, .source_seq = 0 } }, first);
+
+    try testing.expectError(error.InvalidEvent, store.append(allocator, input(id, "", null), .{ .owned = owner }, services));
+    const repeated = try store.append(allocator, input(id, "initial", 0), .{ .owned = owner }, services);
+    try testing.expectEqual(model.DurableReceipt{ .duplicate = .{ .seq = 0, .source_seq = 0 } }, repeated);
+    try testing.expectError(error.FenceLost, store.append(allocator, initial, .{ .owned = stale }, services));
+    const accepted = try store.append(allocator, input(id, "after refusal", null), .{ .owned = owner }, services);
+    try testing.expectEqual(model.DurableReceipt{ .accepted = .{ .seq = 3, .source_seq = 2 } }, accepted);
+
+    var request: Fixture = .{ .store = store, .allocator = allocator };
+    try testing.expectError(error.Canceled, store.writer.write(.{ .context = &request, .run = Fixture.abandon }));
+    var new_producer = initial;
+    new_producer.source_id = "unadmitted";
+    try testing.expectError(error.QueueOverflow, store.append(allocator, new_producer, .unfenced, services));
+    const after_rollback = try store.append(allocator, input(id, "after rollback", null), .{ .owned = owner }, services);
+    try testing.expectEqual(model.DurableReceipt{ .accepted = .{ .seq = 5, .source_seq = 21 } }, after_rollback);
+    try testing.expectError(error.FenceLost, store.append(allocator, input(id, "rejected high water", 100), .{ .owned = stale }, services));
+
+    // Forget is a quiescent boundary. It reseeds from rows that survived.
+    reservations.forget(store.writer.io, id);
+    const reseeded = try store.append(allocator, input(id, "reseeded", null), .{ .owned = owner }, services);
+    try testing.expectEqual(model.DurableReceipt{ .accepted = .{ .seq = 6, .source_seq = 22 } }, reseeded);
+    var page = try store.entries(allocator, .{ .run_id = id, .limit = 8 }, null);
+    defer page.deinit();
+    try testing.expectEqual(4, page.entries.len);
+    for (page.entries, [_]u64{ 0, 3, 5, 6 }) |row, seq| try testing.expectEqual(seq, row.seq);
 }
 
 fn automaticContract(base: native.Store, allocator: Allocator) !void {
@@ -188,6 +236,14 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
     const writer = base.writer;
     var registry = try native.ReaderRegistry.init(allocator, writer.io, 4);
     defer registry.deinit() catch |err| std.log.err("fixture registry cleanup failed: {t}", .{err});
+    var wakes = try native.WakeHub.init(allocator, writer.io, 2);
+    defer wakes.deinit() catch |err| std.log.err("fixture wake cleanup failed: {t}", .{err});
+    const wait = wakes.waiter(1000);
+    const batch_watch = try wait.open(wait.context, writer.io, run_id);
+    defer batch_watch.release(batch_watch.context, writer.io);
+    const scoped_watch = try wait.open(wait.context, writer.io, run_scoped);
+    defer scoped_watch.release(scoped_watch.context, writer.io);
+    const immediate: Io.Clock.Duration = .{ .clock = .awake, .raw = .zero };
     var queue: native.DeferredQueue = undefined;
     var fixture: Fixture = .{ .queue = &queue, .store = base, .allocator = allocator };
     var policy = try public_journal.CompactionPolicy.init(allocator, .{
@@ -197,10 +253,13 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
     });
     defer policy.deinit();
     fixture.store.compaction = .{ .policy = &policy, .readers = &registry, .clock = services.clock, .digest = .standard };
+    fixture.store.wakes = &wakes;
     queue = try native.DeferredQueue.init(allocator, fixture.store, services, .{});
     defer queue.deinit() catch |err| std.log.err("fixture automatic queue cleanup failed: {t}", .{err});
 
     _ = try fixture.store.append(allocator, input(run_id, "already committed", 0), .{ .owned = owner }, services);
+    try testing.expect(native.WakeHub.testing.pending(&wakes, run_id));
+    try batch_watch.pause(batch_watch.context, writer.io, immediate);
     _ = try queue.emitDeferred(allocator, input(run_id, "already committed", 0), owner);
     _ = try queue.emitDeferred(allocator, input(run_id, "queued first", 1), owner);
     _ = try queue.emitDeferred(allocator, input(run_id, "queued second", 2), owner);
@@ -209,12 +268,15 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
     try testing.expectError(error.Canceled, writer.write(.{ .context = &fixture, .run = Fixture.writeBatch }));
     try testing.expectEqual(4, queue.pendingCount());
     try testing.expectEqual(0, fixture.captures);
+    try testing.expect(!native.WakeHub.testing.pending(&wakes, run_id));
     try testing.expect(try fixture.store.latestCheckpoint(allocator, run_id) == null);
     fixture.roll_back = false;
     try writer.write(.{ .context = &fixture, .run = Fixture.writeBatch });
     try testing.expectEqual(0, queue.pendingCount());
     try testing.expectEqual(1, fixture.captures);
     try testing.expectEqual(null, fixture.failure);
+    try testing.expect(native.WakeHub.testing.pending(&wakes, run_id));
+    try batch_watch.pause(batch_watch.context, writer.io, immediate);
     var checkpoint = (try fixture.store.latestCheckpoint(allocator, run_id)).?;
     defer checkpoint.deinit();
     try testing.expectEqual(2, checkpoint.seq);
@@ -223,16 +285,20 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
     try testing.expectError(error.Compacted, fixture.store.entries(allocator, .{ .run_id = run_id, .limit = 1 }, null));
     try testing.expect(try fixture.store.append(allocator, input(run_id, "queued first", 1), .{ .owned = owner }, services) == .duplicate);
     try testing.expectEqual(1, fixture.captures);
+    try testing.expect(!native.WakeHub.testing.pending(&wakes, run_id));
 
     _ = try fixture.store.append(allocator, input(run_scoped, "direct", 0), .{ .owned = owner }, services);
     _ = try fixture.store.append(allocator, input(run_scoped, "direct", 1), .{ .owned = owner }, services);
+    try scoped_watch.pause(scoped_watch.context, writer.io, immediate);
     fixture.roll_back = true;
     try testing.expectError(error.Canceled, writer.write(.{ .context = &fixture, .run = Fixture.writeScoped }));
     try testing.expectEqual(1, fixture.captures);
+    try testing.expect(!native.WakeHub.testing.pending(&wakes, run_scoped));
     try testing.expect(try fixture.store.latestCheckpoint(allocator, run_scoped) == null);
     fixture.roll_back = false;
     try writer.write(.{ .context = &fixture, .run = Fixture.writeScoped });
     try testing.expectEqual(2, fixture.captures);
+    try testing.expect(native.WakeHub.testing.pending(&wakes, run_scoped));
     try testing.expectEqual(null, fixture.failure);
     var scoped = (try fixture.store.latestCheckpoint(allocator, run_scoped)).?;
     defer scoped.deinit();
@@ -313,7 +379,7 @@ fn readCount(context: ?*anyopaque, fields: []const db.Field) Error!void {
 }
 
 fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
-    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease'),('deferred-auto','fixture-host',7,'lease'),('deferred-auto-scoped','fixture-host',7,'lease')", &.{}, null);
+    _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('deferred-a','fixture-host',7,'lease'),('deferred-b','fixture-host',7,'lease'),('deferred-sql','fixture-host',7,'lease'),('deferred-auto','fixture-host',7,'lease'),('deferred-auto-scoped','fixture-host',7,'lease'),('reservation-run','fixture-host',7,'lease')", &.{}, null);
 }
 
 fn rejectSecond(_: ?*anyopaque, tx: *Tx) Error!void {

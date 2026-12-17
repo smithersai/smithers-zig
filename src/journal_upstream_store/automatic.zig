@@ -50,6 +50,7 @@ const Target = struct {
 };
 
 pub fn notify(store: native.Store, id: model.RunId, count: u64, fence: model.Fence) void {
+    if (store.wakes) |hub| hub.notify(id);
     const options = store.compaction orelse return;
     const target: Target = .{ .store = store, .options = options };
     options.policy.noteThrough(.{ .context = &target, .io = store.writer.io, .count = Target.count, .candidate = Target.candidate, .commit = Target.commit }, id, count, fence);

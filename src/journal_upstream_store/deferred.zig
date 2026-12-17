@@ -279,6 +279,7 @@ const Batch = struct {
         // The owned batch reports one committed count after its outer commit.
         var store = batch.queue.store;
         store.compaction = null;
+        store.wakes = null;
         for (batch.items, 0..) |*item, index| {
             const entry = item.entry;
             if (!try batch.guard(tx, index, entry)) {
@@ -328,7 +329,7 @@ const Batch = struct {
     fn finish(batch: *Batch, committed: bool) void {
         const queue = batch.queue;
         const io = queue.store.writer.io;
-        const representative = if (committed and queue.store.compaction != null) batch.representative else null;
+        const representative = if (committed and queue.store.observesCommits()) batch.representative else null;
         batch.settleEntries(committed, representative);
         if (representative) |entry| automatic.notify(queue.store, entry.event.run_id, batch.accepted, .{ .owned = entry.owner });
         queue.mutex.lockUncancelable(io);

@@ -11,6 +11,8 @@ const maintenance = @import("journal_upstream_store/maintenance.zig");
 const follower = @import("journal_upstream_store/follower.zig");
 const deferred = @import("journal_upstream_store/deferred.zig");
 const automatic = @import("journal_upstream_store/automatic.zig");
+const reservations = @import("journal_upstream_store/reservations.zig");
+const wake = @import("journal_upstream_store/wake.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = model.JournalError;
@@ -30,6 +32,9 @@ pub const DeferredQueue = deferred.Queue;
 pub const DeferredLimits = deferred.Limits;
 pub const DeferredLoss = deferred.Loss;
 pub const AutomaticCompaction = automatic.Options;
+pub const Reservations = reservations.Reservations;
+pub const ReservationLimits = reservations.Limits;
+pub const WakeHub = wake.Hub;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -65,13 +70,15 @@ pub const Store = struct {
     max_page_bytes: usize = 64 * 1024 * 1024,
     max_checkpoint_bytes: usize = 16 * 1024 * 1024,
     compaction: ?AutomaticCompaction = null,
+    reservations: ?*Reservations = null,
+    wakes: ?*WakeHub = null,
 
     pub fn append(store: Store, allocator: Allocator, input: model.Input, fence: model.Fence, services: AppendServices) Error!model.DurableReceipt {
         const receipt = append_row: {
             var arena: std.heap.ArenaAllocator = .init(allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
-            break :append_row try write.append(store.writer, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest);
+            break :append_row try write.append(store.writer, scratch, try store.prepare(scratch, input, fence, services), fence, store.appendOptions(services.digest, false));
         };
         if (receipt == .accepted) automatic.notify(store, input.run_id, 1, fence);
         return receipt;
@@ -83,7 +90,7 @@ pub const Store = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.consensus, services.digest, settlement(&store));
+        return write.inTransaction(tx, scratch, try store.prepare(scratch, input, fence, services), fence, store.appendOptions(services.digest, true));
     }
 
     /// Prepares redacted persisted bytes in the caller's scratch allocator.
@@ -108,7 +115,7 @@ pub const Store = struct {
     /// Consumes trusted, already-redacted JSON in its persisted byte representation.
     pub fn appendPrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) Error!model.DurableReceipt {
         try store.validatePrepared(allocator, event, fence);
-        const receipt = try write.append(store.writer, allocator, event, fence, store.consensus, digest);
+        const receipt = try write.append(store.writer, allocator, event, fence, store.appendOptions(digest, false));
         if (receipt == .accepted) automatic.notify(store, event.run_id, 1, fence);
         return receipt;
     }
@@ -117,12 +124,20 @@ pub const Store = struct {
     pub fn appendPreparedInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence, digest: crypto.Digest) TransactionError!StagedReceipt {
         try store.validateScope(tx);
         try store.validatePrepared(allocator, event, fence);
-        return write.inTransaction(tx, allocator, event, fence, store.consensus, digest, settlement(&store));
+        return write.inTransaction(tx, allocator, event, fence, store.appendOptions(digest, true));
     }
 
-    fn settlement(store: *const Store) ?write.Settlement {
-        if (store.compaction == null) return null;
-        return .{ .context = store, .attach = automatic.register };
+    fn appendOptions(store: *const Store, digest: crypto.Digest, scoped: bool) write.Options {
+        return .{
+            .consensus = store.consensus,
+            .digest = digest,
+            .reservations = store.reservations,
+            .settlement = if (scoped and store.observesCommits()) .{ .context = store, .attach = automatic.register } else null,
+        };
+    }
+
+    pub fn observesCommits(store: Store) bool {
+        return store.compaction != null or store.wakes != null;
     }
 
     fn validatePrepared(store: Store, allocator: Allocator, event: model.PreparedAppend, fence: model.Fence) Error!void {
@@ -154,6 +169,13 @@ pub const Store = struct {
     pub fn follow(store: Store, registry: *ReaderRegistry, options: model.StreamOptions, wait: FollowerWait) Error!Follower {
         try store.validateLimits();
         return Follower.open(store, registry, options, wait);
+    }
+
+    /// Uses local commit notifications when a hub is attached, with polling
+    /// for writes committed by other processes or other independent hubs.
+    pub fn followPublished(store: Store, registry: *ReaderRegistry, options: model.StreamOptions) Error!Follower {
+        const wait = if (store.wakes) |hub| hub.waiter(FollowerWait.poll.poll_ms) else FollowerWait.poll;
+        return store.follow(registry, options, wait);
     }
 
     /// Checkpoint JSON is replay state. Its encoded bytes are preserved verbatim.

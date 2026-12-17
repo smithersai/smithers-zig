@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
     test_step.dependOn(&run.step);
-    addLeanVerification(b, target, optimize);
+    addLeanVerification(b, target, optimize, library);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
     const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
@@ -148,11 +148,14 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, library: *std.Build.Module) void {
     const lean = b.option([]const u8, "lean", "Pinned Lean 4.35.0 executable") orelse "lean";
     const verify = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
     verify.setCwd(b.path("verify/lean"));
     verify.addFileArg(b.path("verify/lean/JournalCursor.lean"));
+    const reservations = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
+    reservations.setCwd(b.path("verify/lean"));
+    reservations.addFileArg(b.path("verify/lean/JournalReservation.lean"));
 
     const model = b.createModule(.{ .root_source_file = b.path("src/journal/model.zig"), .target = target, .optimize = optimize });
     const tests = b.addTest(.{
@@ -165,7 +168,19 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
         }),
     });
     tests.root_module.addAnonymousImport("lean_vectors", .{ .root_source_file = verify.captureStdOut(.{}) });
-    b.step("verify-lean", "Audit Lean proofs and compare journal retention logic with the executable model").dependOn(&b.addRunArtifact(tests).step);
+    const reservation_tests = b.addTest(.{
+        .name = "smithers-lean-reservation-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/journal_reservation_lean_diff.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "smithers", .module = library }},
+        }),
+    });
+    reservation_tests.root_module.addAnonymousImport("lean_reservations", .{ .root_source_file = reservations.captureStdOut(.{}) });
+    const step = b.step("verify-lean", "Audit Lean proofs and compare native journal retention and reservation logic");
+    step.dependOn(&b.addRunArtifact(tests).step);
+    step.dependOn(&b.addRunArtifact(reservation_tests).step);
 }
 
 const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };

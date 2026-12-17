@@ -181,6 +181,7 @@ test {
     _ = codemode;
     _ = chain;
     _ = journal;
+    _ = journal_upstream_store;
     _ = jj;
     _ = jj_wasm;
     _ = jj_wasm_fuzz;
