@@ -31,6 +31,8 @@ The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fix
 
 Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
 
+CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. The pinned memory search migration uses the `pg_c_utf8` collation available in PostgreSQL 17 and later.
+
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.

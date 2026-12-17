@@ -10,7 +10,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,11 +28,20 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Static checks, tests and native SQLite
         run: zig build check test test-fuzz test-sqlite test-cli -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+      - name: Install PostgreSQL 18
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          printf '%s\n' 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends postgresql-18
       - name: Native PostgreSQL transaction tests
         shell: bash
         run: |
           set -euo pipefail
-          pg=/usr/lib/postgresql/16/bin
+          pg=/usr/lib/postgresql/18/bin
           fixture=$(mktemp -d "$RUNNER_TEMP/smithers-postgres.XXXXXXXX")
           started=0
           cleanup() {
@@ -48,6 +57,22 @@ jobs:
           started=1
           zig build test-postgres -Dpostgres-library=/lib/x86_64-linux-gnu/libpq.so.5 \
             -Dpostgres-fixture-socket="$fixture/socket" -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 --summary all
+      - name: Run Code Mode and installed sandbox workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          help=$(/usr/bin/bwrap --help)
+          [[ $help == *--ro-bind-fd* ]]
+          # The disposable runner needs user namespaces for the containment tests.
+          knob=kernel.apparmor_restrict_unprivileged_userns
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            original=$(sysctl -n "$knob")
+            sudo sysctl -w "$knob=0"
+            trap 'sudo sysctl -w "$knob=$original" >/dev/null' EXIT
+          fi
+          zig build test-codemode test-cli-sandbox -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 \
+            -Dcodemode-zig-root="$RUNNER_TEMP/zig-x86_64-linux-0.17.1" -Dcodemode-bubblewrap=/usr/bin/bwrap -j3 --summary all
       - name: Coverage-guided journal fuzzing
         run: zig build test-fuzz --fuzz=20000 --summary all
       - name: Install Lean 4.35.0

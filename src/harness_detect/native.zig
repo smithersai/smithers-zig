@@ -18,6 +18,47 @@ pub const AccountReads = struct {
     read: *const fn (?*anyopaque, Allocator, Io, []const u8, usize) detect.HostError!?[]const u8,
 };
 
+/// Explicit account file grants are independent of executable discovery roots.
+/// The host retains both the roots and the granted names for this service.
+pub const AccountFiles = struct {
+    allocator: Allocator,
+    roots: []const *LocalFileSystem,
+    paths: []const []const u8,
+
+    pub fn service(files: *AccountFiles) AccountReads {
+        return .{ .context = files, .exists = exists, .read = read };
+    }
+
+    fn granted(files: *const AccountFiles, path: []const u8) bool {
+        for (files.paths) |allowed| if (std.mem.eql(u8, allowed, path)) return true;
+        return false;
+    }
+
+    fn exists(context: ?*anyopaque, io: Io, path: []const u8) detect.HostError!bool {
+        const files: *const AccountFiles = @ptrCast(@alignCast(context orelse return error.HostUnavailable));
+        if (!files.granted(path)) return false;
+        const root = selectRoot(files.roots, path) catch |err| return map(err);
+        const fs = root.service();
+        const pinned = fs.resolve(fs.context, files.allocator, io, root.rootPath(), path, .read) catch |err| return map(err);
+        defer pinned.release(pinned.context, io);
+        _ = platform_node.pinnedFile(pinned) catch return false;
+        return true;
+    }
+
+    fn read(context: ?*anyopaque, allocator: Allocator, io: Io, path: []const u8, limit: usize) detect.HostError!?[]const u8 {
+        const files: *const AccountFiles = @ptrCast(@alignCast(context orelse return error.HostUnavailable));
+        if (!files.granted(path)) return null;
+        const root = selectRoot(files.roots, path) catch |err| return map(err);
+        const fs = root.service();
+        const pinned = fs.resolve(fs.context, allocator, io, root.rootPath(), path, .read) catch |err| return map(err);
+        defer pinned.release(pinned.context, io);
+        return fs.read(fs.context, allocator, io, pinned, @min(limit, detect.credential_max_bytes)) catch |err| switch (err) {
+            error.ResourceLimit => null,
+            else => return map(err),
+        };
+    }
+};
+
 /// The backend confines the child and its descendants, honors the deadline
 /// through cleanup, and uses both the executable and working directory pins.
 /// An isolated backend can provide a clean working directory to the guest.
@@ -55,17 +96,7 @@ pub const Host = struct {
     }
 
     fn open(self: Host, allocator: Allocator, io: Io, path: []const u8) kernel.HostError!kernel.Target {
-        if (!detect.absolute(nativePlatform(), path)) return error.InvalidResource;
-        var allowed: ?*LocalFileSystem = null;
-        for (self.roots) |root| {
-            const prefix = root.rootPath();
-            if (!contains(prefix, path)) continue;
-            if (allowed) |existing| {
-                if (existing.rootPath().len >= prefix.len) continue;
-            }
-            allowed = root;
-        }
-        const selected = allowed orelse return error.PermissionDenied;
+        const selected = try selectRoot(self.roots, path);
         const fs = selected.service();
         return fs.resolve(fs.context, allocator, io, selected.rootPath(), path, .read);
     }
@@ -111,6 +142,20 @@ pub const Host = struct {
         return detect.path(allocator, nativePlatform(), &.{ parent.resource, link });
     }
 };
+
+fn selectRoot(roots: []const *LocalFileSystem, path: []const u8) kernel.HostError!*LocalFileSystem {
+    if (!detect.absolute(nativePlatform(), path)) return error.InvalidResource;
+    var allowed: ?*LocalFileSystem = null;
+    for (roots) |root| {
+        const prefix = root.rootPath();
+        if (!contains(prefix, path)) continue;
+        if (allowed) |existing| {
+            if (existing.rootPath().len >= prefix.len) continue;
+        }
+        allowed = root;
+    }
+    return allowed orelse error.PermissionDenied;
+}
 
 fn listDir(context: ?*anyopaque, allocator: Allocator, io: Io, path: []const u8) detect.HostError![]const []const u8 {
     const self = try fromContext(context);

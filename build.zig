@@ -162,6 +162,7 @@ pub fn build(b: *std.Build) void {
     const suites = [_]struct { name: []const u8, file: []const u8 }{
         .{ .name = "smithers-journal-fuzz", .file = "test/fuzz/journal.zig" },
         .{ .name = "smithers-journal-policy-fuzz", .file = "test/fuzz/policy.zig" },
+        .{ .name = "smithers-journal-reservation-fuzz", .file = "test/fuzz/reservations.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{

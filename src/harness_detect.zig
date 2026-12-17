@@ -20,6 +20,7 @@ pub const decodeJwtClaims = jwt_claims.decode;
 pub const JwtClaims = jwt_claims.Claims;
 pub const NativeHost = native.Host;
 pub const NativeAccounts = native.AccountReads;
+pub const NativeAccountFiles = native.AccountFiles;
 pub const NativeVersionProcess = native.VersionProcess;
 pub const LinuxVersionSandbox = @import("harness_detect/linux_version.zig").Sandbox;
 pub const Platform = enum { darwin, win32, posix };

@@ -55,10 +55,10 @@ pub const Sandbox = struct {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const elapsed = deadline.durationFromNow(io).raw.nanoseconds;
-        if (elapsed <= 0 or elapsed > detect.version_timeout_ms * std.time.ns_per_ms) return error.ResourceLimit;
-        const ms = @divTrunc(elapsed + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-        const duration = try std.fmt.allocPrint(scratch, "{d}.{d:0>3}s", .{ @divTrunc(ms, 1000), @mod(ms, 1000) });
+        const remaining = deadline.durationFromNow(io).raw.nanoseconds;
+        if (remaining <= 0 or remaining > detect.version_timeout_ms * std.time.ns_per_ms) return error.ResourceLimit;
+        const ms: u32 = @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+        const duration = try std.fmt.allocPrint(scratch, "{d}.{d:0>3}s", .{ ms / 1000, ms % 1000 });
         const number = try std.fmt.allocPrint(scratch, "{d}", .{filter.handle});
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(scratch, &.{

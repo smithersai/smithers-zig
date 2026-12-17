@@ -10,6 +10,35 @@ const allocator = testing.allocator;
 const io = testing.io;
 const native = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
+test "native account reads require an explicit path grant and enforce the file bound" {
+    if (comptime !native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".local/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".local/bin/claude", .data = "fixture installation" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude.json", .data = "{\"oauthAccount\":{\"emailAddress\":\"fixture@example.invalid\"},\"private\":\"synthetic\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ungranted.json", .data = "{\"email\":\"ungranted@example.invalid\"}" });
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &buffer);
+    var root = try platform_node.LocalFileSystem.init(allocator, io, buffer[0..len], .{});
+    defer root.deinit();
+    const account = try std.fs.path.join(allocator, &.{ root.rootPath(), ".claude.json" });
+    defer allocator.free(account);
+    const ungranted = try std.fs.path.join(allocator, &.{ root.rootPath(), "ungranted.json" });
+    defer allocator.free(ungranted);
+    var files: detect.NativeAccountFiles = .{ .allocator = allocator, .roots = &.{&root}, .paths = &.{account} };
+    const service = files.service();
+    try testing.expect(try service.exists(service.context, io, account));
+    try testing.expect(!try service.exists(service.context, io, ungranted));
+    try testing.expect(try service.read(service.context, allocator, io, account, 3) == null);
+    try testing.expect(try service.read(service.context, allocator, io, ungranted, 1024) == null);
+    var host: detect.NativeHost = .{ .allocator = allocator, .roots = &.{&root}, .home = root.rootPath(), .environment = &.{}, .accounts = service };
+    var result = try detect.detectHarnessesWith(allocator, io, host.service());
+    defer result.deinit();
+    try testing.expectEqual(.@"signed-in", result.rows[0].status);
+    try testing.expectEqualStrings("fixture@example.invalid", result.rows[0].account.?.email.?);
+}
+
 test "native harness host composes scoped discovery, bounded process requests and opt-in account signals" {
     if (comptime !native) return error.SkipZigTest;
     const Fixture = struct {
