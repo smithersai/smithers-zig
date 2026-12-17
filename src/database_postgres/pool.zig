@@ -30,6 +30,12 @@ pub const Configuration = struct {
 
 pub const Options = struct {
     capacity: usize = 10,
+    /// Retire unused sessions after this interval. Timed retirement uses an
+    /// injected I/O task. Null disables retirement based on inactivity.
+    idle_timeout_ms: ?u32 = 60_000,
+    /// Retire an expired session when its current lease ends. Zero permits
+    /// one lease for each newly opened session.
+    session_lifetime_ms: ?u32 = null,
     warning_after_ms: u32 = 10_000,
     metrics_sink: ?database.metrics.Sink = null,
     /// Called once while capacity is exhausted. The observer must return
@@ -53,11 +59,14 @@ pub const Pool = struct {
     state: enum { open, closing, closed } = .open,
     acquiring: usize = 0,
     borrowed: usize = 0,
+    retirement: ?Io.Future(void) = null,
 
     const Slot = struct {
         connection: ?postgres.Connection = null,
         state: enum { free, leased, returning } = .free,
         generation: u64 = 0,
+        opened: Io.Timestamp = .zero,
+        idle_until: ?Io.Timestamp = null,
     };
 
     pub fn init(allocator: Allocator, io: Io, connector: Connector, options: Options) Error!Pool {
@@ -74,11 +83,17 @@ pub const Pool = struct {
         var lease = try pool.reserve(started);
         errdefer lease.release();
         const slot = &pool.slots[lease.index];
+        if (slot.idle_until) |deadline| if (due(deadline, Io.Clock.awake.now(io))) {
+            if (slot.connection) |*connection| connection.close();
+            slot.connection = null;
+        };
+        slot.idle_until = null;
         if (slot.connection == null) {
             var connection = try pool.connector.open(pool.connector.context, pool.allocator, io);
             errdefer connection.close();
             if (connection.read_only != pool.connector.read_only) return error.InvalidTransaction;
             slot.connection = connection;
+            slot.opened = Io.Clock.awake.now(io);
         }
         try io.checkCancel();
         database.metrics.Sink.emit(pool.options.metrics_sink, io, .{ .connection_wait = started.durationTo(Io.Clock.awake.now(io)) });
@@ -134,6 +149,9 @@ pub const Pool = struct {
         try pool.mutex.lock(io);
         defer pool.mutex.unlock(io);
         if (pool.state != .open) return error.PoolClosed;
+        if (pool.retirement == null and ((pool.options.idle_timeout_ms orelse 0) != 0 or (pool.options.session_lifetime_ms orelse 0) != 0)) {
+            pool.retirement = io.concurrent(retireIdle, .{pool}) catch return error.DatabaseIo;
+        }
         pool.acquiring += 1;
         defer {
             pool.acquiring -= 1;
@@ -177,16 +195,72 @@ pub const Pool = struct {
         return vacant;
     }
 
+    fn due(deadline: Io.Timestamp, now: Io.Timestamp) bool {
+        return deadline.nanoseconds <= now.nanoseconds;
+    }
+
+    fn idleDeadline(pool: *const Pool, slot: *const Slot, now: Io.Timestamp) ?Io.Timestamp {
+        const lifetime = if (pool.options.session_lifetime_ms) |ms| slot.opened.addDuration(.fromMilliseconds(ms)) else null;
+        const idle = if (pool.options.idle_timeout_ms) |ms| now.addDuration(.fromMilliseconds(ms)) else return lifetime;
+        if (lifetime) |deadline| if (due(deadline, idle)) return deadline;
+        return idle;
+    }
+
+    fn retireIdle(pool: *Pool) void {
+        const io = pool.io;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        while (pool.state == .open) {
+            var next: ?Io.Timestamp = null;
+            const now = Io.Clock.awake.now(io);
+            for (pool.slots) |*slot| {
+                if (slot.state != .free) continue;
+                const deadline = slot.idle_until orelse continue;
+                if (due(deadline, now)) {
+                    if (slot.connection) |value| {
+                        var connection = value;
+                        slot.state = .returning;
+                        slot.connection = null;
+                        slot.idle_until = null;
+                        pool.mutex.unlock(io);
+                        connection.close();
+                        pool.mutex.lockUncancelable(io);
+                        slot.state = .free;
+                        pool.changed.broadcast(io);
+                    } else slot.idle_until = null;
+                    break;
+                }
+                if (next == null or due(deadline, next.?)) next = deadline;
+            } else {
+                if (next) |at| {
+                    pool.changed.waitTimeout(io, &pool.mutex, .{ .deadline = .{ .clock = .awake, .raw = at } }) catch |err| switch (err) {
+                        error.Timeout => {},
+                        error.Canceled => io.recancel(),
+                    };
+                } else pool.changed.waitUncancelable(io, &pool.mutex);
+            }
+        }
+    }
+
     /// Rejects waiting acquisitions and joins them and all existing borrowers.
     pub fn close(pool: *Pool) void {
         const io = pool.io;
         pool.mutex.lockUncancelable(io);
         defer pool.mutex.unlock(io);
+        while (pool.state == .closing) pool.changed.waitUncancelable(io, &pool.mutex);
         if (pool.state == .closed) return;
         pool.state = .closing;
         pool.changed.broadcast(io);
+        if (pool.retirement) |reaper| {
+            pool.retirement = null;
+            pool.mutex.unlock(io);
+            var task = reaper;
+            task.await(io);
+            pool.mutex.lockUncancelable(io);
+        }
         while (pool.borrowed != 0 or pool.acquiring != 0) pool.changed.waitUncancelable(io, &pool.mutex);
-        if (pool.state == .closed) return;
         for (pool.slots) |*slot| {
             if (slot.connection) |*connection| connection.close();
             slot.connection = null;
@@ -232,14 +306,17 @@ pub const Lease = struct {
         slot.state = .returning;
         pool.mutex.unlock(io);
 
+        const now = Io.Clock.awake.now(io);
+        const deadline = pool.idleDeadline(slot, now);
         if (slot.connection) |*connection| {
-            if (discard or !connection.reusable()) {
+            if (discard or !connection.reusable() or (deadline != null and Pool.due(deadline.?, now))) {
                 connection.close();
                 slot.connection = null;
             }
         }
         pool.mutex.lockUncancelable(io);
         defer pool.mutex.unlock(io);
+        slot.idle_until = if (slot.connection != null) deadline else null;
         slot.state = .free;
         pool.borrowed -= 1;
         pool.changed.broadcast(io);

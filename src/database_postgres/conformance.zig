@@ -339,6 +339,45 @@ pub fn runPooledWriter(allocator: Allocator, io: Io, library_path: []const u8, s
     try testing.expectEqual(5, observed.connection_wait.count);
 }
 
+pub fn runPoolRetirement(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: []const u8, port: u16) !void {
+    var library = try postgres.Library.open(library_path);
+    defer library.close();
+    const options: postgres.Options = .{
+        .socket_dir = socket_dir,
+        .port = port,
+        .database_name = "postgres",
+        .user = "fixture_admin",
+        .schema = "public",
+    };
+    var inspector = try postgres.Connection.open(&library, allocator, io, .system, options);
+    defer inspector.close();
+    const config: postgres.pool.Configuration = .{ .library = &library, .options = options };
+    var idle = try postgres.pool.Pool.init(allocator, io, config.connector(), .{ .capacity = 1, .idle_timeout_ms = 20 });
+    defer idle.deinit();
+    var held = try idle.acquire();
+    defer held.release();
+    const pid = try backendPid(try held.client(), allocator, io);
+    try io.sleep(.fromMilliseconds(35), .awake);
+    try testing.expectEqual(pid, try backendPid(try held.client(), allocator, io));
+    held.release();
+
+    const limit = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) });
+    while (true) {
+        var count: ?i64 = null;
+        _ = try inspector.service().execute(allocator, io, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid = $1", &.{.{ .integer = pid }}, .{ .context = &count, .row = oneNumber });
+        if (count == 0) break;
+        if (limit.durationFromNow(io).raw.nanoseconds <= 0) return error.FixtureIdleSessionWasNotRetired;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(pid != try backendPid(idle.service(), allocator, io));
+
+    var single_use = try postgres.pool.Pool.init(allocator, io, config.connector(), .{ .capacity = 1, .idle_timeout_ms = null, .session_lifetime_ms = 0 });
+    defer single_use.deinit();
+    const first = try backendPid(single_use.service(), allocator, io);
+    const second = try backendPid(single_use.service(), allocator, io);
+    try testing.expect(first != second);
+}
+
 fn finishPoolWait(pending: *Io.Future(postgres.pool.Error!i64), io: Io) void {
     _ = pending.cancel(io) catch |err| switch (err) {
         error.Canceled, error.PoolClosed => {},
