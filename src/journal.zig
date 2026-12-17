@@ -28,6 +28,7 @@ pub const redactText = redaction.redactText;
 pub const LineRedactor = lines.LineRedactor;
 pub const LineRedactionPolicy = lines.Policy;
 pub const CompactionPolicy = @import("journal/compaction_policy.zig").Policy;
+pub const CompactionPolicyError = @import("journal/compaction_policy.zig").Error;
 pub const JsonStringLimits = redaction.JsonStringLimits;
 pub const redactJsonString = redaction.redactJsonString;
 pub const RunId = model.RunId;
@@ -96,10 +97,12 @@ pub const Journal = struct {
     }
 
     fn emit(journal: Journal, allocator: std.mem.Allocator, input: Input, fence: Fence) JournalError!DurableReceipt {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const event = try journal.prepare(arena.allocator(), input);
-        const receipt = try journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
+        const receipt = commit: {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const event = try journal.prepare(arena.allocator(), input);
+            break :commit try journal.store.vtable.append(journal.store.context, journal.io, event, fence, journal.fingerprint());
+        };
         if (journal.compaction) |policy| {
             if (receipt == .accepted) policy.noteCommitted(journal, input.run_id, 1, fence);
         }
@@ -212,7 +215,7 @@ pub const Journal = struct {
         );
     }
 
-    fn currentTime(journal: Journal) JournalError!model.TimestampMs {
+    pub fn currentTime(journal: Journal) JournalError!model.TimestampMs {
         const clock: std.Io.Clock = .real;
         const ms = clock.now(journal.io).toMilliseconds();
         if (ms < 0 or ms > model.max_timestamp) return error.InvalidEvent;

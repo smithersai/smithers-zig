@@ -44,4 +44,4 @@ jobs:
       - name: Lean kernel audit and native differential checks
         run: zig build verify-lean --summary all
       - name: ReleaseSafe tests
-        run: zig build test test-fuzz -Doptimize=ReleaseSafe --summary all
+        run: zig build test test-fuzz test-sqlite verify-lean -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 -Doptimize=ReleaseSafe -j2 --summary all

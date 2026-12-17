@@ -180,8 +180,7 @@ pub const RetentionLease = struct {
         for (registry.slots) |slot| {
             const id = slot.run orelse continue;
             if (!std.mem.eql(u8, id, run)) continue;
-            const next: model.Seq = if (slot.cursor) |cursor| cursor + 1 else 0;
-            if (next < target) return false;
+            if (model.cursorBehind(slot.cursor, target)) return false;
         }
         return true;
     }

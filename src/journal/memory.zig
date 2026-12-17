@@ -118,6 +118,7 @@ const vtable: model.Store.Vtable = .{
     .entries = entries,
     .head = head,
     .retained_count = retainedCount,
+    .automatic_compaction = .{ .candidate = compactionCandidate, .commit = checkpointAndCompact },
     .checkpoint = checkpoint,
     .latest_checkpoint = latestCheckpoint,
     .compact = compact,
@@ -440,15 +441,53 @@ fn compact(
     };
     const saved = run.checkpoints.items[index];
     if (saved.compacted_at_ms != null) return .{ .checkpoint_seq = saved.seq, .deleted = 0 };
+    try requireReaders(run, saved.seq, detail);
+    return retire(memory.allocator, run, saved.seq, now, fingerprint);
+}
+
+fn requireReaders(run: *const Run, target: model.Seq, detail: ?*model.ErrorDetail) Error!void {
     for (run.readers.items) |reader| {
-        if (model.cursorBehind(reader.options.after, saved.seq)) {
-            if (detail) |out| out.checkpoint_seq = saved.seq;
+        if (model.cursorBehind(reader.options.after, target)) {
+            if (detail) |out| out.checkpoint_seq = target;
             return error.ReaderBehind;
         }
     }
-    const floor = run.floor orelse 0;
-    const retiring = run.rows.items[@intCast(floor)..@intCast(saved.seq)];
+}
+
+fn compactionCandidate(context: *anyopaque, io: std.Io, id: model.RunId, max_retired: u32) Error!?model.Seq {
+    const memory: *MemoryStore = @ptrCast(@alignCast(context));
+    try memory.mutex.lock(io);
+    defer memory.mutex.unlock(io);
+    const run = memory.runs.getPtr(id) orelse return null;
+    if (run.rows.items.len == 0) return null;
+    const seq = model.compactionTarget(run.floor, run.rows.items.len - 1, max_retired) orelse return null;
+    try requireReaders(run, seq, null);
+    return seq;
+}
+
+fn checkpointAndCompact(context: *anyopaque, io: std.Io, _: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, now: model.TimestampMs, fingerprint: model.Fingerprint) Error!model.Compacted {
+    const memory: *MemoryStore = @ptrCast(@alignCast(context));
+    try memory.mutex.lock(io);
+    defer memory.mutex.unlock(io);
+    const run = try requireOwner(memory.runs.getPtr(options.run_id), owner);
+    if (options.seq >= run.rows.items.len or run.rows.items[@intCast(options.seq)] != .live) return error.CheckpointInvalid;
+    if (run.floor) |floor| if (options.seq <= floor) return error.CheckpointInvalid;
+    try requireReaders(run, options.seq, null);
+
     const gpa = memory.allocator;
+    if (run.checkpointAt(options.seq) != null) return retire(gpa, run, options.seq, now, fingerprint);
+    try run.checkpoints.ensureUnusedCapacity(gpa, 1);
+    const state = try gpa.dupe(u8, options.state_json);
+    errdefer gpa.free(state);
+    run.checkpoints.appendAssumeCapacity(.{ .seq = options.seq, .state_json = state, .created_at_ms = now });
+    errdefer _ = run.checkpoints.pop();
+    return retire(gpa, run, options.seq, now, fingerprint);
+}
+
+fn retire(gpa: Allocator, run: *Run, target: model.Seq, now: model.TimestampMs, fingerprint: model.Fingerprint) Error!model.Compacted {
+    const index = run.checkpointAt(target) orelse return error.CheckpointInvalid;
+    const floor = run.floor orelse 0;
+    const retiring = run.rows.items[@intCast(floor)..@intCast(target)];
     const hashes = try gpa.alloc([32]u8, retiring.len);
     defer gpa.free(hashes);
     for (retiring, hashes) |row, *hash| {
@@ -463,13 +502,13 @@ fn compact(
     run.checkpoints.items[index].compacted_at_ms = now;
     var i: usize = 0;
     while (i < run.checkpoints.items.len) {
-        if (run.checkpoints.items[i].seq < saved.seq) {
+        if (run.checkpoints.items[i].seq < target) {
             const removed = run.checkpoints.swapRemove(i);
             gpa.free(removed.state_json);
         } else {
             i += 1;
         }
     }
-    run.floor = saved.seq;
-    return .{ .checkpoint_seq = saved.seq, .deleted = retiring.len };
+    run.floor = target;
+    return .{ .checkpoint_seq = target, .deleted = retiring.len };
 }

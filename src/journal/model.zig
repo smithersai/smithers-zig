@@ -204,6 +204,13 @@ pub const CompactOptions = struct { run_id: RunId, up_to: ?Seq = null };
 pub const Compacted = struct { checkpoint_seq: Seq, deleted: usize };
 pub const Head = struct { generation: u64 = 0, after_seq: ?Seq = null, max_seq: ?Seq = null };
 
+/// Selects a retained row while bounding the number of dense rows retired.
+pub fn compactionTarget(floor: ?Seq, tail: Seq, max_retired: u32) ?Seq {
+    const target = @min(tail, (floor orelse 0) +| max_retired);
+    if (floor) |seq| if (target <= seq) return null;
+    return target;
+}
+
 pub const PreparedAppend = struct {
     run_id: RunId,
     source_id: SourceId,
@@ -238,11 +245,17 @@ pub const Store = struct {
     context: *anyopaque,
     vtable: *const Vtable,
 
+    pub const AutomaticCompaction = struct {
+        candidate: *const fn (*anyopaque, std.Io, RunId, u32) JournalError!?Seq,
+        commit: *const fn (*anyopaque, std.Io, std.mem.Allocator, CheckpointOptions, OwnerId, TimestampMs, Fingerprint) JournalError!Compacted,
+    };
+
     pub const Vtable = struct {
         append: *const fn (*anyopaque, std.Io, PreparedAppend, Fence, Fingerprint) JournalError!DurableReceipt,
         entries: *const fn (*anyopaque, std.Io, std.mem.Allocator, EntriesOptions, ?*ErrorDetail) JournalError!EntriesPage,
         head: *const fn (*anyopaque, std.Io, RunId) JournalError!Head,
         retained_count: ?*const fn (*anyopaque, std.Io, RunId) JournalError!u64 = null,
+        automatic_compaction: ?AutomaticCompaction = null,
         checkpoint: *const fn (
             *anyopaque,
             std.Io,

@@ -47,13 +47,7 @@ fn readScope(writer: *database.DurableWriter, transaction: ?*database.Transactio
     };
     if (!projection.seen_floor) return error.ReadFailed;
     const more = projection.count > options.limit;
-    if (projection.floor) |floor| {
-        const next = if (options.after) |after| after + 1 else 0;
-        if (next < floor and (options.order == .asc or !more)) {
-            if (detail) |out| out.checkpoint_seq = floor;
-            return error.Compacted;
-        }
-    }
+    try model.requirePageHistory(projection.floor, options.after, options.order, more, detail);
     if (projection.issue) |issue| return issue;
     return .{ .arena = arena, .entries = projection.entries.items, .has_more = more };
 }

@@ -57,6 +57,34 @@ theorem resuming_at_checkpoint_is_admitted (floor : Nat) (newest hasMore : Bool)
     omega
   simp [checkpoint, Option.filter, firstNeeded, h]
 
+/-- Choose a capture target in a dense retained interval. -/
+def candidate (floor : Option Nat) (tail limit : Nat) : Option Nat :=
+  let chosen := min tail (floor.getD 0 + limit)
+  if floor.any (fun seq => decide (chosen ≤ seq)) then none else some chosen
+
+theorem candidate_within_budget (floor : Option Nat) (tail limit seq : Nat)
+    (h : candidate floor tail limit = some seq) :
+    seq ≤ tail ∧ seq - floor.getD 0 ≤ limit := by
+  simp only [candidate] at h
+  split at h
+  · contradiction
+  · cases h
+    constructor <;> omega
+
+theorem candidate_advances_floor (floor tail limit seq : Nat)
+    (h : candidate (some floor) tail limit = some seq) : floor < seq := by
+  simp only [candidate, Option.getD_some, Option.any_some, decide_eq_true_eq] at h
+  split at h
+  · contradiction
+  · rename_i hprogress
+    simp at hprogress
+    cases h
+    omega
+
+theorem saturated_candidate_bound (tail base limit ceiling : Nat) (h : tail ≤ ceiling) :
+    min tail (min (base + limit) ceiling) = min tail (base + limit) := by
+  omega
+
 end SmithersJournal
 
 open Lean Elab Command in
@@ -70,6 +98,9 @@ elab "#audit_journal" : command => do
     , ``SmithersJournal.ascending_gap_iff_missing
     , ``SmithersJournal.final_newest_gap_iff_missing
     , ``SmithersJournal.resuming_at_checkpoint_is_admitted
+    , ``SmithersJournal.candidate_within_budget
+    , ``SmithersJournal.candidate_advances_floor
+    , ``SmithersJournal.saturated_candidate_bound
     ]
   for anchor in anchors do
     unless (env.find? anchor).any (fun info => match info with
@@ -99,4 +130,7 @@ def main : IO Unit := do
       for newest in [false, true] do
         for more in [false, true] do
           let result := SmithersJournal.checkpoint floor after newest more
-          IO.println s!"{cursorText floor} {cursorText after} {newest} {more} {cursorText result}"
+          IO.println s!"page {cursorText floor} {cursorText after} {newest} {more} {cursorText result}"
+    for tail in boundaries do
+      for limit in [0, 1, 2, 256, 4096, 2 ^ 32 - 1] do
+        IO.println s!"target {cursorText floor} {tail} {limit} {cursorText (SmithersJournal.candidate floor tail limit)}"

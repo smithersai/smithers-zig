@@ -135,9 +135,16 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     try std.testing.expectEqualStrings(notifications.admitted_event_type, queued_events.entries[0].event_type);
 
     const Maintenance = struct {
+        log: journal.Journal,
+        follower: ?journal.Follower = null,
+        attach: bool = false,
+        captures: usize = 0,
         failure: ?@import("compaction_policy.zig").Error = null,
 
-        fn capture(_: ?*anyopaque, scratch: std.mem.Allocator, _: std.Io, _: journal.RunId, seq: journal.Seq, _: std.Io.Clock.Timestamp) @import("compaction_policy.zig").Error![]const u8 {
+        fn capture(context: ?*anyopaque, scratch: std.mem.Allocator, _: std.Io, run: journal.RunId, seq: journal.Seq, _: std.Io.Clock.Timestamp) @import("compaction_policy.zig").Error![]const u8 {
+            const check: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidEvent));
+            check.captures += 1;
+            if (check.attach) check.follower = try check.log.stream(.{ .run_id = run }, null);
             return try std.fmt.allocPrint(scratch, "{d}", .{seq});
         }
 
@@ -152,10 +159,11 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     const recorded: journal.Input = .{ .run_id = maintained, .source_id = "test", .event_type = "fixture.progress", .payload = .null };
     _ = try remote.emitDurableUnfenced(allocator, recorded);
     _ = try remote.emitDurableUnfenced(allocator, recorded);
-    var maintenance: Maintenance = .{};
+    var maintenance: Maintenance = .{ .log = runtime };
+    defer if (maintenance.follower) |*active| active.deinit();
     var policy = try journal.CompactionPolicy.init(allocator, .{
         .entry_threshold = 3,
-        .capture = .{ .context = null, .run = Maintenance.capture },
+        .capture = .{ .context = &maintenance, .run = Maintenance.capture },
         .observer = .{ .context = &maintenance, .failure = Maintenance.failed },
     });
     defer policy.deinit();
@@ -169,4 +177,33 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
     try std.testing.expectEqualStrings("2", replay.state_json);
     try std.testing.expect(replay.compacted_at_ms != null);
     try std.testing.expectError(error.Compacted, remote.entries(allocator, .{ .run_id = maintained, .limit = 1 }));
+
+    // A follower admitted during capture still blocks the atomic retirement.
+    const raced = "journal-maintenance-reader-fixture";
+    try run_store.create(raced, "{}");
+    try std.testing.expectEqual(.activated, try run_store.claimAndOwn(raced, .{}, .{ .host_id = owner.host_id, .pid = owner.pid, .nonce = owner.nonce }, 60, null));
+    var candidate = recorded;
+    candidate.run_id = raced;
+    _ = try remote.emitDurableUnfenced(allocator, candidate);
+    _ = try remote.emitDurableUnfenced(allocator, candidate);
+    maintenance.attach = true;
+    const durable = try automatic.emitDurable(allocator, candidate, owner);
+    try std.testing.expectEqual(2, durable.accepted.seq);
+    try std.testing.expectEqual(error.ReaderBehind, maintenance.failure.?);
+    try std.testing.expect(try remote.latestCheckpoint(allocator, raced) == null);
+    try std.testing.expectEqual(2, maintenance.captures);
+
+    // While the same reader lags, the next attempt stops before capture.
+    maintenance.attach = false;
+    for (0..3) |_| _ = try automatic.emitDurable(allocator, candidate, owner);
+    try std.testing.expectEqual(2, maintenance.captures);
+    try std.testing.expect(try remote.latestCheckpoint(allocator, raced) == null);
+    if (maintenance.follower) |*active| active.deinit();
+    maintenance.follower = null;
+    for (0..3) |_| _ = try automatic.emitDurable(allocator, candidate, owner);
+    try std.testing.expectEqual(3, maintenance.captures);
+    var recovered = (try remote.latestCheckpoint(allocator, raced)).?;
+    defer recovered.deinit();
+    try std.testing.expectEqualStrings("8", recovered.state_json);
+    try std.testing.expect(recovered.compacted_at_ms != null);
 }

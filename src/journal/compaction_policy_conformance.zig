@@ -116,6 +116,54 @@ test "a capture deadline cancels maintenance while the committed receipt stays u
     try std.testing.expect(try log.latestCheckpoint(allocator, event.run_id) == null);
 }
 
+test "a canceled writer retains its commit and sees cancellation again" {
+    const Fixture = struct {
+        entered: std.Io.Event = .unset,
+        failure: ?compaction.Error = null,
+
+        fn capture(context: ?*anyopaque, _: std.mem.Allocator, io: std.Io, _: journal.RunId, _: journal.Seq, _: std.Io.Clock.Timestamp) compaction.Error![]const u8 {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return error.InvalidEvent));
+            fixture.entered.set(io);
+            try io.sleep(.fromSeconds(5), .awake);
+            return "null";
+        }
+
+        fn failedCapture(context: ?*anyopaque, err: compaction.Error) void {
+            const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
+            fixture.failure = err;
+        }
+
+        fn append(log: journal.Journal, allocator: std.mem.Allocator, event: journal.Input, owner: journal.OwnerId) journal.JournalError!bool {
+            if (try log.emitDurable(allocator, event, owner) != .accepted) return false;
+            log.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: Fixture = .{};
+    var memory: journal.MemoryStore = .init(allocator);
+    defer memory.deinit();
+    var policy = try journal.CompactionPolicy.init(allocator, .{
+        .entry_threshold = 1,
+        .capture = .{ .context = &fixture, .run = Fixture.capture },
+        .observer = .{ .context = &fixture, .failure = Fixture.failedCapture },
+    });
+    defer policy.deinit();
+    const log: journal.Journal = .{ .io = io, .store = memory.store(), .redactor = .noop, .digest = .standard, .compaction = &policy };
+    const owner: journal.OwnerId = .{ .host_id = "host", .pid = 1, .nonce = "owner" };
+    const event: journal.Input = .{ .run_id = "run", .source_id = "producer", .event_type = "state", .payload = .null };
+    try memory.setOwner(io, event.run_id, owner);
+    var task = try io.concurrent(Fixture.append, .{ log, allocator, event, owner });
+    errdefer _ = task.cancel(io) catch |err| std.log.warn("journal cancellation fixture stopped ({t})", .{err});
+    try fixture.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+    const canceled = try task.cancel(io);
+    try std.testing.expectEqual(@as(?compaction.Error, null), fixture.failure);
+    try std.testing.expectEqual(@as(?journal.Seq, 0), (try log.head(event.run_id)).max_seq);
+    try std.testing.expect(try log.latestCheckpoint(allocator, event.run_id) == null);
+    try std.testing.expect(canceled);
+}
+
 test "a slow capture releases journal admission and a second commit can settle" {
     const Fixture = struct {
         entered: std.Io.Event = .unset,
@@ -164,6 +212,6 @@ test "a slow capture releases journal admission and a second commit can settle" 
     try std.testing.expectEqual(0, fixture.failures.load(.monotonic));
     var saved = (try log.latestCheckpoint(allocator, event.run_id)).?;
     defer saved.deinit();
-    try std.testing.expectEqual(0, saved.seq);
+    try std.testing.expectEqual(1, saved.seq);
     try std.testing.expect(saved.compacted_at_ms != null);
 }

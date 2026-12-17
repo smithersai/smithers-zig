@@ -29,6 +29,7 @@ pub const SqliteStore = struct {
         .entries = entries,
         .head = head,
         .retained_count = retainedCount,
+        .automatic_compaction = .{ .candidate = compactionCandidate, .commit = checkpointAndCompact },
         .checkpoint = checkpoint,
         .latest_checkpoint = latestCheckpoint,
         .compact = compact,
@@ -150,11 +151,45 @@ pub const SqliteStore = struct {
         var saved = (try rows.checkpointAt(allocator, options.run_id, options.up_to)) orelse return error.CheckpointInvalid;
         defer saved.deinit();
         if (saved.compacted_at_ms != null) return .{ .checkpoint_seq = saved.seq, .deleted = 0 };
+        try store.requireReaders(options.run_id, saved.seq, detail);
+        return rows.retire(allocator, saved, now, fingerprint);
+    }
+
+    fn requireReaders(store: *const SqliteStore, id: model.RunId, target: model.Seq, detail: ?*model.ErrorDetail) Error!void {
         for (store.readers.items) |reader| {
-            if (!std.mem.eql(u8, options.run_id, reader.options.run_id) or !model.cursorBehind(reader.options.after, saved.seq)) continue;
-            if (detail) |out| out.checkpoint_seq = saved.seq;
+            if (!std.mem.eql(u8, id, reader.options.run_id) or !model.cursorBehind(reader.options.after, target)) continue;
+            if (detail) |out| out.checkpoint_seq = target;
             return error.ReaderBehind;
         }
+    }
+
+    fn compactionCandidate(context: *anyopaque, io: Io, id: model.RunId, max_retired: u32) Error!?model.Seq {
+        const store: *SqliteStore = @ptrCast(@alignCast(context));
+        try store.reader_mutex.lock(io);
+        defer store.reader_mutex.unlock(io);
+        return store.transact(.read, candidateTx, .{ store, id, max_retired }, error.ReadFailed, null);
+    }
+
+    fn candidateTx(rows: *Rows, store: *SqliteStore, id: model.RunId, max_retired: u32) Error!?model.Seq {
+        const tail = (try rows.tail(id, error.ReadFailed)) orelse return null;
+        const seq = model.compactionTarget(try rows.floor(id), tail, max_retired) orelse return null;
+        try store.requireReaders(id, seq, null);
+        return seq;
+    }
+
+    fn checkpointAndCompact(context: *anyopaque, io: Io, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, now: model.TimestampMs, fingerprint: model.Fingerprint) Error!model.Compacted {
+        const store: *SqliteStore = @ptrCast(@alignCast(context));
+        try store.reader_mutex.lock(io);
+        defer store.reader_mutex.unlock(io);
+        return store.transact(.write, checkpointAndCompactTx, .{ store, allocator, options, owner, now, fingerprint }, error.SinkFailed, null);
+    }
+
+    fn checkpointAndCompactTx(rows: *Rows, store: *SqliteStore, allocator: Allocator, options: model.CheckpointOptions, owner: model.OwnerId, now: model.TimestampMs, fingerprint: model.Fingerprint) Error!model.Compacted {
+        try store.guard(rows, options.run_id, owner);
+        try store.requireReaders(options.run_id, options.seq, null);
+        var saved = (try rows.checkpointAt(allocator, options.run_id, options.seq)) orelse try rows.checkPoint(allocator, options, now, null);
+        defer saved.deinit();
+        if (saved.compacted_at_ms != null) return .{ .checkpoint_seq = saved.seq, .deleted = 0 };
         return rows.retire(allocator, saved, now, fingerprint);
     }
 

@@ -13,11 +13,13 @@ fn boolean(text: []const u8) !bool {
     return error.InvalidVector;
 }
 
-test "native journal compaction decisions match the Lean cursor model" {
+test "native journal page gap guard matches the Lean cursor model" {
     var rows = std.mem.tokenizeScalar(u8, @embedFile("lean_vectors"), '\n');
     var cases: usize = 0;
     while (rows.next()) |row| {
         var fields = std.mem.splitScalar(u8, row, ' ');
+        const domain = fields.next() orelse return error.InvalidVector;
+        if (!std.mem.eql(u8, domain, "page")) continue;
         const floor = try option(fields.next() orelse return error.InvalidVector);
         const after = try option(fields.next() orelse return error.InvalidVector);
         const newest = try boolean(fields.next() orelse return error.InvalidVector);
@@ -37,4 +39,22 @@ test "native journal compaction decisions match the Lean cursor model" {
     // Both cursor axes contain null, seventeen small values and four
     // boundary values. Every pair is checked in all four page modes.
     try std.testing.expectEqual(22 * 22 * 4, cases);
+}
+
+test "native dense compaction targets match the Lean range model" {
+    var rows = std.mem.tokenizeScalar(u8, @embedFile("lean_vectors"), '\n');
+    var cases: usize = 0;
+    while (rows.next()) |row| {
+        var fields = std.mem.splitScalar(u8, row, ' ');
+        const domain = fields.next() orelse return error.InvalidVector;
+        if (!std.mem.eql(u8, domain, "target")) continue;
+        const floor = try option(fields.next() orelse return error.InvalidVector);
+        const tail = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidVector, 10);
+        const limit = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidVector, 10);
+        const expected = try option(fields.next() orelse return error.InvalidVector);
+        try std.testing.expect(fields.next() == null);
+        try std.testing.expectEqual(expected, model.compactionTarget(floor, tail, limit));
+        cases += 1;
+    }
+    try std.testing.expectEqual(22 * 21 * 6, cases);
 }

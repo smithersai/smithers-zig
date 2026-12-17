@@ -2,6 +2,10 @@
 const std = @import("std");
 const journal = @import("smithers").journal;
 
+test {
+    _ = @import("policy.zig");
+}
+
 const commands = 128;
 const owners = [_]journal.OwnerId{
     .{ .host_id = "host", .pid = 1, .nonce = "first" },
