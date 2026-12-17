@@ -158,11 +158,13 @@ pub fn build(b: *std.Build) void {
     check.dependOn(ffi_checks.compile);
     check.dependOn(&cli.step);
     check.dependOn(&b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("test"), b.path("ffi") }, .check = true }).step);
-    const test_fuzz = b.step("test-fuzz", "Replay journal seeds or run the native coverage-guided fuzzers");
+    const test_fuzz = b.step("test-fuzz", "Replay test seeds or run the native coverage-guided fuzzers");
+    const partition_locks = b.createModule(.{ .root_source_file = b.path("src/database/partition_locks.zig"), .target = target, .optimize = optimize });
     const suites = [_]struct { name: []const u8, file: []const u8 }{
         .{ .name = "smithers-journal-fuzz", .file = "test/fuzz/journal.zig" },
         .{ .name = "smithers-journal-policy-fuzz", .file = "test/fuzz/policy.zig" },
         .{ .name = "smithers-journal-reservation-fuzz", .file = "test/fuzz/reservations.zig" },
+        .{ .name = "smithers-partition-lock-fuzz", .file = "test/fuzz/partition_locks.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{
@@ -171,7 +173,10 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(suite.file),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "smithers", .module = library }},
+                .imports = &.{
+                    .{ .name = "smithers", .module = library },
+                    .{ .name = "partition_locks", .module = partition_locks },
+                },
             }),
             .use_llvm = true,
         });
@@ -199,6 +204,9 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const reservations = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
     reservations.setCwd(b.path("verify/lean"));
     reservations.addFileArg(b.path("verify/lean/JournalReservation.lean"));
+    const partitions = b.addSystemCommand(&.{ lean, "-DwarningAsError=true", "--run" });
+    partitions.setCwd(b.path("verify/lean"));
+    partitions.addFileArg(b.path("verify/lean/PartitionLocks.lean"));
 
     const model = b.createModule(.{ .root_source_file = b.path("src/journal/model.zig"), .target = target, .optimize = optimize });
     const tests = b.addTest(.{
@@ -221,9 +229,21 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
         }),
     });
     reservation_tests.root_module.addAnonymousImport("lean_reservations", .{ .root_source_file = reservations.captureStdOut(.{}) });
-    const step = b.step("verify-lean", "Audit Lean proofs and compare native journal retention and reservation logic");
+    const locks = b.createModule(.{ .root_source_file = b.path("src/database/partition_locks.zig"), .target = target, .optimize = optimize });
+    const partition_tests = b.addTest(.{
+        .name = "smithers-lean-partition-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/partition_locks_lean_diff.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "partition_locks", .module = locks }},
+        }),
+    });
+    partition_tests.root_module.addAnonymousImport("lean_partitions", .{ .root_source_file = partitions.captureStdOut(.{}) });
+    const step = b.step("verify-lean", "Audit Lean proofs and compare native journal and database invariants");
     step.dependOn(&b.addRunArtifact(tests).step);
     step.dependOn(&b.addRunArtifact(reservation_tests).step);
+    step.dependOn(&b.addRunArtifact(partition_tests).step);
 }
 
 const FfiChecks = struct { run: *std.Build.Step, compile: *std.Build.Step };

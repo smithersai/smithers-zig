@@ -72,9 +72,8 @@ const Model = struct {
     }
 };
 
-fn trace(bytes: []const u8) !void {
+fn trace(io: std.Io, bytes: []const u8) !void {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
     var memory: journal.MemoryStore = .init(allocator);
     defer memory.deinit();
     var actual: Observation = .{};
@@ -146,11 +145,11 @@ fn trace(bytes: []const u8) !void {
     for (&models, ids) |*model, id| try model.confirm(log, id);
 }
 
-fn generated(_: void, smith: *std.testing.Smith) !void {
-    if (smith.in) |seed| return trace(seed);
+fn generated(io: std.Io, smith: *std.testing.Smith) !void {
+    if (smith.in) |seed| return trace(io, seed);
     var bytes: [64]u8 = undefined;
     const len = smith.slice(&bytes);
-    try trace(bytes[0..len]);
+    try trace(io, bytes[0..len]);
 }
 
 test "policy-enabled journal traces retain committed fences and protect followers" {
@@ -158,7 +157,11 @@ test "policy-enabled journal traces retain committed fences and protect follower
         "\x05\x00\x01\x00\x03\x07\x06\x04\x00\x00\x00\x05\x00\x00\x00",
         "\x0a\x0a\x19\x0b\x0c\x0a\x0a\x08\x0f\x00\x01\x00\x01\x07",
     };
-    try std.testing.fuzz({}, generated, .{ .corpus = seeds });
+    // Threaded may free a finished task's envelope after its group joins.
+    // The task allocator outlives the test allocator reset after each input.
+    var runtime: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
+    defer runtime.deinit();
+    try std.testing.fuzz(runtime.io(), generated, .{ .corpus = seeds });
 }
 
 test "journal policy mixes ownership, followers and capture refusals across fixed seeds" {
@@ -166,6 +169,6 @@ test "journal policy mixes ownership, followers and capture refusals across fixe
     var bytes: [64]u8 = undefined;
     for (0..64) |_| {
         seed.random().bytes(&bytes);
-        try trace(&bytes);
+        try trace(std.testing.io, &bytes);
     }
 }

@@ -74,7 +74,15 @@ jobs:
           zig build test-codemode test-cli-sandbox -Dsqlite-library=/lib/x86_64-linux-gnu/libsqlite3.so.0 \
             -Dcodemode-zig-root="$RUNNER_TEMP/zig-x86_64-linux-0.17.1" -Dcodemode-bubblewrap=/usr/bin/bwrap -j3 --summary all
       - name: Coverage-guided journal fuzzing
-        run: zig build test-fuzz --fuzz=20000 --summary all
+        shell: bash
+        run: |
+          set -euo pipefail
+          fuzz_cache=$(mktemp -d "$RUNNER_TEMP/smithers-fuzz.XXXXXXXX")
+          zig build test-fuzz --fuzz=20000 --cache-dir "$fuzz_cache" -j3 --summary all
+          if [[ -e "$fuzz_cache/f/crash" ]]; then
+            echo 'A fuzz worker saved a crashing input.' >&2
+            exit 1
+          fi
       - name: Install Lean 4.35.0
         shell: bash
         run: |

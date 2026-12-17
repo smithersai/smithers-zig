@@ -1,5 +1,6 @@
 //! Driver-neutral SQL execution and Smithers' serialized write boundary.
 const std = @import("std");
+const partition_locks = @import("database/partition_locks.zig");
 
 pub const DatabaseErrorCode = enum { busy, constraint, io, schema, unsupported, unknown };
 pub const DatabaseError = std.mem.Allocator.Error || std.Io.Cancelable || error{
@@ -174,7 +175,7 @@ pub const DurableWriter = struct {
         var delay = @min(@max(writer.retry.delay_ms, 1), @max(writer.retry.max_delay_ms, 1));
         const max_attempts = @max(writer.retry.max_attempts, 1);
         for (0..max_attempts) |trial| {
-            var state: Transaction = .{ .writer = writer, .root_partition = options.partition };
+            var state: Transaction = .{ .writer = writer, .locks = .{ .root = options.partition } };
             defer state.deinit();
             writer.attempt(&state, body, options) catch |err| {
                 if (err != error.Busy or trial + 1 == max_attempts) return err;
@@ -238,15 +239,11 @@ pub const DurableWriter = struct {
 
 pub const Transaction = struct {
     writer: *DurableWriter,
-    root_partition: ?[]const u8 = null,
-    joined: std.ArrayList(JoinedPartition) = .empty,
-    schema_depth: ?u32 = null,
+    locks: partition_locks.Locks = .{},
     publish: std.ArrayList(Callback) = .empty,
     undo: std.ArrayList(Callback) = .empty,
     height: u32 = 0,
     poisoned: bool = false,
-
-    const JoinedPartition = struct { name: []const u8, depth: u32 };
 
     pub fn execute(tx: *Transaction, sql: []const u8, args: []const Value, sink: ?RowSink) DatabaseError!u64 {
         if (tx.poisoned) return error.InvalidTransaction;
@@ -270,13 +267,7 @@ pub const Transaction = struct {
     pub fn savepointWithOptions(tx: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {
         if (tx.writer.client.read_only) return error.UnsupportedBackend;
         if (options.partition) |partition| try validatePartition(partition);
-        if (tx.writer.client.dialect != .postgres) return tx.nested(body, null);
-        const held = tx.root_partition orelse return tx.nested(body, null);
-        if (tx.schema_depth != null) return tx.nested(body, null);
-        if (options.partition) |partition| {
-            if (std.mem.eql(u8, partition, held)) return tx.nested(body, null);
-            for (tx.joined.items) |lock| if (std.mem.eql(u8, partition, lock.name)) return tx.nested(body, null);
-        }
+        if (tx.writer.client.dialect != .postgres or tx.locks.covers(options.partition)) return tx.nested(body, null);
         return tx.nested(body, options);
     }
 
@@ -297,28 +288,19 @@ pub const Transaction = struct {
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| {
             return tx.undoSavepoint(publish_count, undo_count, err);
         };
-        if (tx.schema_depth == tx.height) tx.schema_depth = tx.height - 1;
-        for (tx.joined.items) |*lock| if (lock.depth == tx.height) {
-            lock.depth -= 1;
-        };
+        tx.locks.release(tx.height);
     }
 
     fn acquireScope(tx: *Transaction, scope: WriteOptions, publish_count: usize, undo_count: usize) DatabaseError!void {
         const writer = tx.writer;
-        const owned = if (scope.partition) |name| try writer.allocator.dupe(u8, name) else null;
+        const owned = try tx.locks.prepare(writer.allocator, scope.partition);
         errdefer if (owned) |name| writer.allocator.free(name);
-        if (owned != null) try tx.joined.ensureUnusedCapacity(writer.allocator, 1);
         // Roll back an unsuccessful lock wait without aborting the parent.
         // A successful release transfers the new lock to the parent scope.
         try writer.client.control(writer.io, .{ .savepoint = tx.height });
         writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
-        const depth = tx.height - 1;
-        if (owned) |name| {
-            tx.joined.appendAssumeCapacity(.{ .name = name, .depth = depth });
-        } else {
-            tx.schema_depth = depth;
-        }
+        tx.locks.acquire(owned, tx.height - 1);
     }
 
     fn undoSavepoint(tx: *Transaction, publish_count: usize, undo_count: usize, cause: DatabaseError) DatabaseError {
@@ -327,11 +309,7 @@ pub const Transaction = struct {
         defer _ = writer.io.swapCancelProtection(protection);
         writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
-        if (tx.schema_depth == tx.height) tx.schema_depth = null;
-        while (tx.joined.items.len > 0 and tx.joined.items[tx.joined.items.len - 1].depth == tx.height) {
-            const lock = tx.joined.pop().?;
-            writer.allocator.free(lock.name);
-        }
+        tx.locks.rollback(writer.allocator, tx.height);
         tx.publish.items.len = publish_count;
         const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true, null);
         tx.undo.items.len = undo_count;
@@ -358,8 +336,7 @@ pub const Transaction = struct {
     }
 
     fn deinit(tx: *Transaction) void {
-        for (tx.joined.items) |lock| tx.writer.allocator.free(lock.name);
-        tx.joined.deinit(tx.writer.allocator);
+        tx.locks.deinit(tx.writer.allocator);
         tx.publish.deinit(tx.writer.allocator);
         tx.undo.deinit(tx.writer.allocator);
     }
