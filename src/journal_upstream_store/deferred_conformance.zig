@@ -162,7 +162,7 @@ fn scopedCancellation(base: native.Store, allocator: Allocator) !void {
             return "null";
         }
 
-        fn failed(context: ?*anyopaque, cause: public_journal.CompactionPolicyError) void {
+        fn failed(context: ?*anyopaque, _: model.RunId, cause: public_journal.CompactionPolicyError) void {
             const state: *@This() = @ptrCast(@alignCast(context orelse return));
             state.failure = cause;
         }
@@ -290,7 +290,7 @@ fn automaticContract(base: native.Store, allocator: Allocator) !void {
             return try std.fmt.allocPrint(scratch, "{d}", .{seq});
         }
 
-        fn failureObserved(context: ?*anyopaque, cause: public_journal.CompactionPolicyError) void {
+        fn failureObserved(context: ?*anyopaque, _: model.RunId, cause: public_journal.CompactionPolicyError) void {
             const state: *@This() = @ptrCast(@alignCast(context orelse return));
             state.failure = cause;
         }

@@ -23,7 +23,8 @@ pub const Capture = struct {
 
 pub const Observer = struct {
     context: ?*anyopaque = null,
-    failure: *const fn (?*anyopaque, Error) void,
+    /// The run identifier is borrowed for this observation.
+    failure: *const fn (?*anyopaque, model.RunId, Error) void,
 };
 
 pub const Options = struct {
@@ -90,7 +91,7 @@ pub const Policy = struct {
         if (committed == 0) return;
         policy.maintain(target, id, committed, fence) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            else => policy.options.observer.failure(policy.options.observer.context, err),
+            else => policy.options.observer.failure(policy.options.observer.context, id, err),
         };
     }
 

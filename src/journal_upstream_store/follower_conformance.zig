@@ -88,8 +88,17 @@ fn contract(allocator: Allocator, io: Io, read: db.SqlClient, write: db.SqlClien
     {
         var guarded = try registry.guardCompaction(run_id);
         defer guarded.close();
+        var peer_guard = try registry.guardCompaction("guarded-peer");
+        defer peer_guard.close();
+        try testing.expectError(error.ReaderBehind, registry.deinit());
         try testing.expectError(error.ReaderBehind, registry.guardCompaction(run_id));
+        try testing.expectError(error.ReaderBehind, reader.follow(&registry, .{ .run_id = "guarded-peer" }, .poll));
         try testing.expectError(error.ReaderBehind, reader.follow(&registry, .{ .run_id = run_id }, wait));
+        const guard = peer_guard.readerGuard();
+        try testing.expect(try guard.check(guard.context, io, "guarded-peer", 2));
+        try testing.expectError(error.InvalidTransaction, guard.check(guard.context, io, run_id, 2));
+        peer_guard.close();
+        try testing.expectError(error.ReaderBehind, registry.guardCompaction(run_id));
         var other_run = try reader.follow(&registry, .{ .run_id = "other-run" }, .poll);
         defer other_run.close();
         const short: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } };

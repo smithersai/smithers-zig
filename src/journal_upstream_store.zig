@@ -40,6 +40,7 @@ pub const LossyQueue = lossy.Queue;
 pub const LossyOptions = lossy.Options;
 pub const LossyReceipt = lossy.Receipt;
 pub const LossyLoss = lossy.Loss;
+pub const LossyCompactionError = lossy.CompactionError;
 
 pub const Clock = struct {
     context: ?*anyopaque,
@@ -238,12 +239,14 @@ pub const Store = struct {
 
     /// Retires a bounded event range and advances the floor in one transaction.
     /// The caller owns the reader-registration exclusion described by ReaderGuard.
+    /// A store with a lossy queue uses LossyQueue.compact to drain admissions.
     pub fn compact(store: Store, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) Error!model.Compacted {
         return store.compactScoped(null, allocator, options, owner, services, detail) catch |err| return maintenance.mapWriteError(err);
     }
 
     /// Stages retirement in the caller's transaction. The reader-registration
     /// exclusion must cover settlement of the enclosing transaction.
+    /// Use LossyQueue.compactInTransaction to stage that queue's admissions.
     pub fn compactInTransaction(store: Store, tx: *database.Transaction, allocator: Allocator, options: model.CompactOptions, owner: model.OwnerId, services: CompactServices, detail: ?*model.ErrorDetail) TransactionError!model.Compacted {
         if (detail) |out| out.* = .{};
         try store.validateScope(tx);

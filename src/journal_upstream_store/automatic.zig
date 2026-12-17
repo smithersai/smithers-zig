@@ -18,6 +18,8 @@ pub const Options = struct {
 pub const Commit = struct {
     context: *anyopaque,
     run: *const fn (*anyopaque, std.mem.Allocator, model.CheckpointOptions, model.OwnerId, native.CompactServices, *native.ReaderRegistry) policy.Error!void,
+    retain: *const fn (*anyopaque, std.Io) bool,
+    release: *const fn (*anyopaque, std.Io) void,
 };
 
 const Target = struct {
@@ -64,6 +66,8 @@ pub fn notify(store: native.Store, id: model.RunId, count: u64, fence: model.Fen
 pub fn notifyCancellable(store: native.Store, id: model.RunId, count: u64, fence: model.Fence) std.Io.Cancelable!void {
     if (store.wakes) |hub| hub.notify(id);
     const options = store.compaction orelse return;
+    if (options.commit) |commit| if (!commit.retain(commit.context, store.writer.io)) return;
+    defer if (options.commit) |commit| commit.release(commit.context, store.writer.io);
     const target: Target = .{ .store = store, .options = options };
     try options.policy.noteCancellable(.{ .context = &target, .io = store.writer.io, .count = Target.count, .candidate = Target.candidate, .commit = Target.commit }, id, count, fence);
 }
@@ -71,9 +75,24 @@ pub fn notifyCancellable(store: native.Store, id: model.RunId, count: u64, fence
 /// The caller registers inside the same savepoint as the receipt it reports.
 pub fn register(context: *const anyopaque, tx: *database.Transaction, id: model.RunId, fence: model.Fence) database.DatabaseError!void {
     const store: *const native.Store = @ptrCast(@alignCast(context));
+    var observed = store.*;
+    var retained: ?Commit = null;
+    if (observed.compaction) |options| {
+        if (options.commit) |commit| {
+            if (commit.retain(commit.context, tx.writer.io)) {
+                retained = commit;
+            } else {
+                observed.compaction = null;
+            }
+        }
+    }
+    if (!observed.observesCommits()) return;
     var arena: std.heap.ArenaAllocator = .init(tx.writer.allocator);
     var attached = false;
-    errdefer if (!attached) arena.deinit();
+    errdefer if (!attached) {
+        if (retained) |commit| commit.release(commit.context, tx.writer.io);
+        arena.deinit();
+    };
     const allocator = arena.allocator();
     const notice = try allocator.create(Notice);
     const run = try allocator.dupe(u8, id);
@@ -85,7 +104,7 @@ pub fn register(context: *const anyopaque, tx: *database.Transaction, id: model.
             .nonce = try allocator.dupe(u8, owner.nonce),
         } },
     };
-    notice.* = .{ .arena = arena, .store = store.*, .run = run, .fence = detached };
+    notice.* = .{ .arena = arena, .store = observed, .run = run, .fence = detached, .retained = retained };
     try tx.afterRollback(.{ .context = notice, .run = Notice.rollback });
     attached = true;
     try tx.afterCommit(.{ .context = notice, .run = Notice.commit, .cancellable = true });
@@ -96,19 +115,21 @@ const Notice = struct {
     store: native.Store,
     run: model.RunId,
     fence: model.Fence,
+    retained: ?Commit,
 
-    fn commit(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {
+    fn commit(context: ?*anyopaque, io: std.Io) database.DatabaseError!void {
         const notice: *Notice = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-        defer notice.release();
+        defer notice.release(io);
         try notifyCancellable(notice.store, notice.run, 1, notice.fence);
     }
 
-    fn rollback(context: ?*anyopaque, _: std.Io) database.DatabaseError!void {
+    fn rollback(context: ?*anyopaque, io: std.Io) database.DatabaseError!void {
         const notice: *Notice = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
-        notice.release();
+        notice.release(io);
     }
 
-    fn release(notice: *Notice) void {
+    fn release(notice: *Notice, io: std.Io) void {
+        if (notice.retained) |service| service.release(service.context, io);
         var arena = notice.arena;
         arena.deinit();
     }

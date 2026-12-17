@@ -44,13 +44,13 @@ pub const Registry = struct {
     slots: []Slot,
     mutex: Io.Mutex = .init,
     generation: u64 = 0,
-    barrier: ?Barrier = null,
+    barriers: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub const max_followers = 4_096;
+    pub const max_compactions = 4_096;
 
     const Slot = struct { generation: u64 = 0, run: ?[]u8 = null, cursor: ?model.Seq = null };
     const Ticket = struct { index: usize, generation: u64 };
-    const Barrier = struct { run: []u8, generation: u64 };
 
     pub fn init(allocator: Allocator, io: Io, capacity: usize) Error!Registry {
         if (capacity == 0 or capacity > max_followers) return error.InvalidEvent;
@@ -62,23 +62,27 @@ pub const Registry = struct {
     pub fn deinit(registry: *Registry) Error!void {
         registry.mutex.lockUncancelable(registry.io);
         defer registry.mutex.unlock(registry.io);
-        if (registry.barrier != null) return error.ReaderBehind;
+        if (registry.barriers.count() != 0) return error.ReaderBehind;
         for (registry.slots) |slot| if (slot.run != null) return error.ReaderBehind;
         registry.allocator.free(registry.slots);
         registry.slots = &.{};
+        registry.barriers.deinit(registry.allocator);
+        registry.barriers = .empty;
     }
 
-    /// Hold this lease until Store.compact returns. The registry grants one
-    /// maintenance lease at a time and refuses admission for that run until release.
-    /// Acquire it before opening the database transaction.
+    /// Hold one maintenance lease per run through transaction settlement.
+    /// The guarded run pauses admission while other runs can register and compact.
     pub fn guardCompaction(registry: *Registry, run: model.RunId) Error!RetentionLease {
         _ = try model.identifierLength(run);
         try registry.mutex.lock(registry.io);
         defer registry.mutex.unlock(registry.io);
         if (registry.slots.len == 0) return error.JournalClosed;
-        if (registry.barrier != null) return error.ReaderBehind;
+        if (registry.barriers.contains(run)) return error.ReaderBehind;
+        if (registry.barriers.count() == max_compactions) return error.QueueOverflow;
         const gen = try registry.nextGeneration();
-        registry.barrier = .{ .generation = gen, .run = try registry.allocator.dupe(u8, run) };
+        const key = try registry.allocator.dupe(u8, run);
+        errdefer registry.allocator.free(key);
+        try registry.barriers.putNoClobber(registry.allocator, key, gen);
         return .{ .registry = registry, .generation = gen };
     }
 
@@ -86,9 +90,7 @@ pub const Registry = struct {
         try registry.mutex.lock(registry.io);
         defer registry.mutex.unlock(registry.io);
         if (registry.slots.len == 0) return error.JournalClosed;
-        if (registry.barrier) |barrier| {
-            if (std.mem.eql(u8, barrier.run, options.run_id)) return error.ReaderBehind;
-        }
+        if (registry.barriers.contains(options.run_id)) return error.ReaderBehind;
         for (registry.slots, 0..) |*slot, index| {
             if (slot.run != null) continue;
             const gen = try registry.nextGeneration();
@@ -163,10 +165,13 @@ pub const RetentionLease = struct {
         defer registry.mutex.unlock(registry.io);
         const gen = lease.generation orelse return;
         lease.generation = null;
-        const barrier = registry.barrier orelse return;
-        if (barrier.generation != gen) return;
-        registry.allocator.free(barrier.run);
-        registry.barrier = null;
+        var barriers = registry.barriers.iterator();
+        while (barriers.next()) |entry| {
+            if (entry.value_ptr.* != gen) continue;
+            const run = entry.key_ptr.*;
+            if (registry.barriers.remove(run)) registry.allocator.free(run);
+            return;
+        }
     }
 
     fn check(context: ?*anyopaque, io: Io, run: model.RunId, target: model.Seq) database.DatabaseError!bool {
@@ -175,8 +180,8 @@ pub const RetentionLease = struct {
         const registry = lease.registry;
         try registry.mutex.lock(registry.io);
         defer registry.mutex.unlock(registry.io);
-        const barrier = registry.barrier orelse return error.InvalidTransaction;
-        if (lease.generation != barrier.generation or !std.mem.eql(u8, barrier.run, run)) return error.InvalidTransaction;
+        const current = registry.barriers.get(run) orelse return error.InvalidTransaction;
+        if (lease.generation != current) return error.InvalidTransaction;
         for (registry.slots) |slot| {
             const id = slot.run orelse continue;
             if (!std.mem.eql(u8, id, run)) continue;

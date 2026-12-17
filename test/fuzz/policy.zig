@@ -21,7 +21,7 @@ const Observation = struct {
         return if (state.bad_snapshot) "invalid json" else "null";
     }
 
-    fn failed(context: ?*anyopaque, cause: journal.CompactionPolicyError) void {
+    fn failed(context: ?*anyopaque, _: journal.RunId, cause: journal.CompactionPolicyError) void {
         const state: *Observation = @ptrCast(@alignCast(context orelse return));
         state.failure = cause;
     }

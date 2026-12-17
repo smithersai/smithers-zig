@@ -22,7 +22,7 @@ test "automatic compaction seeds from durable history and cannot compact after l
             return try std.fmt.allocPrint(scratch, "{d}", .{7 * seq + 1});
         }
 
-        fn failedCapture(context: ?*anyopaque, err: compaction.Error) void {
+        fn failedCapture(context: ?*anyopaque, _: journal.RunId, err: compaction.Error) void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
             fixture.failed += 1;
             fixture.last_failure = err;
@@ -89,7 +89,7 @@ test "a capture deadline cancels maintenance while the committed receipt stays u
             return "null";
         }
 
-        fn failedCapture(context: ?*anyopaque, err: compaction.Error) void {
+        fn failedCapture(context: ?*anyopaque, _: journal.RunId, err: compaction.Error) void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
             fixture.failure = err;
         }
@@ -128,7 +128,7 @@ test "a canceled writer retains its commit and sees cancellation again" {
             return "null";
         }
 
-        fn failedCapture(context: ?*anyopaque, err: compaction.Error) void {
+        fn failedCapture(context: ?*anyopaque, _: journal.RunId, err: compaction.Error) void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
             fixture.failure = err;
         }
@@ -177,7 +177,7 @@ test "a slow capture releases journal admission and a second commit can settle" 
             return "null";
         }
 
-        fn failedCapture(context: ?*anyopaque, _: compaction.Error) void {
+        fn failedCapture(context: ?*anyopaque, _: journal.RunId, _: compaction.Error) void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
             _ = fixture.failures.fetchAdd(1, .monotonic);
         }
@@ -245,7 +245,7 @@ test "a blocked retained count leaves another run's maintenance admission availa
             return error.InvalidEvent;
         }
 
-        fn failure(context: ?*anyopaque, _: compaction.Error) void {
+        fn failure(context: ?*anyopaque, _: journal.RunId, _: compaction.Error) void {
             const fixture: *@This() = @ptrCast(@alignCast(context orelse return));
             _ = fixture.failures.fetchAdd(1, .monotonic);
         }

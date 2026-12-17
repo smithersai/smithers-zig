@@ -148,7 +148,7 @@ pub fn conformance(allocator: std.mem.Allocator, io: std.Io, library_path: []con
             return try std.fmt.allocPrint(scratch, "{d}", .{seq});
         }
 
-        fn failed(context: ?*anyopaque, err: @import("compaction_policy.zig").Error) void {
+        fn failed(context: ?*anyopaque, _: journal.RunId, err: @import("compaction_policy.zig").Error) void {
             const check: *@This() = @ptrCast(@alignCast(context orelse return));
             check.failure = err;
         }

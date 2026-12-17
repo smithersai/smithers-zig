@@ -72,6 +72,7 @@ pub fn run(base: native.Store, allocator: Allocator) !void {
     try compactAutomatically(base, store, allocator, "lossy-compact-drain-timeout", .timeout);
     try compactAutomatically(base, store, allocator, "lossy-compact-drain-cancel", .cancel);
     try compactAutomatically(base, store, allocator, "lossy-compact-drain-close", .close);
+    try compactAutomatically(base, store, allocator, "lossy-compact-live-notice", .live_notice);
     try reportExternalCompaction(base, store, allocator);
     try dropOldest(store, allocator);
     try rollbackBatch(store, allocator);
@@ -121,7 +122,7 @@ fn compactDrainsRun(base: native.Store, store: native.Store, allocator: Allocato
         queue: *native.LossyQueue,
         allocator: Allocator,
         services: native.CompactServices,
-        task: ?std.Io.Future(model.JournalError!model.Compacted) = null,
+        task: ?std.Io.Future(native.LossyCompactionError!model.Compacted) = null,
 
         fn seed(_: ?*anyopaque, tx: *Tx) Error!void {
             _ = try tx.execute("INSERT INTO flows_consensus_leases (run_id,owner_host_id,owner_pid,owner_nonce) VALUES ('lossy-compaction-fixture','host',42,'lease')", &.{}, null);
@@ -137,7 +138,7 @@ fn compactDrainsRun(base: native.Store, store: native.Store, allocator: Allocato
             fixture.task = tx.writer.io.concurrent(compact, .{fixture}) catch return error.DatabaseIo;
         }
 
-        fn compact(fixture: *const @This()) model.JournalError!model.Compacted {
+        fn compact(fixture: *const @This()) native.LossyCompactionError!model.Compacted {
             return fixture.queue.compact(fixture.allocator, .{ .run_id = run_id }, owner, fixture.services, null);
         }
 
@@ -265,7 +266,7 @@ fn compactInsideWriter(base: native.Store, store: native.Store, allocator: Alloc
     }
 }
 
-fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, completion: enum { complete, timeout, cancel, close }) !void {
+fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allocator, run_id: model.RunId, completion: enum { complete, timeout, cancel, close, live_notice }) !void {
     const owner: model.OwnerId = .{ .host_id = "host", .pid = 42, .nonce = "lease" };
     const Harness = struct {
         coordinated: native.Store,
@@ -283,6 +284,18 @@ fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allo
         fn trigger(state: *@This()) Error!void {
             try state.coordinated.writer.writeWithOptions(.{ .context = state, .run = commitTrigger }, .{ .partition = state.run_id });
             try state.coordinated.writer.io.checkCancel();
+        }
+
+        fn closeWithNotice(context: ?*anyopaque, tx: *Tx) Error!void {
+            const state: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+            var row = event("recorded before the queue closed", 12);
+            row.run_id = state.run_id;
+            const receipt = state.coordinated.appendInTransaction(tx, state.allocator, row, .{ .owned = owner }, services) catch |err| return asDatabase(err);
+            if (receipt != .accepted or receipt.accepted.seq != 5) return error.InvalidTransaction;
+            if (state.queue.close() != null) return error.InvalidTransaction;
+            if (state.queue.deinit()) |_| {
+                return error.InvalidTransaction;
+            } else |err| if (err != error.ReaderBehind) return asDatabase(err);
         }
 
         fn commitTrigger(context: ?*anyopaque, tx: *Tx) Error!void {
@@ -305,9 +318,9 @@ fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allo
             return "{\"automatic\":true}";
         }
 
-        fn failed(context: ?*anyopaque, err: journal.CompactionPolicyError) void {
+        fn failed(context: ?*anyopaque, id_read: model.RunId, err: journal.CompactionPolicyError) void {
             const state: *@This() = @ptrCast(@alignCast(context orelse return));
-            state.failure = err;
+            state.failure = if (std.mem.eql(u8, state.run_id, id_read)) err else error.InvalidEvent;
         }
     };
     const io = store.writer.io;
@@ -326,7 +339,7 @@ fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allo
     var sync: native.LossyQueue.testing.Sync = .{};
     var queue = try native.LossyQueue.init(allocator, configured, services, .{
         .observer = .{ .context = &observed, .lost = Observation.report },
-        .automatic_drain_timeout_ms = if (completion == .timeout) 500 else 5_000,
+        .drain_timeout_ms = if (completion == .timeout) 500 else 5_000,
     });
     defer queue.deinit() catch |err| std.log.err("automatic compaction fixture cleanup failed: {t}", .{err});
     fixture = .{ .coordinated = queue.coordinatedStore(), .queue = &queue, .allocator = allocator, .run_id = run_id };
@@ -345,6 +358,17 @@ fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allo
     for (2..5) |sequence| {
         row.source_seq = sequence;
         _ = try base.append(allocator, row, .unfenced, services);
+    }
+    if (completion == .live_notice) {
+        try store.writer.write(.{ .context = &fixture, .run = Harness.closeWithNotice });
+        try queue.deinit();
+        try testing.expectEqual(0, fixture.captures);
+        try testing.expectEqual(@as(?journal.CompactionPolicyError, null), fixture.failure);
+        var saved = try base.entries(allocator, .{ .run_id = run_id, .after = 4, .limit = 1 }, null);
+        defer saved.deinit();
+        try testing.expectEqual(1, saved.entries.len);
+        try testing.expectEqual(12, saved.entries[0].source_seq);
+        return;
     }
     native.LossyQueue.testing.coordinate(&queue, &sync);
     var trigger = try io.concurrent(Harness.trigger, .{&fixture});
@@ -379,11 +403,12 @@ fn compactAutomatically(base: native.Store, store: native.Store, allocator: Allo
             sync.write.set(io);
             try testing.expectEqual(@as(?native.LossyLoss, null), closing.await(io));
         },
+        .live_notice => return error.InvalidTestCase,
     }
     const failure: ?journal.CompactionPolicyError = switch (completion) {
         .timeout => error.CompactionDrainTimedOut,
         .close => error.JournalClosed,
-        .complete, .cancel => null,
+        .complete, .cancel, .live_notice => null,
     };
     try testing.expectEqual(failure, fixture.failure);
     try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
