@@ -99,7 +99,7 @@ pub const Executable = struct {
     file: File,
     expected: metadata.Info,
 
-    fn open(io: Io, path: []const u8) Error!Executable {
+    pub fn open(io: Io, path: []const u8) Error!Executable {
         try checkAbsolute(path);
         const parent = try walk(io, std.fs.path.dirname(path) orelse return error.RunnerUnavailable);
         defer parent.close(io);
@@ -108,7 +108,7 @@ pub const Executable = struct {
         return .{ .file = file, .expected = try executableInfo(io, file) };
     }
 
-    fn verify(executable: Executable, io: Io, path: []const u8) Error!void {
+    pub fn verify(executable: Executable, io: Io, path: []const u8) Error!void {
         const current = try open(io, path);
         defer current.file.close(io);
         if (!sameFile(executable.expected, current.expected) or

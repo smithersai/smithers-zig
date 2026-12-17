@@ -18,11 +18,16 @@ const allowed = [_][]const u8{
     "sched_yield", "set_robust_list", "set_tid_address", "sigaltstack",   "wait4",           "waitid", "write",        "writev",
 };
 
-const filter = makeFilter();
+const filter = makeFilter(&allowed);
+const version_allowed = allowed ++ [_][]const u8{
+    "access", "faccessat", "faccessat2", "getegid",    "geteuid", "getgid", "getuid",
+    "getcwd", "openat",    "readlink",   "readlinkat", "statx",   "uname",
+};
+const version_filter = makeFilter(&version_allowed);
 
-fn makeFilter() [5 + 2 * allowed.len]Instruction {
+fn makeFilter(comptime syscalls: []const []const u8) [5 + 2 * syscalls.len]Instruction {
     @setEvalBranchQuota(10_000);
-    var code: [5 + 2 * allowed.len]Instruction = undefined;
+    var code: [5 + 2 * syscalls.len]Instruction = undefined;
     code[0] = .{ .code = load, .value = @offsetOf(linux.SECCOMP.data, "arch") };
     // Linux audit architecture combines ELF e_machine with the 64-bit and little-endian flags.
     const machine: std.elf.EM = switch (builtin.cpu.arch) {
@@ -33,7 +38,7 @@ fn makeFilter() [5 + 2 * allowed.len]Instruction {
     code[1] = .{ .code = equal, .yes = 1, .value = 0xc0000000 | @as(u32, @backingInt(machine)) };
     code[2] = .{ .code = ret, .value = linux.SECCOMP.RET.KILL_PROCESS };
     code[3] = .{ .code = load, .value = @offsetOf(linux.SECCOMP.data, "nr") };
-    inline for (allowed, 0..) |syscall, i| {
+    inline for (syscalls, 0..) |syscall, i| {
         const number: u32 = if (@hasField(linux.SYS, syscall)) @backingInt(@field(linux.SYS, syscall)) else 0xffffffff;
         code[4 + 2 * i] = .{ .code = equal, .no = 1, .value = number };
         code[5 + 2 * i] = .{ .code = ret, .value = linux.SECCOMP.RET.ALLOW };
@@ -45,6 +50,13 @@ fn makeFilter() [5 + 2 * allowed.len]Instruction {
 pub fn bytes() []const u8 {
     if (builtin.os.tag != .linux) return &.{};
     return std.mem.sliceAsBytes(&filter);
+}
+
+/// Version probes can read their injected runtime files inside the mount
+/// namespace. Process creation and sockets remain outside the allowlist.
+pub fn versionBytes() []const u8 {
+    if (builtin.os.tag != .linux) return &.{};
+    return std.mem.sliceAsBytes(&version_filter);
 }
 
 test "native filter has an architecture gate and default denial" {

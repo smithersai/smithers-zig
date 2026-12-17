@@ -63,6 +63,15 @@ pub fn build(b: *std.Build) void {
         options.addOption([]const u8, "zig_root", sandbox_zig.?);
         options.addOption([]const u8, "bubblewrap", bubblewrap.?);
         options.addOption(?[]const u8, "sqlite_library", sqlite_library);
+        const probe_fixture = b.addExecutable(.{
+            .name = "harness-version-fixture",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/harness_version_fixture.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = target.result.cpu.arch, .os_tag = .linux, .abi = .musl }),
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        options.addOptionPath("probe_fixture", probe_fixture.getEmittedBin());
         const sandbox_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/codemode.zig"),

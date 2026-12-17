@@ -19,7 +19,8 @@ pub const AccountReads = struct {
 };
 
 /// The backend confines the child and its descendants, honors the deadline
-/// through cleanup, and executes the pinned executable in the pinned cwd.
+/// through cleanup, and uses both the executable and working directory pins.
+/// An isolated backend can provide a clean working directory to the guest.
 /// Standard input and error are discarded. The owned result keeps stdout
 /// within its limit and returns an empty stderr slice.
 pub const VersionProcess = struct {

@@ -4,6 +4,39 @@ const options = @import("sandbox_options");
 const runner = smithers.codemode;
 const linux = smithers.linux_sandbox;
 
+test "native harness version probes execute the pinned binary in Bubblewrap" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const detection = smithers.harness_detect;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".local/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-marker", .data = "synthetic workspace data" });
+    const executable = try std.Io.Dir.cwd().readFileAlloc(io, options.probe_fixture, allocator, .limited(1024 * 1024));
+    defer allocator.free(executable);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".local/bin/claude", .data = executable, .flags = .{ .permissions = .fromMode(0o700) } });
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const size = try tmp.dir.realPath(io, &buffer);
+    var root = try smithers.platform_node.LocalFileSystem.init(allocator, io, buffer[0..size], .{});
+    defer root.deinit();
+    var sandbox: detection.LinuxVersionSandbox = .{ .bubblewrap = options.bubblewrap };
+    var host: detection.NativeHost = .{
+        .allocator = allocator,
+        .roots = &.{&root},
+        .home = root.rootPath(),
+        .environment = &.{
+            .{ .name = "SMITHERS_CLOUD_TOKEN", .value = "synthetic token" },
+            .{ .name = "OPENAI_API_KEY", .value = "synthetic key" },
+        },
+        .process = sandbox.service(),
+        .probe_directory = root.rootPath(),
+    };
+    var detected = try detection.detectHarnessesWith(allocator, io, host.service());
+    defer detected.deinit();
+    try std.testing.expectEqualStrings("6.5.4", detected.rows[0].version orelse return error.MissingSandboxedVersion);
+}
+
 const echo =
     \\const std = @import("std");
     \\const sdk = @import("smithers");
