@@ -59,6 +59,8 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
         .observer = .{ .context = null, .event = observe },
         .retry = .{ .max_attempts = 1 },
     };
+    var partitions: PartitionLocks = .{ .peer = competing.service() };
+    try writer.writeWithOptions(.{ .context = &partitions, .run = PartitionLocks.check }, .{ .partition = "run-a" });
     var callbacks: Callbacks = .{};
     try writer.write(.{ .context = &callbacks, .run = withSavepoint });
     try testing.expectEqual(@as(usize, 1), callbacks.committed);
@@ -91,6 +93,73 @@ pub fn run(allocator: Allocator, io: Io, library_path: []const u8, socket_dir: [
     try cancellation(allocator, io, &library, options, setup.service());
     try uncertainCommit(allocator, io, &library, options, client);
 }
+
+const PartitionLocks = struct {
+    peer: database.SqlClient,
+
+    fn check(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        const fixture: *const PartitionLocks = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        const io = tx.writer.io;
+        try fixture.independent(io, "run-b");
+        try expectFailure(error.Busy, fixture.peer.control(io, .{ .begin_partition = "run-a" }));
+        try expectFailure(error.Busy, fixture.peer.control(io, .begin));
+
+        try expectFailure(error.Canceled, tx.savepoint(.{ .context = context, .run = rollBackParent }));
+        try fixture.independent(io, "run-b");
+        try fixture.independent(io, "run-c");
+        try fixture.peer.control(io, .{ .begin_partition = "run-c" });
+        try expectFailure(error.Busy, tx.savepointWithOptions(.{ .context = context, .run = widened }, .{ .partition = "run-c" }));
+        try fixture.peer.control(io, .rollback);
+        try tx.savepointWithOptions(.{ .context = context, .run = joined }, .{ .partition = "run-b" });
+        try expectFailure(error.Busy, fixture.peer.control(io, .{ .begin_partition = "run-b" }));
+        try expectFailure(error.Canceled, tx.savepoint(.{ .context = context, .run = rollBackWidening }));
+        try fixture.independent(io, "run-c");
+        try tx.savepointWithOptions(.{ .context = context, .run = widened }, .{});
+        try expectFailure(error.Busy, fixture.peer.control(io, .{ .begin_partition = "run-c" }));
+    }
+
+    fn rollBackParent(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        const fixture: *const PartitionLocks = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        try expectFailure(error.Canceled, tx.savepointWithOptions(.{ .context = context, .run = reject }, .{ .partition = "run-b" }));
+        try expectFailure(error.Busy, fixture.peer.control(tx.writer.io, .{ .begin_partition = "run-b" }));
+        try tx.savepoint(.{ .context = context, .run = joinAnother });
+        try expectFailure(error.Busy, fixture.peer.control(tx.writer.io, .{ .begin_partition = "run-c" }));
+        return error.Canceled;
+    }
+
+    fn joinAnother(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        try tx.savepointWithOptions(.{ .context = context, .run = widened }, .{ .partition = "run-c" });
+    }
+
+    fn rollBackWidening(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        try tx.savepointWithOptions(.{ .context = context, .run = widened }, .{});
+        return error.Canceled;
+    }
+
+    fn reject(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        try joined(context, tx);
+        return error.Canceled;
+    }
+
+    fn joined(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        const fixture: *const PartitionLocks = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        try expectFailure(error.Busy, fixture.peer.control(tx.writer.io, .{ .begin_partition = "run-b" }));
+    }
+
+    fn widened(context: ?*anyopaque, tx: *database.Transaction) database.DatabaseError!void {
+        const fixture: *const PartitionLocks = @ptrCast(@alignCast(context orelse return error.InvalidTransaction));
+        try expectFailure(error.Busy, fixture.peer.control(tx.writer.io, .{ .begin_partition = "run-c" }));
+    }
+
+    fn independent(fixture: *const PartitionLocks, io: Io, id: []const u8) database.DatabaseError!void {
+        try fixture.peer.control(io, .{ .begin_partition = id });
+        try fixture.peer.control(io, .commit);
+    }
+
+    fn expectFailure(expected: Error, result: Error!void) Error!void {
+        if (result) |_| return error.InvalidTransaction else |err| if (err != expected) return err;
+    }
+};
 
 const Readiness = struct {
     armed: bool = false,

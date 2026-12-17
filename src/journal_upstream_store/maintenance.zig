@@ -119,7 +119,8 @@ const Mutation = struct {
 
     fn perform(request: *Mutation, writer: *db.DurableWriter, tx: ?*Tx) (DbError || Refusal)!void {
         const op: db.Body = .{ .context = request, .run = apply };
-        const result = if (tx) |scope| scope.savepoint(op) else writer.write(op);
+        const options: db.WriteOptions = .{ .partition = request.run };
+        const result = if (tx) |scope| scope.savepointWithOptions(op, options) else writer.writeWithOptions(op, options);
         result catch |err| {
             if (err == error.InvalidStatement) {
                 if (request.refusal) |cause| return cause;

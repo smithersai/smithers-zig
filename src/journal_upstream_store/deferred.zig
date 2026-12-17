@@ -90,7 +90,7 @@ pub const Queue = struct {
         const prepared = try queue.store.prepare(scratch, input, .{ .owned = owner }, queue.append);
         var immediate: Immediate = .{ .queue = queue, .allocator = scratch, .event = prepared, .owner = owner };
         var op: Partition = .{ .queue = queue, .run = prepared.run_id, .body = .{ .context = &immediate, .run = Immediate.apply } };
-        tx.savepoint(.{ .context = &op, .run = Partition.apply }) catch |err| {
+        tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = prepared.run_id }) catch |err| {
             if (err == error.InvalidStatement) {
                 if (immediate.refusal) |cause| return cause;
             }
@@ -100,20 +100,22 @@ pub const Queue = struct {
     }
 
     /// Flushes this run ahead of a host write in a single transaction.
+    /// The host body uses only rows belonging to this run.
     pub fn writeRun(queue: *Queue, run: model.RunId, body: db.Body) native.TransactionError!void {
         _ = try model.identifierLength(run);
         try queue.checkOpen();
         var op: Partition = .{ .queue = queue, .run = run, .body = body };
-        try queue.store.writer.write(.{ .context = &op, .run = Partition.apply });
+        try queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run });
     }
 
     /// Flushes this run ahead of the host body in one savepoint of its writer.
+    /// The host body uses only rows belonging to this run.
     pub fn writeRunInTransaction(queue: *Queue, tx: *Tx, run: model.RunId, body: db.Body) native.TransactionError!void {
         _ = try model.identifierLength(run);
         try queue.checkOpen();
         try queue.validateTx(tx);
         var op: Partition = .{ .queue = queue, .run = run, .body = body };
-        try tx.savepoint(.{ .context = &op, .run = Partition.apply });
+        try tx.savepointWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run });
     }
 
     /// Pumps the runs present at entry, in first-admission order. Each uses its
@@ -131,7 +133,7 @@ pub const Queue = struct {
         var failure: ?DbError = null;
         for (partitions) |run| {
             var op: Partition = .{ .queue = queue, .run = run };
-            queue.store.writer.write(.{ .context = &op, .run = Partition.apply }) catch |err| {
+            queue.store.writer.writeWithOptions(.{ .context = &op, .run = Partition.apply }, .{ .partition = run }) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 if (failure == null) failure = err;
             };

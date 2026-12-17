@@ -43,7 +43,7 @@ pub const Consensus = struct {
 
 pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) Error!model.DurableReceipt {
     var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
-    writer.write(.{ .context = &request, .run = Request.apply }) catch |err| {
+    writer.writeWithOptions(.{ .context = &request, .run = Request.apply }, .{ .partition = input.run_id }) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.Canceled => |cause| cause,
             error.InvalidStatement => request.refusal orelse error.SinkFailed,
@@ -55,7 +55,7 @@ pub fn append(writer: *database.DurableWriter, allocator: Allocator, input: mode
 
 pub fn inTransaction(tx: *Transaction, allocator: Allocator, input: model.PreparedAppend, fence: model.Fence, options: Options) (DbError || Error)!StagedReceipt {
     var request: Request = .{ .allocator = allocator, .input = input, .fence = fence, .options = options };
-    tx.savepoint(.{ .context = &request, .run = Request.apply }) catch |err| {
+    tx.savepointWithOptions(.{ .context = &request, .run = Request.apply }, .{ .partition = input.run_id }) catch |err| {
         if (err == error.InvalidStatement) {
             if (request.refusal) |cause| return cause;
         }

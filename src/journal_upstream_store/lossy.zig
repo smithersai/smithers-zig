@@ -217,13 +217,19 @@ pub const Queue = struct {
 
     fn run(queue: *Queue) void {
         while (queue.takeBatch()) {
-            const result = queue.store.writer.write(.{ .context = queue, .run = persist });
+            const result = queue.store.writer.writeWithOptions(.{ .context = queue, .run = persist }, .{ .partition = queue.batchPartition() });
             if (result) |_| {
                 queue.finish(null);
             } else |err| {
                 queue.finish(if (err == error.Canceled) .journal_closed else .sink_failed);
             }
         }
+    }
+
+    fn batchPartition(queue: *const Queue) ?model.RunId {
+        const id = queue.active.items[0].event.run_id;
+        for (queue.active.items[1..]) |entry| if (!equal(id, entry.event.run_id)) return null;
+        return id;
     }
 
     fn takeBatch(queue: *Queue) bool {

@@ -56,6 +56,11 @@ pub const Options = struct {
 const scope_sql = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)";
 const lock_sql = scope_sql ++ ", pg_catalog.set_config('lock_timeout', $2, true), " ++
     "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 2099))";
+const partition_sql = scope_sql ++ ", pg_catalog.set_config('lock_timeout', $3, true), " ++
+    "pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended($1, 2099)), " ++
+    "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1), pg_catalog.hashtext($2))";
+const widen_sql = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 2099))";
+const join_sql = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1), pg_catalog.hashtext($2))";
 const read_begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const write_begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 const cancel_grace_ms = 10;
@@ -166,7 +171,9 @@ pub const Connection = struct {
         try connection.gate.lock(io);
         defer connection.gate.unlock(io);
         switch (command) {
-            .begin => return connection.begin(io, !connection.read_only),
+            .begin => return connection.begin(io, !connection.read_only, null),
+            .begin_partition => |partition| return connection.begin(io, true, partition),
+            .write_scope => |partition| return connection.joinScope(io, partition),
             .commit => return connection.commit(io),
             .rollback => return connection.rollback(io),
             else => {},
@@ -184,7 +191,7 @@ pub const Connection = struct {
         if (try connection.state() != .open) return error.InvalidTransaction;
     }
 
-    fn begin(connection: *Connection, io: Io, writer_lock: bool) Error!void {
+    fn begin(connection: *Connection, io: Io, writer_lock: bool, partition: ?[]const u8) Error!void {
         if (try connection.state() != .idle) return error.InvalidTransaction;
         const allocator = connection.allocator;
         _ = connection.exchange(allocator, io, if (connection.read_only) read_begin else write_begin, &.{}, null, .ordinary) catch |err| {
@@ -193,10 +200,22 @@ pub const Connection = struct {
         var buffer: [16]u8 = undefined;
         const timeout = std.fmt.bufPrint(&buffer, "{d}", .{connection.writer_lock_timeout_ms}) catch return error.InvalidTransaction;
         const scope: database.Value = .{ .text = connection.schema };
-        _ = (if (writer_lock)
+        _ = (if (partition) |name|
+            connection.exchange(allocator, io, partition_sql, &.{ scope, .{ .text = name }, .{ .text = timeout } }, null, .ordinary)
+        else if (writer_lock)
             connection.exchange(allocator, io, lock_sql, &.{ scope, .{ .text = timeout } }, null, .ordinary)
         else
             connection.exchange(allocator, io, scope_sql, &.{scope}, null, .ordinary)) catch |err| return connection.abort(io, err);
+    }
+
+    fn joinScope(connection: *Connection, io: Io, partition: ?[]const u8) Error!void {
+        if (try connection.state() != .open) return error.InvalidTransaction;
+        const schema: database.Value = .{ .text = connection.schema };
+        if (partition) |name| {
+            _ = try connection.exchange(connection.allocator, io, join_sql, &.{ schema, .{ .text = name } }, null, .ordinary);
+        } else {
+            _ = try connection.exchange(connection.allocator, io, widen_sql, &.{schema}, null, .ordinary);
+        }
     }
 
     fn commit(connection: *Connection, io: Io) Error!void {
@@ -235,7 +254,7 @@ pub const Connection = struct {
         try connection.gate.lock(io);
         defer connection.gate.unlock(io);
         const standalone = try connection.state() == .idle;
-        if (standalone) try connection.begin(io, false);
+        if (standalone) try connection.begin(io, false, null);
         const result = connection.exchange(allocator, io, sql, args, sink, .ordinary) catch |err| {
             return if (standalone) connection.abort(io, err) else err;
         };

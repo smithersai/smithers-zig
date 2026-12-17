@@ -24,6 +24,8 @@ pub const RowSink = struct {
 
 pub const Command = union(enum) {
     begin,
+    begin_partition: []const u8,
+    write_scope: ?[]const u8,
     commit,
     rollback,
     savepoint: u32,
@@ -62,6 +64,13 @@ pub const SqlClient = struct {
     };
 
     pub fn control(client: SqlClient, io: std.Io, command: Command) DatabaseError!void {
+        const selected = switch (command) {
+            .begin_partition => |partition| @as(?[]const u8, partition),
+            .write_scope => |partition| partition,
+            else => null,
+        };
+        if ((command == .begin_partition or command == .write_scope) and client.read_only) return error.UnsupportedBackend;
+        if (selected) |partition| try validatePartition(partition);
         return client.vtable.control(client.context, io, command);
     }
 
@@ -76,6 +85,14 @@ pub const SqlClient = struct {
         return client.vtable.execute(client.context, allocator, io, sql, args, sink);
     }
 };
+
+/// The named partition owns every row used for a write or its decisions.
+/// Null declares a schema-wide write. SQLite serializes either scope.
+pub const WriteOptions = struct { partition: ?[]const u8 = null };
+
+fn validatePartition(partition: []const u8) DatabaseError!void {
+    if (partition.len > 4096 or std.mem.findScalar(u8, partition, 0) != null or !std.unicode.utf8ValidateSlice(partition)) return error.InvalidStatement;
+}
 
 pub const Callback = struct {
     context: ?*anyopaque,
@@ -132,18 +149,22 @@ pub const DurableWriter = struct {
     }
 
     pub fn write(writer: *DurableWriter, body: Body) DatabaseError!void {
+        return writer.writeWithOptions(body, .{});
+    }
+
+    pub fn writeWithOptions(writer: *DurableWriter, body: Body, options: WriteOptions) DatabaseError!void {
         if (writer.client.read_only) return error.UnsupportedBackend;
-        return writer.transact(body);
+        return writer.transact(body, options);
     }
 
     /// Run a consistent set of reads on a connection the driver opened
     /// read-only. The driver's begin must take a read snapshot on this handle.
     pub fn readSnapshot(writer: *DurableWriter, body: Body) DatabaseError!void {
         if (!writer.client.read_only) return error.UnsupportedBackend;
-        return writer.transact(body);
+        return writer.transact(body, .{});
     }
 
-    fn transact(writer: *DurableWriter, body: Body) DatabaseError!void {
+    fn transact(writer: *DurableWriter, body: Body, options: WriteOptions) DatabaseError!void {
         var interrupted = false;
         defer if (interrupted) writer.io.recancel();
         try writer.gate.lock(writer.io);
@@ -153,9 +174,9 @@ pub const DurableWriter = struct {
         var delay = @min(@max(writer.retry.delay_ms, 1), @max(writer.retry.max_delay_ms, 1));
         const max_attempts = @max(writer.retry.max_attempts, 1);
         for (0..max_attempts) |trial| {
-            var state: Transaction = .{ .writer = writer };
+            var state: Transaction = .{ .writer = writer, .root_partition = options.partition };
             defer state.deinit();
-            writer.attempt(&state, body) catch |err| {
+            writer.attempt(&state, body, options) catch |err| {
                 if (err != error.Busy or trial + 1 == max_attempts) return err;
                 writer.observer.record(.retry, err);
                 try writer.io.sleep(.fromMilliseconds(delay), .awake);
@@ -171,8 +192,8 @@ pub const DurableWriter = struct {
         return error.Busy;
     }
 
-    fn attempt(writer: *DurableWriter, state: *Transaction, body: Body) DatabaseError!void {
-        try writer.client.control(writer.io, .begin);
+    fn attempt(writer: *DurableWriter, state: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {
+        try writer.client.control(writer.io, if (options.partition) |partition| .{ .begin_partition = partition } else .begin);
         body.run(body.context, state) catch |err| return state.abort(err);
         if (state.poisoned) return state.abort(error.InvalidTransaction);
         const protection = writer.io.swapCancelProtection(.blocked);
@@ -217,10 +238,15 @@ pub const DurableWriter = struct {
 
 pub const Transaction = struct {
     writer: *DurableWriter,
+    root_partition: ?[]const u8 = null,
+    joined: std.ArrayList(JoinedPartition) = .empty,
+    schema_depth: ?u32 = null,
     publish: std.ArrayList(Callback) = .empty,
     undo: std.ArrayList(Callback) = .empty,
     height: u32 = 0,
     poisoned: bool = false,
+
+    const JoinedPartition = struct { name: []const u8, depth: u32 };
 
     pub fn execute(tx: *Transaction, sql: []const u8, args: []const Value, sink: ?RowSink) DatabaseError!u64 {
         if (tx.poisoned) return error.InvalidTransaction;
@@ -236,12 +262,34 @@ pub const Transaction = struct {
     }
 
     pub fn savepoint(tx: *Transaction, body: Body) DatabaseError!void {
+        return tx.nested(body, null);
+    }
+
+    /// The nested write acquires its scope in the enclosing transaction.
+    /// The enclosing rollback releases the acquired locks with its writes.
+    pub fn savepointWithOptions(tx: *Transaction, body: Body, options: WriteOptions) DatabaseError!void {
+        if (tx.writer.client.read_only) return error.UnsupportedBackend;
+        if (options.partition) |partition| try validatePartition(partition);
+        if (tx.writer.client.dialect != .postgres) return tx.nested(body, null);
+        const held = tx.root_partition orelse return tx.nested(body, null);
+        if (tx.schema_depth != null) return tx.nested(body, null);
+        if (options.partition) |partition| {
+            if (std.mem.eql(u8, partition, held)) return tx.nested(body, null);
+            for (tx.joined.items) |lock| if (std.mem.eql(u8, partition, lock.name)) return tx.nested(body, null);
+        }
+        return tx.nested(body, options);
+    }
+
+    fn nested(tx: *Transaction, body: Body, options: ?WriteOptions) DatabaseError!void {
         if (tx.poisoned or tx.height == 128) return error.InvalidTransaction;
         const writer = tx.writer;
         tx.height += 1;
         defer tx.height -= 1;
         const publish_count = tx.publish.items.len;
         const undo_count = tx.undo.items.len;
+        if (options) |scope| {
+            try tx.acquireScope(scope, publish_count, undo_count);
+        }
         try writer.client.control(writer.io, .{ .savepoint = tx.height });
         body.run(body.context, tx) catch |err| {
             return tx.undoSavepoint(publish_count, undo_count, err);
@@ -249,6 +297,28 @@ pub const Transaction = struct {
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| {
             return tx.undoSavepoint(publish_count, undo_count, err);
         };
+        if (tx.schema_depth == tx.height) tx.schema_depth = tx.height - 1;
+        for (tx.joined.items) |*lock| if (lock.depth == tx.height) {
+            lock.depth -= 1;
+        };
+    }
+
+    fn acquireScope(tx: *Transaction, scope: WriteOptions, publish_count: usize, undo_count: usize) DatabaseError!void {
+        const writer = tx.writer;
+        const owned = if (scope.partition) |name| try writer.allocator.dupe(u8, name) else null;
+        errdefer if (owned) |name| writer.allocator.free(name);
+        if (owned != null) try tx.joined.ensureUnusedCapacity(writer.allocator, 1);
+        // Roll back an unsuccessful lock wait without aborting the parent.
+        // A successful release transfers the new lock to the parent scope.
+        try writer.client.control(writer.io, .{ .savepoint = tx.height });
+        writer.client.control(writer.io, .{ .write_scope = scope.partition }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
+        writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.undoSavepoint(publish_count, undo_count, err);
+        const depth = tx.height - 1;
+        if (owned) |name| {
+            tx.joined.appendAssumeCapacity(.{ .name = name, .depth = depth });
+        } else {
+            tx.schema_depth = depth;
+        }
     }
 
     fn undoSavepoint(tx: *Transaction, publish_count: usize, undo_count: usize, cause: DatabaseError) DatabaseError {
@@ -257,6 +327,11 @@ pub const Transaction = struct {
         defer _ = writer.io.swapCancelProtection(protection);
         writer.client.control(writer.io, .{ .rollback_to = tx.height }) catch |err| return tx.poison(err);
         writer.client.control(writer.io, .{ .release = tx.height }) catch |err| return tx.poison(err);
+        if (tx.schema_depth == tx.height) tx.schema_depth = null;
+        while (tx.joined.items.len > 0 and tx.joined.items[tx.joined.items.len - 1].depth == tx.height) {
+            const lock = tx.joined.pop().?;
+            writer.allocator.free(lock.name);
+        }
         tx.publish.items.len = publish_count;
         const failed = writer.runCallbacks(tx.undo.items[undo_count..], .rollback_failed, true, null);
         tx.undo.items.len = undo_count;
@@ -283,6 +358,8 @@ pub const Transaction = struct {
     }
 
     fn deinit(tx: *Transaction) void {
+        for (tx.joined.items) |lock| tx.writer.allocator.free(lock.name);
+        tx.joined.deinit(tx.writer.allocator);
         tx.publish.deinit(tx.writer.allocator);
         tx.undo.deinit(tx.writer.allocator);
     }
