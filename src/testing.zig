@@ -8,6 +8,7 @@ pub const plan_view = @import("testing/plan_view.zig");
 pub const process_table = @import("testing/process_table.zig");
 pub const recorded_model = @import("testing/recorded_model.zig");
 pub const recording_model = @import("testing/recording_model.zig");
+pub const score_suite = @import("testing/score_suite.zig");
 pub const scripted_model = @import("testing/scripted_model.zig");
 pub const seeded_random = @import("testing/seeded_random.zig");
 pub const settled_clock = @import("testing/settled_clock.zig");
@@ -39,6 +40,7 @@ test {
     _ = @import("testing/recorded_conformance.zig");
     _ = process_table;
     _ = recording_model;
+    _ = score_suite;
     _ = seeded_random;
     _ = test_host;
     _ = settled_clock;
