@@ -145,6 +145,7 @@ pub fn build(b: *std.Build) void {
         const scripts = [_][]const u8{
             "test/alerts_cli.py",
             "test/disaster_recovery_cli.py",
+            "test/doctor_cli.py",
             "test/evaluation_cli.py",
             "test/project_gc_cli.py",
             "test/serve_action_fact_watch_cli.py",

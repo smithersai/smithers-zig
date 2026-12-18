@@ -7,6 +7,7 @@ const serve_command = @import("cli/serve.zig");
 const serve_cache_command = @import("cli/serve_cache.zig");
 const runs_command = @import("cli/runs.zig");
 const alerts_command = @import("cli/alerts.zig");
+const doctor_command = @import("cli/doctor.zig");
 const eval_command = @import("cli/evaluation.zig");
 
 const help =
@@ -22,6 +23,7 @@ const help =
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig alerts report|list|ack --run <id> --sqlite-library <library> [--root <dir>] [--json]
+    \\       smithers-zig doctor [--root <dir>] [--sqlite-library <library>] [--json]
     \\       smithers-zig eval list|run|baseline|compare|scores
     \\       smithers-zig --version
     \\       smithers-zig --migration-notice
@@ -80,6 +82,9 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     if (std.mem.eql(u8, args[0], "ps")) return runs_command.run(init, output, .list, args[1..]);
     if (std.mem.eql(u8, args[0], "eval")) return eval_command.run(init, output, args[1..]);
     if (std.mem.eql(u8, args[0], "alerts")) return alerts_command.run(init, output, args[1..]);
+    if (std.mem.eql(u8, args[0], "doctor")) return doctor_command.run(init, output, args[1..], false);
+    if (args.len >= 2 and std.mem.eql(u8, args[0], "--json") and std.mem.eql(u8, args[1], "doctor"))
+        return doctor_command.run(init, output, args[2..], true);
     if (std.mem.eql(u8, args[0], "runs") and args.len > 1) {
         if (std.meta.stringToEnum(runs_command.Action, args[1])) |action| return runs_command.run(init, output, action, args[2..]);
     }
