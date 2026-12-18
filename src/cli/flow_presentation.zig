@@ -8,6 +8,7 @@ const Json = std.json.Value;
 const LeafOpener = smithers.platform_node.LeafOpener;
 const factory = smithers.targets.factory_catalog;
 const home = smithers.targets.home;
+const json = smithers.targets.generated_json;
 
 pub const App = home.App;
 pub const Row = struct {
@@ -16,30 +17,55 @@ pub const Row = struct {
     inputSchema: ?Json = null,
     featured: ?bool = null,
     summary: ?[]const u8 = null,
+
+    pub fn jsonStringify(row: Row, stream: *std.json.Stringify) Io.Writer.Error!void {
+        const String = smithers.canonical.LegacyString;
+        try stream.write(.{
+            .flowId = row.flowId,
+            .description = row.description,
+            .inputSchema = row.inputSchema,
+            .featured = row.featured,
+            .summary = if (row.summary) |summary| String{ .bytes = summary } else null,
+        });
+    }
 };
 
 pub const Presentation = struct {
     catalog: ?[]const factory.Entry = null,
     apps: []const App = &.{},
 
-    pub fn read(arena: Allocator, io: Io, root: Io.Dir, opener: LeafOpener, max_bytes: usize) !Presentation {
+    pub fn read(allocator: Allocator, arena: Allocator, io: Io, root: Io.Dir, opener: LeafOpener) !Presentation {
         const directory = root.openDir(io, ".smithers", .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.Canceled => return err,
             else => return .{},
         };
         defer directory.close(io);
         var result: Presentation = .{};
-        if (try generated(arena, io, directory, opener, "factory.json", max_bytes)) |value| {
-            result.catalog = factory.read(arena, value) catch |err| switch (err) {
+        if (try generated(allocator, io, directory, opener, "factory.json")) |parsed| {
+            defer parsed.deinit();
+            const catalog = factory.read(arena, parsed.value) catch |err| switch (err) {
                 error.InvalidFactoryProjection => null,
                 error.OutOfMemory => return err,
             };
+            if (catalog) |entries| {
+                for (entries) |*entry| {
+                    entry.id = try arena.dupe(u8, entry.id);
+                    if (entry.summary) |summary| entry.summary = try arena.dupe(u8, summary);
+                }
+                result.catalog = entries;
+            }
         }
-        if (try generated(arena, io, directory, opener, "home.json", max_bytes)) |value| {
-            result.apps = home.apps(arena, value) catch |err| switch (err) {
-                error.InvalidHomeDocument => &.{},
+        if (try generated(allocator, io, directory, opener, "home.json")) |parsed| {
+            defer parsed.deinit();
+            const apps = home.apps(arena, parsed.value) catch |err| switch (err) {
+                error.InvalidHomeDocument => return result,
                 error.OutOfMemory => return err,
             };
+            for (apps) |*app| {
+                app.flow = try arena.dupe(u8, app.flow);
+                app.title = try arena.dupe(u8, app.title);
+            }
+            result.apps = apps;
         }
         return result;
     }
@@ -79,7 +105,8 @@ fn decorate(row: Row, entry: ?factory.Entry) Row {
     };
 }
 
-fn generated(arena: Allocator, io: Io, directory: Io.Dir, opener: LeafOpener, name: []const u8, max_bytes: usize) !?Json {
+fn generated(allocator: Allocator, io: Io, directory: Io.Dir, opener: LeafOpener, name: []const u8) !?std.json.Parsed(Json) {
+    const max_bytes = json.max_source_bytes;
     const file = opener.open(opener.context, io, directory, name, .read) catch |err| switch (err) {
         error.Canceled => return err,
         else => return null,
@@ -92,7 +119,7 @@ fn generated(arena: Allocator, io: Io, directory: Io.Dir, opener: LeafOpener, na
     if (stat.kind != .file or stat.nlink != 1 or stat.size > max_bytes) return null;
     var buffer: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
-    const bytes = reader.interface.allocRemaining(arena, .limited(max_bytes +| 1)) catch |err| switch (err) {
+    const bytes = reader.interface.allocRemaining(allocator, .limited(max_bytes +| 1)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.ReadFailed => {
             if (reader.err) |cause| if (cause == error.Canceled) return error.Canceled;
@@ -100,7 +127,10 @@ fn generated(arena: Allocator, io: Io, directory: Io.Dir, opener: LeafOpener, na
         },
         error.StreamTooLong => return null,
     };
-    return std.json.parseFromSliceLeaky(Json, arena, bytes, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+    defer allocator.free(bytes);
+    if (bytes.len > max_bytes) return null;
+    try io.checkCancel();
+    return json.parse(allocator, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };

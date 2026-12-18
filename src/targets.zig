@@ -2,6 +2,7 @@
 pub const label = @import("targets/label.zig");
 pub const home = @import("targets/home.zig");
 pub const factory_catalog = @import("targets/factory_catalog.zig");
+pub const generated_json = @import("targets/generated_json.zig");
 const index = @import("targets/index.zig");
 
 pub const PackageIndex = index.PackageIndex;

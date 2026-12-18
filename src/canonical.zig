@@ -94,6 +94,17 @@ pub fn parseDocumentWith(allocator: std.mem.Allocator, document: []const u8, opt
 pub const LegacyDocumentProfile = document_parser.Profile;
 pub const LegacyDocumentError = document_parser.ProfileError;
 
+/// An owned or borrowed JSON string that may contain isolated UTF-16 units.
+pub const LegacyString = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(value: LegacyString, stream: *std.json.Stringify) std.Io.Writer.Error!void {
+        try stream.beginWriteRaw();
+        try unicode.writeString(stream.writer, value.bytes, unicode.kind(value.bytes));
+        stream.endWriteRaw();
+    }
+};
+
 /// Accepts escaped UTF-16 code units under explicit bounds and lexical rules.
 /// The input wire must be UTF-8. WTF-8 appears only inside the owned result.
 pub fn parseLegacyDocument(allocator: std.mem.Allocator, document: []const u8, profile: LegacyDocumentProfile) LegacyDocumentError!std.json.Parsed(std.json.Value) {

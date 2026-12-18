@@ -90,6 +90,25 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
         "  🔧 Prepare  issues.prepare\n"
     )
 
+    # Node's file decoder replaces malformed UTF-8. JSON.parse separately
+    # preserves escaped UTF-16 units, which the JSON output must re-escape.
+    legacy_summary = "Legacy \ud83d"
+    factory["flows"][0]["summary"] = legacy_summary
+    factory_path.write_bytes(json.dumps(factory).encode().replace(b"Legacy", b"Legac\xffy"))
+    legacy_title = "First \udfff and 🔧"
+    home_path.write_bytes(
+        json.dumps({"blocks": [{"type": "app", **review_app, "title": legacy_title}]}).encode().replace(b"First", b"Fir\xe2\x82st")
+    )
+    legacy = run(working, "ls", "--json").stdout
+    decoded = json.loads(legacy)
+    assert decoded["items"][0]["summary"] == "Legac�y \ud83d", decoded
+    assert decoded["apps"][0]["title"] == "Fir�st \udfff and 🔧", decoded
+    assert "\\ud83d" in legacy and "\\udfff" in legacy, legacy
+    human = run(working, "ls").stdout
+    assert "Legac�y �" in human and "Fir�st � and 🔧" in human, human
+    factory["flows"][0]["summary"] = "Review first"
+    factory_path.write_text(json.dumps(factory))
+
     # Any invalid generated block makes the home absent, without hiding flows.
     home["sections"][1]["blocks"][2]["releases"][0]["date"] = "2025-02-29"
     home_path.write_text(json.dumps(home))
@@ -98,6 +117,16 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
     home_path.write_text(json.dumps({"blocks": [{"type": "app", **review_app}]}))
     assert json.loads(run(working, "ls", "--json").stdout)["apps"] == [review_app]
+
+    # Parsed input also has a structural limit, independent of the file size.
+    small_home = home_path.read_text()
+    home_path.write_text(small_home[:-1] + ', "extra": ' + '[' * 128 + '0' + ']' * 128 + '}')
+    assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
+    home_path.write_text(small_home)
+    with home_path.open("ab") as oversized:
+        oversized.truncate(16 * 1024 * 1024 + 1)
+    assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
+    home_path.write_text(small_home)
 
     # Reject malformed factory policy without discarding the independently admitted apps.
     factory["github"]["changes"] = "land"
@@ -110,6 +139,9 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     home_path.symlink_to(external_home)
     assert json.loads(run(working, "ls", "--json").stdout) == discovered
     home_path.unlink()
+    os.link(external_home, home_path)
+    assert json.loads(run(working, "ls", "--json").stdout) == discovered
+    home_path.unlink()
     os.mkfifo(home_path)
     assert json.loads(run(working, "ls", "--json").stdout) == discovered
 
@@ -120,6 +152,10 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     assert json.loads(run(working, "ls", "--root", str(empty), "--json").stdout) == {
         "_tag": "flows", "items": [], "apps": [review_app],
     }
+    linked = root / "linked"
+    linked.mkdir()
+    (linked / ".smithers").symlink_to(empty / ".smithers", target_is_directory=True)
+    assert json.loads(run(working, "ls", "--root", str(linked), "--json").stdout) == {"_tag": "flows", "items": []}
 
 
 def main() -> None:

@@ -128,7 +128,7 @@ fn flowId(value: Json) bool {
 
 fn event(value: Json) bool {
     const name = string(value) orelse return false;
-    if ((std.unicode.calcUtf16LeLen(name) catch return false) > 256) return false;
+    if ((std.unicode.calcWtf16LeLen(name) catch return false) > 256) return false;
     const colon = std.mem.indexOfScalar(u8, name, ':') orelse name.len;
     if (colon != name.len and (colon + 1 == name.len or std.mem.indexOfAny(u8, name[colon + 1 ..], "\r\n") != null)) return false;
     var parts = std.mem.splitScalar(u8, name[0..colon], '.');
@@ -177,7 +177,12 @@ fn github(value: Json) bool {
 
 fn trimmed(value: Json) bool {
     const sample = string(value) orelse return false;
-    return sample.len != 0 and text.trimWhitespace(sample).len == sample.len;
+    const view = std.unicode.Wtf8View.init(sample) catch return false;
+    var points = view.iterator();
+    var last = points.nextCodepoint() orelse return false;
+    if (text.isWhitespace(last)) return false;
+    while (points.nextCodepoint()) |point| last = point;
+    return !text.isWhitespace(last);
 }
 
 fn protectedPath(value: Json) bool {
@@ -280,7 +285,7 @@ fn patterns(value: Json) bool {
 
 fn pattern(value: Json) bool {
     if (!nonempty(value)) return false;
-    return (std.unicode.calcUtf16LeLen(value.string) catch return false) <= 255;
+    return (std.unicode.calcWtf16LeLen(value.string) catch return false) <= 255;
 }
 
 fn cron(value: Json) bool {
@@ -289,7 +294,7 @@ fn cron(value: Json) bool {
     var count: usize = 0;
     while (parts.next()) |part| : (count += 1) {
         if (part.len == 0) return false;
-        const view = std.unicode.Utf8View.init(part) catch return false;
+        const view = std.unicode.Wtf8View.init(part) catch return false;
         var iterator = view.iterator();
         while (iterator.nextCodepoint()) |point| if (text.isWhitespace(point)) return false;
     }

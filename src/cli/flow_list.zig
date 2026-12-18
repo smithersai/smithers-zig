@@ -74,7 +74,7 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
     const root = try Io.Dir.cwd().realPathFileAlloc(init.io, selected, arena);
     const directory = try Io.Dir.openDirAbsolute(init.io, root, .{ .follow_symlinks = false });
     defer directory.close(init.io);
-    const presentation = try Presentation.read(arena, init.io, directory, .native, max_bytes);
+    const presentation = try Presentation.read(init.gpa, arena, init.io, directory, .native);
     if (!try project_root.exists(directory, init.io, flow_discovery.project_directory)) {
         try render(output, options.json, &.{}, &.{}, presentation.apps);
         return 0;
@@ -149,9 +149,9 @@ fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const W
     if (apps.len == 0) return;
     try output.writeAll("apps:\n");
     width = 0;
-    for (apps) |app| width = @max(width, try std.unicode.calcUtf16LeLen(app.title));
+    for (apps) |app| width = @max(width, try std.unicode.calcWtf16LeLen(app.title));
     for (apps) |app| {
-        const length = try std.unicode.calcUtf16LeLen(app.title);
+        const length = try std.unicode.calcWtf16LeLen(app.title);
         try output.writeAll("  ");
         try operator.oneLine(output, app.title);
         try output.splatByteAll(' ', width - length + 2);

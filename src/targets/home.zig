@@ -1,5 +1,6 @@
 //! Admission and app projection for the generated homepage document.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const text = @import("../text_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -12,6 +13,14 @@ pub const App = struct {
     flow: []const u8,
     title: []const u8,
     picture: Picture,
+
+    pub fn jsonStringify(app: App, stream: *std.json.Stringify) std.Io.Writer.Error!void {
+        try stream.write(.{
+            .flow = app.flow,
+            .title = canonical.LegacyString{ .bytes = app.title },
+            .picture = app.picture,
+        });
+    }
 };
 
 const Picture = enum { issue, review, wiki, schedule };
@@ -117,7 +126,7 @@ fn string(value: Json) ?[]const u8 {
 fn bounded(value: Json, maximum: usize) ?[]const u8 {
     const sample = string(value) orelse return null;
     if (sample.len == 0 or sample.len > maximum * 3) return null;
-    const units = std.unicode.calcUtf16LeLen(sample) catch return null;
+    const units = std.unicode.calcWtf16LeLen(sample) catch return null;
     return if (units <= maximum) sample else null;
 }
 
@@ -169,7 +178,7 @@ fn repositoryPath(value: Json) bool {
 
 fn url(value: Json) bool {
     const address = bounded(value, 2048) orelse return false;
-    const view = std.unicode.Utf8View.init(address) catch return false;
+    const view = std.unicode.Wtf8View.init(address) catch return false;
     var iterator = view.iterator();
     while (iterator.nextCodepoint()) |point| {
         if (point < 0x20 or point == 0x7f or text.isWhitespace(point) or point == 0xfeff or
