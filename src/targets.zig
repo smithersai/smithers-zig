@@ -1,5 +1,7 @@
 //! Headless target declarations, label resolution and dependency planning.
 pub const label = @import("targets/label.zig");
+pub const home = @import("targets/home.zig");
+pub const factory_catalog = @import("targets/factory_catalog.zig");
 const index = @import("targets/index.zig");
 
 pub const PackageIndex = index.PackageIndex;
@@ -21,4 +23,6 @@ pub const Diagnostic = index.Diagnostic;
 
 test {
     _ = @import("targets/conformance.zig");
+    _ = home;
+    _ = factory_catalog;
 }

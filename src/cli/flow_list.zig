@@ -2,12 +2,15 @@
 const std = @import("std");
 const smithers = @import("smithers");
 const flow_discovery = @import("flow_discovery.zig");
+const flow_presentation = @import("flow_presentation.zig");
 const project_root = @import("project_root.zig");
 const operator = @import("operator_output.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Row = smithers.control.flow_list.Row;
+const Row = flow_presentation.Row;
+const App = flow_presentation.App;
+const Presentation = flow_presentation.Presentation;
 const Warning = smithers.registry.Warning;
 const max_entries = 50_000;
 const max_bytes = 16 * 1024 * 1024;
@@ -71,8 +74,9 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
     const root = try Io.Dir.cwd().realPathFileAlloc(init.io, selected, arena);
     const directory = try Io.Dir.openDirAbsolute(init.io, root, .{ .follow_symlinks = false });
     defer directory.close(init.io);
+    const presentation = try Presentation.read(arena, init.io, directory, .native, max_bytes);
     if (!try project_root.exists(directory, init.io, flow_discovery.project_directory)) {
-        try render(output, options.json, &.{}, &.{});
+        try render(output, options.json, &.{}, &.{}, presentation.apps);
         return 0;
     }
     const path = try std.fs.path.join(arena, &.{ root, flow_discovery.project_directory });
@@ -81,38 +85,49 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
     defer discovery.deinit();
     var view = try discovery.registry.view();
     defer view.deinit();
-    try renderView(arena, init.io, output, view, options.json);
+    try renderView(arena, init.io, output, view, presentation, options.json);
     return 0;
 }
 
-fn renderView(arena: Allocator, io: Io, output: *Io.Writer, view: smithers.registry.View, json: bool) !void {
+fn renderView(arena: Allocator, io: Io, output: *Io.Writer, view: smithers.registry.View, presentation: Presentation, json: bool) !void {
     const warnings = view.warnings();
     if (warnings.len > max_entries) return error.FlowListingResourceLimit;
     var rows: std.ArrayList(Row) = .empty;
     var buffer: [1024]u8 = undefined;
     var size: Io.Writer.Discarding = .init(&buffer);
+    for (warnings) |warning| try charge(&size, warning);
     for (view.entries()) |entry| {
         try io.checkCancel();
         if (flow_discovery.isReserved(entry.name)) continue;
         if (rows.items.len == max_entries - warnings.len) return error.FlowListingResourceLimit;
         const row = try smithers.control.flow_list.projectRow(arena, entry);
-        try std.json.Stringify.value(row, json_options, &size.writer);
-        if (size.fullCount() > max_bytes) return error.FlowListingResourceLimit;
-        try rows.append(arena, row);
+        try charge(&size, row);
+        try rows.append(arena, .{ .flowId = row.flowId, .description = row.description, .inputSchema = row.inputSchema });
     }
-    for (warnings) |warning| {
-        try std.json.Stringify.value(warning, json_options, &size.writer);
-        if (size.fullCount() > max_bytes) return error.FlowListingResourceLimit;
-    }
-    try render(output, json, rows.items, warnings);
+    const presented = try presentation.present(arena, rows.items);
+    try render(output, json, presented, warnings, presentation.apps);
 }
 
-fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const Warning) !void {
+fn charge(size: *Io.Writer.Discarding, value: anytype) !void {
+    try std.json.Stringify.value(value, json_options, &size.writer);
+    try size.writer.writeByte('\n');
+    if (size.fullCount() > max_bytes) return error.FlowListingResourceLimit;
+}
+
+fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const Warning, apps: []const App) !void {
+    const page = .{
+        ._tag = "flows",
+        .items = rows,
+        .warnings = if (warnings.len == 0) null else warnings,
+        .apps = if (apps.len == 0) null else apps,
+    };
+    if (rows.len + warnings.len + apps.len > max_entries) return error.FlowListingResourceLimit;
+    var buffer: [1024]u8 = undefined;
+    var size: Io.Writer.Discarding = .init(&buffer);
+    try std.json.Stringify.value(page, json_options, &size.writer);
+    if (size.fullCount() + 1 > max_bytes) return error.FlowListingResourceLimit;
     if (json) {
-        try std.json.Stringify.value(smithers.control.flow_list.Page{
-            .items = rows,
-            .warnings = if (warnings.len == 0) null else warnings,
-        }, json_options, output);
+        try std.json.Stringify.value(page, json_options, output);
         return output.writeByte('\n');
     }
     if (rows.len == 0) try output.writeAll("No flows discovered under " ++ flow_discovery.project_directory ++ "/.\n");
@@ -120,15 +135,27 @@ fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const W
     for (rows) |row| width = @max(width, try std.unicode.calcUtf16LeLen(row.flowId));
     for (rows) |row| {
         const length = try std.unicode.calcUtf16LeLen(row.flowId);
-        try output.writeAll("  ");
+        try output.writeAll(if (row.featured == true) "* " else "  ");
         try operator.oneLine(output, row.flowId);
         try output.splatByteAll(' ', width - length + 2);
-        try operator.oneLine(output, row.description);
+        try operator.oneLine(output, row.summary orelse row.description);
         try output.writeByte('\n');
     }
     for (warnings) |warning| {
         if (warning.code != .retired_root) continue;
         try operator.oneLine(output, warning.message);
+        try output.writeByte('\n');
+    }
+    if (apps.len == 0) return;
+    try output.writeAll("apps:\n");
+    width = 0;
+    for (apps) |app| width = @max(width, try std.unicode.calcUtf16LeLen(app.title));
+    for (apps) |app| {
+        const length = try std.unicode.calcUtf16LeLen(app.title);
+        try output.writeAll("  ");
+        try operator.oneLine(output, app.title);
+        try output.splatByteAll(' ', width - length + 2);
+        try operator.oneLine(output, app.flow);
         try output.writeByte('\n');
     }
 }

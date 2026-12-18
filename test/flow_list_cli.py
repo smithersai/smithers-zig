@@ -1,6 +1,7 @@
 """Check local catalog aliases, schemas, and discovery without a state database."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,104 @@ def run(cwd: Path, *args: str, code: int = 0, env: dict[str, str] | None = None)
     )
     assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
     return result
+
+
+def factory_row(flow_id: str, summary: str | None, featured: bool) -> dict:
+    return {
+        "id": flow_id,
+        "description": "Stale projected description",
+        "summary": summary,
+        "featured": featured,
+        "kind": "mdx",
+        "path": f".smithers/flows/{flow_id}/flow.mdx",
+        "capabilities": [],
+        "model": None,
+        "modelInvocable": True,
+    }
+
+
+def check_presentations(root: Path, working: Path, discovered: dict) -> None:
+    directory = root / ".smithers"
+    factory_path = directory / "factory.json"
+    home_path = directory / "home.json"
+    (directory / "FACTORY.ts").write_text("throw new Error('should never be evaluated')\n")
+
+    factory = {
+        "apiVersion": 1,
+        "summary": "Example project",
+        "flows": [
+            factory_row("review", "Review first", True),
+            factory_row("missing", "Ignore undiscovered flows", True),
+            factory_row("prepare", None, False),
+        ],
+        "on": [{"event": "schedule:every day", "flow": "prepare", "payload": {"args": ""}}],
+        "github": {"mirror": "none", "issues": "none", "changes": "none"},
+        "contributes": {"triggers": [{"on": "cron", "flow": "prepare", "title": "Daily", "cron": "0 0 * * *", "maxCatchUp": 1000}]},
+    }
+    factory_path.write_text(json.dumps(factory))
+    review_app = {"flow": "review", "title": "Review", "picture": "review"}
+    issue_app = {"flow": "issues.prepare", "title": "🔧 Prepare", "picture": "issue"}
+    home = {
+        "docs": "https://example.test/llms.txt",
+        "contributors": "role",
+        "sections": [
+            {"title": "Tools", "audience": "maintainer", "blocks": [{"type": "app", **review_app}]},
+            {"blocks": [
+                {"type": "app", **issue_app},
+                {"type": "links", "links": [{"label": "Guide", "url": "/guide"}]},
+                {"type": "releases", "releases": [{"name": "V1", "url": "https://example.test/v1", "date": "2024-02-29"}]},
+            ]},
+        ],
+    }
+    home_path.write_text(json.dumps(home))
+    presented = json.loads(run(working, "ls", "--json").stdout)
+    assert presented == {
+        "_tag": "flows",
+        "items": [
+            {"flowId": "review", "description": "Review fixture", "featured": True, "summary": "Review first"},
+            {"flowId": "prepare", "description": "Prepare fixture"},
+        ],
+        "warnings": discovered["warnings"],
+        "apps": [review_app, issue_app],
+    }, presented
+    assert run(working, "ls").stdout == (
+        "* review   Review first\n"
+        "  prepare  Prepare fixture\n"
+        "apps:\n"
+        "  Review      review\n"
+        "  🔧 Prepare  issues.prepare\n"
+    )
+
+    # Any invalid generated block makes the home absent, without hiding flows.
+    home["sections"][1]["blocks"][2]["releases"][0]["date"] = "2025-02-29"
+    home_path.write_text(json.dumps(home))
+    assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
+    home_path.write_text(json.dumps({"blocks": [{"type": "app", **review_app}], "sections": []}))
+    assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
+    home_path.write_text(json.dumps({"blocks": [{"type": "app", **review_app}]}))
+    assert json.loads(run(working, "ls", "--json").stdout)["apps"] == [review_app]
+
+    # Reject malformed factory policy without discarding the independently admitted apps.
+    factory["github"]["changes"] = "land"
+    factory_path.write_text(json.dumps(factory))
+    assert json.loads(run(working, "ls", "--json").stdout) == {**discovered, "apps": [review_app]}
+    factory_path.write_text("{")
+    home_path.unlink()
+    external_home = root / "external-home.json"
+    external_home.write_text(json.dumps({"blocks": [{"type": "app", **review_app}]}))
+    home_path.symlink_to(external_home)
+    assert json.loads(run(working, "ls", "--json").stdout) == discovered
+    home_path.unlink()
+    os.mkfifo(home_path)
+    assert json.loads(run(working, "ls", "--json").stdout) == discovered
+
+    # An explicitly selected root can expose apps before a flow directory exists.
+    empty = root / "empty"
+    (empty / ".smithers").mkdir(parents=True)
+    (empty / ".smithers" / "home.json").write_text(external_home.read_text())
+    assert json.loads(run(working, "ls", "--root", str(empty), "--json").stdout) == {
+        "_tag": "flows", "items": [], "apps": [review_app],
+    }
 
 
 def main() -> None:
@@ -62,12 +161,14 @@ def main() -> None:
         diagnostic = json.loads(run(working, "doctor", "--json").stdout)
         assert diagnostic["checks"][0]["detail"] == "2 flows discovered", diagnostic
         assert not (root / ".flows").exists()
+        check_presentations(root, working, document)
 
         assert "Usage:" in run(working, "ls", "--unrecognised", code=2).stdout
         refused = run(working, "ls", "--json", code=1, env={"SMITHERS_REMOTE": "remote-fixture"})
         assert "RemoteFlowListingUnavailable" in refused.stderr
+        assert refused.stdout == ""
 
-    print("Installed flow listing shares doctor discovery, hides reserved names, and emits schemas and warnings")
+    print("Installed flow listing covers metadata, warnings, featured flows, and homepage apps")
 
 
 if __name__ == "__main__":
