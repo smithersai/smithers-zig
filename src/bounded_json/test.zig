@@ -112,6 +112,39 @@ test "strict tree rejects reserved records and sharing but ordinary forks each o
     try std.testing.expectEqualStrings("contains a cycle", cycle.refused.complaint);
 }
 
+test "both admission modes own their object keys, nested arrays and scalar storage" {
+    const gpa = std.testing.allocator;
+    var key = "name".*;
+    var value = "owned".*;
+    var number = "1.25".*;
+    var items = try std.json.Array.initCapacity(gpa, 2);
+    defer items.deinit();
+    items.appendAssumeCapacity(.{ .string = &value });
+    items.appendAssumeCapacity(.{ .number_string = &number });
+    var object: std.json.ObjectMap = .empty;
+    defer object.deinit(gpa);
+    try object.put(gpa, &key, .{ .array = items });
+    const original: bounded.Json = .{ .object = object };
+    var ordinary = try bounded.admit(gpa, original, .{ .max_depth = 2, .max_members = 2, .max_nodes = 4 }, .{});
+    defer ordinary.deinit();
+    var strict = try bounded.admitStrict(gpa, original, limits, .{});
+    defer strict.deinit();
+    try std.testing.expect(ordinary == .ok);
+    try std.testing.expect(strict == .ok);
+
+    @memset(&key, 'x');
+    @memset(&value, 'x');
+    @memset(&number, 'x');
+    @memset(items.items, .null);
+    object.values()[0] = .null;
+    for ([_]bounded.Json{ ordinary.ok.value, strict.ok.value }) |copy| {
+        var writer: std.Io.Writer.Allocating = .init(gpa);
+        defer writer.deinit();
+        try bounded.writeAdmitted(&writer.writer, copy);
+        try std.testing.expectEqualStrings("{\"name\":[\"owned\",1.25]}", writer.written());
+    }
+}
+
 test "strict member accounting is cumulative and counts empty containers toward node depth" {
     const gpa = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(bounded.Json, gpa, "{\"left\":[1,2],\"right\":{\"a\":1}}", .{});

@@ -105,10 +105,16 @@ private def values : List Value :=
   let nested := Value.obj (.cons (ascii "child")
     (.obj (.cons (ascii "a") .null (.cons (ascii "b") .null .nil)))
     (.cons (ascii "tail") .null .nil))
+  let indices := Value.obj (.cons (ascii "2") (.num (.int 2))
+    (.cons (ascii "10") (.num (.int 10))
+    (.cons (ascii "4294967294") .null
+    (.cons (ascii "z") (.bool true)
+    (.cons (ascii "4294967295") (.bool false)
+    (.cons (ascii "01") .null .nil))))))
   let extras : List Value :=
     [.obj (.cons [0xe000] .null (.cons [0xd83d, 0xde3a] .null .nil)),
       .obj (.cons [0xd83d] .null (.cons [0xde3a] .null .nil)),
-      nested, .arr (.cons nested .nil)]
+      nested, .arr (.cons nested .nil), indices]
   leaves ++ [.arr .nil, .obj .nil] ++ arrays ++ records ++ extras
 
 private def ordinaryLimits : List Limits :=
@@ -130,6 +136,8 @@ private def emit (kind : String) (fields : List (String × Json)) : IO Unit :=
   IO.println (Json.mkObj (("kind", .str kind) :: fields)).compress
 
 def main : IO Unit := do
+  for depth in [0, 1, 9999, 10000, 10001, 10002] do
+    emit "canonical_nested" [("depth", toJson depth), ("expected", rendered (canonicalize false (nest depth)))]
   for input in values do
     let value := ("value", wire input)
     for escape in [false, true] do

@@ -7,7 +7,7 @@ const testing = std.testing;
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
-const Kind = enum { canonical, bounded, strict, string_bytes };
+const Kind = enum { canonical, canonical_nested, bounded, strict, string_bytes };
 const Vector = struct {
     kind: Kind,
     expected: Json,
@@ -16,6 +16,7 @@ const Vector = struct {
     value: Json = .null,
     text: ?[]const u16 = null,
     maximum: ?usize = null,
+    depth: ?usize = null,
 };
 
 fn readText(arena: Allocator, input: Json) ![]u8 {
@@ -96,6 +97,27 @@ fn expectCopy(allocator: Allocator, expected: Json, actual: Json, bytes: usize) 
     try testing.expectEqualStrings(left.written(), right.written());
 }
 
+fn verifyCanonical(owner: Allocator, temporary: Allocator, value: Json, vector: Vector) !void {
+    const expected = vector.expected.object;
+    const options: canonical.Options = .{ .lone_surrogates = if (vector.flag) .escape else .reject };
+    const result = try canonical.serializeWith(owner, value, options);
+    defer result.deinit(owner);
+    if (expected.get("text")) |text| {
+        try testing.expect(result == .ok);
+        try testing.expectEqualStrings(try readText(temporary, text), result.ok);
+        const decoded = try canonical.parseDocumentWith(owner, result.ok, options);
+        defer decoded.deinit();
+        const again = try canonical.serializeWith(owner, decoded.value, options);
+        defer again.deinit(owner);
+        try testing.expect(again == .ok);
+        try testing.expectEqualStrings(result.ok, again.ok);
+    } else {
+        try testing.expect(result == .refused);
+        try testing.expectEqualStrings(expected.get("code").?.string, @tagName(result.refused.code));
+        try testing.expectEqualStrings(try readText(temporary, expected.get("path").?), result.refused.path);
+    }
+}
+
 fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
     if (vector.kind == .string_bytes) {
         const text = try std.unicode.wtf16LeToWtf8Alloc(temporary, vector.text orelse return error.InvalidLeanVector);
@@ -103,28 +125,18 @@ fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
         try testing.expectEqual(expected, bounded.encodedStringBytes(text, vector.maximum orelse std.math.maxInt(usize)));
         return;
     }
-    const value = try readValue(temporary, vector.value, .insertion);
-    const expected = vector.expected.object;
-    if (vector.kind == .canonical) {
-        const options: canonical.Options = .{ .lone_surrogates = if (vector.flag) .escape else .reject };
-        const result = try canonical.serializeWith(owner, value, options);
-        defer result.deinit(owner);
-        if (expected.get("text")) |text| {
-            try testing.expect(result == .ok);
-            try testing.expectEqualStrings(try readText(temporary, text), result.ok);
-            const decoded = try canonical.parseDocumentWith(owner, result.ok, options);
-            defer decoded.deinit();
-            const again = try canonical.serializeWith(owner, decoded.value, options);
-            defer again.deinit(owner);
-            try testing.expect(again == .ok);
-            try testing.expectEqualStrings(result.ok, again.ok);
-        } else {
-            try testing.expect(result == .refused);
-            try testing.expectEqualStrings(expected.get("code").?.string, @tagName(result.refused.code));
-            try testing.expectEqualStrings(try readText(temporary, expected.get("path").?), result.refused.path);
+    if (vector.kind == .canonical_nested) {
+        var value: Json = .null;
+        for (0..(vector.depth orelse return error.InvalidLeanVector)) |_| {
+            var items = try std.json.Array.initCapacity(temporary, 1);
+            items.appendAssumeCapacity(value);
+            value = .{ .array = items };
         }
-        return;
+        return verifyCanonical(owner, temporary, value, vector);
     }
+    const value = try readValue(temporary, vector.value, .insertion);
+    if (vector.kind == .canonical) return verifyCanonical(owner, temporary, value, vector);
+    const expected = vector.expected.object;
     const limits = vector.limits orelse return error.InvalidLeanVector;
     var result = if (vector.kind == .bounded)
         try bounded.admit(owner, value, try std.json.parseFromValueLeaky(bounded.Limits, temporary, limits, .{}), .{ .preflight_objects = vector.flag })
@@ -147,7 +159,7 @@ fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
 
 test "Zig canonical JSON and both bounded walkers conform to the audited Lean model" {
     var rows = std.mem.tokenizeScalar(u8, @embedFile("lean_canonical"), '\n');
-    var count: [4]usize = @splat(0);
+    var count: [5]usize = @splat(0);
     var line: usize = 0;
     while (rows.next()) |row| {
         line += 1;
@@ -156,11 +168,11 @@ test "Zig canonical JSON and both bounded walkers conform to the audited Lean mo
         const arena = temporary.allocator();
         const vector = try std.json.parseFromSliceLeaky(Vector, arena, row, .{});
         verifyVector(testing.allocator, arena, vector) catch |err| {
-            std.log.err("canonical Lean vector {d} ({t}) disagreed: {s}", .{ line, vector.kind, row });
+            std.log.err("canonical Lean vector {d} ({t}) disagreed: {s}", .{ line, vector.kind, row[0..@min(row.len, 512)] });
             return err;
         };
         count[@backingInt(vector.kind)] += 1;
     }
-    const trees = 499;
-    try testing.expectEqual([4]usize{ trees * 2, trees * 18, trees * 12, 15 * 7 }, count);
+    const trees = 500;
+    try testing.expectEqual([5]usize{ trees * 2, 6, trees * 18, trees * 12, 15 * 7 }, count);
 }
