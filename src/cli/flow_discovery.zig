@@ -2,6 +2,12 @@
 const std = @import("std");
 const smithers = @import("smithers");
 
+pub const project_directory = ".smithers/flows";
+
+pub fn isReserved(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "system/");
+}
+
 pub const FlowDiscovery = struct {
     filesystem: smithers.platform_node.LocalFileSystem,
     ceiling: smithers.capability.CapabilitySet,

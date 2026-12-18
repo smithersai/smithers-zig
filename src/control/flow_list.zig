@@ -61,12 +61,7 @@ pub fn list(arena: Allocator, io: Io, access: protocol.Access, source: ?Source, 
     defer arena.free(rows);
     for (entries[first..end], rows) |entry, *row| {
         try io.checkCancel();
-        const document = try json.object(entry.value);
-        row.* = .{
-            .flowId = entry.name,
-            .description = try json.field(document, "description"),
-            .inputSchema = try schema(arena, try json.require(document, "input")),
-        };
+        row.* = try projectRow(arena, entry);
     }
     const warnings = view.warnings();
     return .{ .page = try protocol.objectFrom(arena, Page{
@@ -74,6 +69,16 @@ pub fn list(arena: Allocator, io: Io, access: protocol.Access, source: ?Source, 
         .warnings = if (warnings.len != 0) warnings else null,
         .nextCursor = try offset.Request.next(arena, end, entries.len),
     }) };
+}
+
+/// The descriptor stays alive while the projected row is in use.
+pub fn projectRow(arena: Allocator, entry: registry.Descriptor) !Row {
+    const document = try json.object(entry.value);
+    return .{
+        .flowId = entry.name,
+        .description = try json.field(document, "description"),
+        .inputSchema = try schema(arena, try json.require(document, "input")),
+    };
 }
 
 fn schema(arena: Allocator, input: json.Json) !?json.Json {

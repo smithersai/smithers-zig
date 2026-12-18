@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const smithers = @import("smithers");
 const flow_discovery = @import("flow_discovery.zig");
+const operator = @import("operator_output.zig");
 const project_root = @import("project_root.zig");
 
 const Allocator = std.mem.Allocator;
@@ -80,24 +81,17 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
         try output.writeByte('\n');
     } else {
         try output.writeAll("Diagnostics: ");
-        try oneLine(output, report.root);
+        try operator.oneLine(output, report.root);
         try output.writeByte('\n');
         for (report.checks) |check| {
             try output.print("{s: <4} ", .{@tagName(check.level)});
-            try oneLine(output, check.name);
+            try operator.oneLine(output, check.name);
             try output.writeAll(": ");
-            try oneLine(output, check.detail);
+            try operator.oneLine(output, check.detail);
             try output.writeByte('\n');
         }
     }
     return @intFromBool(report.failed());
-}
-
-fn oneLine(output: *Io.Writer, text: []const u8) Io.Writer.Error!void {
-    for (text) |byte| switch (byte) {
-        0...31, 127 => try output.print("\\x{x:0>2}", .{byte}),
-        else => try output.writeByte(byte),
-    };
 }
 
 fn inspect(
@@ -111,7 +105,7 @@ fn inspect(
     var checks: std.ArrayList(Check) = .empty;
     const directory = try Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
     defer directory.close(io);
-    const flow_root = try std.fs.path.join(arena, &.{ root, ".smithers", "flows" });
+    const flow_root = try std.fs.path.join(arena, &.{ root, flow_discovery.project_directory });
     try registryChecks(allocator, arena, io, directory, flow_root, &checks);
     const state = try std.fs.path.join(arena, &.{ root, ".flows" });
     const state_info: ?Io.Dir.Stat = directory.statFile(io, ".flows", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -153,7 +147,7 @@ fn registryChecks(
     flow_root: []const u8,
     checks: *std.ArrayList(Check),
 ) !void {
-    if (!try project_root.exists(directory, io, ".smithers/flows")) {
+    if (!try project_root.exists(directory, io, flow_discovery.project_directory)) {
         const detail = try std.fmt.allocPrint(arena, "no {s}; discovery finds nothing", .{flow_root});
         try checks.append(arena, .{ .name = "registry", .level = .warn, .detail = detail });
         return;
@@ -180,7 +174,7 @@ fn registryChecks(
     defer view.deinit();
     var count: usize = 0;
     for (view.entries()) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "system/")) count += 1;
+        if (!flow_discovery.isReserved(entry.name)) count += 1;
     }
     try checks.append(arena, .{
         .name = "registry",

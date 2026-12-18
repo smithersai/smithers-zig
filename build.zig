@@ -147,6 +147,7 @@ pub fn build(b: *std.Build) void {
             "test/disaster_recovery_cli.py",
             "test/doctor_cli.py",
             "test/evaluation_cli.py",
+            "test/flow_list_cli.py",
             "test/project_gc_cli.py",
             "test/serve_action_fact_watch_cli.py",
             "test/serve_cache_cli.py",
