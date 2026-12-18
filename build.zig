@@ -189,6 +189,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "smithers-codemode-trace-fuzz", .file = "test/fuzz/codemode_frames.zig", .filters = &.{"frame traces match"} },
         .{ .name = "smithers-codemode-byte-fuzz", .file = "test/fuzz/codemode_frames.zig", .filters = &.{"arbitrary Code Mode frames"} },
         .{ .name = "smithers-testing-assertions-fuzz", .file = "test/fuzz/testing_assertions.zig" },
+        .{ .name = "smithers-canonical-fuzz", .file = "test/fuzz/canonical.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{
