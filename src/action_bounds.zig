@@ -120,21 +120,27 @@ const Watchdog = struct {
     expired: bool = false,
 
     fn start(watchdog: *Watchdog, io: Io) void {
-        const now = Io.Clock.Timestamp.now(io, .awake);
+        watchdog.startAt(Io.Clock.Timestamp.now(io, .awake));
+        watchdog.started.set(io);
+    }
+
+    fn startAt(watchdog: *Watchdog, now: Io.Clock.Timestamp) void {
         if (watchdog.bounds.attempt_ms) |ms| watchdog.attempt = deadline(now, ms);
         if (watchdog.bounds.heartbeat_ms) |ms| watchdog.heartbeat = deadline(now, ms);
-        watchdog.started.set(io);
     }
 
     fn beat(watchdog: *Watchdog, io: Io) Io.Cancelable!void {
         try watchdog.lock.lock(io);
         defer watchdog.lock.unlock(io);
-        if (watchdog.expired) return;
-        const ms = watchdog.bounds.heartbeat_ms orelse return;
-        const now = Io.Clock.Timestamp.now(io, .awake);
-        if (watchdog.heartbeat.?.raw.nanoseconds < now.raw.nanoseconds) return;
+        if (watchdog.beatAt(Io.Clock.Timestamp.now(io, .awake))) watchdog.changed.signal(io);
+    }
+
+    fn beatAt(watchdog: *Watchdog, now: Io.Clock.Timestamp) bool {
+        if (watchdog.expired) return false;
+        const ms = watchdog.bounds.heartbeat_ms orelse return false;
+        if (watchdog.heartbeat.?.raw.nanoseconds < now.raw.nanoseconds) return false;
         watchdog.heartbeat = deadline(now, ms);
-        watchdog.changed.signal(io);
+        return true;
     }
 
     fn wait(watchdog: *Watchdog, io: Io) Io.Cancelable!Bound {
@@ -163,6 +169,25 @@ const Watchdog = struct {
         return .{ .at = watchdog.heartbeat.?, .bound = .heartbeat };
     }
 };
+
+test "heartbeats extend their deadline and preserve the whole attempt deadline" {
+    const testing = std.testing;
+    const origin: Io.Clock.Timestamp = .{ .raw = .zero, .clock = .awake };
+    var watchdog: Watchdog = .{ .bounds = .{ .attempt_ms = 260, .heartbeat_ms = 150 } };
+    watchdog.startAt(origin);
+    try testing.expectEqual(.heartbeat, watchdog.next().bound);
+    try testing.expectEqual(150, watchdog.next().at.raw.toMilliseconds());
+    for ([_]u64{ 40, 80, 120, 160 }) |pulse| {
+        try testing.expect(watchdog.beatAt(deadline(origin, pulse)));
+        try testing.expectEqual(@as(i64, @intCast(pulse + 150)), watchdog.heartbeat.?.raw.toMilliseconds());
+    }
+    try testing.expectEqual(.attempt, watchdog.next().bound);
+    try testing.expectEqual(260, watchdog.next().at.raw.toMilliseconds());
+    try testing.expect(!watchdog.beatAt(deadline(origin, 311)));
+    try testing.expectEqual(310, watchdog.heartbeat.?.raw.toMilliseconds());
+    watchdog.expired = true;
+    try testing.expect(!watchdog.beatAt(deadline(origin, 160)));
+}
 
 fn deadline(now: Io.Clock.Timestamp, ms: u64) Io.Clock.Timestamp {
     return .{ .clock = now.clock, .raw = now.raw.addDuration(.fromMilliseconds(@intCast(ms))) };

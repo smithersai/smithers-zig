@@ -9,6 +9,7 @@ const io = std.testing.io;
 const access: protocol.Access = .{ .principal = .{ .actor = .{ .id = "user-a", .kind = "user" }, .stamped_at = 0 } };
 const Fixture = struct {
     live_run: bool = false,
+    scan_delay_ms: u16 = 0,
     rows: [3]read.Entry = .{
         .{ .key = .{ .source = 1, .sequence = 0, .createdAt = 10, .runId = "one" }, .launched_by = .{ .id = "user-a", .kind = "user" } },
         .{ .key = .{ .source = 1, .sequence = 0, .createdAt = 11, .runId = "other" }, .launched_by = .{ .id = "user-a", .kind = "service" } },
@@ -25,8 +26,11 @@ const Fixture = struct {
         return null;
     }
 
-    fn scan(context: *const anyopaque, _: std.mem.Allocator, _: std.Io, query: read.Query) read.CatalogError!read.Page {
+    fn scan(context: *const anyopaque, _: std.mem.Allocator, caller_io: std.Io, query: read.Query) read.CatalogError!read.Page {
         const fixture: *const Fixture = @ptrCast(@alignCast(context));
+        if (fixture.scan_delay_ms != 0) {
+            try std.Io.sleep(caller_io, .fromMilliseconds(fixture.scan_delay_ms), .awake);
+        }
         const end: usize = if (fixture.live_run) 3 else 2;
         if (query.order == .newest) return .{ .entries = fixture.rows[end - 1 .. end], .has_more = end > 1 };
         for (fixture.rows[0..end], 0..) |*row, at| {
@@ -59,14 +63,21 @@ test "global control watch pages durable plans and runs with authority checked b
     var full = (try service.open(allocator, operator, .{ .follow = false })).stream;
     defer full.deinit();
     for ([_][]const u8{ "plan:fixture-plan", "one", "other", "two" }) |partition|
-        try std.testing.expectEqualStrings(partition, (try full.next(.none)).event.runId);
+        try std.testing.expectEqualStrings(partition, (try expectEvent(&full, .none, partition)).runId);
     try std.testing.expectEqual(.done, try full.next(.none));
 
     var scoped = (try service.open(allocator, access, .{ .follow = false })).stream;
     defer scoped.deinit();
-    try std.testing.expectEqualStrings("one", (try scoped.next(.none)).event.runId);
-    try std.testing.expectEqualStrings("two", (try scoped.next(.none)).event.runId);
+    try std.testing.expectEqualStrings("one", (try expectEvent(&scoped, .none, "one")).runId);
+    try std.testing.expectEqualStrings("two", (try expectEvent(&scoped, .none, "two")).runId);
     try std.testing.expectEqual(.done, try scoped.next(.none));
+}
+
+fn expectEvent(stream: *watch.Stream, timeout: std.Io.Timeout, expected: []const u8) !watch.Event {
+    const step = try stream.next(timeout);
+    if (step == .event) return step.event;
+    std.log.err("global Watch expected {s} and received {t}", .{ expected, step });
+    return error.ExpectedWatchEvent;
 }
 
 test "global control watch follows appended rows and new partitions without replaying a delivered row" {
@@ -77,15 +88,18 @@ test "global control watch follows appended rows and new partitions without repl
     const service: watch.Service = .{ .source = source, .catalog = fixture.catalog(), .page_size = 1, .global_interval_ms = 2 };
     var stream = (try service.open(allocator, access, .{})).stream;
     defer stream.deinit();
-    const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
+    const delivery: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    const idle: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
     _ = try source.emitDurableUnfenced(allocator, .{ .run_id = "one", .source_id = "fixture", .event_type = "first", .payload = .null });
-    try std.testing.expectEqualStrings("first", (try stream.next(wait)).event.kind);
-    try std.testing.expectEqual(.timeout, try stream.next(wait));
+    try std.testing.expectEqualStrings("first", (try expectEvent(&stream, delivery, "first event")).kind);
+    try std.testing.expectEqual(.timeout, try stream.next(idle));
     _ = try source.emitDurableUnfenced(allocator, .{ .run_id = "one", .source_id = "fixture", .event_type = "second", .payload = .null });
     _ = try source.emitDurableUnfenced(allocator, .{ .run_id = "two", .source_id = "fixture", .event_type = "new-run", .payload = .null });
     fixture.live_run = true;
-    const next = (try stream.next(wait)).event;
+    fixture.scan_delay_ms = 30;
+    const next = try expectEvent(&stream, delivery, "appended event");
     try std.testing.expectEqualStrings("second", next.kind);
-    try std.testing.expectEqualStrings("two", (try stream.next(wait)).event.runId);
-    try std.testing.expectEqual(.timeout, try stream.next(wait));
+    try std.testing.expectEqualStrings("two", (try expectEvent(&stream, delivery, "new partition")).runId);
+    fixture.scan_delay_ms = 0;
+    try std.testing.expectEqual(.timeout, try stream.next(idle));
 }
