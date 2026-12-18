@@ -2,6 +2,7 @@
 const std = @import("std");
 const canonical = @import("../canonical.zig");
 const text = @import("../text_decode.zig");
+const idna = @import("../url_idna.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
@@ -39,7 +40,7 @@ pub fn apps(allocator: Allocator, document: Json) Error![]App {
     } else {
         const sections = fields.get("sections") orelse return error.InvalidHomeDocument;
         if (sections != .array or sections.array.items.len > maximum_sections or
-            !optional(fields, "docs", docsUrl) or !optional(fields, "contributors", contributors)) return error.InvalidHomeDocument;
+            !(try optionalWith(allocator, fields, "docs", docsUrl)) or !optional(fields, "contributors", contributors)) return error.InvalidHomeDocument;
         var remaining: usize = maximum_blocks;
         for (sections.array.items) |section| {
             if (section != .object) return error.InvalidHomeDocument;
@@ -57,7 +58,7 @@ pub fn apps(allocator: Allocator, document: Json) Error![]App {
 fn appendApps(allocator: Allocator, result: *std.ArrayList(App), blocks: Json) Error!void {
     if (blocks != .array) return error.InvalidHomeDocument;
     for (blocks.array.items) |block| {
-        const kind = validBlock(block) orelse return error.InvalidHomeDocument;
+        const kind = (try validBlock(allocator, block)) orelse return error.InvalidHomeDocument;
         if (kind != .app) continue;
         try result.append(allocator, .{
             .flow = block.object.get("flow").?.string,
@@ -67,10 +68,10 @@ fn appendApps(allocator: Allocator, result: *std.ArrayList(App), blocks: Json) E
     }
 }
 
-pub fn flowView(value: Json) bool {
+pub fn flowView(allocator: Allocator, value: Json) Allocator.Error!bool {
     if (value != .array or value.array.items.len == 0 or value.array.items.len > maximum_blocks) return false;
     for (value.array.items) |block| {
-        switch (validBlock(block) orelse return false) {
+        switch ((try validBlock(allocator, block)) orelse return false) {
             .text, .links, .flows, .prompt, .stack, .app => {},
             else => return false,
         }
@@ -78,7 +79,7 @@ pub fn flowView(value: Json) bool {
     return true;
 }
 
-fn validBlock(block: Json) ?Kind {
+fn validBlock(allocator: Allocator, block: Json) Allocator.Error!?Kind {
     if (block != .object) return null;
     const fields = block.object;
     const raw = string(fields.get("type") orelse return null) orelse return null;
@@ -86,19 +87,19 @@ fn validBlock(block: Json) ?Kind {
     if (kind != .view and !optional(fields, "title", title)) return null;
     const valid = switch (kind) {
         .text => required(fields, "text", prose),
-        .links => array(fields.get("links"), 12, link),
+        .links => try arrayWith(allocator, fields.get("links"), 12, link),
         .flows, .stack, .issues, .runs => true,
         .prompt => optional(fields, "flow", flowName) and optional(fields, "placeholder", title),
         .app => fields.contains("title") and required(fields, "flow", flowName) and required(fields, "picture", picture),
         .markdown => required(fields, "path", repositoryPath),
         .view => required(fields, "flow", flowName),
         .hero => fields.contains("title") and optional(fields, "tagline", line) and optional(fields, "text", line) and
-            optional(fields, "install", line) and (!fields.contains("actions") or array(fields.get("actions"), 3, link)) and
-            optional(fields, "announcement", link),
+            optional(fields, "install", line) and (!fields.contains("actions") or try arrayWith(allocator, fields.get("actions"), 3, link)) and
+            try optionalWith(allocator, fields, "announcement", link),
         .code => required(fields, "code", code) and optional(fields, "file", title) and optional(fields, "language", language),
-        .cards => array(fields.get("cards"), 12, card) and optional(fields, "more", link),
+        .cards => try arrayWith(allocator, fields.get("cards"), 12, card) and try optionalWith(allocator, fields, "more", link),
         .stats => array(fields.get("stats"), 6, stat),
-        .releases => array(fields.get("releases"), 12, release) and optional(fields, "more", link),
+        .releases => try arrayWith(allocator, fields.get("releases"), 12, release) and try optionalWith(allocator, fields, "more", link),
         .action => fields.contains("title") and required(fields, "flow", flowName) and optional(fields, "key", actionKey),
     };
     return if (valid) kind else null;
@@ -116,6 +117,17 @@ fn array(raw: ?Json, maximum: usize, comptime check: fn (Json) bool) bool {
     const value = raw orelse return false;
     if (value != .array or value.array.items.len == 0 or value.array.items.len > maximum) return false;
     for (value.array.items) |item| if (!check(item)) return false;
+    return true;
+}
+
+fn optionalWith(allocator: Allocator, object: Object, name: []const u8, comptime check: fn (Allocator, Json) Allocator.Error!bool) Allocator.Error!bool {
+    return check(allocator, object.get(name) orelse return true);
+}
+
+fn arrayWith(allocator: Allocator, raw: ?Json, maximum: usize, comptime check: fn (Allocator, Json) Allocator.Error!bool) Allocator.Error!bool {
+    const value = raw orelse return false;
+    if (value != .array or value.array.items.len == 0 or value.array.items.len > maximum) return false;
+    for (value.array.items) |item| if (!(try check(allocator, item))) return false;
     return true;
 }
 
@@ -176,7 +188,7 @@ fn repositoryPath(value: Json) bool {
     return true;
 }
 
-fn url(value: Json) bool {
+fn url(allocator: Allocator, value: Json) Allocator.Error!bool {
     const address = bounded(value, 2048) orelse return false;
     const view = std.unicode.Wtf8View.init(address) catch return false;
     var iterator = view.iterator();
@@ -203,13 +215,15 @@ fn url(value: Json) bool {
     if (end == 0 or !port(server[end..])) return false;
     var decoded: [2048 * 3]u8 = undefined;
     const host = (std.Uri.Component{ .percent_encoded = server[0..end] }).toRaw(&decoded) catch return false;
-    const points = std.unicode.Utf8View.init(host) catch return false;
-    var cursor = points.iterator();
-    while (cursor.nextCodepoint()) |point| {
-        if (point <= 0x20 or point == 0x7f or (point < 128 and
-            std.mem.indexOfScalar(u8, "#%/:<>?@[\\]^|", @intCast(point)) != null)) return false;
+    const ascii = idna.toAscii(allocator, host) catch |err| switch (err) {
+        error.InvalidDomain => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer allocator.free(ascii);
+    for (ascii) |byte| {
+        if (byte <= 0x20 or byte == 0x7f or std.mem.indexOfScalar(u8, "#%/:<>?@[\\]^|", byte) != null) return false;
     }
-    return numericHost(host);
+    return ascii.len != 0 and numericHost(ascii);
 }
 
 // Special-scheme hosts ending in a number use the URL Standard's IPv4 grammar.
@@ -263,29 +277,32 @@ fn port(suffix: []const u8) bool {
     return true;
 }
 
-fn docsUrl(value: Json) bool {
+fn docsUrl(allocator: Allocator, value: Json) Allocator.Error!bool {
     const address = string(value) orelse return false;
-    return std.ascii.startsWithIgnoreCase(address, "https://") and std.mem.indexOfScalar(u8, address, '@') == null and url(value);
+    return std.ascii.startsWithIgnoreCase(address, "https://") and std.mem.indexOfScalar(u8, address, '@') == null and try url(allocator, value);
 }
 
-fn link(value: Json) bool {
-    return value == .object and required(value.object, "label", title) and required(value.object, "url", url);
+fn link(allocator: Allocator, value: Json) Allocator.Error!bool {
+    if (value != .object or !required(value.object, "label", title)) return false;
+    return url(allocator, value.object.get("url") orelse return false);
 }
 
-fn card(value: Json) bool {
+fn card(allocator: Allocator, value: Json) Allocator.Error!bool {
     if (value != .object) return false;
     const fields = value.object;
-    return required(fields, "title", title) and optional(fields, "text", line) and optional(fields, "label", title) and optional(fields, "url", url);
+    return required(fields, "title", title) and optional(fields, "text", line) and optional(fields, "label", title) and
+        try optionalWith(allocator, fields, "url", url);
 }
 
 fn stat(value: Json) bool {
     return value == .object and required(value.object, "value", title) and required(value.object, "label", title);
 }
 
-fn release(value: Json) bool {
+fn release(allocator: Allocator, value: Json) Allocator.Error!bool {
     if (value != .object) return false;
     const fields = value.object;
-    return required(fields, "name", title) and required(fields, "url", url) and required(fields, "date", isoDate) and optional(fields, "summary", line);
+    return required(fields, "name", title) and required(fields, "date", isoDate) and optional(fields, "summary", line) and
+        try url(allocator, fields.get("url") orelse return false);
 }
 
 fn isoDate(value: Json) bool {
@@ -357,11 +374,15 @@ test "home admission checks every block before returning apps in document order"
     const blocks = document.value.object.get("blocks").?.array.items;
     blocks[4].object.getPtr("path").?.* = .{ .string = "docs/../outside.md" };
     try std.testing.expectError(error.InvalidHomeDocument, apps(allocator, document.value));
-    try std.testing.expect(!url(.{ .string = "https://example.test%2fescape/" }));
-    try std.testing.expect(!url(.{ .string = "https://[::1]suffix/" }));
-    try std.testing.expect(!url(.{ .string = "https://127.0.0.256/" }));
-    try std.testing.expect(!url(.{ .string = "https://host.09/" }));
-    try std.testing.expect(url(.{ .string = "https://0377.1/" }));
-    try std.testing.expect(url(.{ .string = "https://127.0.0.1./" }));
+    try std.testing.expect(!(try url(allocator, .{ .string = "https://example.test%2fescape/" })));
+    try std.testing.expect(!(try url(allocator, .{ .string = "https://[::1]suffix/" })));
+    try std.testing.expect(!(try url(allocator, .{ .string = "https://127.0.0.256/" })));
+    try std.testing.expect(!(try url(allocator, .{ .string = "https://host.09/" })));
+    try std.testing.expect(try url(allocator, .{ .string = "https://0377.1/" }));
+    try std.testing.expect(try url(allocator, .{ .string = "https://127.0.0.1./" }));
     try std.testing.expect(!title(.{ .string = "Do not accept </a> tags" }));
+}
+
+test {
+    _ = idna;
 }

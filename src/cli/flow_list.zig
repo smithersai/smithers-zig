@@ -76,7 +76,7 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
     defer directory.close(init.io);
     const presentation = try Presentation.read(init.gpa, arena, init.io, directory, .native);
     if (!try project_root.exists(directory, init.io, flow_discovery.project_directory)) {
-        try render(output, options.json, &.{}, &.{}, presentation.apps);
+        try render(output, options.json, &.{}, &.{}, null, presentation.apps);
         return 0;
     }
     const path = try std.fs.path.join(arena, &.{ root, flow_discovery.project_directory });
@@ -104,8 +104,8 @@ fn renderView(arena: Allocator, io: Io, output: *Io.Writer, view: smithers.regis
         try charge(&size, row);
         try rows.append(arena, .{ .flowId = row.flowId, .description = row.description, .inputSchema = row.inputSchema });
     }
-    const presented = try presentation.present(arena, rows.items);
-    try render(output, json, presented, warnings, presentation.apps);
+    const presented = try presentation.present(arena, rows.items, max_entries - warnings.len);
+    try render(output, json, rows.items, warnings, presented, presentation.apps);
 }
 
 fn charge(size: *Io.Writer.Discarding, value: anytype) !void {
@@ -114,27 +114,45 @@ fn charge(size: *Io.Writer.Discarding, value: anytype) !void {
     if (size.fullCount() > max_bytes) return error.FlowListingResourceLimit;
 }
 
-fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const Warning, apps: []const App) !void {
-    const page = .{
-        ._tag = "flows",
-        .items = rows,
-        .warnings = if (warnings.len == 0) null else warnings,
-        .apps = if (apps.len == 0) null else apps,
-    };
-    if (rows.len + warnings.len + apps.len > max_entries) return error.FlowListingResourceLimit;
-    var buffer: [1024]u8 = undefined;
-    var size: Io.Writer.Discarding = .init(&buffer);
-    try std.json.Stringify.value(page, json_options, &size.writer);
-    if (size.fullCount() + 1 > max_bytes) return error.FlowListingResourceLimit;
+const Page = struct {
+    _tag: []const u8 = "flows",
+    items: []const Row,
+    warnings: ?[]const Warning,
+    apps: ?[]const App = null,
+
+    fn fits(page: Page) Io.Writer.Error!bool {
+        const warnings = if (page.warnings) |some| some.len else 0;
+        const apps = if (page.apps) |some| some.len else 0;
+        if (page.items.len + warnings + apps > max_entries) return false;
+        var buffer: [1024]u8 = undefined;
+        var size: Io.Writer.Discarding = .init(&buffer);
+        try std.json.Stringify.value(page, json_options, &size.writer);
+        return size.fullCount() < max_bytes;
+    }
+};
+
+fn render(output: *Io.Writer, json: bool, discovered: []const Row, warnings: []const Warning, featured: ?[]const Row, home_apps: []const App) !void {
+    var page: Page = .{ .items = discovered, .warnings = if (warnings.len == 0) null else warnings };
+    if (!(try page.fits())) return error.FlowListingResourceLimit;
+    if (featured) |items| {
+        const candidate: Page = .{ .items = items, .warnings = page.warnings };
+        if (try candidate.fits()) page = candidate;
+    }
+    if (home_apps.len != 0) {
+        const candidate: Page = .{ .items = page.items, .warnings = page.warnings, .apps = home_apps };
+        if (try candidate.fits()) page = candidate;
+    }
     if (json) {
         try std.json.Stringify.value(page, json_options, output);
         return output.writeByte('\n');
     }
+    const rows = page.items;
+    const apps = page.apps orelse &.{};
     if (rows.len == 0) try output.writeAll("No flows discovered under " ++ flow_discovery.project_directory ++ "/.\n");
     var width: usize = 0;
-    for (rows) |row| width = @max(width, try std.unicode.calcUtf16LeLen(row.flowId));
+    for (rows) |row| width = @max(width, operator.width(row.flowId));
     for (rows) |row| {
-        const length = try std.unicode.calcUtf16LeLen(row.flowId);
+        const length = operator.width(row.flowId);
         try output.writeAll(if (row.featured == true) "* " else "  ");
         try operator.oneLine(output, row.flowId);
         try output.splatByteAll(' ', width - length + 2);
@@ -149,9 +167,9 @@ fn render(output: *Io.Writer, json: bool, rows: []const Row, warnings: []const W
     if (apps.len == 0) return;
     try output.writeAll("apps:\n");
     width = 0;
-    for (apps) |app| width = @max(width, try std.unicode.calcWtf16LeLen(app.title));
+    for (apps) |app| width = @max(width, operator.width(app.title));
     for (apps) |app| {
-        const length = try std.unicode.calcWtf16LeLen(app.title);
+        const length = operator.width(app.title);
         try output.writeAll("  ");
         try operator.oneLine(output, app.title);
         try output.splatByteAll(' ', width - length + 2);

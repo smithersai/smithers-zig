@@ -11,6 +11,11 @@ fn generated(_: void, smith: *testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const input = smith.in orelse buffer[0..smith.slice(&buffer)];
     const bytes = input[0..@min(input.len, buffer.len)];
+    var replacement: std.ArrayList(u8) = .empty;
+    defer replacement.deinit(allocator);
+    const utf8 = try smithers.text_decode.replaceInvalidText(allocator, &replacement, bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(utf8));
+    if (std.unicode.utf8ValidateSlice(bytes)) try testing.expectEqualStrings(bytes, utf8);
     const parsed = smithers.targets.generated_json.parse(allocator, bytes) catch |err| switch (err) {
         error.CanonicalMalformed, error.CanonicalDocumentTooLarge, error.CanonicalDuplicateMember => return,
         error.OutOfMemory => return err,
@@ -80,8 +85,11 @@ test "generated projections admit bounded JSON and preserve projected fields" {
         "null",
         "{\"blocks\":[]}",
         "{\"blocks\":[{\"type\":\"app\",\"flow\":\"daily\",\"title\":\"Missing UTF-8 \xe2\x82 plus \\udfff\",\"picture\":\"schedule\"}]}",
+        "{\"blocks\":[{\"type\":\"app\",\"flow\":\"daily\",\"title\":\"Invalid leads \xc0\x80\xc1\xbf\xf5\x80\x80\x80\xf7\x80x\",\"picture\":\"schedule\"}]}",
         "{\"sections\":[{\"blocks\":[{\"type\":\"app\",\"flow\":\"a\",\"title\":\"A\",\"picture\":\"review\"}]},{\"blocks\":[{\"type\":\"app\",\"flow\":\"b\",\"title\":\"B\",\"picture\":\"wiki\"}]}]}",
         "{\"blocks\":[{\"type\":\"links\",\"links\":[{\"label\":\"Guide\",\"url\":\"https://[::1]:443/docs\"}]}]}",
+        "{\"blocks\":[{\"type\":\"links\",\"links\":[{\"label\":\"Guide\",\"url\":\"https://bücher.xn--fa-hia/\"}]}]}",
+        "{\"blocks\":[{\"type\":\"links\",\"links\":[{\"label\":\"Guide\",\"url\":\"https://a\u{200d}b/\"}]}]}",
         "{\"summary\":\"Factory\",\"flows\":[{\"id\":\"daily\",\"description\":\"Daily\",\"summary\":\"\\ud800\",\"featured\":true,\"kind\":\"mdx\",\"path\":\"daily\",\"model\":null,\"modelInvocable\":true,\"capabilities\":[]}],\"on\":[],\"github\":{\"mirror\":\"none\",\"issues\":\"none\",\"changes\":\"none\"}}",
     } });
 }

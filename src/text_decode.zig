@@ -7,7 +7,7 @@ pub fn replaceInvalidText(allocator: std.mem.Allocator, output: *std.ArrayList(u
     var rest = input;
     while (rest.len != 0) {
         const lead = rest[0];
-        const width = std.unicode.utf8ByteSequenceLength(lead) catch {
+        const width = sequenceWidth(lead) orelse {
             try output.appendSlice(allocator, "\xef\xbf\xbd");
             rest = rest[1..];
             continue;
@@ -19,6 +19,16 @@ pub fn replaceInvalidText(allocator: std.mem.Allocator, output: *std.ArrayList(u
         rest = rest[count..];
     }
     return output.items;
+}
+
+fn sequenceWidth(lead: u8) ?usize {
+    return switch (lead) {
+        0x00...0x7f => 1,
+        0xc2...0xdf => 2,
+        0xe0...0xef => 3,
+        0xf0...0xf4 => 4,
+        else => null,
+    };
 }
 
 fn validContinuation(lead: u8, next: u8, at: usize) bool {
@@ -45,7 +55,7 @@ pub fn stripIncompleteUtf8Tail(text: []const u8) []const u8 {
         cursor -= 1;
         const first = text[cursor];
         if (first >= 0x80 and first <= 0xbf) continue;
-        const width = std.unicode.utf8ByteSequenceLength(first) catch return text;
+        const width = sequenceWidth(first) orelse return text;
         const tail = text[cursor..];
         if (tail.len >= width) return text;
         for (tail[1..], 1..) |byte, i| if (!validContinuation(first, byte, i)) return text;

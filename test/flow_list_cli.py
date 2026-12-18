@@ -106,8 +106,33 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     assert "\\ud83d" in legacy and "\\udfff" in legacy, legacy
     human = run(working, "ls").stdout
     assert "Legac�y �" in human and "Fir�st � and 🔧" in human, human
+    for malformed in (b"\xc0\x80", b"\xc1\xbf", b"\xf5\x80\x80\x80", b"\xf6\x80\x81", b"\xf7\x80"):
+        broken = json.dumps({"blocks": [{"type": "app", **review_app, "title": "BROKEN"}]}).encode()
+        home_path.write_bytes(broken.replace(b"BROKEN", malformed))
+        admitted = json.loads(run(working, "ls", "--json").stdout)
+        assert admitted["apps"][0]["title"] == "�" * len(malformed), admitted
     factory["flows"][0]["summary"] = "Review first"
     factory_path.write_text(json.dumps(factory))
+
+    terminal_title = "A\u202e\x9b\\\t"
+    escaped_title = "A\\u202e\\x9b\\\\\\x09"
+    home_path.write_text(json.dumps({"blocks": [
+        {"type": "app", **review_app, "title": terminal_title}, {"type": "app", **issue_app, "title": "B"},
+    ]}))
+    terminal = run(working, "ls").stdout.split("apps:\n", 1)[1].splitlines()
+    assert terminal == [f"  {escaped_title}  review", "  B" + " " * (len(escaped_title) + 1) + "issues.prepare"], terminal
+
+    # Relative paths and valid international hosts still admit the whole home.
+    for address, admitted in (
+        ("https://bücher.example/", True), ("https://１２７.０.０.１/", True),
+        ("https://１２７.０.０.２５６/", False), ("https://a／b/", False),
+        ("https://a\u200db/", False), ("https://%C2%AD/", False), ("https://xn--8i7caa/", False),
+    ):
+        home_path.write_text(json.dumps({"blocks": [
+            {"type": "app", **review_app}, {"type": "links", "links": [{"label": "Docs", "url": address}]},
+        ]}))
+        listing = json.loads(run(working, "ls", "--json").stdout)
+        assert ("apps" in listing) == admitted, (address, listing)
 
     # Any invalid generated block makes the home absent, without hiding flows.
     home["sections"][1]["blocks"][2]["releases"][0]["date"] = "2025-02-29"
@@ -126,7 +151,14 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     with home_path.open("ab") as oversized:
         oversized.truncate(16 * 1024 * 1024 + 1)
     assert "apps" not in json.loads(run(working, "ls", "--json").stdout)
+    home_path.write_text(json.dumps({"blocks": [{"type": "app", **review_app}] * 50_001}, separators=(",", ":")))
+    overflow = json.loads(run(working, "ls", "--json").stdout)
+    assert overflow["items"] == presented["items"] and "apps" not in overflow, overflow
     home_path.write_text(small_home)
+
+    oversized_factory = json.dumps(factory).encode().replace(b"Review first", b"\xff" * (6 * 1024 * 1024), 1)
+    factory_path.write_bytes(oversized_factory)
+    assert json.loads(run(working, "ls", "--json").stdout) == {**discovered, "apps": [review_app]}
 
     # Reject malformed factory policy without discarding the independently admitted apps.
     factory["github"]["changes"] = "land"

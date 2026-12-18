@@ -30,12 +30,12 @@ pub fn read(allocator: Allocator, document: Json) (Allocator.Error || error{Inva
     const result = try allocator.alloc(Entry, flows.array.items.len);
     errdefer allocator.free(result);
     for (flows.array.items, result) |value, *entry| {
-        entry.* = parseEntry(value) orelse return error.InvalidFactoryProjection;
+        entry.* = (try parseEntry(allocator, value)) orelse return error.InvalidFactoryProjection;
     }
     return result;
 }
 
-fn parseEntry(value: Json) ?Entry {
+fn parseEntry(allocator: Allocator, value: Json) Allocator.Error!?Entry {
     if (value != .object) return null;
     const fields = value.object;
     const id = string(get(fields, "id")) orelse return null;
@@ -45,9 +45,10 @@ fn parseEntry(value: Json) ?Entry {
     if (id.len == 0 or (summary != .null and summary != .string) or featured != .bool or
         get(fields, "description") != .string or !oneOf(get(fields, "kind"), &.{ "ts", "mdx", "skill" }) or
         !nonempty(get(fields, "path")) or !array(get(fields, "capabilities"), isString) or
-        !optional(fields, "flows", strings) or !optional(fields, "view", home.flowView) or
+        !optional(fields, "flows", strings) or
         get(fields, "modelInvocable") != .bool) return null;
     if (model != .null and model != .string and (model != .array or model.array.items.len == 0 or !strings(model))) return null;
+    if (fields.get("view")) |view| if (!(try home.flowView(allocator, view))) return null;
     return .{ .id = id, .summary = if (summary == .null) null else summary.string, .featured = featured.bool };
 }
 

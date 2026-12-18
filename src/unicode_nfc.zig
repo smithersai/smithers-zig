@@ -134,7 +134,7 @@ fn composePair(left: u21, right: u21) ?u21 {
     return ucd.compositions[index].point;
 }
 
-fn combiningClass(character: u21) u8 {
+pub fn combiningClass(character: u21) u8 {
     const index = std.sort.binarySearch(ucd.Class, &ucd.classes, character, compareClass) orelse return 0;
     return ucd.classes[index].value;
 }

@@ -70,8 +70,8 @@ pub const Presentation = struct {
         return result;
     }
 
-    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row) ![]const Row {
-        const catalog = presentation.catalog orelse return rows;
+    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row, max_rows: usize) !?[]const Row {
+        const catalog = presentation.catalog orelse return null;
         var by_id: std.StringHashMapUnmanaged(factory.Entry) = .empty;
         defer by_id.deinit(arena);
         for (catalog) |entry| try by_id.put(arena, entry.id, entry);
@@ -81,18 +81,20 @@ pub const Presentation = struct {
         var featured: std.StringHashMapUnmanaged(void) = .empty;
         defer featured.deinit(arena);
         var result: std.ArrayList(Row) = .empty;
-        errdefer result.deinit(arena);
+        defer result.deinit(arena);
         for (catalog) |entry| {
             if (!entry.featured) continue;
             const row = listed.get(entry.id) orelse continue;
+            if (result.items.len == max_rows) return null;
             try result.append(arena, row);
             try featured.put(arena, entry.id, {});
         }
         for (rows) |row| {
             if (featured.contains(row.flowId)) continue;
+            if (result.items.len == max_rows) return null;
             try result.append(arena, decorate(row, by_id.get(row.flowId)));
         }
-        return result.toOwnedSlice(arena);
+        return @as([]const Row, try result.toOwnedSlice(arena));
     }
 };
 

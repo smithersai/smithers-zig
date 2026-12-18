@@ -4,6 +4,7 @@ pub const app_state = @import("app_state.zig");
 pub const artifacts = @import("artifacts.zig");
 pub const attempt_store = @import("attempt_store.zig");
 pub const canonical = @import("canonical.zig");
+pub const text_decode = @import("text_decode.zig");
 pub const claimed_runtime = @import("claimed_runtime.zig");
 pub const bounded_json = @import("bounded_json.zig");
 pub const build = @import("build.zig");
