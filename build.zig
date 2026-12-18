@@ -305,7 +305,8 @@ fn addLeanVerification(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     partitions.addFileArg(b.path("verify/lean/PartitionLocks.lean"));
     const canonical_vectors = b.addSystemCommand(&.{"python3"});
     canonical_vectors.addFileArg(b.path("verify/lean/canonical/run.py"));
-    canonical_vectors.addArg(lean);
+    canonical_vectors.addFileArg(b.findProgramLazy(.{ .names = &.{lean} }));
+    canonical_vectors.addFileInput(b.path("verify/lean/lean-toolchain"));
     canonical_vectors.addFileArg(b.path("verify/lean/canonical/Vectors.lean"));
     for ([_][]const u8{
         "verify/lean/canonical/CanonicalSpec/Basic.lean",

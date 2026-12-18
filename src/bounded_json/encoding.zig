@@ -4,14 +4,10 @@ const std = @import("std");
 pub fn exceedsUtf16(text: []const u8, maximum: usize) bool {
     if (text.len <= maximum) return false;
     if (text.len > maximum *| 3) return true;
-    const view = std.unicode.Utf8View.init(text) catch return false;
-    var it = view.iterator();
-    var units: usize = 0;
-    while (it.nextCodepoint()) |cp| {
-        units += if (cp > 0xffff) @as(usize, 2) else 1;
-        if (units > maximum) return true;
-    }
-    return false;
+    // A lone surrogate counts as one UTF-16 unit even when the later
+    // well-formedness check will refuse it.
+    const units = std.unicode.calcWtf16LeLen(text) catch return false;
+    return units > maximum;
 }
 
 /// Bytes emitted by RFC 8785 JSON for a string, including quotes and escapes.

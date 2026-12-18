@@ -81,7 +81,8 @@ private def strict (limits : StrictLimits) : Json :=
 private def texts : List Text :=
   [[], ascii "abc", ascii "0", ascii "10", ascii "__proto__", ascii "constructor", ascii "prototype",
     [0, 8, 9, 10, 12, 13, 31, 34, 92], [0x7f, 0x80, 0x7ff, 0x800, 0xffff],
-    [0xd83d, 0xde3a], [0xe000], [0xd83d], [0xde3a], [0xd83d, 0x61, 0xde3a]]
+    [0xd83d, 0xde3a], [0xe000], [0xd83d], [0xde3a], [0xd83d, 0x61, 0xde3a],
+    [0x61, 0x61, 0x61, 0x61, 0xd83d]]
 
 /-- The model takes objects in own-key order. Numeric property indices
 precede names even when the author inserted them later. -/
@@ -93,6 +94,7 @@ private def propertyIndex (key : Text) : Bool :=
 private def values : List Value :=
   let numbers : List Number :=
     [.int 0, .int 1, .int (-17), .int 9007199254740991, .int (-9007199254740991),
+      .int 100000000000000000000, .int (-100000000000000000000),
       .negZero, .nan, .posInf, .negInf]
   let leaves : List Value := [.null, .bool false, .bool true] ++ numbers.map .num ++ texts.map .str
   let arrays : List Value := leaves.map fun leaf => .arr (.cons leaf (.cons .null .nil))
@@ -100,16 +102,23 @@ private def values : List Value :=
     let z := Value.arr (.cons leaf .nil)
     if propertyIndex key then .obj (.cons key leaf (.cons (ascii "z") z .nil))
     else .obj (.cons (ascii "z") z (.cons key leaf .nil))
-  leaves ++ [.arr .nil, .obj .nil] ++ arrays ++ records
+  let nested := Value.obj (.cons (ascii "child")
+    (.obj (.cons (ascii "a") .null (.cons (ascii "b") .null .nil)))
+    (.cons (ascii "tail") .null .nil))
+  let extras : List Value :=
+    [.obj (.cons [0xe000] .null (.cons [0xd83d, 0xde3a] .null .nil)),
+      .obj (.cons [0xd83d] .null (.cons [0xde3a] .null .nil)),
+      nested, .arr (.cons nested .nil)]
+  leaves ++ [.arr .nil, .obj .nil] ++ arrays ++ records ++ extras
 
 private def ordinaryLimits : List Limits :=
   let wide : Limits :=
     { maxBytes := none, maxDepth := 20, maxMembers := 20, maxTotalMembers := none,
       maxNodes := 30, maxStringBytes := none, maxKeyBytes := none }
-  [wide, { wide with maxBytes := some 14 }, { wide with maxDepth := 1 },
-    { wide with maxMembers := 1, maxTotalMembers := some 2 },
+  [wide, { wide with maxBytes := some 14 }, { wide with maxBytes := some 10 }, { wide with maxDepth := 1 },
+    { wide with maxMembers := 1 }, { wide with maxTotalMembers := some 2 },
     { wide with maxStringBytes := some 4, maxKeyBytes := some 3 },
-    { wide with maxNodes := 3 }]
+    { wide with maxNodes := 3 }, { wide with maxNodes := 2 }]
 
 private def strictLimits : List StrictLimits :=
   let wide : StrictLimits := ⟨4096, 10, 20, 30, 64, 64⟩

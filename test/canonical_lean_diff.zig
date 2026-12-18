@@ -23,12 +23,14 @@ fn readText(arena: Allocator, input: Json) ![]u8 {
     return std.unicode.wtf16LeToWtf8Alloc(arena, codes);
 }
 
-fn readValue(arena: Allocator, input: Json) !Json {
+const Order = enum { insertion, enumeration };
+
+fn readValue(arena: Allocator, input: Json, order: Order) !Json {
     return switch (input) {
         .null, .bool => input,
         .array => |array| blk: {
             var items = try std.json.Array.initCapacity(arena, array.items.len);
-            for (array.items) |value| items.appendAssumeCapacity(try readValue(arena, value));
+            for (array.items) |value| items.appendAssumeCapacity(try readValue(arena, value, order));
             break :blk .{ .array = items };
         },
         .object => |object| blk: {
@@ -41,22 +43,57 @@ fn readValue(arena: Allocator, input: Json) !Json {
                     .{ "-inf", -std.math.inf(f64) },
                 });
                 if (special.get(text)) |value| break :blk .{ .float = value };
-                break :blk .{ .integer = try std.fmt.parseInt(i64, text, 10) };
+                const integer = std.fmt.parseInt(i64, text, 10) catch |err| switch (err) {
+                    error.Overflow => break :blk .{ .float = try std.fmt.parseFloat(f64, text) },
+                    else => |cause| return cause,
+                };
+                break :blk .{ .integer = integer };
             }
             if (object.get("s")) |text| break :blk .{ .string = try readText(arena, text) };
             const entries = object.get("o") orelse return error.InvalidLeanVector;
             var fields: std.json.ObjectMap = .empty;
-            for (entries.array.items) |entry| {
+            const members = entries.array.items;
+            const keys = try arena.alloc([]const u8, members.len);
+            var indices: usize = 0;
+            for (members, keys) |entry, *key| {
                 const items = entry.array.items;
                 if (items.len != 2) return error.InvalidLeanVector;
-                const name = try readText(arena, items[0]);
+                key.* = try readText(arena, items[0]);
+                if (isIndex(key.*)) indices += 1;
+            }
+            // Lean receives JS own-key order. Insert numeric keys after the
+            // other names and in reverse order to exercise Zig's reordering.
+            for (0..members.len) |offset| {
+                const position = if (order == .enumeration) offset else if (offset < members.len - indices)
+                    offset + indices
+                else
+                    members.len - 1 - offset;
+                const name = keys[position];
                 if (fields.contains(name)) return error.InvalidLeanVector;
-                try fields.put(arena, name, try readValue(arena, items[1]));
+                try fields.put(arena, name, try readValue(arena, members[position].array.items[1], order));
             }
             break :blk .{ .object = fields };
         },
         else => error.InvalidLeanVector,
     };
+}
+
+fn isIndex(key: []const u8) bool {
+    if (key.len == 0 or key.len > 10 or (key.len > 1 and key[0] == '0')) return false;
+    for (key) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const number = std.fmt.parseUnsigned(u32, key, 10) catch return false;
+    return number != std.math.maxInt(u32);
+}
+
+fn expectCopy(allocator: Allocator, expected: Json, actual: Json, bytes: usize) !void {
+    var left: std.Io.Writer.Allocating = .init(allocator);
+    defer left.deinit();
+    var right: std.Io.Writer.Allocating = .init(allocator);
+    defer right.deinit();
+    try bounded.writeAdmitted(&left.writer, expected);
+    try bounded.writeAdmitted(&right.writer, actual);
+    try testing.expectEqual(bytes, right.written().len);
+    try testing.expectEqualStrings(left.written(), right.written());
 }
 
 fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
@@ -66,7 +103,7 @@ fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
         try testing.expectEqual(expected, bounded.encodedStringBytes(text, vector.maximum orelse std.math.maxInt(usize)));
         return;
     }
-    const value = try readValue(temporary, vector.value);
+    const value = try readValue(temporary, vector.value, .insertion);
     const expected = vector.expected.object;
     if (vector.kind == .canonical) {
         const options: canonical.Options = .{ .lone_surrogates = if (vector.flag) .escape else .reject };
@@ -101,7 +138,10 @@ fn verifyVector(owner: Allocator, temporary: Allocator, vector: Vector) !void {
         try testing.expectEqualStrings(try readText(temporary, expected.get("path").?), result.refused.path);
     } else {
         try testing.expect(result == .ok);
-        if (expected.get("bytes")) |bytes| try testing.expectEqual(@as(usize, @intCast(bytes.integer)), result.ok.bytes);
+        const bytes = expected.get("bytes") orelse return error.InvalidLeanVector;
+        try testing.expectEqual(@as(usize, @intCast(bytes.integer)), result.ok.bytes);
+        const original = try readValue(temporary, vector.value, .enumeration);
+        try expectCopy(temporary, original, result.ok.value, result.ok.bytes);
     }
 }
 
@@ -121,6 +161,6 @@ test "Zig canonical JSON and both bounded walkers conform to the audited Lean mo
         };
         count[@backingInt(vector.kind)] += 1;
     }
-    const trees = 418;
-    try testing.expectEqual([4]usize{ trees * 2, trees * 12, trees * 12, 14 * 7 }, count);
+    const trees = 499;
+    try testing.expectEqual([4]usize{ trees * 2, trees * 18, trees * 12, 15 * 7 }, count);
 }
