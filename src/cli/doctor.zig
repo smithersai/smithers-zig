@@ -70,7 +70,11 @@ pub fn run(init: std.process.Init, output: *Io.Writer, args: []const []const u8,
     const selected = try project_root.find(arena, init.io, options.root);
     const root = try Io.Dir.cwd().realPathFileAlloc(init.io, selected, arena);
     if (!std.unicode.utf8ValidateSlice(root)) return error.InvalidProjectPath;
-    const report = try inspect(init.gpa, arena, init.io, init.environ_map, root, options.library);
+    const remote = init.environ_map.get("SMITHERS_REMOTE") orelse "";
+    const report = if (remote.len == 0)
+        try inspect(init.gpa, arena, init.io, init.environ_map, root, options.library)
+    else
+        Report{ .root = root, .checks = &.{.{ .name = "remote", .level = .fail, .detail = "Remote diagnosis is unavailable in the installed native CLI." }} };
     if (options.json) {
         try std.json.Stringify.value(report, .{}, output);
         try output.writeByte('\n');
@@ -110,15 +114,23 @@ fn inspect(
     const flow_root = try std.fs.path.join(arena, &.{ root, ".smithers", "flows" });
     try registryChecks(allocator, arena, io, directory, flow_root, &checks);
     const state = try std.fs.path.join(arena, &.{ root, ".flows" });
-    const state_exists = try project_root.exists(directory, io, ".flows");
+    const state_info: ?Io.Dir.Stat = directory.statFile(io, ".flows", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |cause| return cause,
+    };
+    const state_ready = if (state_info) |info| info.kind == .directory else false;
     try checks.append(arena, .{
         .name = "state",
-        .level = .ok,
-        .detail = if (state_exists) state else try std.fmt.allocPrint(arena, "{s} (not created yet)", .{state}),
+        .level = if (state_info != null and !state_ready) .fail else .ok,
+        .detail = if (state_ready) state else try std.fmt.allocPrint(arena, "{s} ({s})", .{
+            state, if (state_info == null) "not created yet" else "expected a directory",
+        }),
     });
-    for ([_][]const u8{ "control.db", "engine.db" }) |file| {
-        const path = try std.fs.path.join(arena, &.{ state, file });
-        try checks.append(arena, try databaseCheck(allocator, arena, io, path, library, .migrations));
+    if (state_info == null or state_ready) {
+        for ([_][]const u8{ "control.db", "engine.db" }) |file| {
+            const path = try std.fs.path.join(arena, &.{ state, file });
+            try checks.append(arena, try databaseCheck(allocator, arena, io, path, library, .migrations));
+        }
     }
     try checks.append(arena, .{ .name = "zig", .level = .ok, .detail = builtin.zig_version_string });
     try checks.append(arena, try jujutsu(arena, io, environment));
@@ -129,7 +141,7 @@ fn inspect(
     } else if (backend.len != 0 and !std.mem.eql(u8, backend, "sqlite")) {
         try checks.append(arena, .{ .name = "backend", .level = .fail, .detail = "unsupported_database: choose sqlite or postgres. PostgreSQL requires SMITHERS_POSTGRES_URL or DATABASE_URL. See https://smithers.sh/migration/1.0#databases." });
     }
-    try legacyChecks(allocator, arena, io, directory, root, state_exists, library, &checks);
+    try legacyChecks(allocator, arena, io, directory, root, state_ready, library, &checks);
     return .{ .root = root, .checks = checks.items };
 }
 
@@ -166,7 +178,10 @@ fn registryChecks(
     defer discovery.deinit();
     var view = try discovery.registry.view();
     defer view.deinit();
-    const count = view.entries().len;
+    var count: usize = 0;
+    for (view.entries()) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "system/")) count += 1;
+    }
     try checks.append(arena, .{
         .name = "registry",
         .level = if (count == 0) .warn else .ok,
@@ -228,7 +243,7 @@ fn probeDatabase(
         errdefer connection.close() catch |err| std.log.warn("doctor SQLite close failed: {t}", .{err});
         const client = connection.service();
         const table = if (kind == .migrations) smithers.migrations.table else "_smithers_runs";
-        const present = try querySummary(allocator, io, client, "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1), NULL", &.{.{ .text = table }});
+        const present = try querySummary(allocator, io, client, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1), NULL", &.{.{ .text = table }});
         if (present.count != 0 and present.count != 1) return error.Schema;
         const summary = if (present.count == 0)
             null
@@ -288,6 +303,11 @@ fn legacyChecks(
     library: ?[]const u8,
     checks: *std.ArrayList(Check),
 ) !void {
+    const markers = [_][]const u8{ "smithers.db-wal", "smithers.db-shm" };
+    var observed: [markers.len]bool = @splat(false);
+    if (!has_state) {
+        for (markers, &observed) |marker, *present| present.* = try project_root.exists(directory, io, marker);
+    }
     if (!has_state and try project_root.exists(directory, io, ".smithers") and !try currentState(directory, io)) {
         const dot = try std.fs.path.join(arena, &.{ root, ".smithers" });
         try checks.append(arena, .{ .name = "smithers 0.x", .level = .warn, .detail = try std.fmt.allocPrint(arena, "Found Smithers 0.x state at {s}", .{dot}) });
@@ -296,9 +316,8 @@ fn legacyChecks(
         const file = try std.fs.path.join(arena, &.{ root, "smithers.db" });
         try checks.append(arena, try databaseCheck(allocator, arena, io, file, library, .legacy));
     }
-    if (has_state) return;
-    for ([_][]const u8{ "smithers.db-wal", "smithers.db-shm" }) |marker| {
-        if (!try project_root.exists(directory, io, marker)) continue;
+    for (markers, observed) |marker, present| {
+        if (!present) continue;
         const path = try std.fs.path.join(arena, &.{ root, marker });
         try checks.append(arena, .{ .name = "smithers 0.x", .level = .warn, .detail = try std.fmt.allocPrint(arena, "Found Smithers 0.x state at {s}", .{path}) });
     }
@@ -341,28 +360,32 @@ fn currentState(root: Io.Dir, io: Io) !bool {
 
 fn jujutsu(arena: Allocator, io: Io, environment: *const std.process.Environ.Map) !Check {
     if (environment.get("SMITHERS_JJ_PATH")) |override| {
-        if (std.fs.path.isAbsolute(override)) {
-            if (try fileExists(io, override)) {
-                if (try canExecute(io, override)) return .{ .name = "jj", .level = .ok, .detail = override };
-                return .{ .name = "jj", .level = .warn, .detail = "SMITHERS_JJ_PATH names a non-executable file" };
+        if (override.len != 0 and std.unicode.utf8ValidateSlice(override)) {
+            const path = if (std.fs.path.isAbsolute(override)) override else blk: {
+                const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+                break :blk try std.fs.path.resolve(arena, &.{ cwd, override });
+            };
+            if (try fileKind(io, path)) |kind| {
+                if (kind == .file and try canExecute(io, path)) return .{ .name = "jj", .level = .ok, .detail = path };
+                return .{ .name = "jj", .level = .warn, .detail = "SMITHERS_JJ_PATH does not name an executable file" };
             }
         }
     }
     var search = std.mem.splitScalar(u8, environment.get("PATH") orelse "", std.fs.path.delimiter);
     while (search.next()) |directory| {
-        if (!std.fs.path.isAbsolute(directory)) continue;
+        if (!std.fs.path.isAbsolute(directory) or !std.unicode.utf8ValidateSlice(directory)) continue;
         const path = try std.fs.path.join(arena, &.{ directory, "jj" });
-        if (try fileExists(io, path) and try canExecute(io, path)) return .{ .name = "jj", .level = .ok, .detail = path };
+        if (try fileKind(io, path) == .file and try canExecute(io, path)) return .{ .name = "jj", .level = .ok, .detail = path };
     }
     return .{ .name = "jj", .level = .warn, .detail = "No executable jj found on the absolute host PATH" };
 }
 
-fn fileExists(io: Io, path: []const u8) Io.Cancelable!bool {
+fn fileKind(io: Io, path: []const u8) Io.Cancelable!?Io.File.Kind {
     const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return false,
+        else => return null,
     };
-    return info.kind == .file;
+    return info.kind;
 }
 
 fn canExecute(io: Io, path: []const u8) Io.Cancelable!bool {
