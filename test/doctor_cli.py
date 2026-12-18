@@ -92,8 +92,41 @@ def main() -> None:
             database.executescript("CREATE TABLE _smithers_runs (status TEXT); INSERT INTO _smithers_runs VALUES ('waiting');")
         assert sorted(path.name for path in wal_root.iterdir()) == ["smithers.db"]
         wal_bytes = wal.read_bytes()
-        run(wal_root, environment, legacy_count=1)
+        first_wal = run(wal_root, environment, legacy_count=1)["smithers 0.x"]
+        if "non-terminal runs" in first_wal["detail"]:
+            assert "1 non-terminal runs" in first_wal["detail"], first_wal
+        else:
+            # Apple's system SQLite can refuse a read-only WAL database
+            # without sidecars. The live fixture below requires real counts.
+            assert sys.platform == "darwin" and LIBRARY == "/usr/lib/libsqlite3.dylib", first_wal
+            assert "while reading the catalog: DatabaseIo (SQLite code 14)" in first_wal["detail"], first_wal
+        second_wal = run(wal_root, environment, legacy_count=1)["smithers 0.x"]
+        assert second_wal == first_wal, second_wal
         assert wal.read_bytes() == wal_bytes
+
+        live_wal_root = fixture / "live-legacy-wal"
+        live_wal_root.mkdir()
+        live_wal = live_wal_root / "smithers.db"
+        with closing(sqlite3.connect(live_wal)) as database:
+            assert database.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            database.execute("PRAGMA wal_autocheckpoint=0")
+            database.executescript("CREATE TABLE _smithers_runs (status TEXT); INSERT INTO _smithers_runs VALUES ('waiting');")
+            assert (live_wal_root / "smithers.db-wal").stat().st_size > 0
+            database.execute("INSERT INTO _smithers_runs VALUES ('running');")
+            pending = run(live_wal_root, environment, legacy_count=1)["smithers 0.x"]
+            assert "1 non-terminal runs" in pending["detail"], pending
+            database.commit()
+            committed = run(live_wal_root, environment, legacy_count=1)["smithers 0.x"]
+            assert "2 non-terminal runs" in committed["detail"], committed
+
+        orphan_root = fixture / "legacy-orphans"
+        orphan_root.mkdir()
+        orphan_wal = orphan_root / "smithers.db-wal"
+        orphan_wal.write_text("orphaned fixture")
+        orphan = run(orphan_root, environment, legacy_count=1)["smithers 0.x"]
+        assert orphan["detail"].endswith(str(orphan_wal)), orphan
+        (orphan_root / "smithers.db-shm").write_text("orphaned fixture")
+        run(orphan_root, environment, legacy_count=2)
 
         flow = root / ".smithers" / "flows" / "fixture"
         flow.mkdir(parents=True)

@@ -103,9 +103,13 @@ pub const Connection = struct {
     }
 
     /// Inspect the last failure on a handle held exclusively by its caller.
+    pub fn extendedResultCode(connection: *const Connection) c_int {
+        return connection.api.sqlite3_extended_errcode(connection.handle);
+    }
+
     pub fn fileLockIoFailed(connection: *const Connection) bool {
         const sqlite_ioerr_lock = 3850;
-        return connection.api.sqlite3_extended_errcode(connection.handle) == sqlite_ioerr_lock;
+        return connection.extendedResultCode() == sqlite_ioerr_lock;
     }
 
     pub fn close(connection: *Connection) database.DatabaseError!void {

@@ -199,15 +199,37 @@ fn registryFailure(arena: Allocator, checks: *std.ArrayList(Check), err: anyerro
 }
 
 const DatabaseKind = enum { migrations, legacy };
+const Probe = struct {
+    stage: enum {
+        opening,
+        catalog,
+        counting,
+        closing,
+
+        fn label(stage: @This()) []const u8 {
+            return switch (stage) {
+                .opening => "opening the database",
+                .catalog => "reading the catalog",
+                .counting => "querying counts",
+                .closing => "closing the database",
+            };
+        }
+    } = .opening,
+    sqlite_code: c_int = 0,
+};
 
 fn databaseCheck(allocator: Allocator, arena: Allocator, io: Io, path: []const u8, library_path: ?[]const u8, kind: DatabaseKind) !Check {
     const name = if (kind == .legacy) "smithers 0.x" else try std.fmt.allocPrint(arena, "database {s}", .{path});
-    return probeDatabase(allocator, arena, io, name, path, library_path, kind) catch |err| switch (err) {
+    var probe: Probe = .{};
+    return probeDatabase(allocator, arena, io, name, path, library_path, kind, &probe) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |cause| cause,
         else => .{
             .name = name,
             .level = if (kind == .legacy) .warn else .fail,
-            .detail = try std.fmt.allocPrint(arena, "Cannot inspect {s}: {t}", .{ path, err }),
+            .detail = if (probe.sqlite_code != 0)
+                try std.fmt.allocPrint(arena, "Cannot inspect {s} while {s}: {t} (SQLite code {d})", .{ path, probe.stage.label(), err, probe.sqlite_code })
+            else
+                try std.fmt.allocPrint(arena, "Cannot inspect {s} while {s}: {t}", .{ path, probe.stage.label(), err }),
         },
     };
 }
@@ -220,6 +242,7 @@ fn probeDatabase(
     path: []const u8,
     library_path: ?[]const u8,
     kind: DatabaseKind,
+    probe: *Probe,
 ) !Check {
     const info = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .name = name, .level = .ok, .detail = "not created yet" },
@@ -235,17 +258,19 @@ fn probeDatabase(
     const observed: ?Summary = blk: {
         var connection = try smithers.sqlite.Connection.open(&library, io, terminated, .{ .read_only = true, .create = false, .no_follow = true });
         errdefer connection.close() catch |err| std.log.warn("doctor SQLite close failed: {t}", .{err});
-        const client = connection.service();
         const table = if (kind == .migrations) smithers.migrations.table else "_smithers_runs";
-        const present = try querySummary(allocator, io, client, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1), NULL", &.{.{ .text = table }});
+        probe.stage = .catalog;
+        const present = try querySummary(allocator, io, &connection, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1), NULL", &.{.{ .text = table }}, probe);
         if (present.count != 0 and present.count != 1) return error.Schema;
+        probe.stage = .counting;
         const summary = if (present.count == 0)
             null
         else
-            try querySummary(allocator, io, client, switch (kind) {
+            try querySummary(allocator, io, &connection, switch (kind) {
                 .migrations => "SELECT COUNT(*), MAX(migration_id) FROM " ++ smithers.migrations.table,
                 .legacy => "SELECT COUNT(*), NULL FROM _smithers_runs WHERE status NOT IN ('finished', 'failed', 'cancelled', 'continued')",
-            }, &.{});
+            }, &.{}, probe);
+        probe.stage = .closing;
         try connection.close();
         break :blk summary;
     };
@@ -269,7 +294,7 @@ fn probeDatabase(
 
 const Summary = struct { count: i64, latest: ?i64 };
 
-fn querySummary(allocator: Allocator, io: Io, client: smithers.database.SqlClient, sql: []const u8, args: []const smithers.database.Value) smithers.database.DatabaseError!Summary {
+fn querySummary(allocator: Allocator, io: Io, connection: *smithers.sqlite.Connection, sql: []const u8, args: []const smithers.database.Value, probe: *Probe) smithers.database.DatabaseError!Summary {
     const Parser = struct {
         fn read(context: ?*anyopaque, fields: []const smithers.database.Field) smithers.database.DatabaseError!void {
             const result: *?Summary = @ptrCast(@alignCast(context orelse return error.Schema));
@@ -283,7 +308,12 @@ fn querySummary(allocator: Allocator, io: Io, client: smithers.database.SqlClien
         }
     };
     var result: ?Summary = null;
-    _ = try client.execute(allocator, io, sql, args, .{ .context = &result, .row = Parser.read });
+    _ = connection.service().execute(allocator, io, sql, args, .{ .context = &result, .row = Parser.read }) catch |err| {
+        const code = connection.extendedResultCode();
+        const primary = code & 0xff;
+        if (primary != 0 and primary < 100) probe.sqlite_code = code;
+        return err;
+    };
     return result orelse error.Schema;
 }
 
@@ -297,21 +327,19 @@ fn legacyChecks(
     library: ?[]const u8,
     checks: *std.ArrayList(Check),
 ) !void {
-    const markers = [_][]const u8{ "smithers.db-wal", "smithers.db-shm" };
-    var observed: [markers.len]bool = @splat(false);
-    if (!has_state) {
-        for (markers, &observed) |marker, *present| present.* = try project_root.exists(directory, io, marker);
-    }
     if (!has_state and try project_root.exists(directory, io, ".smithers") and !try currentState(directory, io)) {
         const dot = try std.fs.path.join(arena, &.{ root, ".smithers" });
         try checks.append(arena, .{ .name = "smithers 0.x", .level = .warn, .detail = try std.fmt.allocPrint(arena, "Found Smithers 0.x state at {s}", .{dot}) });
     }
     if (try project_root.exists(directory, io, "smithers.db")) {
         const file = try std.fs.path.join(arena, &.{ root, "smithers.db" });
-        try checks.append(arena, try databaseCheck(allocator, arena, io, file, library, .legacy));
+        // These sidecars are part of this database. SQLite can create them
+        // even on a read-only connection, so they are not independent findings.
+        return checks.append(arena, try databaseCheck(allocator, arena, io, file, library, .legacy));
     }
-    for (markers, observed) |marker, present| {
-        if (!present) continue;
+    if (has_state) return;
+    for ([_][]const u8{ "smithers.db-wal", "smithers.db-shm" }) |marker| {
+        if (!try project_root.exists(directory, io, marker)) continue;
         const path = try std.fs.path.join(arena, &.{ root, marker });
         try checks.append(arena, .{ .name = "smithers 0.x", .level = .warn, .detail = try std.fmt.allocPrint(arena, "Found Smithers 0.x state at {s}", .{path}) });
     }
