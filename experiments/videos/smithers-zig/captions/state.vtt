@@ -1,0 +1,73 @@
+WEBVTT
+
+1
+00:00:00.000 --> 00:00:05.200
+smithers-zig is an experiment: porting the headless Smithers packages to Zig.
+
+2
+00:00:05.200 --> 00:00:09.800
+Its own ledger tracks 85 units. 3 are Verified and 82 are Partial.
+
+3
+00:00:09.800 --> 00:00:14.400
+Verified is a high bar, so Partial can still mean a tested subset.
+
+4
+00:00:14.400 --> 00:00:18.300
+All 450 commits landed between 11 and 17 December 2026.
+
+5
+00:00:18.300 --> 00:00:23.100
+From the end of day one, tests grew by 353 and source by 71,455 lines.
+
+6
+00:00:23.100 --> 00:00:27.300
+Volume is not parity: Verified units went from two to three.
+
+7
+00:00:27.300 --> 00:00:32.400
+The port compares itself with one pinned upstream commit from 11 December.
+
+8
+00:00:32.400 --> 00:00:36.900
+By 24 December, upstream had added 1,650 commits after that pin.
+
+9
+00:00:36.900 --> 00:00:41.200
+Matching the pin is not the same as matching today's Smithers.
+
+10
+00:00:41.200 --> 00:00:45.900
+The build graph commands work from one JSON file and run no targets.
+
+11
+00:00:45.900 --> 00:00:51.000
+Other commands serve run state, run evaluations and execute approved flows.
+
+12
+00:00:51.000 --> 00:00:55.100
+Continuous integration is configured for Linux and macOS.
+
+13
+00:00:55.100 --> 00:01:00.600
+Users, stars and downloads are unavailable here, so this video gives no estimate.
+
+14
+00:01:00.600 --> 00:01:04.200
+Git does show zero tags and a single author name.
+
+15
+00:01:04.200 --> 00:01:09.300
+Teams choosing durable workflows today have several shipping npm packages.
+
+16
+00:01:09.300 --> 00:01:14.600
+Upstream Smithers publishes smthrs. The Zig port has no npm release of its own.
+
+17
+00:01:14.600 --> 00:01:19.300
+The figure to follow is Verified units: 3 of 85 on 17 December 2026.
+
+18
+00:01:19.300 --> 00:01:24.100
+Until it climbs, treat smithers-zig as an experiment to read and test.

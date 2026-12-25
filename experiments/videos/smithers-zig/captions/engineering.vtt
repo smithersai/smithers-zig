@@ -1,0 +1,65 @@
+WEBVTT
+
+1
+00:00:00.000 --> 00:00:03.600
+One POST asks the gateway for the two newest runs.
+
+2
+00:00:03.600 --> 00:00:08.600
+Back comes a single JSON line: two runs, plus a cursor for the next page.
+
+3
+00:00:08.600 --> 00:00:13.500
+Six named components handle it. ReadService calls the last two in turn.
+
+4
+00:00:13.500 --> 00:00:17.800
+The rows return up the same path and leave as one reply frame.
+
+5
+00:00:17.800 --> 00:00:22.900
+The gateway checks host, origin and body shape before any run data is read.
+
+6
+00:00:22.900 --> 00:00:27.100
+Three bad requests against a local server were each refused.
+
+7
+00:00:27.100 --> 00:00:32.300
+control.Mount decodes the frame, authenticates the call and routes it by tag.
+
+8
+00:00:32.300 --> 00:00:36.900
+The payload becomes a typed List, and ReadService builds the page.
+
+9
+00:00:36.900 --> 00:00:41.600
+SqlCatalog orders runs by creation time and asks for limit plus one.
+
+10
+00:00:41.600 --> 00:00:46.400
+The extra row is never sent. It only proves that another page exists.
+
+11
+00:00:46.400 --> 00:00:51.400
+The scan returns keys. ReadService then loads every run by its hashed id.
+
+12
+00:00:51.400 --> 00:00:55.900
+So with no filters, a page of N runs costs one scan and N loads.
+
+13
+00:00:55.900 --> 00:01:00.800
+A page of 500 took 72.4 milliseconds at the median in this debug build.
+
+14
+00:01:00.800 --> 00:01:06.000
+A page of one still pays for the scan. Each extra run then adds its own load.
+
+15
+00:01:06.000 --> 00:01:10.400
+Refuse early, ask for one extra row, then load each run by key.
+
+16
+00:01:10.400 --> 00:01:14.600
+If listing ever feels slow, measure the per-run loads first.
