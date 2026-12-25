@@ -1,0 +1,152 @@
+{
+ "captured_utc": "2026-12-25T06:01Z",
+ "build_mode": "Debug",
+ "product": {
+  "version": {
+   "args": [
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "0.1.0\n",
+   "stderr": ""
+  },
+  "index": {
+   "args": [
+    "index",
+    "--packages",
+    "packages.json",
+    "//..."
+   ],
+   "exit": 0,
+   "stdout": "//app:compile\tZigBuild\n//app:lint\tZigFmt\n//app:test\tZigTest\n//lib:compile\tZigBuild\n",
+   "stderr": ""
+  },
+  "graph": {
+   "args": [
+    "graph",
+    "--packages",
+    "packages.json",
+    "//app:test"
+   ],
+   "exit": 0,
+   "stdout": "//app:test\n  -data-> //app:compile\n  -gates-> //app:lint\n",
+   "stderr": ""
+  },
+  "graph_all": {
+   "args": [
+    "graph",
+    "--packages",
+    "packages.json",
+    "//..."
+   ],
+   "exit": 0,
+   "stdout": "//app:compile\n  -data-> //lib:compile\n//app:lint\n//app:test\n  -data-> //app:compile\n  -gates-> //app:lint\n//lib:compile\n",
+   "stderr": ""
+  },
+  "json": {
+   "args": [
+    "graph",
+    "--packages",
+    "packages.json",
+    "//...",
+    "--json"
+   ],
+   "exit": 0,
+   "stdout": "{\"pattern\":\"//...\",\"format\":\"text\",\"graph\":\"//app:compile\\n  -data-> //lib:compile\\n//app:lint\\n//app:test\\n  -data-> //app:compile\\n  -gates-> //app:lint\\n//lib:compile\",\"roots\":[\"//app:compile\",\"//app:lint\",\"//app:test\",\"//lib:compile\"],\"targets\":[{\"label\":\"//app:compile\",\"target\":\"ZigBuild\",\"kinds\":[\"build\"]},{\"label\":\"//app:lint\",\"target\":\"ZigFmt\",\"kinds\":[\"lint\"]},{\"label\":\"//app:test\",\"target\":\"ZigTest\",\"kinds\":[\"test\"]},{\"label\":\"//lib:compile\",\"target\":\"ZigBuild\",\"kinds\":[\"build\"]}],\"edges\":[{\"from\":\"//app:compile\",\"to\":\"//lib:compile\",\"kind\":\"data\"},{\"from\":\"//app:test\",\"to\":\"//app:compile\",\"kind\":\"data\"},{\"from\":\"//app:test\",\"to\":\"//app:lint\",\"kind\":\"gates\"}],\"warnings\":[]}\n",
+   "stderr": ""
+  },
+  "files_after": [
+   "packages.json"
+  ],
+  "broken": {
+   "args": [
+    "graph",
+    "--packages",
+    "broken.json",
+    "//app:compile"
+   ],
+   "exit": 1,
+   "stdout": "",
+   "stderr": "smithers-zig: UnknownLabel\n"
+  }
+ },
+ "engineering": {
+  "request": "{\"_tag\": \"Request\", \"id\": \"1\", \"tag\": \"List\", \"headers\": [], \"payload\": {\"_tag\": \"runs\", \"order\": \"newest\", \"limit\": 2}}\n",
+  "reply": {
+   "status": 200,
+   "type": "application/x-ndjson",
+   "body": "{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"_tag\":\"runs\",\"items\":[{\"createdAt\":1766029940000,\"executionObservation\":\"observed\",\"flowId\":\"release-notes\",\"runId\":\"run-0499\",\"status\":\"failed\",\"updatedAt\":1766029970000},{\"createdAt\":1766029880000,\"executionObservation\":\"observed\",\"flowId\":\"nightly-review\",\"runId\":\"run-0498\",\"status\":\"completed\",\"updatedAt\":1766029910000}],\"nextCursor\":\"{\\\"version\\\":1,\\\"filters\\\":\\\"[null,null,null,null,null,null,\\\\\\\"newest\\\\\\\"]\\\",\\\"source\\\":1,\\\"sequence\\\":0,\\\"createdAt\\\":1766029880000,\\\"runId\\\":\\\"run-0498\\\"}\"}}}\n",
+   "ms": 5.0901360000352724
+  },
+  "bad_host": {
+   "status": 421,
+   "type": "application/json",
+   "body": "{\"_tag\":\"@smthrs/gateway/GatewayError\",\"code\":\"invalid_host\",\"message\":\"This gateway does not allow the supplied Host value\"}",
+   "ms": 0.4386980001527263
+  },
+  "bad_origin": {
+   "status": 403,
+   "type": "application/json",
+   "body": "{\"_tag\":\"@smthrs/gateway/GatewayError\",\"code\":\"invalid_origin\",\"message\":\"The browser Origin must match an allowed gateway Host\"}",
+   "ms": 0.43509800002539123
+  },
+  "bad_body": {
+   "status": 400,
+   "type": "application/json",
+   "body": "{\"_tag\":\"@smthrs/gateway/GatewayError\",\"code\":\"malformed_request\",\"message\":\"POST /rpc carries no RPC request message\"}",
+   "ms": 0.3812080001353024
+  },
+  "over_limit": {
+   "status": 200,
+   "type": "application/x-ndjson",
+   "body": "{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":{\"message\":\"Something went wrong on our side. Not your fault.\",\"name\":\"Error\"}}]}}\n",
+   "ms": 0.7162140000218642
+  },
+  "stored": 500,
+  "samples": 41,
+  "latency_ms": [
+   {
+    "limit": 1,
+    "p25": 2.72,
+    "median": 3.128,
+    "p75": 3.439
+   },
+   {
+    "limit": 50,
+    "p25": 9.387,
+    "median": 10.117,
+    "p75": 10.318
+   },
+   {
+    "limit": 100,
+    "p25": 16.442,
+    "median": 17.027,
+    "p75": 19.39
+   },
+   {
+    "limit": 200,
+    "p25": 30.635,
+    "median": 31.167,
+    "p75": 34.865
+   },
+   {
+    "limit": 300,
+    "p25": 44.259,
+    "median": 45.242,
+    "p75": 48.679
+   },
+   {
+    "limit": 400,
+    "p25": 57.667,
+    "median": 58.744,
+    "p75": 62.066
+   },
+   {
+    "limit": 500,
+    "p25": 71.216,
+    "median": 72.424,
+    "p75": 75.449
+   }
+  ]
+ }
+}

@@ -1,0 +1,31 @@
+{
+  "retrieved": "2026-12-25",
+  "sha": "13f59ceaa09bf93155c110406efd59b457b342ad",
+  "ledger": {
+    "Shared packages": [10, 2],
+    "Flow runtime": [29, 1],
+    "Agents and integrations": [17, 0],
+    "Build, control and distribution": [12, 0],
+    "Applications and evaluation suites": [13, 0],
+    "Native crates and fuzz targets": [4, 0]
+  },
+  "commits_by_day": {"11": 311, "12": 90, "13": 0, "14": 0, "15": 0, "16": 1, "17": 48},
+  "snapshots": [
+    {"day": "11 Dec", "commit": "b9d68334542d728554611b400491305f8f8acc6d", "lines": 300929, "tests": 1503, "verified": 2},
+    {"day": "12 Dec", "commit": "c1d1b401a78d32b99edaab8a812de4f4b290a090", "lines": 359552, "tests": 1813, "verified": 2},
+    {"day": "17 Dec", "commit": "13f59ceaa09bf93155c110406efd59b457b342ad", "lines": 372384, "tests": 1856, "verified": 3}
+  ],
+  "upstream": {
+    "pin": "22e35152356d4d1a9f46e8e93a26be620af7a1a6", "pin_date": "2026-12-11",
+    "head": "4610240e6f75b58872a18c1364435d0aa4c5c5d7", "head_date": "2026-12-24",
+    "first_commit_date": "2026-01-17", "commits_after_pin": 1650
+  },
+  "npm": [
+    {"name": "smthrs", "latest": "0.35.0", "published": "2026-08-17", "created": "2026-08-02", "by": "Smithers, upstream"},
+    {"name": "inngest", "latest": "4.28.1", "published": "2026-12-18", "created": "2022-04-28", "by": "Inngest"},
+    {"name": "@temporalio/workflow", "latest": "1.28.0", "published": "2026-12-09", "created": "2021-03-02", "by": "Temporal"},
+    {"name": "@restatedev/restate-sdk", "latest": "1.19.1", "published": "2026-12-18", "created": "2023-10-25", "by": "Restate"},
+    {"name": "@dbos-inc/dbos-sdk", "latest": "5.9.0", "published": "2026-12-18", "created": "2023-11-30", "by": "DBOS"},
+    {"name": "@langchain/langgraph", "latest": "1.8.2", "published": "2026-12-22", "created": "2024-01-18", "by": "LangGraph"}
+  ]
+}

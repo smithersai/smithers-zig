@@ -1,0 +1,8 @@
+.{
+    .name = .fleet_triage,
+    .version = "0.0.0",
+    .fingerprint = 0x31378bc26c651913,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .smithers_zig = .{ .path = "../.." } },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
