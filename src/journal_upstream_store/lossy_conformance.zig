@@ -566,6 +566,8 @@ fn dropOldest(store: native.Store, allocator: Allocator) !void {
     var state: Harness = .{ .queue = &queue, .allocator = allocator };
     try testing.expectError(error.Canceled, store.writer.write(.{ .context = &state, .run = Harness.stage }));
     try testing.expectEqual(@as(?native.LossyLoss, null), try queue.flush());
+    // An idle queue owns no bytes, so the eviction returned its whole cost.
+    try testing.expectEqual(0, queue.pending_bytes);
     try testing.expectEqual(0, observed.count);
     var rows = try store.entries(allocator, .{ .run_id = run_id, .limit = 8 }, null);
     defer rows.deinit();

@@ -17,12 +17,7 @@ const stale: model.Fence = .{ .owned = .{ .host_id = "host", .pid = 42, .nonce =
 const fingerprint_fixture = "9517b8e419f363c3bad1424bbae6eb1c40887628fcc84cdf83c6849731b729be";
 
 pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path: []const u8, socket_dir: []const u8, port: u16) !void {
-    var sqlite_library = try sqlite.Library.open(sqlite_path);
-    defer sqlite_library.close();
-    var memory = try sqlite.Connection.open(&sqlite_library, io, ":memory:", .{});
-    defer memory.close() catch |err| std.log.err("fixture SQLite close failed: {s}", .{@errorName(err)});
-    try contract(allocator, io, memory.service());
-
+    try runSqlite(allocator, io, sqlite_path);
     var pg_library = try postgres.Library.open(postgres_path);
     defer pg_library.close();
     var options: postgres.Options = .{ .socket_dir = socket_dir, .port = port, .database_name = "postgres", .user = "fixture_admin", .schema = "public" };
@@ -35,6 +30,14 @@ pub fn run(allocator: Allocator, io: Io, sqlite_path: []const u8, postgres_path:
     var pg = try postgres.Connection.open(&pg_library, allocator, io, .system, options);
     defer pg.close();
     try contract(allocator, io, pg.service());
+}
+
+pub fn runSqlite(allocator: Allocator, io: Io, sqlite_path: []const u8) !void {
+    var library = try sqlite.Library.open(sqlite_path);
+    defer library.close();
+    var memory = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer memory.close() catch |err| std.log.err("fixture SQLite close failed: {s}", .{@errorName(err)});
+    try contract(allocator, io, memory.service());
 }
 
 fn contract(allocator: Allocator, io: Io, client: database.SqlClient) !void {

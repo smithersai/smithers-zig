@@ -539,3 +539,59 @@ test "busy COMMIT rolls back local state and retries the whole write before publ
     try std.testing.expectEqual(0, observed.writer_lock_wait.count);
     try std.testing.expectEqualDeep(metrics.WriteTally{}, tally.snapshot(writer.io));
 }
+
+test "a joined partition outlives a failed nested write and ends with the savepoint that owns it" {
+    const Harness = struct {
+        joins: usize = 0,
+
+        fn control(context: *anyopaque, _: std.Io, command: Command) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (command == .write_scope) self.joins += 1;
+        }
+
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: []const Value, _: ?RowSink) DatabaseError!u64 {
+            return 0;
+        }
+
+        fn event(_: ?*anyopaque, _: WriteObserver.Event, _: DatabaseError) void {}
+
+        fn succeed(_: ?*anyopaque, _: *Transaction) DatabaseError!void {}
+
+        fn fail(_: ?*anyopaque, _: *Transaction) DatabaseError!void {
+            return error.InvalidStatement;
+        }
+
+        fn join(self: *@This(), tx: *Transaction, run: @FieldType(Body, "run"), joins: usize) !void {
+            const refused = if (tx.savepointWithOptions(.{ .context = null, .run = run }, .{ .partition = "run-b" })) |_| false else |err| err == error.InvalidStatement;
+            if (refused != (run == &fail) or self.joins != joins) return error.InvalidTransaction;
+        }
+
+        fn child(context: ?*anyopaque, tx: *Transaction) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            try self.join(tx, fail, 1);
+            // The driver took the lock before the savepoint that failed.
+            try self.join(tx, succeed, 1);
+            return error.InvalidStatement;
+        }
+
+        fn body(context: ?*anyopaque, tx: *Transaction) DatabaseError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (tx.savepoint(.{ .context = self, .run = child })) |_| {
+                return error.InvalidTransaction;
+            } else |err| if (err != error.InvalidStatement) return err;
+            // Rolling back the owner released the lock, so the next write asks again.
+            try self.join(tx, succeed, 2);
+            try self.join(tx, fail, 2);
+            try self.join(tx, succeed, 2);
+        }
+    };
+    var harness: Harness = .{};
+    var writer: DurableWriter = .{
+        .client = .{ .context = &harness, .dialect = .postgres, .vtable = &.{ .control = Harness.control, .execute = Harness.execute } },
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .observer = .{ .context = null, .event = Harness.event },
+    };
+    try writer.writeWithOptions(.{ .context = &harness, .run = Harness.body }, .{ .partition = "run-a" });
+    try std.testing.expectEqual(2, harness.joins);
+}
