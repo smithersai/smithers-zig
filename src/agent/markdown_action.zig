@@ -160,7 +160,9 @@ const Selected = union(enum) {
 
 pub fn checkFence(state: *runs.Read, fence: engine.DispatchFence) engine.RuntimeError!void {
     const row = state.row();
-    if (row.cancelRequestedAtMs != null) return error.Canceled;
+    // `error.Canceled` is reserved for host task cancellation, which stops the worker.
+    // A durable cancel request only ends this dispatch; the next drive settles the run.
+    if (row.cancelRequestedAtMs != null) return error.RevisionConflict;
     if (state.revision != fence.revision or row.snapshot.status != .running or
         !fence.owner.eql(row.snapshot.owner orelse return error.RevisionConflict) or
         row.rewindAuditId != null or row.controlPaused) return error.RevisionConflict;

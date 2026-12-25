@@ -41,7 +41,7 @@ pub fn key(allocator: Allocator, content: []const u8) Error![]u21 {
             for (unicode.parts[start .. start + row.len]) |part| try appendPoint(allocator, &expansion, part);
         } else try appendPoint(allocator, &expansion, point);
     }
-    const composed = nfc.normalize(allocator, expansion.items) catch |err| switch (err) {
+    const composed = nfc.normalizeWithClasses(allocator, expansion.items, combiningClass) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidText => return error.InvalidSchema,
     };
@@ -62,6 +62,17 @@ fn appendPoint(allocator: Allocator, output: *std.ArrayList(u8), point: u21) Err
     var bytes: [4]u8 = undefined;
     const len = std.unicode.utf8Encode(point, &bytes) catch return error.InvalidSchema;
     try output.appendSlice(allocator, bytes[0..len]);
+}
+
+/// The shared normalizer is pinned to Unicode 16. Review text follows Unicode 17.
+fn combiningClass(point: u21) u8 {
+    const index = std.sort.binarySearch(unicode.Class, &unicode.added_classes, point, within) orelse
+        return nfc.combiningClass(point);
+    return unicode.added_classes[index].value;
+}
+
+fn within(point: u21, class: unicode.Class) std.math.Order {
+    return intersects(point, .{ .first = class.first, .last = class.last });
 }
 
 fn compare(point: u21, mapping: unicode.Mapping) std.math.Order {

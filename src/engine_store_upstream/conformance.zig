@@ -92,6 +92,12 @@ pub fn runSqlite(allocator: Allocator, io: Io, library: []const u8) !void {
         const cache_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/step-cache-fold.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
         defer allocator.free(cache_path);
         try step_cache_fold.verifySqliteRestart(allocator, io, &dynamic, cache_path);
+        const escrow_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/escrow-restart.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+        defer allocator.free(escrow_path);
+        try step_boundary_copy_back_escrow.verifySqliteFile(allocator, io, &dynamic, escrow_path, tmp.dir);
+        const migration_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/engine-migration.db", .{ testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+        defer allocator.free(migration_path);
+        try native.migrations.testing.runSqliteFile(allocator, io, &dynamic, migration_path);
     }
 }
 

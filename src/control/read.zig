@@ -96,25 +96,27 @@ pub const ReadService = struct {
         defer if (after_id) |id| arena.free(id);
         var matches: std.ArrayList(protocol.Summary) = .empty;
         errdefer matches.deinit(arena);
-        while (true) {
+        // Later scans only follow rejected rows. Widen them so a selective
+        // filter does not repeat the catalog scan for every few candidates.
+        var batch_limit = request.limit;
+        while (true) : (batch_limit = protocol.max_limit) {
             try io.checkCancel();
             var batch: std.heap.ArenaAllocator = .init(service.store.allocator);
             defer batch.deinit();
-            const remaining = request.limit - matches.items.len;
             const result = service.catalog.scan(service.catalog.context, batch.allocator(), io, .{
                 .after = after,
                 .order = request.order,
                 .launcher = launcher,
                 .since = filters.since,
                 .until = filters.until,
-                .limit = remaining,
+                .limit = batch_limit,
             }) catch |err| switch (err) {
                 error.PersistenceFailed => return persistence("queryRuns"),
                 else => |host| return host,
             };
-            if (result.entries.len > remaining or (result.entries.len == 0 and result.has_more)) return persistence("queryRuns");
+            if (result.entries.len > batch_limit or (result.entries.len == 0 and result.has_more)) return persistence("queryRuns");
             var previous = after;
-            for (result.entries) |entry| {
+            for (result.entries, 1..) |entry, consumed| {
                 if (!entry.key.valid()) return persistence("queryRuns");
                 if (previous) |key| {
                     if (key.compare(entry.key, request.order) != .lt) return persistence("queryRuns");
@@ -124,14 +126,16 @@ pub const ReadService = struct {
                     error.PersistenceFailed => return persistence("queryRuns"),
                     else => |host| return host,
                 };
-                if (summary) |included| try matches.append(arena, included);
+                try matches.append(arena, summary orelse continue);
+                if (matches.items.len < request.limit) continue;
+                const more = consumed < result.entries.len or result.has_more;
+                return .{ .ok = .{
+                    .nextCursor = if (more) try protocol.Cursor.encode(arena, entry.key, fingerprint) else null,
+                    .items = try matches.toOwnedSlice(arena),
+                } };
             }
             if (!result.has_more) return .{ .ok = .{ .items = try matches.toOwnedSlice(arena) } };
             const last = previous orelse return persistence("queryRuns");
-            if (matches.items.len == request.limit) return .{ .ok = .{
-                .nextCursor = try protocol.Cursor.encode(arena, last, fingerprint),
-                .items = try matches.toOwnedSlice(arena),
-            } };
             const saved = try arena.dupe(u8, last.runId);
             if (after_id) |id| arena.free(id);
             after_id = saved;
