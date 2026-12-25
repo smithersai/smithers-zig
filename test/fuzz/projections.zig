@@ -21,7 +21,7 @@ fn generated(_: void, smith: *testing.Smith) !void {
         error.OutOfMemory => return err,
     };
     defer parsed.deinit();
-    if (home.apps(allocator, parsed.value)) |apps| {
+    if (home.apps(allocator, testing.io, parsed.value)) |apps| {
         defer allocator.free(apps);
         var offset: usize = 0;
         if (parsed.value.object.get("blocks")) |blocks| {
@@ -45,7 +45,7 @@ fn generated(_: void, smith: *testing.Smith) !void {
         }
     } else |err| switch (err) {
         error.InvalidHomeDocument => {},
-        error.OutOfMemory => return err,
+        error.OutOfMemory, error.Canceled => |cause| return cause,
     }
     if (factory.read(allocator, parsed.value)) |entries| {
         defer allocator.free(entries);

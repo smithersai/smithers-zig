@@ -18,6 +18,7 @@ pub const signal_delivery = @import("control/signal_delivery.zig");
 pub const resume_run = @import("control/resume.zig");
 pub const pause_run = @import("control/pause.zig");
 pub const flow_list = @import("control/flow_list.zig");
+pub const remote_flows = @import("control/remote_flows.zig");
 pub const trigger_list = @import("control/trigger_list.zig");
 pub const execution_list = @import("control/execution_list.zig");
 pub const plan_list = @import("control/plan_list.zig");
@@ -39,6 +40,10 @@ pub const ReadService = read.ReadService;
 pub const BearerAuthenticator = auth.BearerAuthenticator;
 pub const SqlCatalog = @import("control/sql_catalog.zig").SqlCatalog;
 pub const testing = @import("control/conformance.zig");
+
+test {
+    _ = remote_flows;
+}
 
 pub const Mount = struct {
     service: ReadService,

@@ -5,11 +5,17 @@ const data = @import("url_idna/data.zig");
 const punycode = @import("url_idna/punycode.zig");
 const Allocator = std.mem.Allocator;
 pub const Error = Allocator.Error || error{InvalidDomain};
+pub const max_input_bytes = 6144;
+
+comptime {
+    if (!std.mem.eql(u8, data.version, unicode_nfc.version)) @compileError("IDNA and NFC must use the same Unicode release");
+}
 
 /// Returns owned ASCII. The URL parser separately checks forbidden host
 /// bytes and the numeric host grammar. This profile omits DNS length and
 /// hyphen checks, and enables ContextJ and Bidi checks.
 pub fn toAscii(allocator: Allocator, domain: []const u8) Error![]u8 {
+    if (domain.len > max_input_bytes) return error.InvalidDomain;
     var mapped: std.ArrayList(u8) = .empty;
     defer mapped.deinit(allocator);
     const view = std.unicode.Utf8View.init(domain) catch return error.InvalidDomain;
