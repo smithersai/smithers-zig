@@ -1,6 +1,8 @@
 //! The pinned fuzz1 replay token and its two independent tapes.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 const tape = @import("tape.zig");
+const Message = @import("diagnostic.zig").Message;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const base64 = std.base64.url_safe_no_pad;
@@ -68,52 +70,103 @@ pub fn encode(allocator: Allocator, data: Data, limits: Limits) Error![]u8 {
 }
 
 pub fn decode(allocator: Allocator, token: []const u8, limits: Limits) Error!Decoded {
-    if (token.len > limits.max_token_bytes) return error.ReplayLimit;
-    if (!std.mem.startsWith(u8, token, prefix)) return error.InvalidReplay;
-    const wire = token[prefix.len..];
-    const size = base64.Decoder.calcSizeForSlice(wire) catch return error.InvalidReplay;
+    return decodeDetailed(allocator, token, limits, null);
+}
+
+/// Decodes a token and, when it is refused, explains why in the words of the
+/// pinned decoder. Checks run in the pinned order, so the first fault is the
+/// one reported.
+pub fn decodeDetailed(allocator: Allocator, token: []const u8, limits: Limits, detail: ?*Message) Error!Decoded {
+    const reader: Reader = .{ .limits = limits, .detail = detail };
+    if (token.len > limits.max_token_bytes) return reader.exceeded("max_token_bytes");
+    if (!std.mem.startsWith(u8, token, prefix)) return reader.refuse("a fuzz replay token starts with \"{s}\"", .{prefix});
+    const wire = tape.Encoded.init(token[prefix.len..]) catch return reader.refuse("the replay token is not base64url", .{});
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
     const scratch = arena.allocator();
-    const json = try scratch.alloc(u8, size);
-    base64.Decoder.decode(json, wire) catch return error.InvalidReplay;
-    if (!std.unicode.utf8ValidateSlice(json)) return error.InvalidReplay;
+    const bytes = try scratch.alloc(u8, wire.len);
+    wire.decode(bytes);
+    // The pinned text decoder drops one byte order mark and replaces
+    // ill-formed sequences instead of refusing the token.
+    const marked = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    const json = if (std.unicode.utf8ValidateSlice(marked)) marked else try std.fmt.allocPrint(scratch, "{f}", .{std.unicode.fmtUtf8(marked)});
     const parsed = std.json.parseFromSliceLeaky(Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidReplay,
+        else => return reader.refuse("the replay token is not JSON", .{}),
     };
-    if (parsed != .array or parsed.array.items.len != 9) return error.InvalidReplay;
-    const fields = parsed.array.items;
-    if (fields[2] != .bool or fields[4] != .string or fields[6] != .string or
-        fields[7] != .array or fields[8] != .string)
-        return error.InvalidReplay;
-    const bias = try natural(fields[1]);
-    if (bias < 2 or bias > 6) return error.InvalidReplay;
-    if (fields[7].array.items.len > limits.max_path) return error.ReplayLimit;
-    const path = try scratch.alloc(u64, fields[7].array.items.len);
-    for (fields[7].array.items, path) |step, *index| index.* = try natural(step);
-    const data: Data = .{
+    if (parsed != .array or parsed.array.items.len != 9) return reader.refuse("a replay token holds nine fields", .{});
+    const size, const bias_factor, const null_prototype, const key, const words, const schedule_key, const schedule, const steps, const signature = parsed.array.items[0..9].*;
+    if (null_prototype != .bool) return reader.refuse("the null-prototype flag of a replay token is not a boolean", .{});
+    if (steps != .array) return reader.refuse("the shrink path of a replay token is not an array", .{});
+    if (signature != .string) return reader.refuse("the signature of a replay token is not a string", .{});
+    if (steps.array.items.len > limits.max_path) return reader.exceeded("max_path");
+    var data: Data = .{
         .case = .{
-            .size = try natural(fields[0]),
-            .bias = @intCast(bias),
-            .null_prototype = fields[2].bool,
+            .size = try reader.natural(size, "size"),
+            .bias = try reader.bias(bias_factor),
+            .null_prototype = null_prototype.bool,
             .generation = .{
-                .key = try natural(fields[3]),
-                .words = tape.decodeWords(scratch, fields[4].string, limits.max_words) catch |err|
-                    return mapTapeError(err),
+                .key = try reader.natural(key, "key"),
+                .words = try reader.words(scratch, words, "tape"),
             },
             .schedule = .{
-                .key = try natural(fields[5]),
-                .words = tape.decodeWords(scratch, fields[6].string, limits.max_words) catch |err|
-                    return mapTapeError(err),
+                .key = try reader.natural(schedule_key, "schedule key"),
+                .words = try reader.words(scratch, schedule, "schedule"),
             },
         },
-        .path = path,
-        .signature = fields[8].string,
+        .signature = signature.string,
     };
-    try validate(data, limits);
+    const path = try scratch.alloc(u64, steps.array.items.len);
+    for (steps.array.items, path) |step, *index| index.* = try reader.natural(step, "shrink path");
+    data.path = path;
+    if (!validSignature(data.signature)) return reader.refuse("\"{s}\" is not a failure signature", .{data.signature});
+    if (data.signature.len > limits.max_signature_bytes) return reader.exceeded("max_signature_bytes");
     return .{ .arena = arena, .data = data };
 }
+
+const Reader = struct {
+    limits: Limits,
+    detail: ?*Message,
+
+    fn refuse(reader: Reader, comptime format: []const u8, args: anytype) error{InvalidReplay} {
+        if (reader.detail) |detail| detail.set(format, args);
+        return error.InvalidReplay;
+    }
+
+    fn exceeded(reader: Reader, comptime limit: []const u8) error{ReplayLimit} {
+        if (reader.detail) |detail| detail.set("the replay token exceeds " ++ limit, .{});
+        return error.ReplayLimit;
+    }
+
+    fn natural(reader: Reader, value: Value, comptime name: []const u8) error{InvalidReplay}!u64 {
+        const number: f64 = switch (value) {
+            .integer => |int| if (int >= 0 and int <= tape.max_safe_integer) return @intCast(int) else @floatFromInt(int),
+            .float => |float| float,
+            .number_string => |text| std.fmt.parseFloat(f64, text) catch return reader.refuse("the " ++ name ++ " of a replay token is not a number", .{}),
+            else => return reader.refuse("the " ++ name ++ " of a replay token is not a number", .{}),
+        };
+        if (number >= 0 and number <= tape.max_safe_integer and @floor(number) == number) return @intFromFloat(number);
+        var buffer: [64]u8 = undefined;
+        var text: std.Io.Writer = .fixed(&buffer);
+        canonical.writeNumber(&text, number) catch text.writeAll(if (number < 0) "-Infinity" else "Infinity") catch {};
+        return reader.refuse("expected a non-negative integer, got \"{s}\"", .{text.buffered()});
+    }
+
+    fn bias(reader: Reader, value: Value) error{InvalidReplay}!u8 {
+        const factor = try reader.natural(value, "bias");
+        if (factor < 2 or factor > 6) return reader.refuse("expected a bias between 2 and 6, got {d}", .{factor});
+        return @intCast(factor);
+    }
+
+    fn words(reader: Reader, allocator: Allocator, value: Value, comptime name: []const u8) Error![]u32 {
+        if (value != .string) return reader.refuse("the " ++ name ++ " of a replay token is not a string", .{});
+        return tape.decodeWords(allocator, value.string, reader.limits.max_words) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WordLimit => return reader.exceeded("max_words"),
+            error.InvalidTape, error.InvalidText => return reader.refuse("invalid tape \"{s}\"", .{value.string}),
+        };
+    }
+};
 
 pub fn validSignature(signature: []const u8) bool {
     if (std.mem.eql(u8, signature, "ReturnedFalse") or std.mem.eql(u8, signature, "Deadlock")) return true;
@@ -129,21 +182,6 @@ fn validate(data: Data, limits: Limits) Error!void {
         data.path.len > limits.max_path or data.signature.len > limits.max_signature_bytes)
         return error.ReplayLimit;
     for (data.path) |step| if (step > tape.max_safe_integer) return error.InvalidReplay;
-}
-
-fn natural(value: Value) error{InvalidReplay}!u64 {
-    switch (value) {
-        .integer => |int| {
-            if (int < 0 or int > tape.max_safe_integer) return error.InvalidReplay;
-            return @intCast(int);
-        },
-        .float => |float| {
-            if (!std.math.isFinite(float) or float < 0 or float > tape.max_safe_integer or
-                @floor(float) != float) return error.InvalidReplay;
-            return @intFromFloat(float);
-        },
-        else => return error.InvalidReplay,
-    }
 }
 
 fn mapTapeError(err: tape.Error) Error {

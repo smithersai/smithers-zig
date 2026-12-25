@@ -1,5 +1,6 @@
 //! Content addresses, verified receipts, and the host-independent artifact service.
 const std = @import("std");
+const metrics = @import("metrics.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ArtifactStoreError = Allocator.Error || std.Io.Cancelable || error{
@@ -91,6 +92,7 @@ pub const Observation = struct {
         dedupe_refresh_failed,
         immutable_read_failed,
         immutable_write_failed,
+        lease_lost,
     };
 };
 
@@ -104,6 +106,11 @@ pub const Runtime = struct {
     hash: Hasher,
     timeout: std.Io.Timeout = .none,
     observer: ?Observer = null,
+    metrics: ?metrics.Sink = null,
+
+    pub fn count(runtime: Runtime, event: metrics.Event) void {
+        if (runtime.metrics) |sink| sink.record(sink.context, runtime.io, event);
+    }
 
     pub fn report(runtime: Runtime, event: Observation.Event, cause: anyerror) void {
         if (runtime.observer) |observer| observer.observe(observer.context, .{ .event = event, .cause = cause });
@@ -133,6 +140,9 @@ pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
     download_policy: ?DownloadPolicy = null,
+    /// Set by the stores that hold bytes in this process or on this host. Only
+    /// their verified reads count as artifact gets.
+    local: bool = false,
 
     pub const VTable = struct {
         /// Address has been computed by Store.put. The backend must preserve the bytes exactly.
@@ -155,8 +165,9 @@ pub const Store = struct {
     }
 
     pub fn getAddress(store: Store, runtime: Runtime, allocator: Allocator, digest: Digest) ArtifactStoreError!Read {
-        const read = try store.vtable.get(store.context, runtime, allocator, digest);
-        return verifyRead(runtime, allocator, digest, read);
+        const read = try verifyRead(runtime, allocator, digest, try store.vtable.get(store.context, runtime, allocator, digest));
+        if (store.local and read == .found) runtime.count(.get);
+        return read;
     }
 
     pub fn has(store: Store, runtime: Runtime, allocator: Allocator, text: []const u8) ArtifactStoreError!bool {

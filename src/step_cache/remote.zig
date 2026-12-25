@@ -1,16 +1,31 @@
 //! Shared HTTP cache protocol with injected transport and clock.
 const std = @import("std");
+const endpoints = @import("endpoint.zig");
+const encoding = @import("../bounded_json/encoding.zig");
+const failures = @import("failure.zig");
+const js_case = @import("../canonical/js_case.zig");
 const model = @import("model.zig");
 
 const RemoteCacheStore = @This();
 const Allocator = std.mem.Allocator;
 const Error = model.CacheStoreError;
+const Failure = failures.Failure;
+const Reporter = failures.Reporter;
+
+pub const default_request_timeout_ms: u64 = 60_000;
+pub const maximum_entry_bytes = model.maximum_json_bytes;
+const maximum_text_units = 16 * 1024;
 
 pub const Options = struct {
+    /// The cache root. It is normalized as a URL, without trailing slashes.
     endpoint: []const u8,
+    /// Sent with every request under a lowercase name. A later header replaces
+    /// an earlier one of the same name.
     headers: []const std.http.Header = &.{},
-    request_timeout_ms: u64 = 60_000,
-    max_response_bytes: usize = model.maximum_json_bytes,
+    request_timeout_ms: u64 = default_request_timeout_ms,
+    max_response_bytes: usize = maximum_entry_bytes,
+    /// Receives this tier's refusals, which a combined store only counts.
+    failures: ?Reporter = null,
 };
 
 pub const Request = struct {
@@ -20,6 +35,17 @@ pub const Request = struct {
     body: ?[]const u8,
     deadline: std.Io.Timeout,
     max_response_bytes: usize,
+    /// Where a transport may explain an error.PersistenceFailed.
+    refusal: ?*Refusal = null,
+};
+
+/// What stopped a transport. It carries no request text.
+pub const Refusal = union(enum) {
+    request: ?Failure.Reason,
+    body: ?Failure.Reason,
+    /// Bytes declared, or read before the bound stopped the transfer.
+    oversized: u64,
+    deadline,
 };
 
 pub const Response = struct { status: u16, body: []const u8 = &.{} };
@@ -39,22 +65,46 @@ clock: model.Clock,
 const vtable: model.CacheStore.VTable = .{ .get = get, .put = put, .evict = evict, .sweep_expired = sweep };
 
 pub fn init(allocator: Allocator, options: Options, client: HttpClient, clock: model.Clock) Error!RemoteCacheStore {
-    try validateEndpoint(options.endpoint);
-    try model.validateBound(options.request_timeout_ms);
-    if (options.request_timeout_ms == 0 or options.max_response_bytes == 0 or
-        options.max_response_bytes > model.maximum_json_bytes) return error.InvalidCache;
+    const reporter = options.failures;
+    if (!validText(options.endpoint) or !trimmed(options.endpoint)) {
+        return Reporter.refuse(reporter, .{ .configuration = .options });
+    }
+    for (options.headers) |header| if (!validHeader(header)) return Reporter.refuse(reporter, .{ .configuration = .options });
+
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
     const scratch = arena.allocator();
     var snapshot = options;
-    snapshot.endpoint = try scratch.dupe(u8, std.mem.trimEnd(u8, options.endpoint, "/"));
-    const headers = try scratch.alloc(std.http.Header, options.headers.len);
-    for (options.headers, headers) |header, *copy| {
-        try validateHeader(header);
-        copy.* = .{ .name = try scratch.dupe(u8, header.name), .value = try scratch.dupe(u8, header.value) };
+    snapshot.endpoint = endpoints.normalize(scratch, options.endpoint) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidEndpoint => Reporter.refuse(reporter, .{ .configuration = .endpoint }),
+        error.InvalidProtocol => Reporter.refuse(reporter, .{ .configuration = .protocol }),
+        error.InvalidAuthority => Reporter.refuse(reporter, .{ .configuration = .authority }),
+    };
+    if (options.request_timeout_ms == 0 or options.request_timeout_ms > model.maximum_safe_integer) {
+        return Reporter.refuse(reporter, .{ .configuration = .request_timeout });
     }
-    snapshot.headers = headers;
+    if (options.max_response_bytes == 0 or options.max_response_bytes > maximum_entry_bytes) {
+        return Reporter.refuse(reporter, .{ .configuration = .max_response_bytes });
+    }
+    snapshot.headers = try foldHeaders(scratch, options.headers);
     return .{ .arena = arena, .options = snapshot, .client = client, .clock = clock };
+}
+
+fn foldHeaders(arena: Allocator, input: []const std.http.Header) Allocator.Error![]const std.http.Header {
+    const headers = try arena.alloc(std.http.Header, input.len);
+    var count: usize = 0;
+    for (input) |header| {
+        const name = try std.ascii.allocLowerString(arena, header.name);
+        const slot = for (headers[0..count]) |*seen| {
+            if (std.mem.eql(u8, seen.name, name)) break seen;
+        } else added: {
+            count += 1;
+            break :added &headers[count - 1];
+        };
+        slot.* = .{ .name = name, .value = try arena.dupe(u8, header.value) };
+    }
+    return headers[0..count];
 }
 
 pub fn deinit(remote: *RemoteCacheStore) void {
@@ -66,37 +116,21 @@ pub fn service(remote: *const RemoteCacheStore) model.CacheStore {
     return .{ .context = remote, .vtable = &vtable };
 }
 
-fn validateEndpoint(endpoint: []const u8) Error!void {
-    if (endpoint.len > 16 * 1024 or !safeText(endpoint) or
-        endpoint.len != std.mem.trim(u8, endpoint, " \t").len or std.mem.indexOfScalar(u8, endpoint, '\\') != null)
-    {
-        return error.InvalidCache;
-    }
-    const uri = std.Uri.parse(endpoint) catch return error.InvalidCache;
-    const component = uri.host orelse return error.InvalidCache;
-    const host = switch (component) {
-        .raw, .percent_encoded => |s| s,
-    };
-    if (host.len == 0 or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) {
-        return error.InvalidCache;
-    }
-    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return;
-    const loopback = std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "[::1]");
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or !loopback) return error.InvalidCache;
+fn trimmed(text: []const u8) bool {
+    const inner = js_case.trim(text) catch return false;
+    return inner.len == text.len;
 }
 
-fn validateHeader(header: std.http.Header) Error!void {
-    if (header.name.len == 0 or header.value.len > 16 * 1024 or !safeText(header.value)) return error.InvalidCache;
+fn validHeader(header: std.http.Header) bool {
+    if (header.name.len == 0 or !validText(header.value)) return false;
     for (header.name) |char| {
-        if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, "!#$%&'*+.^_`|~-", char) == null) {
-            return error.InvalidCache;
-        }
+        if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, "!#$%&'*+.^_`|~-", char) == null) return false;
     }
+    return true;
 }
 
-fn safeText(text: []const u8) bool {
-    if (!std.unicode.utf8ValidateSlice(text)) return false;
+fn validText(text: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(text) or encoding.exceedsUtf16(text, maximum_text_units)) return false;
     for (text) |char| if (char < 0x20 or char == 0x7f) return false;
     return true;
 }
@@ -130,79 +164,123 @@ fn encodeQuery(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!voi
     };
 }
 
+const Exchange = struct { method: std.http.Method, url: []const u8, body: ?[]const u8 = null, deadline: std.Io.Timeout };
+
+fn send(store: *const RemoteCacheStore, arena: Allocator, io: std.Io, operation: Failure.Operation, exchange: Exchange) Error!Response {
+    var refusal: Refusal = .{ .request = null };
+    return store.client.send_fn(store.client.context, arena, io, .{
+        .method = exchange.method,
+        .url = exchange.url,
+        .headers = store.options.headers,
+        .body = exchange.body,
+        .deadline = exchange.deadline,
+        .max_response_bytes = store.options.max_response_bytes,
+        .refusal = &refusal,
+    }) catch |err| {
+        // An injected transport's own code has no pinned message to report.
+        if (err != error.PersistenceFailed) return err;
+        return store.refuse(switch (refusal) {
+            .request => |reason| .{ .transport = .{ .operation = operation, .reason = stable(reason) } },
+            .body => |reason| .{ .body = .{ .reason = stable(reason) } },
+            .oversized => |received| .{ .oversized = .{ .received = received, .bound = store.options.max_response_bytes } },
+            .deadline => .deadline,
+        });
+    };
+}
+
+/// Drops a code that is not a bare identifier. A transport could otherwise
+/// place text that names a credential in a public message.
+fn stable(reason: ?Failure.Reason) ?Failure.Reason {
+    var vetted = reason orelse return null;
+    const text = vetted.code orelse return vetted;
+    const plain = for (text) |char| {
+        if (!std.ascii.isUpper(char) and !std.ascii.isDigit(char) and char != '_') break false;
+    } else text.len >= 2 and text.len <= 64 and std.ascii.isUpper(text[0]);
+    if (!plain) vetted.code = null;
+    return vetted;
+}
+
+fn refuse(store: *const RemoteCacheStore, failure: Failure) Error {
+    return Reporter.refuse(store.options.failures, failure);
+}
+
 fn get(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const u8, options: model.GetOptions) Error!?model.OwnedEntry {
     const store: *const RemoteCacheStore = @ptrCast(@alignCast(context));
     const timeout = store.deadline(io);
-    try model.validateKey(key);
-    try model.validateRecordedBy(options.recorded_by);
-    try model.validateAge(options.max_age_ms);
+    model.validateKey(key) catch return store.refuse(.key_digest);
+    model.validateRecordedBy(options.recorded_by) catch return store.refuse(.{ .provenance = .recorded_by });
+    model.validateAge(options.max_age_ms) catch return store.refuse(.{ .bound = .max_age_ms });
     const floor = if (options.max_age_ms) |age| store.clock.floor(io, age) else null;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const response = try store.client.send_fn(store.client.context, scratch, io, .{
+    const response = try store.send(scratch, io, .get, .{
         .method = .GET,
         .url = try store.requestUrl(scratch, key, options.recorded_by),
-        .headers = store.options.headers,
-        .body = null,
         .deadline = timeout,
-        .max_response_bytes = store.options.max_response_bytes,
     });
     if (response.status == 404) return null;
-    if (!ok(response.status) or response.body.len > store.options.max_response_bytes) return error.PersistenceFailed;
-    const record = try decodeRecord(scratch, response.body);
-    if (!std.mem.eql(u8, record.key_digest, key)) return error.DecodeFailed;
+    if (!ok(response.status)) return store.refuse(.{ .status = .{ .operation = .get, .status = response.status } });
+    if (response.body.len > store.options.max_response_bytes) {
+        return store.refuse(.{ .oversized = .{ .received = response.body.len, .bound = store.options.max_response_bytes } });
+    }
+    if (!std.unicode.utf8ValidateSlice(response.body)) {
+        return store.refuse(.{ .body = .{ .reason = .{ .code = "ERR_ENCODING_INVALID_ENCODED_DATA" } } });
+    }
+    const document = model.parseDocument(scratch, std.mem.cutPrefix(u8, response.body, "\xef\xbb\xbf") orelse response.body) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else store.refuse(.{ .body = .{} });
+    };
+    const record = admitWire(scratch, document) catch |err| {
+        return if (err == error.OutOfMemory) err else store.refuse(.wire_entry);
+    };
+    if (!std.mem.eql(u8, record.key_digest, key)) {
+        return store.refuse(.{ .wire_key = .{ .requested = key, .received = record.key_digest } });
+    }
     if (floor) |time| if (record.created_at_ms < time) return null;
     return try record.owned(allocator);
 }
 
-const WireEntry = struct {
-    keyDigest: []const u8,
-    result: std.json.Value,
-    meta: std.json.Value,
-    createdAtMs: u64,
-    recordedRunId: []const u8,
-    recordedEventSeq: u64,
-};
-
-fn decodeRecord(arena: Allocator, body: []const u8) Error!model.Record {
-    const json = if (std.mem.startsWith(u8, body, "\xef\xbb\xbf")) body[3..] else body;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.PersistenceFailed,
-    };
-    const wire = std.json.parseFromValueLeaky(WireEntry, arena, value, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.DecodeFailed,
-    };
-    const record = model.Record.prepare(arena, .{
-        .key_digest = wire.keyDigest,
-        .result = wire.result,
-        .meta = wire.meta,
-        .created_at_ms = wire.createdAtMs,
-        .recorded_by = .{ .run_id = wire.recordedRunId, .event_seq = wire.recordedEventSeq },
-    }) catch |err| return if (err == error.OutOfMemory) err else error.DecodeFailed;
-    _ = encodeRecord(arena, record) catch |err| return if (err == error.OutOfMemory) err else error.DecodeFailed;
+/// A lookup answers only an entry that a publication could send again.
+fn admitWire(arena: Allocator, document: std.json.Value) Error!model.Record {
+    const entry = wireEntry(document) orelse return error.DecodeFailed;
+    const record = try model.Record.prepare(arena, entry);
+    _ = try model.encodeEntryCanonical(arena, entry);
     return record;
 }
 
-fn encodeRecord(allocator: Allocator, record: model.Record) Error![]u8 {
-    var buffer: std.Io.Writer.Allocating = .init(allocator);
-    defer buffer.deinit();
-    encodeBody(&buffer.writer, record) catch return error.OutOfMemory;
-    if (buffer.written().len > model.maximum_json_bytes) return error.InvalidCache;
-    return buffer.toOwnedSlice();
+/// Reads the six members by their exact JSON types. The generic decoder would
+/// also take a digit string for a number and a byte array for text.
+fn wireEntry(document: std.json.Value) ?model.CacheEntry {
+    const fields = switch (document) {
+        .object => |object| object,
+        else => return null,
+    };
+    if (fields.count() != 6) return null;
+    return .{
+        .key_digest = wireText(fields.get("keyDigest")) orelse return null,
+        .result = fields.get("result") orelse return null,
+        .meta = fields.get("meta") orelse return null,
+        .created_at_ms = wireNatural(fields.get("createdAtMs")) orelse return null,
+        .recorded_by = .{
+            .run_id = wireText(fields.get("recordedRunId")) orelse return null,
+            .event_seq = wireNatural(fields.get("recordedEventSeq")) orelse return null,
+        },
+    };
 }
 
-fn encodeBody(writer: *std.Io.Writer, record: model.Record) std.Io.Writer.Error!void {
-    try writer.print("{{\"createdAtMs\":{d},\"keyDigest\":", .{record.created_at_ms});
-    try std.json.Stringify.encodeJsonString(record.key_digest, .{}, writer);
-    try writer.print(",\"meta\":{s},\"recordedEventSeq\":{d},\"recordedRunId\":", .{
-        record.meta_json,
-        record.recorded_by.event_seq,
-    });
-    try std.json.Stringify.encodeJsonString(record.recorded_by.run_id, .{}, writer);
-    try writer.print(",\"result\":{s}}}", .{record.result_json});
+fn wireText(value: ?std.json.Value) ?[]const u8 {
+    return switch (value orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+fn wireNatural(value: ?std.json.Value) ?u64 {
+    return switch (value orelse return null) {
+        .integer => |number| std.math.cast(u64, number),
+        .float => |number| if (number >= 0 and number <= model.maximum_safe_integer and @trunc(number) == number) @intFromFloat(number) else null,
+        else => null,
+    };
 }
 
 fn put(context: *const anyopaque, allocator: Allocator, io: std.Io, entry: model.CacheEntry) Error!model.PutResult {
@@ -211,43 +289,39 @@ fn put(context: *const anyopaque, allocator: Allocator, io: std.Io, entry: model
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const record = try model.Record.prepare(scratch, entry);
-    const response = try store.client.send_fn(store.client.context, scratch, io, .{
+    const record = try model.Record.admit(scratch, entry, store.options.failures);
+    const response = try store.send(scratch, io, .put, .{
         .method = .PUT,
         .url = try store.requestUrl(scratch, record.key_digest, null),
-        .headers = store.options.headers,
-        .body = try encodeRecord(scratch, record),
+        .body = try model.encodeEntry(scratch, entry, store.options.failures),
         .deadline = timeout,
-        .max_response_bytes = store.options.max_response_bytes,
     });
     if (response.status == 409) return .conflict;
-    if (!ok(response.status)) return error.PersistenceFailed;
+    if (!ok(response.status)) return store.refuse(.{ .status = .{ .operation = .put, .status = response.status } });
     return if (response.status == 201) .inserted else .existing_same;
 }
 
 fn evict(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const u8, options: model.EvictOptions) Error!bool {
     const store: *const RemoteCacheStore = @ptrCast(@alignCast(context));
     const timeout = store.deadline(io);
-    try model.validateKey(key);
-    try model.validateRecordedBy(options.if_recorded_by);
+    model.validateKey(key) catch return store.refuse(.key_digest);
+    model.validateRecordedBy(options.if_recorded_by) catch return store.refuse(.{ .provenance = .eviction_fence });
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const response = try store.client.send_fn(store.client.context, scratch, io, .{
+    const response = try store.send(scratch, io, .evict, .{
         .method = .DELETE,
         .url = try store.requestUrl(scratch, key, options.if_recorded_by),
-        .headers = store.options.headers,
-        .body = null,
         .deadline = timeout,
-        .max_response_bytes = store.options.max_response_bytes,
     });
     if (response.status == 404) return false;
-    if (!ok(response.status)) return error.PersistenceFailed;
+    if (!ok(response.status)) return store.refuse(.{ .status = .{ .operation = .evict, .status = response.status } });
     return true;
 }
 
-fn sweep(_: *const anyopaque, _: Allocator, _: std.Io, age: u64, _: model.SweepOptions) Error!usize {
-    try model.validateBound(age);
+fn sweep(context: *const anyopaque, _: Allocator, _: std.Io, age: u64, _: model.SweepOptions) Error!usize {
+    const store: *const RemoteCacheStore = @ptrCast(@alignCast(context));
+    model.validateBound(age) catch return store.refuse(.{ .bound = .older_than_ms });
     return 0;
 }
 

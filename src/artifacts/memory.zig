@@ -20,7 +20,11 @@ pub const MemoryStore = struct {
     }
 
     pub fn store(memory: *MemoryStore) contract.Store {
-        return .{ .context = memory, .vtable = &.{ .put = put, .get = get, .has = has, .find_missing = findMissing } };
+        return .{
+            .context = memory,
+            .vtable = &.{ .put = put, .get = get, .has = has, .find_missing = findMissing },
+            .local = true,
+        };
     }
 
     fn put(
@@ -32,6 +36,7 @@ pub const MemoryStore = struct {
     ) Error!void {
         const memory: *MemoryStore = @ptrCast(@alignCast(ctx));
         _ = try memory.publishVerified(runtime, address, bytes);
+        runtime.count(.put);
     }
 
     /// The caller has verified address against the borrowed bytes.

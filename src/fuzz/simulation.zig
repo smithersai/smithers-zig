@@ -16,7 +16,14 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
 };
 pub const Outcome = enum { completed, deadlock, limited };
 
+/// What a due timer does. `queue` makes the task ready, so priority decides
+/// when it runs and waking and running take a step each. `run` is the pinned
+/// clock: each timer due at one instant runs its task at once, in registration
+/// order and in one step, before anything is dispatched from the queue.
+pub const TimerWake = enum { queue, run };
+
 pub const Options = struct {
+    timer_wake: TimerWake = .queue,
     max_steps: u32 = 100_000,
     max_ops_before_yield: u32 = 2048,
     max_tasks: usize = 4096,
@@ -189,11 +196,7 @@ pub const World = struct {
             try world.io.checkCancel();
             if (world.ready()) |id| {
                 used += 1;
-                world.steps += 1;
-                world.dispatch(id) catch |err| {
-                    if (!world.releasing) return err;
-                    if (world.cleanup_failure == null) world.cleanup_failure = err;
-                };
+                try world.advance(id);
                 continue;
             }
             const deadline = world.nextTimer() orelse return .deadlock;
@@ -201,11 +204,28 @@ pub const World = struct {
             while (world.timerAt(deadline)) |id| {
                 if (used >= budget) return .limited;
                 used += 1;
-                world.steps += 1;
-                world.enqueue(id);
+                switch (world.options.timer_wake) {
+                    .queue => {
+                        world.steps += 1;
+                        world.enqueue(id);
+                    },
+                    .run => {
+                        try world.io.checkCancel();
+                        try world.advance(id);
+                    },
+                }
             }
         }
         return .completed;
+    }
+
+    /// Runs one slice as one step. A failing finalizer does not stop the rest.
+    fn advance(world: *World, id: TaskId) Error!void {
+        world.steps += 1;
+        world.dispatch(id) catch |err| {
+            if (!world.releasing) return err;
+            if (world.cleanup_failure == null) world.cleanup_failure = err;
+        };
     }
 
     fn finished(world: *const World, root: ?TaskId) bool {

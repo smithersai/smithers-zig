@@ -15,8 +15,24 @@ pub const Options = struct {
     download_policy: ?contract.DownloadPolicy = null,
 };
 
+/// One put that waits for another put's upload of the same bytes.
+const Waiter = struct {
+    next: ?*Waiter,
+    settled: std.Io.Event = .unset,
+    result: ?Error!void = null,
+};
+
+/// An upload in flight, held on the uploading put's stack.
+const Upload = struct {
+    address: Digest,
+    next: ?*Upload,
+    waiters: ?*Waiter = null,
+};
+
 pub const CombinedStore = struct {
     options: Options,
+    mutex: std.Io.Mutex = .init,
+    uploads: ?*Upload = null,
 
     pub fn init(options: Options) Error!CombinedStore {
         if (options.upload_timeout_ms <= 0 or options.write_back_timeout_ms <= 0) return error.InvalidConfiguration;
@@ -38,13 +54,80 @@ pub const CombinedStore = struct {
     fn put(ctx: *anyopaque, runtime: Runtime, allocator: Allocator, address: Digest, bytes: []const u8) Error!void {
         const combined: *CombinedStore = @ptrCast(@alignCast(ctx));
         const local = combined.options.local;
-        const remote = combined.options.remote;
         try local.vtable.put(local.context, runtime, allocator, address, bytes);
         const bounded = runtime.bounded(combined.options.upload_timeout_ms);
-        remote.vtable.put(remote.context, bounded, allocator, address, bytes) catch |err| switch (err) {
+        combined.uploadOnce(bounded, allocator, address, bytes) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            else => runtime.report(.upload_dropped, err),
+            else => {
+                runtime.report(.upload_dropped, err);
+                runtime.count(.{ .remote_failure = .put });
+            },
         };
+    }
+
+    /// Joins an upload of the same digest that is already in flight, so that
+    /// concurrent puts send the bytes once. A settled upload is never replayed.
+    fn uploadOnce(combined: *CombinedStore, bounded: Runtime, allocator: Allocator, address: Digest, bytes: []const u8) Error!void {
+        const io = bounded.io;
+        try combined.mutex.lock(io);
+        var next = combined.uploads;
+        while (next) |upload| : (next = upload.next) {
+            if (upload.address.eql(address)) return combined.join(upload, bounded);
+        }
+        var upload: Upload = .{ .address = address, .next = combined.uploads };
+        combined.uploads = &upload;
+        combined.mutex.unlock(io);
+        const remote = combined.options.remote;
+        const result = remote.vtable.put(remote.context, bounded, allocator, address, bytes);
+        combined.settle(io, &upload, result);
+        return result;
+    }
+
+    /// The caller holds the mutex. The upload stays valid while it is held.
+    fn join(combined: *CombinedStore, upload: *Upload, bounded: Runtime) Error!void {
+        const io = bounded.io;
+        var waiter: Waiter = .{ .next = upload.waiters };
+        upload.waiters = &waiter;
+        const address = upload.address;
+        combined.mutex.unlock(io);
+        const waited = waiter.settled.waitTimeout(io, bounded.timeout);
+        combined.mutex.lockUncancelable(io);
+        defer combined.mutex.unlock(io);
+        if (waiter.result == null) combined.leave(address, &waiter);
+        waited catch |err| if (err == error.Canceled) return error.Canceled;
+        return waiter.result orelse error.Unavailable;
+    }
+
+    fn leave(combined: *CombinedStore, address: Digest, waiter: *Waiter) void {
+        var next = combined.uploads;
+        while (next) |upload| : (next = upload.next) {
+            if (!upload.address.eql(address)) continue;
+            var link = &upload.waiters;
+            while (link.*) |entry| : (link = &entry.next) {
+                if (entry != waiter) continue;
+                link.* = entry.next;
+                return;
+            }
+        }
+    }
+
+    fn settle(combined: *CombinedStore, io: std.Io, upload: *Upload, result: Error!void) void {
+        combined.mutex.lockUncancelable(io);
+        defer combined.mutex.unlock(io);
+        var link = &combined.uploads;
+        while (link.* != upload) link = &link.*.?.next;
+        link.* = upload.next;
+        var next = upload.waiters;
+        while (next) |waiter| {
+            // A waiter returns only after it has taken the mutex again.
+            next = waiter.next;
+            waiter.result = if (result) |_| {} else |err| switch (err) {
+                // The uploader was canceled. The puts that joined it were not.
+                error.Canceled => error.Unavailable,
+                else => err,
+            };
+            waiter.settled.set(io);
+        }
     }
 
     fn get(ctx: *anyopaque, runtime: Runtime, allocator: Allocator, address: Digest) Error!contract.Read {
@@ -60,7 +143,10 @@ pub const CombinedStore = struct {
             const bounded = runtime.bounded(combined.options.write_back_timeout_ms);
             local.vtable.put(local.context, bounded, allocator, address, fetched.found) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => runtime.report(.write_back_dropped, err),
+                else => {
+                    runtime.report(.write_back_dropped, err);
+                    runtime.count(.{ .remote_failure = .write_back });
+                },
             };
         }
         return fetched;

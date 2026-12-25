@@ -99,6 +99,11 @@ pub const Generation = struct {
     }
 };
 
+/// One position in a sample's list of shrink candidates.
+pub fn ShrinkAttempt(comptime Value: type) type {
+    return union(enum) { exhausted, discarded, generated: Value };
+}
+
 /// The generation and property services own their injected contexts.
 /// Results borrow from those contexts or the per-case arena supplied to them.
 /// Each shrink callback addresses an indexed generated child of its input.
@@ -109,6 +114,10 @@ pub fn Target(comptime Value: type) type {
         min_cost: u64 = 0,
         generate: *const fn (?*anyopaque, Allocator, std.Io, *Generation) anyerror!?Value,
         shrink: ?*const fn (?*anyopaque, Allocator, std.Io, Value, u64) anyerror!?Value = null,
+        /// Replaces shrink for a generator that can discard a candidate. The
+        /// position counts every candidate. As in the pinned walk, a discarded
+        /// one spends shrink budget but takes no index in the replay path.
+        shrink_attempt: ?*const fn (?*anyopaque, Allocator, std.Io, Value, u64) anyerror!ShrinkAttempt(Value) = null,
         property: *const fn (?*anyopaque, Allocator, std.Io, Value, *tape.Cursor) anyerror!Outcome,
     };
 }
@@ -119,6 +128,12 @@ pub const ShrinkOptions = struct { max_shrinks: usize = 1000 };
 const Retained = struct {
     arena: std.heap.ArenaAllocator,
     next: ?*Retained = null,
+
+    fn create(allocator: Allocator) Allocator.Error!*Retained {
+        const retained = try allocator.create(Retained);
+        retained.* = .{ .arena = .init(allocator) };
+        return retained;
+    }
 
     fn destroy(retained: *Retained) void {
         const allocator = retained.arena.child_allocator;
@@ -244,9 +259,34 @@ fn evaluate(
     var value = initial;
     for (path) |index| {
         try io.checkCancel();
-        const shrink = target.shrink orelse return report;
-        value = (shrink(target.generator_context, scratch, io, value, index) catch |err|
-            return mapError(err, error.Generation)) orelse return report;
+        if (target.shrink_attempt == null) {
+            const shrink = target.shrink orelse return report;
+            value = (shrink(target.generator_context, scratch, io, value, index) catch |err|
+                return mapError(err, error.Generation)) orelse return report;
+            continue;
+        }
+        var skipped: u64 = 0;
+        var position: u64 = 0;
+        while (true) : (position += 1) {
+            try io.checkCancel();
+            const trial = try Retained.create(allocator);
+            var keep = false;
+            defer if (!keep) trial.destroy();
+            switch (try nextCandidate(Value, trial.arena.allocator(), io, target, value, position)) {
+                .exhausted => return report,
+                .discarded => {},
+                .generated => |candidate| {
+                    if (skipped == index) {
+                        value = candidate;
+                        trial.next = report.retained;
+                        report.retained = trial;
+                        keep = true;
+                        break;
+                    }
+                    skipped += 1;
+                },
+            }
+        }
     }
     const measured = try measure(Value, scratch, io, target, value, input.schedule, limits.max_words);
     const outcome = if (confirm_failure) try measured.outcome.copy(scratch) else measured.outcome;
@@ -389,24 +429,29 @@ fn shrinkObserved(
     defer path.deinit(allocator);
     var remaining = options.max_shrinks;
 
-    if (target.shrink) |child| {
+    if (target.shrink != null or target.shrink_attempt != null) {
         walk: while (path.items.len < limits.max_path) {
             var index: u64 = 0;
-            while (remaining != 0 and index <= tape.max_safe_integer) : (index += 1) {
+            var position: u64 = 0;
+            while (remaining != 0 and position <= tape.max_safe_integer) : (position += 1) {
                 try io.checkCancel();
-                const trial = try allocator.create(Retained);
-                trial.* = .{ .arena = .init(allocator) };
+                const trial = try Retained.create(allocator);
                 var keep = false;
                 defer if (!keep) trial.destroy();
                 const scratch = trial.arena.allocator();
-                const candidate = (child(target.generator_context, scratch, io, value, index) catch |err|
-                    return mapError(err, error.Generation)) orelse break :walk;
+                const attempted = try nextCandidate(Value, scratch, io, target, value, position);
+                if (attempted == .exhausted) break :walk;
                 remaining -= 1;
+                if (attempted == .discarded) continue;
+                const candidate = attempted.generated;
                 var attempt = std.heap.ArenaAllocator.init(allocator);
                 defer attempt.deinit();
                 const evaluation = attempt.allocator();
                 const measured = try measure(Value, evaluation, io, target, candidate, recorded.schedule, limits.max_words);
-                if (!try hasSignature(evaluation, measured.outcome, signature)) continue;
+                if (!try hasSignature(evaluation, measured.outcome, signature)) {
+                    index += 1;
+                    continue;
+                }
                 try path.append(allocator, index);
                 value = candidate;
                 outcome = try measured.outcome.copy(scratch);
@@ -478,6 +523,14 @@ fn generate(comptime Value: type, allocator: Allocator, io: std.Io, target: Targ
     const value = target.generate(target.generator_context, allocator, io, &generation) catch |err| return mapError(err, error.Generation);
     try io.checkCancel();
     return value;
+}
+
+fn nextCandidate(comptime Value: type, allocator: Allocator, io: std.Io, target: Target(Value), value: Value, position: u64) FuzzError!ShrinkAttempt(Value) {
+    if (target.shrink_attempt) |attempt|
+        return attempt(target.generator_context, allocator, io, value, position) catch |err| return mapError(err, error.Generation);
+    const shrink = target.shrink orelse return .exhausted;
+    const candidate = shrink(target.generator_context, allocator, io, value, position) catch |err| return mapError(err, error.Generation);
+    return if (candidate) |sample| .{ .generated = sample } else .exhausted;
 }
 
 const Measurement = struct { outcome: Outcome, words_read: usize };

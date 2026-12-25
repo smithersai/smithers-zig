@@ -1,6 +1,9 @@
 //! Filesystem CAS using retained directory descriptors, atomic publication, and native locks.
 const std = @import("std");
 const contract = @import("store.zig");
+const backup_lease = @import("backup_lease.zig");
+const file_lease = @import("file_lease.zig");
+const locks = @import("locks.zig");
 const Allocator = std.mem.Allocator;
 const Error = contract.ArtifactStoreError;
 const Dir = std.Io.Dir;
@@ -20,7 +23,25 @@ const directory_permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fr
 else
     .default_dir;
 
+/// Upstream's scratch bound. A live publication lasts one put, never an hour.
+const stale_scratch_ms = 60 * 60 * 1000;
+
+/// Settings for the lock files that TypeScript stores and sweeps also take. A
+/// heartbeat reports to the runtime's observer from its own task.
+pub const LockFiles = struct {
+    /// Owns the state of a backup lease, whose heartbeat outlives the call.
+    allocator: Allocator,
+    clock: file_lease.Clock = .{},
+};
+
 pub const Options = struct {
+    /// The kernel locks exclude native processes only. Set this for a directory
+    /// that TypeScript processes also use. Every native process that publishes
+    /// into, sweeps or backs up the directory must then set it too.
+    lock_files: ?LockFiles = null,
+    /// Remove scratch files that an interrupted writer left more than an hour
+    /// ago. This runs once per store, on its first write.
+    reclaim_scratch: bool = false,
     durability: Durability = .required,
     max_blob_bytes: std.Io.Limit = .unlimited,
     file_permissions: File.Permissions = file_permissions,
@@ -30,6 +51,7 @@ pub const Options = struct {
 pub const FileStore = struct {
     root: Dir,
     options: Options,
+    scratch_checked: std.atomic.Value(bool) = .init(false),
 
     /// Open or create the objects directory relative to a caller-owned workspace.
     /// Each path segment is resolved on an already validated directory handle.
@@ -51,7 +73,11 @@ pub const FileStore = struct {
     }
 
     pub fn store(files: *FileStore) contract.Store {
-        return .{ .context = files, .vtable = &.{ .put = put, .get = get, .has = has, .find_missing = findMissing } };
+        return .{
+            .context = files,
+            .vtable = &.{ .put = put, .get = get, .has = has, .find_missing = findMissing },
+            .local = true,
+        };
     }
 
     fn put(
@@ -63,6 +89,7 @@ pub const FileStore = struct {
     ) Error!void {
         const files: *FileStore = @ptrCast(@alignCast(ctx));
         _ = try files.publishVerified(runtime, allocator, address, bytes);
+        runtime.count(.put);
     }
 
     /// The caller has verified address against the borrowed bytes.
@@ -70,14 +97,71 @@ pub const FileStore = struct {
         if (files.options.max_blob_bytes.toInt()) |limit| {
             if (bytes.len > limit) return error.Unavailable;
         }
+        const shared = files.options.lock_files orelse return files.publishLocked(runtime, allocator, address, bytes, null);
+        var digest_lock: locks.Lock = undefined;
+        digest_lock.acquire(runtime, files.root, &address.text(), shared.clock) catch |err| return leaseFailure(runtime, err);
+        const published = files.publishLocked(runtime, allocator, address, bytes, &digest_lock);
+        const released = digest_lock.release();
+        const outcome = try published;
+        released catch |err| return leaseFailure(runtime, err);
+        return outcome;
+    }
+
+    fn publishLocked(
+        files: *FileStore,
+        runtime: Runtime,
+        allocator: Allocator,
+        address: Digest,
+        bytes: []const u8,
+        fence: ?*locks.Lock,
+    ) Error!contract.Publication {
         const name = address.text();
         const dir = try openOrCreate(runtime, files.root, name[0..2], files.options);
         defer dir.close(runtime.io);
         const lock = try lockPublication(runtime, dir, files.options);
         defer lock.close(runtime.io);
         if (try existingMatches(runtime, allocator, dir, &name, address, files.options)) return .present;
-        try publish(runtime, dir, &name, bytes, files.options);
+        if (files.options.reclaim_scratch) try files.reclaimScratch(runtime);
+        try publish(runtime, dir, &name, bytes, files.options, fence);
         return .inserted;
+    }
+
+    /// Nothing reads these files, so any refusal leaves them for a later store
+    /// and never fails the publication. Lock and claim files are not scratch.
+    fn reclaimScratch(files: *FileStore, runtime: Runtime) std.Io.Cancelable!void {
+        if (files.scratch_checked.swap(true, .acq_rel)) return;
+        const now = std.Io.Clock.real.now(runtime.io);
+        const root = (openDir(runtime, files.root, ".") catch |err| return canceled(err)) orelse return;
+        defer root.close(runtime.io);
+        var parents = root.iterate();
+        while (parents.next(runtime.io) catch |err| return canceled(contract.hostFailure(runtime, err))) |parent| {
+            const lock_directory = std.mem.eql(u8, parent.name, locks.directory_name);
+            if (!lock_directory and !isFanout(parent.name)) continue;
+            const dir = (openDir(runtime, root, parent.name) catch |err| {
+                try canceled(err);
+                continue;
+            }) orelse continue;
+            defer dir.close(runtime.io);
+            var entries = dir.iterate();
+            while (entries.next(runtime.io) catch |err| blk: {
+                try canceled(contract.hostFailure(runtime, err));
+                break :blk null;
+            }) |entry| {
+                const scratch = std.mem.find(u8, entry.name, ".tmp-") != null or
+                    (lock_directory and std.mem.find(u8, entry.name, ".stale-") != null);
+                if (!scratch) continue;
+                const stat = (regular(runtime, dir, entry.name) catch |err| {
+                    try canceled(err);
+                    continue;
+                }) orelse continue;
+                if (stat.mtime.durationTo(now).toMilliseconds() < stale_scratch_ms) continue;
+                dir.deleteFile(runtime.io, entry.name) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.FileNotFound => {},
+                    else => runtime.report(.cleanup_failed, err),
+                };
+            }
+        }
     }
 
     fn get(ctx: *anyopaque, runtime: Runtime, allocator: Allocator, address: Digest) Error!contract.Read {
@@ -124,15 +208,31 @@ pub const FileStore = struct {
     /// The native lock remains held until this handle is released or the process exits.
     pub const BackupLease = struct {
         file: File,
+        marker: ?*backup_lease.Held = null,
+
+        /// A stalled holder can lose the marker that lock_files adds. Call this
+        /// after the last copy, and discard the backup when it fails.
+        pub fn check(lease: BackupLease, runtime: Runtime) Error!void {
+            const marker = lease.marker orelse return;
+            marker.check() catch |err| return leaseFailure(runtime, err);
+        }
 
         pub fn release(lease: BackupLease, runtime: Runtime) void {
+            if (lease.marker) |marker| marker.release();
             lease.file.close(runtime.io);
         }
     };
 
     pub fn tryBackupLease(files: FileStore, runtime: Runtime) Error!?BackupLease {
         const lock = (try lockFile(runtime, files.root, ".backup.lock", files.options, true)) orelse return null;
-        return .{ .file = lock };
+        errdefer lock.close(runtime.io);
+        const shared = files.options.lock_files orelse return .{ .file = lock };
+        const marker = (backup_lease.tryAcquire(shared.allocator, runtime, files.root, shared.clock) catch |err|
+            return leaseFailure(runtime, err)) orelse {
+            lock.close(runtime.io);
+            return null;
+        };
+        return .{ .file = lock, .marker = marker };
     }
 
     /// Remove a stale address while holding the same lock used by publication.
@@ -145,18 +245,53 @@ pub const FileStore = struct {
         const name = address.text();
         const dir = (try openDir(runtime, files.root, name[0..2])) orelse return .{ .missing = address };
         defer dir.close(runtime.io);
+        var receipt: SweepReceipt = .{ .backup_active = address };
+        const shared = files.options.lock_files orelse {
+            try files.deleteLocked(runtime, dir, address, before, null, &receipt);
+            return receipt;
+        };
+        var digest_lock: locks.Lock = undefined;
+        digest_lock.acquire(runtime, files.root, &name, shared.clock) catch |err| return leaseFailure(runtime, err);
+        const swept = backup_lease.unlessActive(runtime, files.root, shared.clock, deleteLocked, .{
+            files, runtime, dir, address, before, &digest_lock, &receipt,
+        });
+        const released = digest_lock.release();
+        // An active backup leaves the initial receipt in place.
+        _ = swept catch |err| return leaseFailure(runtime, err);
+        released catch |err| return leaseFailure(runtime, err);
+        return receipt;
+    }
+
+    fn deleteLocked(
+        files: FileStore,
+        runtime: Runtime,
+        dir: Dir,
+        address: Digest,
+        before: std.Io.Timestamp,
+        fence: ?*locks.Lock,
+        receipt: *SweepReceipt,
+    ) Error!void {
+        const name = address.text();
         const lock = try lockPublication(runtime, dir, files.options);
         defer lock.close(runtime.io);
-        const backup = (try files.tryBackupLease(runtime)) orelse return .{ .backup_active = address };
-        defer backup.release(runtime);
-        const stat = (try regular(runtime, dir, &name)) orelse return .{ .missing = address };
-        if (stat.mtime.nanoseconds > before.nanoseconds) return .{ .retained = address };
+        const backup = (try lockFile(runtime, files.root, ".backup.lock", files.options, true)) orelse {
+            receipt.* = .{ .backup_active = address };
+            return;
+        };
+        defer backup.close(runtime.io);
+        receipt.* = .{ .missing = address };
+        const stat = (try regular(runtime, dir, &name)) orelse return;
+        if (stat.mtime.nanoseconds > before.nanoseconds) {
+            receipt.* = .{ .retained = address };
+            return;
+        }
+        if (fence) |held| held.check() catch |err| return leaseFailure(runtime, err);
         dir.deleteFile(runtime.io, &name) catch |err| switch (err) {
-            error.FileNotFound => return .{ .missing = address },
+            error.FileNotFound => return,
             else => return contract.hostFailure(runtime, err),
         };
         try syncDir(runtime, dir, files.options.durability);
-        return .{ .removed = address };
+        receipt.* = .{ .removed = address };
     }
 
     pub const SweepCandidate = struct { address: Digest, last_modified: std.Io.Timestamp, size_bytes: u64 };
@@ -188,6 +323,19 @@ pub const FileStore = struct {
         return result.toOwnedSlice(allocator);
     }
 };
+
+/// The observer already has the host's cause for a refused lease.
+fn leaseFailure(runtime: Runtime, cause: (Error || file_lease.Error)) Error {
+    return switch (cause) {
+        error.LeaseRefused, error.LeaseLost, error.LeaseExpired => error.Unavailable,
+        error.LeaseTimeout, error.InvalidLeaseOptions, error.ConcurrencyUnavailable => contract.hostFailure(runtime, cause),
+        else => |err| err,
+    };
+}
+
+fn canceled(cause: Error) std.Io.Cancelable!void {
+    if (cause == error.Canceled) return error.Canceled;
+}
 
 fn relative(path: []const u8) bool {
     if (!std.unicode.utf8ValidateSlice(path)) return false;
@@ -307,17 +455,29 @@ fn existingMatches(
     defer allocator.free(bytes);
     const measured = try runtime.hash.hash(bytes);
     if (!digest.eql(measured)) return false;
+    var refreshed = true;
     existing.setTimestampsNow(runtime.io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => runtime.report(.dedupe_refresh_failed, err),
+        else => {
+            refreshed = false;
+            runtime.report(.dedupe_refresh_failed, err);
+        },
     };
     if (!try sameFile(runtime, dir, name, identity)) return false;
+    if (!refreshed) runtime.count(.freshen_failure);
     try syncFile(runtime, existing, opts.durability);
     try syncDir(runtime, dir, opts.durability);
     return true;
 }
 
-fn publish(runtime: Runtime, dir: Dir, name: []const u8, bytes: []const u8, opts: Options) Error!void {
+fn publish(
+    runtime: Runtime,
+    dir: Dir,
+    name: []const u8,
+    bytes: []const u8,
+    opts: Options,
+    fence: ?*locks.Lock,
+) Error!void {
     for (0..16) |_| {
         var random: [16]u8 = undefined;
         runtime.io.random(&random);
@@ -337,6 +497,7 @@ fn publish(runtime: Runtime, dir: Dir, name: []const u8, bytes: []const u8, opts
         file.writeStreamingAll(runtime.io, bytes) catch |err| return contract.hostFailure(runtime, err);
         try syncFile(runtime, file, opts.durability);
         if (!try sameFile(runtime, dir, temp, identity)) return error.Unavailable;
+        if (fence) |held| held.check() catch |err| return leaseFailure(runtime, err);
         Dir.rename(dir, temp, dir, name, runtime.io) catch |err| return contract.hostFailure(runtime, err);
         if (!try sameFile(runtime, dir, name, identity)) return error.Unavailable;
         try syncDir(runtime, dir, opts.durability);

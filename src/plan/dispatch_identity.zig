@@ -164,20 +164,10 @@ fn normalized(arena: Allocator, text: []const u8) NormalizationError![]const u8 
 }
 
 pub fn normalizeSet(arena: Allocator, items: []const []const u8) NormalizationError![]const []const u8 {
-    const texts = try arena.alloc([]const u8, items.len);
-    for (items, texts) |item, *text| text.* = try normalized(arena, item);
-    std.mem.sortUnstable([]const u8, texts, {}, textLessThan);
-    var count: usize = 0;
-    for (texts) |text| {
-        if (count != 0 and std.mem.eql(u8, text, texts[count - 1])) continue;
-        texts[count] = text;
-        count += 1;
-    }
-    return texts[0..count];
-}
-
-fn textLessThan(_: void, left: []const u8, right: []const u8) bool {
-    return canonical.utf16LessThan(left, right);
+    return identity.normalizedSet(arena, items) catch |err| switch (err) {
+        error.InvalidText => error.CanonicalizationFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 fn readLessThan(_: void, left: Hermetic.Read, right: Hermetic.Read) bool {

@@ -1,5 +1,7 @@
 //! Workspace-relative paths and conservative declarations used by planning.
 const std = @import("std");
+const nfc = @import("../unicode_nfc.zig");
+const uppercase = @import("unicode_upper_data.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = Allocator.Error || error{InvalidPath};
@@ -19,6 +21,19 @@ pub const Entry = union(enum) {
         return switch (entry) {
             .path, .tree_artifact => |path| path,
             .glob => |glob| std.mem.join(allocator, ",", glob.include),
+        };
+    }
+
+    /// Every name in `folded` form. Exclusions are dropped, because an excluded spelling may alias an included one.
+    pub fn fold(entry: Entry, arena: Allocator) nfc.Error!Entry {
+        return switch (entry) {
+            .path => |path| .{ .path = try folded(arena, path) },
+            .tree_artifact => |path| .{ .tree_artifact = try folded(arena, path) },
+            .glob => |glob| blk: {
+                const include = try arena.alloc([]const u8, glob.include.len);
+                for (glob.include, include) |pattern, *slot| slot.* = try folded(arena, pattern);
+                break :blk .{ .glob = .{ .include = include } };
+            },
         };
     }
 
@@ -97,6 +112,8 @@ pub fn workspaceRelative(path: []const u8) bool {
     const first = iter.next() orelse return false;
     if (!validSegment(first) or first[first.len - 1] == ':') return false;
     if (first.len > 1 and std.ascii.isAlphabetic(first[0]) and first[1] == ':') return false;
+    // NFC turns the Kelvin sign into `K`, the only spelling of a drive letter outside ASCII.
+    if (std.mem.startsWith(u8, first, "\u{212a}:")) return false;
     while (iter.next()) |segment| if (!validSegment(segment)) return false;
     return true;
 }
@@ -105,10 +122,87 @@ fn validSegment(segment: []const u8) bool {
     return segment.len != 0 and !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..");
 }
 
+/// One spelling per workspace path: `/` separators and NFC text.
+pub fn canonical(allocator: Allocator, path: []const u8) nfc.Error![]u8 {
+    const normalized = try nfc.normalize(allocator, path);
+    for (normalized) |*byte| if (byte.* == '\\') {
+        byte.* = '/';
+    };
+    return normalized;
+}
+
+/// `canonical` with letter case folded, so names a case-insensitive filesystem aliases compare equal.
+pub fn folded(allocator: Allocator, path: []const u8) nfc.Error![]u8 {
+    for (path) |byte| {
+        if (byte >= 0x80) break;
+    } else {
+        const upper = try allocator.alloc(u8, path.len);
+        for (upper, path) |*slot, byte| slot.* = if (byte == '\\') '/' else std.ascii.toUpper(byte);
+        return upper;
+    }
+    const normalized = try canonical(allocator, path);
+    defer allocator.free(normalized);
+    const view = std.unicode.Utf8View.initUnchecked(normalized);
+    var cursor = view.iterator();
+    var upper: std.ArrayList(u8) = .empty;
+    defer upper.deinit(allocator);
+    try upper.ensureTotalCapacity(allocator, normalized.len);
+    while (cursor.nextCodepoint()) |point| {
+        if (std.sort.binarySearch(uppercase.Expansion, &uppercase.expansions, point, compareExpansion)) |index| {
+            const expansion = uppercase.expansions[index];
+            for (expansion.parts[0..expansion.len]) |value| try append(allocator, &upper, value);
+            continue;
+        }
+        var scalar = point;
+        if (std.sort.binarySearch(uppercase.Range, &uppercase.ranges, point, compareRange)) |index| {
+            const range = uppercase.ranges[index];
+            if ((point - range.first) % range.step == 0)
+                scalar = std.math.cast(u21, @as(i32, point) + range.shift) orelse return error.InvalidText;
+        }
+        try append(allocator, &upper, scalar);
+    }
+    return nfc.normalize(allocator, upper.items);
+}
+
+fn append(allocator: Allocator, upper: *std.ArrayList(u8), scalar: u21) nfc.Error!void {
+    var encoded: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(scalar, &encoded) catch return error.InvalidText;
+    try upper.appendSlice(allocator, encoded[0..n]);
+}
+
+fn compareExpansion(point: u21, entry: uppercase.Expansion) std.math.Order {
+    return std.math.order(point, entry.point);
+}
+
+fn compareRange(point: u21, range: uppercase.Range) std.math.Order {
+    if (point < range.first) return .lt;
+    if (point > range.last) return .gt;
+    return .eq;
+}
+
+/// Reports whether two declarations may name one file on some supported filesystem. False is a proof.
 pub fn overlaps(allocator: Allocator, left: Entry, right: Entry) Allocator.Error!bool {
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const a = left.fold(arena) catch |err| return conservative(err);
+    const b = right.fold(arena) catch |err| return conservative(err);
+    return overlapsFolded(arena, a, b);
+}
+
+// Malformed text never reaches a compiled declaration. Outside one it cannot prove disjointness.
+fn conservative(err: nfc.Error) Allocator.Error!bool {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidText => true,
+    };
+}
+
+/// `overlaps` for entries that `Entry.fold` returned, so a caller comparing many pairs folds each once.
+pub fn overlapsFolded(allocator: Allocator, left: Entry, right: Entry) Allocator.Error!bool {
     return switch (left) {
         .path => |left_path| switch (right) {
-            .path => |right_path| equalFolded(left_path, right_path),
+            .path => |right_path| std.mem.eql(u8, left_path, right_path),
             .tree_artifact => |tree| beneath(tree, left_path),
             .glob => |glob| mayMatchGlob(allocator, glob, left_path),
         },
@@ -124,8 +218,13 @@ pub fn overlaps(allocator: Allocator, left: Entry, right: Entry) Allocator.Error
     };
 }
 
-fn nonAscii(s: []const u8) bool {
-    for (s) |c| if (c >= 0x80) return true;
+fn beneath(tree: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, tree)) return false;
+    return path.len == tree.len or path[tree.len] == '/';
+}
+
+fn mayMatchGlob(allocator: Allocator, glob: Glob, path: []const u8) Allocator.Error!bool {
+    for (glob.include) |pattern| if (try matchPattern(allocator, pattern, path, false)) return true;
     return false;
 }
 
@@ -133,36 +232,10 @@ fn foldByte(c: u8) u8 {
     return if (c == '\\') '/' else std.ascii.toUpper(c);
 }
 
-fn startsFolded(path: []const u8, prefix: []const u8) bool {
-    if (path.len < prefix.len) return false;
-    for (path[0..prefix.len], prefix) |a, b| if (foldByte(a) != foldByte(b)) return false;
-    return true;
-}
-
-fn equalFolded(a: []const u8, b: []const u8) bool {
-    // Until Unicode case folding is available, preserve ordering for spellings
-    // that could alias on a case-insensitive filesystem.
-    if (nonAscii(a) or nonAscii(b)) return true;
-    return a.len == b.len and startsFolded(a, b);
-}
-
-fn beneath(tree: []const u8, path: []const u8) bool {
-    if (nonAscii(tree) or nonAscii(path)) return true;
-    if (!startsFolded(path, tree)) return false;
-    return path.len == tree.len or foldByte(path[tree.len]) == '/';
-}
-
-fn mayMatchGlob(allocator: Allocator, glob: Glob, path: []const u8) Allocator.Error!bool {
-    for (glob.include) |pattern| {
-        if (nonAscii(pattern) or nonAscii(path) or try matchPattern(allocator, pattern, path, true)) return true;
-    }
-    return false;
-}
-
-pub fn matchPattern(allocator: Allocator, pattern: []const u8, path: []const u8, folded: bool) Allocator.Error!bool {
+pub fn matchPattern(allocator: Allocator, pattern: []const u8, path: []const u8, fold_case: bool) Allocator.Error!bool {
     const segments = try split(allocator, pattern, "/\\");
     defer allocator.free(segments);
-    const parts = try split(allocator, path, if (folded) "/\\" else "/");
+    const parts = try split(allocator, path, if (fold_case) "/\\" else "/");
     defer allocator.free(parts);
     const columns = parts.len + 1;
     const cells = try allocator.alloc(bool, columns * 2);
@@ -181,7 +254,7 @@ pub fn matchPattern(allocator: Allocator, pattern: []const u8, path: []const u8,
             current[p] = if (std.mem.eql(u8, segments[i], "**"))
                 i == segments.len - 1 or next[p] or (parts[p].len != 0 and current[p + 1])
             else
-                next[p + 1] and segmentMatches(segments[i], parts[p], folded);
+                next[p + 1] and segmentMatches(segments[i], parts[p], fold_case);
         }
         std.mem.swap([]bool, &next, &current);
     }
@@ -196,7 +269,7 @@ fn split(allocator: Allocator, text: []const u8, separators: []const u8) Allocat
     return pieces.toOwnedSlice(allocator);
 }
 
-fn segmentMatches(pattern: []const u8, part: []const u8, folded: bool) bool {
+fn segmentMatches(pattern: []const u8, part: []const u8, fold_case: bool) bool {
     var prefix: usize = 0;
     var offset: usize = 0;
     var star: ?usize = null;
@@ -206,7 +279,7 @@ fn segmentMatches(pattern: []const u8, part: []const u8, folded: bool) bool {
             star = prefix;
             prefix += 1;
             consumed = offset;
-        } else if (prefix < pattern.len and sameByte(pattern[prefix], part[offset], folded)) {
+        } else if (prefix < pattern.len and sameByte(pattern[prefix], part[offset], fold_case)) {
             prefix += 1;
             offset += 1;
         } else if (star) |index| {
@@ -219,8 +292,8 @@ fn segmentMatches(pattern: []const u8, part: []const u8, folded: bool) bool {
     return prefix == pattern.len;
 }
 
-fn sameByte(a: u8, b: u8, folded: bool) bool {
-    return if (folded) foldByte(a) == foldByte(b) else a == b;
+fn sameByte(a: u8, b: u8, fold_case: bool) bool {
+    return if (fold_case) foldByte(a) == foldByte(b) else a == b;
 }
 
 test "workspace declarations preserve literal stars and fence aliases" {
@@ -233,4 +306,18 @@ test "workspace declarations preserve literal stars and fence aliases" {
     try std.testing.expect(try overlaps(allocator, .{ .glob = .{ .include = &.{"SRC/*"} } }, .{ .path = "src/a" }));
     try std.testing.expect(!try overlaps(allocator, .{ .glob = .{ .include = &.{"src/**"} } }, .{ .path = "src" }));
     try std.testing.expect(try overlaps(allocator, .{ .tree_artifact = "Src" }, .{ .path = "src/a" }));
+}
+
+test "names outside ASCII alias by case and normalization only" {
+    const allocator = std.testing.allocator;
+    // The Kelvin sign composes to K, so it spells a drive letter.
+    try std.testing.expect(!workspaceRelative("\u{212a}:a"));
+    try std.testing.expect(workspaceRelative("\u{212a}/a"));
+    try std.testing.expect(try overlaps(allocator, .{ .path = "e\u{301}" }, .{ .path = "É" }));
+    try std.testing.expect(!try overlaps(allocator, .{ .path = "é" }, .{ .path = "è" }));
+    try std.testing.expect(!try overlaps(allocator, .{ .tree_artifact = "é" }, .{ .path = "è/a" }));
+    try std.testing.expect(try overlaps(allocator, .{ .glob = .{ .include = &.{"é*"} } }, .{ .path = "E\u{301}x" }));
+    try std.testing.expect(!try overlaps(allocator, .{ .glob = .{ .include = &.{"é*"} } }, .{ .path = "ex" }));
+    // Text without a folded form stays fenced off.
+    try std.testing.expect(try overlaps(allocator, .{ .path = "\xff" }, .{ .path = "a" }));
 }

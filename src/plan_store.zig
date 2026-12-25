@@ -4,6 +4,8 @@ const plan = @import("plan.zig");
 const keys = @import("keys.zig");
 const crypto = @import("crypto.zig");
 const storage = @import("engine_store.zig");
+const admission = @import("plan_store/admission.zig");
+const failures = @import("plan_store/failure.zig");
 const model = @import("plan_store/model.zig");
 const snapshot = @import("plan_store/snapshot.zig");
 
@@ -14,6 +16,8 @@ pub const testing = @import("plan_store/sql_conformance.zig");
 const Allocator = std.mem.Allocator;
 pub const PlanStoreError = model.PlanStoreError;
 pub const PlanStoreErrorCode = model.PlanStoreErrorCode;
+pub const PlanStoreFailure = failures.PlanStoreFailure;
+pub const Diagnostics = failures.Diagnostics;
 pub const RecordResult = model.RecordResult;
 pub const Service = model.Service;
 pub const BuildIdentity = model.BuildIdentity;
@@ -31,6 +35,8 @@ pub const PlanStore = struct {
     storage: storage.Store,
     digest: crypto.Digest,
     max_transaction_retries: u8 = 16,
+    /// Receives the pinned error value when record, append or get is refused.
+    diagnostics: ?*Diagnostics = null,
 
     pub fn service(store: *const PlanStore) Service {
         return .{ .context = store, .vtable = &vtable };
@@ -65,14 +71,28 @@ pub const PlanStore = struct {
         at: u64,
         build: ?BuildIdentity,
     ) PlanStoreError!RecordResult {
-        if (value.generation != 0) return error.InvalidPlan;
-        if (at > model.max_timestamp) return error.Constraint;
-        if (build) |pin| _ = try BuildIdentity.parse(&pin.source_revision, &pin.execution_digest);
+        var diagnostics: Diagnostics = .{};
+        defer diagnostics.report(store.diagnostics);
+        return store.recordVerified(allocator, io, value, at, build, &diagnostics) catch |err| return diagnostics.settle(err);
+    }
+
+    fn recordVerified(
+        store: *const PlanStore,
+        allocator: Allocator,
+        io: std.Io,
+        value: plan.Plan,
+        at: u64,
+        build: ?BuildIdentity,
+        diagnostics: *Diagnostics,
+    ) PlanStoreError!RecordResult {
+        if (admission.record(value)) |broken| return diagnostics.refuse(broken);
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var verified = plan.verify(value, scratch, store.digest) catch |err| return model.fromPlan(err, error.InvalidPlan);
+        var verified = plan.verify(value, scratch, store.digest) catch |err| return diagnostics.unverified(err, .invalid_plan);
         defer verified.deinit();
+        if (at > model.max_timestamp) return error.Constraint;
+        if (build) |pin| _ = try BuildIdentity.parse(&pin.source_revision, &pin.execution_digest);
         const key = try snapshot.storageId(scratch, store.digest, verified.plan_id);
         var wire: snapshot.Wire = .{
             .created_at_ms = at,
@@ -105,11 +125,21 @@ pub const PlanStore = struct {
     }
 
     pub fn append(store: *const PlanStore, allocator: Allocator, io: std.Io, value: plan.Plan) PlanStoreError!void {
-        if (value.generation == 0) return error.InvalidPlan;
+        var diagnostics: Diagnostics = .{};
+        defer diagnostics.report(store.diagnostics);
+        return store.appendVerified(allocator, io, value, &diagnostics) catch |err| return diagnostics.settle(err);
+    }
+
+    fn appendVerified(store: *const PlanStore, allocator: Allocator, io: std.Io, value: plan.Plan, diagnostics: *Diagnostics) PlanStoreError!void {
+        if (admission.append(value)) |broken| return diagnostics.refuse(broken);
+        const moved: PlanStoreFailure = .{
+            .code = .constraint,
+            .message = .{ .append_moved = .{ .plan_id = value.plan_id, .generation = value.generation } },
+        };
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var verified = plan.verify(value, scratch, store.digest) catch |err| return model.fromPlan(err, error.InvalidPlan);
+        var verified = plan.verify(value, scratch, store.digest) catch |err| return diagnostics.unverified(err, .invalid_plan);
         defer verified.deinit();
         const key = try snapshot.storageId(scratch, store.digest, verified.plan_id);
         const encoded = try snapshot.encodePlan(scratch, verified, error.InvalidPlan);
@@ -117,9 +147,12 @@ pub const PlanStore = struct {
             var attempt: std.heap.ArenaAllocator = .init(allocator);
             defer attempt.deinit();
             const temp = attempt.allocator();
-            var existing = (try store.read(temp, temp, io, key, verified.plan_id)) orelse return error.Constraint;
+            var existing = (try store.read(temp, temp, io, key, verified.plan_id)) orelse return diagnostics.refuse(moved);
             defer existing.value.deinit();
-            try requirePrefix(temp, existing.value, verified);
+            if (!model.follows(existing.value, verified)) return diagnostics.refuse(moved);
+            if (!try extends(temp, existing.value, verified)) {
+                return diagnostics.refuse(.{ .code = .constraint, .message = .{ .append_diverged = value.plan_id } });
+            }
             const previous = existing.wire.frames;
             existing.wire.plan_json = encoded;
             const frame = try snapshot.makeFrame(temp, store.digest, verified, existing.wire, existing.value.nodes.len);
@@ -139,6 +172,12 @@ pub const PlanStore = struct {
 
     /// The caller owns the returned verified plan.
     pub fn get(store: *const PlanStore, allocator: Allocator, io: std.Io, id: []const u8) PlanStoreError!?plan.Plan {
+        var diagnostics: Diagnostics = .{};
+        defer diagnostics.report(store.diagnostics);
+        return store.getVerified(allocator, io, id) catch |err| return diagnostics.settle(err);
+    }
+
+    fn getVerified(store: *const PlanStore, allocator: Allocator, io: std.Io, id: []const u8) PlanStoreError!?plan.Plan {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -274,11 +313,10 @@ fn requireIdentity(current: View, base: keys.StoredKey, build: ?BuildIdentity) A
     if (!model.sameBuild(current.wire.build, build)) return error.BuildIdentityMismatch;
 }
 
-fn requirePrefix(allocator: Allocator, current: plan.Plan, candidate: plan.Plan) PlanStoreError!void {
-    if (current.generation + 1 != candidate.generation or current.nodes.len >= candidate.nodes.len) return error.Constraint;
-    if (!std.mem.eql(u8, current.flow, candidate.flow) or
-        !std.mem.eql(u8, &current.base_digest.hash, &candidate.base_digest.hash)) return error.Constraint;
-    if (candidate.nodes[current.nodes.len].generation != candidate.generation) return error.Constraint;
+/// The candidate repeats every stored node ahead of its newest generation.
+fn extends(allocator: Allocator, current: plan.Plan, candidate: plan.Plan) PlanStoreError!bool {
+    if (current.nodes.len >= candidate.nodes.len or
+        candidate.nodes[current.nodes.len].generation != candidate.generation) return false;
     var prefix = candidate;
     prefix.generation = current.generation;
     prefix.digest = current.digest;
@@ -287,7 +325,7 @@ fn requirePrefix(allocator: Allocator, current: plan.Plan, candidate: plan.Plan)
     defer allocator.free(expected);
     const supplied = try snapshot.encodePlan(allocator, prefix, error.InvalidPlan);
     defer allocator.free(supplied);
-    if (!std.mem.eql(u8, expected, supplied)) return error.Constraint;
+    return std.mem.eql(u8, expected, supplied);
 }
 
 test {

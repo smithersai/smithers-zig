@@ -1,5 +1,6 @@
 //! Operational pattern boundary. Services return typed JSON evidence in the run arena.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
 
 pub const Allocator = std.mem.Allocator;
 pub const Json = std.json.Value;
@@ -181,6 +182,100 @@ pub fn keyIndex(key: []const u8) ?u32 {
     return if (parsed < std.math.maxInt(u32)) parsed else null;
 }
 
+/// Declaration indices in ECMAScript own-key order, or null when two names collide.
+pub fn keyOrder(arena: Allocator, names: []const []const u8) Allocator.Error!?[]usize {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const order = try arena.alloc(usize, names.len);
+    for (names, order, 0..) |name, *slot, index| {
+        if ((try seen.getOrPut(arena, name)).found_existing) return null;
+        slot.* = index;
+    }
+    std.mem.sortUnstable(usize, order, names, keyLess);
+    return order;
+}
+
+fn keyLess(names: []const []const u8, left: usize, right: usize) bool {
+    const a = keyIndex(names[left]) orelse std.math.maxInt(u32);
+    const b = keyIndex(names[right]) orelse std.math.maxInt(u32);
+    return if (a != b) a < b else left < right;
+}
+
+/// Builds a named record whose keys enumerate in ECMAScript order. Names must be unique.
+pub fn record(arena: Allocator, names: []const []const u8, values: []const Json) Allocator.Error!Json {
+    const order = (try keyOrder(arena, names)) orelse unreachable;
+    var fields: std.json.ObjectMap = .empty;
+    try fields.ensureTotalCapacity(arena, names.len);
+    for (order) |index| fields.putAssumeCapacity(try arena.dupe(u8, names[index]), values[index]);
+    return .{ .object = fields };
+}
+
+pub fn strings(arena: Allocator, items: []const []const u8) Allocator.Error!Json {
+    var list = std.json.Array.init(arena);
+    try list.ensureTotalCapacityPrecise(items.len);
+    for (items) |item| list.appendAssumeCapacity(.{ .string = try arena.dupe(u8, item) });
+    return .{ .array = list };
+}
+
+pub fn array(arena: Allocator, items: []const Json) Allocator.Error!Json {
+    var list = std.json.Array.init(arena);
+    try list.appendSlice(items);
+    return .{ .array = list };
+}
+
+/// The binary64 value a JavaScript member would read, or null for anything but a number.
+pub fn number(value: Json) ?f64 {
+    return switch (value) {
+        .integer => |int| @floatFromInt(int),
+        .float => |float| float,
+        .number_string => |lexeme| std.fmt.parseFloat(f64, lexeme) catch null,
+        else => null,
+    };
+}
+
+/// Integral safe values use the integer form, which is what parsing their JSON text yields.
+pub fn numeric(value: f64) Json {
+    if (@abs(value) <= max_safe_integer and @trunc(value) == value) return .{ .integer = @intFromFloat(value) };
+    return .{ .float = value };
+}
+
+/// Renders a refused value the way a JavaScript template literal does. An absent value is `undefined`.
+pub fn text(arena: Allocator, value: ?Json) Allocator.Error![]const u8 {
+    const root = value orelse return "undefined";
+    if (root != .array) return scalarText(arena, root);
+    var output: std.ArrayList(u8) = .empty;
+    var pending: std.ArrayList(Json) = .empty;
+    try pending.append(arena, root);
+    var first = true;
+    while (pending.pop()) |item| {
+        if (item == .array and item.array.items.len > 0) {
+            var index = item.array.items.len;
+            while (index > 0) : (index -= 1) try pending.append(arena, item.array.items[index - 1]);
+            continue;
+        }
+        if (!first) try output.append(arena, ',');
+        first = false;
+        if (item != .array and item != .null) try output.appendSlice(arena, try scalarText(arena, item));
+    }
+    return output.items;
+}
+
+fn scalarText(arena: Allocator, value: Json) Allocator.Error![]const u8 {
+    switch (value) {
+        .null => return "null",
+        .bool => |flag| return if (flag) "true" else "false",
+        .string => |bytes| return arena.dupe(u8, bytes),
+        .object => return "[object Object]",
+        .integer, .float, .number_string => {},
+        .array => unreachable,
+    }
+    const float = number(value) orelse std.math.nan(f64);
+    if (std.math.isNan(float)) return "NaN";
+    if (std.math.isInf(float)) return if (float > 0) "Infinity" else "-Infinity";
+    var output: std.Io.Writer.Allocating = .init(arena);
+    canonical.writeNumber(&output.writer, float) catch return error.OutOfMemory;
+    return output.written();
+}
+
 pub fn utf16Less(_: void, left: []const u8, right: []const u8) bool {
     const left_view = std.unicode.Utf8View.init(left) catch {
         return !std.unicode.utf8ValidateSlice(right) and std.mem.lessThan(u8, left, right);
@@ -199,4 +294,19 @@ fn utf16Rank(point: u21) u22 {
     if (point >= 0x10000) return @as(u22, point) - 0x10000 + 0xd800;
     if (point >= 0xe000) return @as(u22, point) + 0x100000;
     return point;
+}
+
+test "record keys follow ECMAScript order and a refused value renders as a template literal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualSlices(usize, &.{ 3, 1, 0, 2 }, (try keyOrder(arena, &.{ "z", "10", "01", "2" })).?);
+    try std.testing.expectEqual(null, try keyOrder(arena, &.{ "same", "other", "same" }));
+    const nested = try std.json.parseFromSliceLeaky(Json, arena, "[1,[2,[],null],[[\"x\"]],{\"a\":1},1e21]", .{});
+    try std.testing.expectEqualStrings("1,2,,,x,[object Object],1e+21", try text(arena, nested));
+    try std.testing.expectEqualStrings("", try text(arena, .{ .array = .init(arena) }));
+    try std.testing.expectEqualStrings("undefined", try text(arena, null));
+    try std.testing.expectEqualStrings("-Infinity", try text(arena, .{ .float = -std.math.inf(f64) }));
+    try std.testing.expectEqual(Json{ .integer = -3 }, numeric(-3));
+    try std.testing.expectEqual(Json{ .integer = 0 }, numeric(-0.0));
 }

@@ -2,19 +2,22 @@
 const std = @import("std");
 const nfc = @import("../unicode_nfc.zig");
 const files = @import("file_set.zig");
-const uppercase = @import("unicode_upper_data.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Error = nfc.Error;
+const canonical = files.canonical;
+const folded = files.folded;
 
 pub fn matchesGlob(allocator: Allocator, glob: files.Glob, path: []const u8) Error!bool {
     if (!try matchesAny(allocator, glob.include, path, false)) return false;
     return !try matchesAny(allocator, glob.exclude orelse &.{}, path, false);
 }
 
+/// Establishes authority over a path, so a name outside the workspace is inside no scope, not even `**`.
 pub fn contains(allocator: Allocator, scope: files.Entry, path: []const u8) Error!bool {
     const target = try canonical(allocator, path);
     defer allocator.free(target);
+    if (!files.workspaceRelative(path)) return false;
     return switch (scope) {
         .path, .tree_artifact => |name| match: {
             const source = try canonical(allocator, name);
@@ -65,62 +68,6 @@ fn matchesAny(allocator: Allocator, patterns: []const []const u8, path: []const 
     return false;
 }
 
-fn canonical(allocator: Allocator, path: []const u8) Error![]u8 {
-    const normalized = try nfc.normalize(allocator, path);
-    for (normalized) |*byte| if (byte.* == '\\') {
-        byte.* = '/';
-    };
-    return normalized;
-}
-
-fn folded(allocator: Allocator, path: []const u8) Error![]u8 {
-    for (path) |byte| {
-        if (byte >= 0x80) break;
-    } else {
-        const upper = try allocator.alloc(u8, path.len);
-        for (upper, path) |*slot, byte| slot.* = if (byte == '\\') '/' else std.ascii.toUpper(byte);
-        return upper;
-    }
-    const normalized = try canonical(allocator, path);
-    defer allocator.free(normalized);
-    const view = std.unicode.Utf8View.initUnchecked(normalized);
-    var cursor = view.iterator();
-    var upper: std.ArrayList(u8) = .empty;
-    defer upper.deinit(allocator);
-    try upper.ensureTotalCapacity(allocator, normalized.len);
-    while (cursor.nextCodepoint()) |point| {
-        if (std.sort.binarySearch(uppercase.Expansion, &uppercase.expansions, point, compareExpansion)) |index| {
-            const expansion = uppercase.expansions[index];
-            for (expansion.parts[0..expansion.len]) |value| try append(allocator, &upper, value);
-            continue;
-        }
-        var scalar = point;
-        if (std.sort.binarySearch(uppercase.Range, &uppercase.ranges, point, compareRange)) |index| {
-            const range = uppercase.ranges[index];
-            if ((point - range.first) % range.step == 0)
-                scalar = std.math.cast(u21, @as(i32, point) + range.shift) orelse return error.InvalidText;
-        }
-        try append(allocator, &upper, scalar);
-    }
-    return nfc.normalize(allocator, upper.items);
-}
-
-fn append(allocator: Allocator, upper: *std.ArrayList(u8), scalar: u21) Error!void {
-    var encoded: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(scalar, &encoded) catch return error.InvalidText;
-    try upper.appendSlice(allocator, encoded[0..n]);
-}
-
-fn compareExpansion(point: u21, entry: uppercase.Expansion) std.math.Order {
-    return std.math.order(point, entry.point);
-}
-
-fn compareRange(point: u21, range: uppercase.Range) std.math.Order {
-    if (point < range.first) return .lt;
-    if (point > range.last) return .gt;
-    return .eq;
-}
-
 test "measured glob membership and writer overlap preserve exact spelling and Unicode aliases" {
     const allocator = std.testing.allocator;
     const glob: files.Glob = .{ .include = &.{"e\u{0301}\\**/*.zig"}, .exclude = &.{"é/private/**"} };
@@ -133,4 +80,13 @@ test "measured glob membership and writer overlap preserve exact spelling and Un
     try std.testing.expect(try overlapsPath(allocator, .{ .tree_artifact = "Straße" }, "STRASSE/λ.zig"));
     try std.testing.expect(try overlapsPath(allocator, .{ .path = "é/σ/ß" }, "e\u{0301}/ς/SS"));
     try std.testing.expect(!try overlapsPath(allocator, .{ .path = "é/α" }, "é/β"));
+}
+
+test "a path outside the workspace is inside no scope" {
+    const allocator = std.testing.allocator;
+    const everything: files.Entry = .{ .glob = .{ .include = &.{"**"} } };
+    try std.testing.expect(try contains(allocator, everything, "src/a"));
+    for ([_][]const u8{ "../a", "/a", "a//b", "a/./b", "C:/a", "\u{212a}:a", "a\n" }) |path| {
+        try std.testing.expect(!try contains(allocator, everything, path));
+    }
 }
