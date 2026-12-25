@@ -331,6 +331,7 @@ pub const Server = struct {
     }
 
     fn putAction(server: *const Server, store: action_cache.Store, runtime: Runtime, allocator: Allocator, key: action_cache.Key, request: Request) Error!Response {
+        if (refuseCobuildFence(request.headers)) |refusal| return refusal;
         if (!isJson(mediaType(request.headers))) return problem(415, "content-type must be application/json");
         const received = try readBody(runtime, allocator, request, action_cache.max_body_bytes, server.limits);
         const body = switch (received) {
@@ -594,6 +595,32 @@ fn safeSequence(text: []const u8) ?u64 {
     for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
     const value = std.fmt.parseInt(u64, text, 10) catch return null;
     return if (value <= admission.safe_integer) value else null;
+}
+
+/// A cobuild fence asks the service to publish only while its owner holds a lease.
+/// This service has no lease coordinator, so a well-formed fence is never current.
+/// Ignoring one would store a replaced owner's result and report it as published.
+fn refuseCobuildFence(headers: []const remote.Header) ?Response {
+    const id = headerValue(headers, "smithers-cobuild-id");
+    const owner = headerValue(headers, "smithers-cobuild-owner");
+    if (id == null and owner == null) return null;
+    if (id == null or owner == null) return problem(400, "Smithers-Cobuild-Id and Smithers-Cobuild-Owner must be supplied together");
+    if (!lowerHex(id.?, 64)) return problem(400, "Smithers-Cobuild-Id must be 64 lowercase hex characters");
+    if (!lowerHex(owner.?, 32)) return problem(400, "Smithers-Cobuild-Owner must be 32 lowercase hex characters");
+    return .{
+        .status = 412,
+        .content_type = "application/json",
+        .body = "{\"code\":\"COBUILD_LEASE_LOST\",\"error\":\"this cobuild owner does not hold the lease, so its result was not published\"}",
+    };
+}
+
+fn lowerHex(text: []const u8, length: usize) bool {
+    if (text.len != length) return false;
+    for (text) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn unsupportedProvenance() Response {
