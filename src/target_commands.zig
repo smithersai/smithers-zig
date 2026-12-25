@@ -89,12 +89,12 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
 
     const mermaid = format == .mermaid or format == .json_mermaid;
     if (format == .text or format == .mermaid) {
-        try render(output, rows, edges.items, mermaid);
+        try render(scratch, output, rows, edges.items, mermaid);
         return output.writeByte('\n');
     }
     var graph: Writer.Allocating = .init(scratch);
     defer graph.deinit();
-    try render(&graph.writer, rows, edges.items, mermaid);
+    try render(scratch, &graph.writer, rows, edges.items, mermaid);
     try std.json.Stringify.value(.{
         .pattern = pattern,
         .format = if (mermaid) "mermaid" else "text",
@@ -144,10 +144,13 @@ fn projection(allocator: Allocator, target: *const targets.IndexedTarget) Alloca
     };
 }
 
-fn render(output: *Writer, rows: []const Row, edges: []const Edge, mermaid: bool) Writer.Error!void {
+fn render(allocator: Allocator, output: *Writer, rows: []const Row, edges: []const Edge, mermaid: bool) (Allocator.Error || Writer.Error)!void {
     if (mermaid) {
+        var named: std.StringHashMapUnmanaged(void) = .empty;
+        defer named.deinit(allocator);
         try output.writeAll("flowchart LR");
         for (rows) |row| {
+            try named.put(allocator, row.label, {});
             try output.writeAll("\n  ");
             try mermaidId(output, row.label);
             try output.writeAll("[\"");
@@ -158,6 +161,16 @@ fn render(output: *Writer, rows: []const Row, edges: []const Edge, mermaid: bool
                 try output.writeAll("\\nrefused: ");
                 try caption(output, refusal);
             }
+            try output.writeAll("\"]");
+        }
+        // Name dependencies outside the selection. The pinned renderer leaves them undeclared,
+        // and a diagram then shows their encoded ids.
+        for (edges) |edge| {
+            if ((try named.getOrPut(allocator, edge.to)).found_existing) continue;
+            try output.writeAll("\n  ");
+            try mermaidId(output, edge.to);
+            try output.writeAll("[\"");
+            try caption(output, edge.to);
             try output.writeAll("\"]");
         }
         for (edges) |edge| {
@@ -216,4 +229,28 @@ test "target graph projects ordered data and gate edges without executing declar
     try std.testing.expectEqual(@as(usize, 2), value.get("edges").?.array.items.len);
     try std.testing.expectEqualStrings("//app:lint", value.get("edges").?.array.items[0].object.get("to").?.string);
     try std.testing.expectEqualStrings("ZigTest", value.get("targets").?.array.items[0].object.get("target").?.string);
+}
+
+test "mermaid graph names a shared dependency outside the selection once" {
+    const allocator = std.testing.allocator;
+    const manifest =
+        \\{"version":1,"packages":[
+        \\  {"path":"app","targets":[
+        \\    {"name":"build","rule":"ZigBuild","dependencies":[{"pattern":"//lib:core"}]},
+        \\    {"name":"test","rule":"ZigTest","dependencies":[{"pattern":":build"},{"pattern":"//lib:core","kind":"gates"}]}]},
+        \\  {"path":"lib","targets":[{"name":"core","rule":"ZigBuild"}]}]}
+    ;
+    var output: Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try write(allocator, &output.writer, manifest, .graph, "//app:*", .mermaid);
+    try std.testing.expectEqualStrings(
+        \\flowchart LR
+        \\  n_2f2f6170703a6275696c64["//app:build\nZigBuild"]
+        \\  n_2f2f6170703a74657374["//app:test\nZigTest"]
+        \\  n_2f2f6c69623a636f7265["//lib:core"]
+        \\  n_2f2f6170703a6275696c64 -->|data| n_2f2f6c69623a636f7265
+        \\  n_2f2f6170703a74657374 -->|data| n_2f2f6170703a6275696c64
+        \\  n_2f2f6170703a74657374 -->|gates| n_2f2f6c69623a636f7265
+        \\
+    , output.written());
 }
