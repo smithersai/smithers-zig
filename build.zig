@@ -153,6 +153,16 @@ pub fn build(b: *std.Build) void {
             "test/serve_cache_cli.py",
         };
         for (scripts) |script| addCliTest(b, test_cli, executable, path, script, &.{});
+        if (b.option([]const u8, "smithers-packages", "Absolute path to a node_modules directory with @smthrs/build-cli and @smthrs/artifacts")) |packages| {
+            const command = b.addSystemCommand(&.{"node"});
+            command.addFileArg(b.path("test/serve_cache_client.mjs"));
+            command.addFileArg2(executable, .{ .make_absolute = true });
+            command.addArgs(&.{ path, packages });
+            _ = command.addOutputDirectoryArg2("serve-cache-client", .{});
+            command.has_side_effects = true;
+            command.step.dependOn(b.getInstallStep());
+            b.step("test-cache-client", "Run the published Smithers cache clients against serve-cache").dependOn(&command.step);
+        }
         if (sandbox_zig != null and bubblewrap != null) {
             const test_cli_sandbox = b.step("test-cli-sandbox", "Run installed eval and gateway workflows through Zig Code Mode");
             const sandbox = [_][]const u8{ sandbox_zig.?, bubblewrap.? };

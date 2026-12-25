@@ -362,6 +362,53 @@ test "hosted action cache validates bounded publication syntax and provenance wi
     try expectStatus(&server, get, 404);
 }
 
+test "hosted action cache refuses cobuild fences before reading the publication" {
+    const actions = @import("action_cache.zig");
+    var blobs = memory.MemoryStore.init(alloc);
+    defer blobs.deinit();
+    var rows = actions.Memory.init(alloc, .{});
+    defer rows.deinit();
+    var decision: Decisions = .{};
+    var server = try http.Server.init(namespace, .{ .memory = &blobs }, decision.authority(), null, .{});
+    server.actions = rows.service();
+
+    const id: remote.Header = .{ .name = "Smithers-Cobuild-Id", .value = &@as([64]u8, @splat('a')) };
+    const owner: remote.Header = .{ .name = "smithers-cobuild-owner", .value = &@as([32]u8, @splat('b')) };
+    const upper: remote.Header = .{ .name = id.name, .value = &@as([64]u8, @splat('A')) };
+    const short: remote.Header = .{ .name = owner.name, .value = &@as([31]u8, @splat('b')) };
+    const media = json_media[0];
+    const text: remote.Header = .{ .name = "content-type", .value = "text/plain" };
+    for ([_]struct { headers: []const remote.Header, status: u16, expected: []const u8 }{
+        .{ .headers = &.{ media, id, owner }, .status = 412, .expected = "COBUILD_LEASE_LOST" },
+        .{ .headers = &.{ text, id, owner }, .status = 412, .expected = "COBUILD_LEASE_LOST" },
+        .{ .headers = &.{ media, id }, .status = 400, .expected = "must be supplied together" },
+        .{ .headers = &.{ media, owner }, .status = 400, .expected = "must be supplied together" },
+        .{ .headers = &.{ media, upper, owner }, .status = 400, .expected = "Smithers-Cobuild-Id must be 64 lowercase hex" },
+        .{ .headers = &.{ media, id, id, owner }, .status = 400, .expected = "Smithers-Cobuild-Id must be 64 lowercase hex" },
+        .{ .headers = &.{ media, id, short }, .status = 400, .expected = "Smithers-Cobuild-Owner must be 32 lowercase hex" },
+    }) |fixture| {
+        var body: Reader = .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null}" };
+        var reply = try server.handle(rt, alloc, .{
+            .namespace = namespace,
+            .method = .PUT,
+            .pathname = "/ac/k",
+            .proof = &writer,
+            .headers = fixture.headers,
+            .body = body.service(),
+        });
+        defer reply.deinit(alloc);
+        try std.testing.expectEqual(fixture.status, reply.status);
+        try std.testing.expect(std.mem.find(u8, reply.body, fixture.expected) != null);
+        try std.testing.expectEqual(@as(usize, 0), body.reads);
+        try std.testing.expectEqual(@as(usize, 1), body.closes);
+    }
+    const get: http.Request = .{ .namespace = namespace, .method = .GET, .pathname = "/ac/k", .proof = &reader };
+    try expectStatus(&server, get, 404);
+    var body: Reader = .{ .bytes = "{\"keyDigest\":\"k\",\"result\":null}" };
+    try expectStatus(&server, .{ .namespace = namespace, .method = .PUT, .pathname = "/ac/k", .proof = &writer, .headers = json_media, .body = body.service() }, 201);
+    try expectStatus(&server, get, 200);
+}
+
 test "hosted action cache checks and forwards unique blob references and atomic deletion fences" {
     const actions = @import("action_cache.zig");
     const a = "000000000000000000000000000000000000000000000000000000000000000a";
