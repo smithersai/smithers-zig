@@ -3,6 +3,7 @@ const std = @import("std");
 const review = @import("../review_workflows.zig");
 const model = @import("model.zig");
 const finalize = @import("finalize.zig");
+const text = @import("text.zig");
 const verify = @import("verify.zig");
 const anchor = @import("anchor.zig");
 const Allocator = std.mem.Allocator;
@@ -62,6 +63,27 @@ test "finding dedupe folds scripts and compatibility characters and retains disj
     try std.testing.expectEqual(.critical, result.comments[4].severity);
     try std.testing.expectEqualStrings("🔔🔔", result.comments[6].content);
     try std.testing.expectEqual(@as(u8, @backingInt(model.Severity.minor)), finalize.rankSeverity("unknown"));
+}
+
+test "finding dedupe reorders and composes marks added in Unicode 17" {
+    const allocator = std.testing.allocator;
+    const normalized = try text.key(allocator, "a\u{1add}\u{0301}");
+    defer allocator.free(normalized);
+    try std.testing.expectEqualSlices(u21, &.{ 0xe1, 0x1add }, normalized);
+    // Marks of the same class block composition and keep their order.
+    const blocked = try text.key(allocator, "a\u{1acf}\u{0301}");
+    defer allocator.free(blocked);
+    try std.testing.expectEqualSlices(u21, &.{ 'a', 0x1acf, 0x301 }, blocked);
+
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const reviews = [_]model.Comment{
+        .{ .path = "example.zig", .startLine = 1, .endLine = 1, .content = "a\u{1add}\u{0301}" },
+        .{ .path = "example.zig", .startLine = 1, .endLine = 1, .content = "\u{e1}\u{1add}", .severity = .major },
+    };
+    const result = try finalize.dedupe(memory.allocator(), std.testing.io, &reviews, .{});
+    try std.testing.expectEqual(@as(usize, 1), result.dropped);
+    try std.testing.expectEqual(.major, result.comments[0].severity);
 }
 
 test "new-side anchors require actual lines and respect deleted-only provenance" {

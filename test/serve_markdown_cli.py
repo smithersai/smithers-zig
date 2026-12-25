@@ -18,6 +18,7 @@ MODEL_BEARER = "synthetic-native-provider"
 FLOW_ID = "fixture-markdown"
 EVENT_FLOW = "fixture-event"
 APPROVAL_FLOW = "fixture-approval"
+CANCEL_FLOW = "fixture-cancel"
 
 SOURCE = """```zig
 const std = @import("std");
@@ -71,6 +72,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                 source = SOURCE.replace("value = 17", "value = 13")
             else:
                 source = APPROVAL_SOURCE
+        if "synthetic Markdown cancel" in prompt:
+            self.server.cancel_request.set()
+            if not self.server.release_cancel.wait(10):
+                self.send_error(504)
+                return
         self.server.calls += 1
         events = [
             {"choices": [{"index": 0, "delta": {"content": source}}]},
@@ -189,6 +195,9 @@ def exercise(args, server):
         approval = flows / APPROVAL_FLOW
         approval.mkdir()
         (approval / "flow.mdx").write_text(source.read_text().replace("synthetic Markdown fixture", "synthetic Markdown approval fixture"))
+        cancel = flows / CANCEL_FLOW
+        cancel.mkdir()
+        (cancel / "flow.mdx").write_text(source.read_text().replace("synthetic Markdown fixture", "synthetic Markdown cancel fixture"))
         environment = {
             "PATH": "/usr/bin:/bin",
             "SMITHERS_TOKEN": GATEWAY_BEARER,
@@ -336,6 +345,25 @@ def exercise(args, server):
                 with sqlite3.connect(workspace) as sql:
                     assert sql.execute("SELECT COUNT(*) FROM control_run_resumes WHERE run_id=?", (confirmation,)).fetchone() == (0,)
             assert server.calls == 10
+
+            card = call(port, "Plan", {"flowId": CANCEL_FLOW, "idempotencyKey": "cancel-plan", "input": {"args": "cancel"}})
+            assert call(port, "Approve", card["approval"])["_tag"] == "Accepted"
+            active = call(port, "Run", {
+                "_tag": "Plan", "planId": card["planId"], "digest": card["digest"], "envelope": card["envelope"],
+                "idempotencyKey": "cancel-run",
+            })["runId"]
+            cancellation = {"runId": active, "idempotencyKey": "cancel-active"}
+            try:
+                assert server.cancel_request.wait(5), "provider did not hold the cancelled run"
+                assert call(port, "Cancel", cancellation)["_tag"] == "Accepted"
+                queued = call(port, "Run", {**request, "idempotencyKey": "after-cancel"})["runId"]
+            finally:
+                server.release_cancel.set()
+            settled(workspace, active, "cancelled")
+            assert settled(workspace, queued, "completed")["result"] == {"value": 17}
+            repeated = call(port, "Cancel", cancellation)
+            assert repeated["_tag"] == "Terminal" and repeated["status"] == "cancelled", repeated
+            assert server.calls == 12
         assert not list(scratch.iterdir())
 
 
@@ -351,6 +379,8 @@ def main():
         server.hold_event = False
         server.event_request = threading.Event()
         server.release_event = threading.Event()
+        server.cancel_request = threading.Event()
+        server.release_cancel = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -358,7 +388,7 @@ def main():
         finally:
             server.shutdown()
             thread.join()
-    print("Installed gateway compiled Zig for Markdown runs, retry, signals and confirmations")
+    print("Installed gateway compiled Zig for Markdown runs, retry, signals, confirmations and cancellation")
 
 
 if __name__ == "__main__":

@@ -233,6 +233,7 @@ test "agent parks a pinned cell on approval and resumes the exact source under t
     fixture.chars = "test task";
     fixture.cancel_store = service.run_store;
     fixture.cancel_target = "cancel-markdown";
-    try std.testing.expectError(error.Canceled, runtime.advance("cancel-markdown", approved, claimed_id));
+    try std.testing.expectError(error.RevisionConflict, runtime.advance("cancel-markdown", approved, claimed_id));
+    try std.testing.expectEqual(.cancelled, try runtime.advance("cancel-markdown", approved, claimed_id));
     try std.testing.expectEqual(@as(usize, 1), fixture.markdown_calls);
 }
