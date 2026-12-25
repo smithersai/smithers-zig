@@ -6,6 +6,7 @@ const init_state = @import("cli/init_state.zig");
 const serve_command = @import("cli/serve.zig");
 const serve_cache_command = @import("cli/serve_cache.zig");
 const runs_command = @import("cli/runs.zig");
+const run_logs_command = @import("cli/run_logs.zig");
 const alerts_command = @import("cli/alerts.zig");
 const doctor_command = @import("cli/doctor.zig");
 const flow_list_command = @import("cli/flow_list.zig");
@@ -22,6 +23,7 @@ const help =
     \\       smithers-zig serve --state <database> --sqlite-library <library> [--host <host>] [--port <port>] [--listen] [--write-control] [--allow-plan-decisions] [--flow-root <dir>] [--run-markdown] [--allow-node-decisions] [--zoneinfo <dir>] [--execution-store <database>] [--plan-store <database>] [--otlp-ip <address>] [--otlp-ca <pem>]
     \\       smithers-zig serve-cache --cache-root <directory> --sqlite-library <library> --namespace <name> [--host <loopback>] [--port <port>]
     \\       smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]
+    \\       smithers-zig runs logs <run-id> --state <database> --sqlite-library <library> [--after <sequence> [--after-offset <n>]] [--limit <n>] [--follow]
     \\       smithers-zig ps --state <database> --sqlite-library <library> [filters]
     \\       smithers-zig alerts report|list|ack --run <id> --sqlite-library <library> [--root <dir>] [--json]
     \\       smithers-zig doctor [--root <dir>] [--sqlite-library <library>] [--json]
@@ -32,6 +34,7 @@ const help =
     \\canonical and key accept JSON on stdin.
     \\Run filters include --flow, --status, --since, --until, --sort, --parent and --trigger.
     \\runs list and ps accept --limit and --cursor. Run commands print JSON.
+    \\runs logs prints one JSON event per line. --follow waits for new events until the run settles.
     \\serve tracing uses OTEL_EXPORTER_OTLP_ENDPOINT with --otlp-ip and --otlp-ca for HTTPS.
     \\codemode requires SMITHERS_ZIG_ROOT, SMITHERS_BUBBLEWRAP and SMITHERS_CODEMODE_SCRATCH.
     \\
@@ -90,6 +93,7 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     if (flow_list_command.match(args)) |command|
         return flow_list_command.run(init, output, args[command.offset..], command.json);
     if (std.mem.eql(u8, args[0], "runs") and args.len > 1) {
+        if (std.mem.eql(u8, args[1], "logs")) return run_logs_command.run(init, output, args[2..]);
         if (std.meta.stringToEnum(runs_command.Action, args[1])) |action| return runs_command.run(init, output, action, args[2..]);
     }
     if (std.meta.stringToEnum(smithers.target_commands.Command, args[0])) |command| {

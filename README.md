@@ -121,6 +121,13 @@ zig-out/bin/smithers-zig runs count --state /path/to/workspace.sqlite \
   --sqlite-library /path/to/libsqlite3.so --since 2026-12-01
 ```
 
+`runs logs` prints the recorded events of one run as JSON Lines, using the same event shape as `Watch`. `--limit` accepts 1 to 10,000 events. When a limited read leaves events behind, stderr names the `--after` cursor that continues it. The cursor includes `--after-offset` when the page ends inside an entry that expands to several events. An ID with neither a run record nor events exits with status 1. `--follow` waits for new events and exits once the run has completed, failed or been cancelled. A journal without a run record, such as one that holds only alerts, has nothing to wait for and ends after its recorded events. Interrupting it leaves the run unchanged. Child executions keep their own logs under their own run IDs.
+
+```sh
+zig-out/bin/smithers-zig runs logs <run-id> --state /path/to/workspace.sqlite \
+  --sqlite-library /path/to/libsqlite3.so --follow
+```
+
 ## Local build cache
 
 `serve-cache` starts the native result cache on loopback. Use an existing private directory, a trusted SQLite library with JSON support, and a cache namespace. The cache creates its own SQLite database and object directories under that root.
