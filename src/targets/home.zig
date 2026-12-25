@@ -26,17 +26,18 @@ pub const App = struct {
 
 const Picture = enum { issue, review, wiki, schedule };
 const Kind = enum { text, links, flows, prompt, app, markdown, stack, view, hero, code, cards, stats, releases, issues, runs, action };
-pub const Error = Allocator.Error || error{InvalidHomeDocument};
+pub const Error = Allocator.Error || std.Io.Cancelable || error{InvalidHomeDocument};
 
 /// Owns the returned slice. App text borrows from the admitted document.
-pub fn apps(allocator: Allocator, document: Json) Error![]App {
+pub fn apps(allocator: Allocator, io: std.Io, document: Json) Error![]App {
+    try io.checkCancel();
     if (document != .object) return error.InvalidHomeDocument;
     const fields = document.object;
     var result: std.ArrayList(App) = .empty;
     errdefer result.deinit(allocator);
     if (fields.get("blocks")) |blocks| {
         if (fields.contains("sections")) return error.InvalidHomeDocument;
-        try appendApps(allocator, &result, blocks);
+        try appendApps(allocator, io, &result, blocks);
     } else {
         const sections = fields.get("sections") orelse return error.InvalidHomeDocument;
         if (sections != .array or sections.array.items.len > maximum_sections or
@@ -49,15 +50,16 @@ pub fn apps(allocator: Allocator, document: Json) Error![]App {
             if (blocks != .array or blocks.array.items.len > remaining or
                 !optional(fields_section, "title", title) or !optional(fields_section, "audience", audience)) return error.InvalidHomeDocument;
             remaining -= blocks.array.items.len;
-            try appendApps(allocator, &result, blocks);
+            try appendApps(allocator, io, &result, blocks);
         }
     }
     return result.toOwnedSlice(allocator);
 }
 
-fn appendApps(allocator: Allocator, result: *std.ArrayList(App), blocks: Json) Error!void {
+fn appendApps(allocator: Allocator, io: std.Io, result: *std.ArrayList(App), blocks: Json) Error!void {
     if (blocks != .array) return error.InvalidHomeDocument;
     for (blocks.array.items) |block| {
+        try io.checkCancel();
         const kind = (try validBlock(allocator, block)) orelse return error.InvalidHomeDocument;
         if (kind != .app) continue;
         try result.append(allocator, .{
@@ -365,7 +367,7 @@ test "home admission checks every block before returning apps in document order"
         \\]}
     , .{});
     defer document.deinit();
-    const projected = try apps(allocator, document.value);
+    const projected = try apps(allocator, std.testing.io, document.value);
     defer allocator.free(projected);
     try std.testing.expectEqual(@as(usize, 2), projected.len);
     try std.testing.expectEqualStrings("check", projected[0].flow);
@@ -373,7 +375,7 @@ test "home admission checks every block before returning apps in document order"
 
     const blocks = document.value.object.get("blocks").?.array.items;
     blocks[4].object.getPtr("path").?.* = .{ .string = "docs/../outside.md" };
-    try std.testing.expectError(error.InvalidHomeDocument, apps(allocator, document.value));
+    try std.testing.expectError(error.InvalidHomeDocument, apps(allocator, std.testing.io, document.value));
     try std.testing.expect(!(try url(allocator, .{ .string = "https://example.test%2fescape/" })));
     try std.testing.expect(!(try url(allocator, .{ .string = "https://[::1]suffix/" })));
     try std.testing.expect(!(try url(allocator, .{ .string = "https://127.0.0.256/" })));

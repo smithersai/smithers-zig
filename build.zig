@@ -149,6 +149,7 @@ pub fn build(b: *std.Build) void {
             "test/evaluation_cli.py",
             "test/flow_list_cli.py",
             "test/project_gc_cli.py",
+            "test/remote_flow_list_cli.py",
             "test/serve_action_fact_watch_cli.py",
             "test/serve_cache_cli.py",
         };
@@ -193,6 +194,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "smithers-testing-assertions-fuzz", .file = "test/fuzz/testing_assertions.zig" },
         .{ .name = "smithers-canonical-fuzz", .file = "test/fuzz/canonical.zig" },
         .{ .name = "smithers-projections-fuzz", .file = "test/fuzz/projections.zig" },
+        .{ .name = "smithers-idna-fuzz", .file = "test/fuzz/idna.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{

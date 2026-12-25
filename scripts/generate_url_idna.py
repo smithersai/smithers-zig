@@ -70,6 +70,7 @@ def emit(directory, output):
         zig.write(f"""//! Generated from Unicode {VERSION} UTS #46 and UCD data.
 //! Unicode data is covered by LICENSE-UNICODE. See scripts/generate_url_idna.py.
 
+pub const version = "{VERSION}";
 pub const Status = enum(u8) {{ valid, ignored, disallowed, mapped }};
 pub const Map = packed struct(u64) {{ first: u21, offset: u16, len: u8, status: Status, reserved: u11 }};
 pub const Bidi = enum {{ l, r, al, en, an, es, cs, et, on, bn, nsm, other }};
@@ -119,6 +120,7 @@ def vector_text(raw):
 
 
 def emit_vectors(directory, output):
+    # Unicode 16 status codes for the three disabled Web URL profile checks.
     ignored = {"A4_1", "A4_2", "V2", "V3", "U1"}
     with output.open("w", encoding="utf-8", newline="\n") as fixture:
         for line in read(directory, "IdnaTestV2.txt"):

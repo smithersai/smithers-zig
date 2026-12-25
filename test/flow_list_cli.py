@@ -233,7 +233,7 @@ def main() -> None:
 
         assert "Usage:" in run(working, "ls", "--unrecognised", code=2).stdout
         refused = run(working, "ls", "--json", code=1, env={"SMITHERS_REMOTE": "remote-fixture"})
-        assert "RemoteFlowListingUnavailable" in refused.stderr
+        assert "InvalidRemoteUrl" in refused.stderr
         assert refused.stdout == ""
 
     print("Installed flow listing covers metadata, warnings, featured flows, and homepage apps")

@@ -43,29 +43,35 @@ pub const Presentation = struct {
         var result: Presentation = .{};
         if (try generated(allocator, io, directory, opener, "factory.json")) |parsed| {
             defer parsed.deinit();
-            const catalog = factory.read(arena, parsed.value) catch |err| switch (err) {
+            const catalog = factory.read(allocator, parsed.value) catch |err| switch (err) {
                 error.InvalidFactoryProjection => null,
                 error.OutOfMemory => return err,
             };
             if (catalog) |entries| {
-                for (entries) |*entry| {
+                defer allocator.free(entries);
+                const stored = try arena.dupe(factory.Entry, entries);
+                for (stored) |*entry| {
+                    try io.checkCancel();
                     entry.id = try arena.dupe(u8, entry.id);
                     if (entry.summary) |summary| entry.summary = try arena.dupe(u8, summary);
                 }
-                result.catalog = entries;
+                result.catalog = stored;
             }
         }
         if (try generated(allocator, io, directory, opener, "home.json")) |parsed| {
             defer parsed.deinit();
-            const apps = home.apps(arena, parsed.value) catch |err| switch (err) {
+            const apps = home.apps(allocator, io, parsed.value) catch |err| switch (err) {
                 error.InvalidHomeDocument => return result,
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.Canceled => |cause| return cause,
             };
-            for (apps) |*app| {
+            defer allocator.free(apps);
+            const stored = try arena.dupe(App, apps);
+            for (stored) |*app| {
+                try io.checkCancel();
                 app.flow = try arena.dupe(u8, app.flow);
                 app.title = try arena.dupe(u8, app.title);
             }
-            result.apps = apps;
+            result.apps = stored;
         }
         return result;
     }
