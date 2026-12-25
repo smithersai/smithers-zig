@@ -10,6 +10,7 @@ const effects = @import("effects.zig");
 const placement = @import("placement.zig");
 const limits = @import("limits.zig");
 const skill = @import("skill.zig");
+const annotation_bag = @import("annotation_bag.zig");
 
 pub const splitFrontmatter = skill.splitFrontmatter;
 pub const parseSkill = skill.parseSkill;
@@ -102,6 +103,8 @@ pub const Signature = struct {
     model: Model,
     flows: []const []const u8,
     annotations: Annotations,
+    /// Advisory annotations under caller-defined keys. They never change a plan.
+    custom: annotation_bag.Bag,
     model_invocable: bool,
     budget: ?Budget,
     deadline_ms: ?f64,
@@ -129,7 +132,20 @@ pub const Signature = struct {
 
     pub fn annotate(signature: Signature, allocator: Allocator, overlay: Annotations) LowerError!Signature {
         const merged = signature.annotations.merge(overlay);
-        return build(allocator, signature.frontmatter(signature.flows), signature.prompt, merged);
+        return build(allocator, signature.frontmatter(signature.flows), signature.prompt, merged, signature.custom);
+    }
+
+    /// Attaches one value under an `annotation_bag` key and keeps every other annotation.
+    pub fn annotateCustom(
+        signature: Signature,
+        allocator: Allocator,
+        comptime K: type,
+        value: K.Value,
+    ) LowerError!Signature {
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        const custom = try signature.custom.add(scratch.allocator(), K, value);
+        return build(allocator, signature.frontmatter(signature.flows), signature.prompt, signature.annotations, custom);
     }
 
     pub fn within(signature: Signature, allocator: Allocator, directive: placement.Placement) LowerError!Signature {
@@ -141,7 +157,7 @@ pub const Signature = struct {
         allocator: Allocator,
         collaborators: []const []const u8,
     ) LowerError!Signature {
-        return build(allocator, signature.frontmatter(collaborators), signature.prompt, signature.annotations);
+        return build(allocator, signature.frontmatter(collaborators), signature.prompt, signature.annotations, signature.custom);
     }
 
     pub fn launchOptions(
@@ -186,7 +202,7 @@ pub fn lowerMarkdown(allocator: Allocator, frontmatter: MarkdownFrontmatter, bod
         .placement = if (frontmatter.placement) |name| placement.Placement.fromName(name) else null,
         .effects = frontmatter.effects,
         .capabilities = frontmatter.capabilities,
-    });
+    }, .empty);
 }
 
 pub fn lowerSkill(
@@ -211,6 +227,7 @@ fn build(
     input: MarkdownFrontmatter,
     body: []const u8,
     annotations: Annotations,
+    custom: annotation_bag.Bag,
 ) LowerError!Signature {
     if (input.name.len == 0 or !std.unicode.utf8ValidateSlice(input.name) or !std.unicode.utf8ValidateSlice(body))
         return error.InvalidFlow;
@@ -253,6 +270,7 @@ fn build(
             .priority = annotations.priority,
             .capabilities = caps,
         },
+        .custom = try custom.clone(arena),
         .model_invocable = input.model_invocable,
         .budget = input.budget,
         .deadline_ms = if (input.deadline) |deadline| try deadline.deadline() else null,
@@ -448,6 +466,53 @@ test "annotation and collaborator copies preserve limits and keep priority out o
     try std.testing.expectEqual(@as(i64, 3), next.nodes[0].priority);
     try std.testing.expect(first.nodes[0].material.body.object.get("capabilityCeiling") == null);
     try std.testing.expectEqual(.irreversible, first.nodes[0].material.kind);
+}
+
+// The pinned Flow.annotate at smithers 22e35152356d4d1a9f46e8e93a26be620af7a1a6
+// keeps a custom key through within and withFlows, and builds the same graph
+// apart from the identities it generates for each build.
+test "custom annotations survive every combinator and leave the plan unchanged" {
+    const Bank = annotation_bag.Key("test/Flow/Bank", struct { bank: []const u8 });
+    const Attempts = annotation_bag.Reference("test/Flow/Attempts", u32, 7);
+    const Fixture = struct {
+        fn run(allocator: Allocator) !void {
+            const io = std.testing.io;
+            var original = try lowerMarkdown(allocator, .{
+                .name = "review",
+                .capabilities = &.{"fs:read:*"},
+                .flows = &.{"helper"},
+            }, "Prompt");
+            defer original.deinit();
+            var name = "one".*;
+            var annotated = try original.annotateCustom(allocator, Bank, .{ .bank = &name });
+            defer annotated.deinit();
+            name = "two".*;
+
+            var counted = try annotated.annotateCustom(allocator, Attempts, 5);
+            defer counted.deinit();
+            var placed = try counted.within(allocator, .{ .sandbox = .{} });
+            defer placed.deinit();
+            var rebound = try placed.withFlows(allocator, &.{"other"});
+            defer rebound.deinit();
+            try std.testing.expectEqual(null, original.custom.getOption(Bank));
+            try std.testing.expectEqual(@as(?u32, 7), annotated.custom.getOption(Attempts));
+            try std.testing.expectEqualStrings("one", rebound.custom.getOption(Bank).?.bank);
+            try std.testing.expectEqual(@as(?u32, 5), rebound.custom.getOption(Attempts));
+            try std.testing.expectEqualStrings("fs:read:*", rebound.annotations.capabilities.?[0]);
+            try std.testing.expect(rebound.annotations.placement.? == .sandbox);
+
+            var scratch: std.heap.ArenaAllocator = .init(allocator);
+            defer scratch.deinit();
+            const payload = try wire.object(scratch.allocator(), &.{.{ .name = "args", .value = wire.str("") }});
+            var first = try planBody(&original, allocator, io, .standard, payload);
+            defer first.deinit();
+            var second = try planBody(&counted, allocator, io, .standard, payload);
+            defer second.deinit();
+            try std.testing.expectEqualStrings(first.plan_id, second.plan_id);
+            try std.testing.expectEqual(first.nodes[0].key, second.nodes[0].key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "markdown construction refuses malformed budgets and conflicting sandbox placement" {

@@ -4,8 +4,12 @@ const crypto = @import("crypto.zig");
 const contract = @import("artifacts/store.zig");
 
 pub const filesystem = @import("artifacts/filesystem.zig");
+pub const file_lease = @import("artifacts/file_lease.zig");
+pub const backup_lease = @import("artifacts/backup_lease.zig");
 pub const memory = @import("artifacts/memory.zig");
 pub const combined = @import("artifacts/combined.zig");
+pub const noop = @import("artifacts/noop.zig");
+pub const metrics = @import("artifacts/metrics.zig");
 pub const remote = @import("artifacts/remote.zig");
 pub const remote_http = @import("artifacts/remote_http.zig");
 pub const r2 = @import("artifacts/r2.zig");
@@ -39,12 +43,15 @@ pub const testing = struct {
 };
 
 test {
+    _ = @import("artifacts/backup_lease_conformance.zig");
     _ = @import("artifacts/d1/conformance.zig");
+    _ = @import("artifacts/file_lease_conformance.zig");
     _ = @import("artifacts/hosted_authority_conformance.zig");
     _ = @import("artifacts/hosted_listener_conformance.zig");
     _ = @import("artifacts/r2_conformance.zig");
     _ = @import("artifacts/remote_http_conformance.zig");
     _ = @import("artifacts/http_server_conformance.zig");
+    _ = @import("artifacts/traffic_conformance.zig");
 }
 
 test "memory CAS keeps owned bytes and batches only distinct missing addresses" {

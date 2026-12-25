@@ -11,7 +11,9 @@ const Queue = @import("observability/queue.zig").Queue;
 
 pub const console = @import("observability/console.zig");
 pub const endpoint = @import("observability/endpoint.zig");
+pub const fetch_failures = @import("observability/fetch_failures.zig");
 pub const http_trace = @import("observability/http_trace.zig");
+pub const log_failures = @import("observability/log_failures.zig");
 pub const resource = @import("observability/resource.zig");
 pub const metric = @import("observability/metric.zig");
 pub const otlp = @import("observability/otlp.zig");
@@ -22,6 +24,7 @@ pub const trace = @import("observability/trace.zig");
 pub const Clock = common.Clock;
 pub const Signal = common.Signal;
 pub const Log = record.Log;
+pub const LogTarget = record.LogTarget;
 pub const Level = record.Level;
 pub const Minimum = record.Minimum;
 pub const CauseReason = record.CauseReason;
@@ -559,7 +562,9 @@ fn encodeEmbeddedJson(arena: Allocator, value: Json) journal.JournalError![]u8 {
 
 test {
     _ = endpoint;
+    _ = fetch_failures;
     _ = http_trace;
+    _ = log_failures;
     _ = resource;
     _ = metric;
     _ = record;

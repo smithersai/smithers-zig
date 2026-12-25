@@ -236,3 +236,77 @@ test "fuzz releases detached candidates and accepted ancestors when allocation f
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
 }
+
+const Discarding = struct {
+    calls: std.ArrayList(u8) = .empty,
+
+    const children = [_]struct { u8, []const ?u8 }{
+        .{ 10, &.{ null, 9, null, 8, 7 } },
+        .{ 7, &.{ null, null, 6, 5 } },
+        .{ 5, &.{ null, 3, null } },
+    };
+
+    fn generate(_: ?*anyopaque, _: Allocator, _: std.Io, state: *fuzz.Generation) !?u8 {
+        _ = try state.random.next();
+        return 10;
+    }
+
+    fn shrink(_: ?*anyopaque, _: Allocator, _: std.Io, value: u8, position: u64) !fuzz.ShrinkAttempt(u8) {
+        for (children) |entry| if (entry[0] == value and position < entry[1].len)
+            return if (entry[1][@intCast(position)]) |child| .{ .generated = child } else .discarded;
+        return .exhausted;
+    }
+
+    fn property(context: ?*anyopaque, _: Allocator, _: std.Io, value: u8, _: *tape.Cursor) !fuzz.Outcome {
+        const fixture: *Discarding = @ptrCast(@alignCast(context.?));
+        try fixture.calls.append(testing.allocator, value);
+        return if (value == 10 or value == 7 or value == 5) .returned_false else .passed;
+    }
+};
+
+// Values, paths and evaluation order come from Fuzz.runTarget of @smthrs/fuzz
+// at 22e35152356d4d1a9f46e8e93a26be620af7a1a6 over the same tree of samples.
+test "fuzz discarded shrink candidates spend budget but take no path index" {
+    const cases = [_]struct { usize, u8, []const u64, []const u8 }{
+        .{ 0, 10, &.{}, &.{ 10, 10 } },
+        .{ 4, 10, &.{}, &.{ 10, 9, 8, 10 } },
+        .{ 5, 7, &.{2}, &.{ 10, 9, 8, 7, 7 } },
+        .{ 8, 7, &.{2}, &.{ 10, 9, 8, 7, 6, 7 } },
+        .{ 9, 5, &.{ 2, 1 }, &.{ 10, 9, 8, 7, 6, 5, 5 } },
+        .{ 1000, 5, &.{ 2, 1 }, &.{ 10, 9, 8, 7, 6, 5, 3, 5 } },
+    };
+    const allocator = testing.allocator;
+    var fixture: Discarding = .{};
+    defer fixture.calls.deinit(allocator);
+    const target: fuzz.Target(u8) = .{ .property_context = &fixture, .generate = Discarding.generate, .shrink_attempt = Discarding.shrink, .property = Discarding.property };
+    const case: replay.Case = .{ .size = 0, .bias = 5, .null_prototype = false, .generation = .{ .key = 1 }, .schedule = .{ .key = 2 } };
+    for (cases) |expected| {
+        const budget, const value, const path, const calls = expected;
+        fixture.calls.clearRetainingCapacity();
+        var result = try fuzz.shrinkCase(u8, allocator, testing.io, target, case, .{}, .{ .max_shrinks = budget });
+        defer result.deinit();
+        const finding = result.result.evaluated;
+        try testing.expectEqual(value, finding.value);
+        try testing.expectEqualSlices(u8, calls, fixture.calls.items);
+        var decoded = try replay.decode(allocator, finding.replay.?, .{});
+        defer decoded.deinit();
+        try testing.expectEqualSlices(u64, path, decoded.data.path);
+        var again = try fuzz.replayCase(u8, allocator, testing.io, target, finding.replay.?, .{});
+        defer again.deinit();
+        try testing.expectEqual(value, again.result.evaluated.value);
+    }
+    const missing = try replay.encode(allocator, .{ .case = case, .path = &.{3}, .signature = "ReturnedFalse" }, .{});
+    defer allocator.free(missing);
+    var stale = try fuzz.replayCase(u8, allocator, testing.io, target, missing, .{});
+    defer stale.deinit();
+    try testing.expect(stale.result != .evaluated);
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn check(owner: Allocator, checked: fuzz.Target(u8), start: replay.Case) !void {
+            var reduced = try fuzz.shrinkCase(u8, owner, testing.io, checked, start, .{}, .{});
+            defer reduced.deinit();
+            var replayed = try fuzz.replayCase(u8, owner, testing.io, checked, reduced.result.evaluated.replay.?, .{});
+            defer replayed.deinit();
+            try testing.expectEqual(@as(u8, 5), replayed.result.evaluated.value);
+        }
+    }.check, .{ target, case });
+}

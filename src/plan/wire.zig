@@ -99,7 +99,7 @@ pub fn material(allocator: Allocator, value: model.KeyMaterial, effect_json: Jso
     return out;
 }
 
-fn inputValue(allocator: Allocator, value: model.InputRef) Allocator.Error!Json {
+pub fn inputValue(allocator: Allocator, value: model.InputRef) Allocator.Error!Json {
     return switch (value) {
         .literal => |literal| blk: {
             var out = try object(allocator, &.{.{ .name = "_tag", .value = str("Literal") }});

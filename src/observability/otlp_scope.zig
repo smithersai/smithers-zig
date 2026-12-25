@@ -214,7 +214,7 @@ pub const ScopedExporter = struct {
                 switch (slot.*) {
                     .ready => |item| {
                         scope.exporter.allocator.free(item.bytes);
-                        lost.* += 1;
+                        lost.* += item.records;
                     },
                     .pending => lost.* += 1,
                     .skipped, .empty => {},
@@ -292,14 +292,14 @@ pub const ScopedExporter = struct {
         while (try scope.take(signal)) |job| {
             var receipt: otlp.Exporter.Receipt = .{};
             const result = if (job.discard) blk: {
-                receipt.records_dropped = job.records.len;
+                receipt.records_dropped = otlp.countRecords(signal, job.records);
                 break :blk {};
             } else scope.exporter.exportCaptured(io, signal, job.records, job.deadline, &receipt);
             for (job.records) |record| scope.exporter.allocator.free(record.bytes);
             var canceled = false;
             if (result) |_| {} else |err| {
                 canceled = err == error.Canceled;
-                receipt.records_dropped = job.records.len - receipt.records_sent;
+                receipt.records_dropped = otlp.countRecords(signal, job.records) - receipt.records_sent;
                 scope.exporter.loss(io, if (canceled) .stalled else .failed, 0, null);
             }
             if (!canceled and job.sample) canceled = scope.sampleMetrics(job.deadline, &receipt);
@@ -374,7 +374,7 @@ pub const ScopedExporter = struct {
         var sampled: otlp.Exporter.Receipt = .{};
         const result = scope.exporter.exportSnapshot(scope.io, .metrics, records, deadline, &sampled);
         if (result) |_| {} else |err| {
-            sampled.records_dropped = records.len - sampled.records_sent;
+            sampled.records_dropped = otlp.countRecords(.metrics, records) - sampled.records_sent;
             scope.exporter.loss(scope.io, if (err == error.Canceled) .stalled else .failed, 0, null);
         }
         addReceipt(receipt, sampled);

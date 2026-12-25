@@ -2,6 +2,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 
+const Allocator = std.mem.Allocator;
 const Atomic = std.atomic.Value(u64);
 
 pub const Counter = enum {
@@ -26,13 +27,83 @@ const cause_count = std.enums.values(RelayLoss).len;
 
 pub const maximum_series = counter_count + 1 + signal_count + signal_count * cause_count;
 
+pub const Label = struct { name: []const u8, value: []const u8 };
+
 pub const Point = struct {
     name: []const u8,
     kind: enum { counter, gauge },
     value: u64,
     signal: ?common.Signal = null,
     reason: ?RelayLoss = null,
+    labels: []const Label = &.{},
+    description: ?[]const u8 = null,
 };
+
+/// A counter split by fixed label names, one series per distinct list of
+/// values in order of first use. The owner bounds the values and locks access.
+pub fn Labelled(comptime names: []const []const u8) type {
+    return struct {
+        const Self = @This();
+        pub const Values = [names.len][]const u8;
+        const Context = struct {
+            pub fn hash(_: Context, values: Values) u32 {
+                var state: std.hash.Wyhash = .init(0);
+                for (values) |value| {
+                    state.update(std.mem.asBytes(&value.len));
+                    state.update(value);
+                }
+                return @truncate(state.final());
+            }
+
+            pub fn eql(_: Context, left: Values, right: Values, _: usize) bool {
+                for (left, right) |a, b| if (!std.mem.eql(u8, a, b)) return false;
+                return true;
+            }
+        };
+
+        series: std.array_hash_map.Custom(Values, u64, Context, true) = .empty,
+
+        pub fn deinit(counter: *Self, allocator: Allocator) void {
+            for (counter.series.keys()) |values| freeValues(allocator, values, names.len);
+            counter.series.deinit(allocator);
+        }
+
+        /// Copies the values of a new series. Nothing is counted on failure.
+        pub fn add(counter: *Self, allocator: Allocator, values: Values, increment: u64) Allocator.Error!void {
+            if (counter.series.getPtr(values)) |total| {
+                total.* +|= increment;
+                return;
+            }
+            var owned: Values = undefined;
+            var copied: usize = 0;
+            errdefer freeValues(allocator, owned, copied);
+            for (values, &owned) |value, *copy| {
+                copy.* = try allocator.dupe(u8, value);
+                copied += 1;
+            }
+            try counter.series.putNoClobber(allocator, owned, increment);
+        }
+
+        pub fn count(counter: *const Self, values: Values) u64 {
+            return counter.series.get(values) orelse 0;
+        }
+
+        /// The arena owns the points and their label text.
+        pub fn points(counter: *const Self, arena: Allocator, name: []const u8, description: []const u8) Allocator.Error![]const Point {
+            const output = try arena.alloc(Point, counter.series.count());
+            for (counter.series.keys(), counter.series.values(), output) |values, total, *point| {
+                const labels = try arena.alloc(Label, names.len);
+                for (names, values, labels) |label, value, *out| out.* = .{ .name = label, .value = try arena.dupe(u8, value) };
+                point.* = .{ .name = name, .kind = .counter, .value = total, .labels = labels, .description = description };
+            }
+            return output;
+        }
+
+        fn freeValues(allocator: Allocator, values: Values, copied: usize) void {
+            for (values[0..copied]) |value| allocator.free(value);
+        }
+    };
+}
 
 pub const Registry = struct {
     counters: [counter_count]Atomic = @splat(.init(0)),

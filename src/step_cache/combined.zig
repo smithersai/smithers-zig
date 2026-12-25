@@ -1,6 +1,7 @@
 //! Read through the shared tier while keeping local replay authority.
 const std = @import("std");
 const model = @import("model.zig");
+const Reporter = @import("failure.zig").Reporter;
 const Metrics = @import("metrics.zig").Metrics;
 
 const CombinedCacheStore = @This();
@@ -12,6 +13,8 @@ remote: model.CacheStore,
 clock: model.Clock = .{},
 publication: enum { inline_publish, deferred } = .inline_publish,
 metrics: ?Metrics = null,
+/// Receives this store's own argument refusals. Each tier reports its own.
+failures: ?Reporter = null,
 
 const basic: model.CacheStore.VTable = .{ .get = get, .put = put, .evict = evict, .sweep_expired = sweep };
 const importable: model.CacheStore.VTable = .{
@@ -34,9 +37,9 @@ fn get(
     options: model.GetOptions,
 ) Error!?model.OwnedEntry {
     const store: *const CombinedCacheStore = @ptrCast(@alignCast(context));
-    try model.validateKey(key);
-    try model.validateRecordedBy(options.recorded_by);
-    try model.validateAge(options.max_age_ms);
+    model.validateKey(key) catch return Reporter.refuse(store.failures, .key_digest);
+    model.validateAge(options.max_age_ms) catch return Reporter.refuse(store.failures, .{ .bound = .max_age_ms });
+    model.validateRecordedBy(options.recorded_by) catch return Reporter.refuse(store.failures, .{ .provenance = .recorded_by });
     if (try store.local.get(allocator, io, key, options)) |local| return local;
     if (try store.refusedLocally(allocator, io, key, options)) return null;
 
@@ -102,7 +105,7 @@ fn put(context: *const anyopaque, allocator: Allocator, io: std.Io, entry: model
     const store: *const CombinedCacheStore = @ptrCast(@alignCast(context));
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const record = try model.Record.prepare(arena.allocator(), entry);
+    const record = try model.Record.admit(arena.allocator(), entry, store.failures);
     var detached = try record.owned(arena.allocator());
     defer detached.deinit();
 
@@ -126,7 +129,7 @@ fn importHead(context: *const anyopaque, allocator: Allocator, io: std.Io, entry
 
 fn evict(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const u8, options: model.EvictOptions) Error!bool {
     const store: *const CombinedCacheStore = @ptrCast(@alignCast(context));
-    try model.validateKey(key);
+    model.validateKey(key) catch return Reporter.refuse(store.failures, .key_digest);
     return store.local.evict(allocator, io, key, options);
 }
 

@@ -4,6 +4,7 @@ const runner = @import("case_runner.zig");
 const state_store = @import("../engine_store.zig");
 const replay = @import("replay.zig");
 const tape = @import("tape.zig");
+const Message = @import("diagnostic.zig").Message;
 const Allocator = std.mem.Allocator;
 const equals = std.mem.eql;
 
@@ -90,90 +91,130 @@ fn writeString(writer: *std.Io.Writer, name: []const u8, value: []const u8) Fuzz
 const Fields = struct {
     allocator: Allocator,
     fields: std.StringHashMapUnmanaged([]const u8) = .empty,
-    legacy: bool,
+    legacy: bool = false,
+    limits: replay.Limits,
+    detail: ?*Message,
+
+    fn refuse(fields: Fields, comptime format: []const u8, args: anytype) error{Corpus} {
+        if (fields.detail) |detail| detail.set(format, args);
+        return error.Corpus;
+    }
 
     fn get(fields: Fields, name: []const u8) FuzzError![]const u8 {
-        return fields.fields.get(name) orelse error.Corpus;
+        return fields.fields.get(name) orelse fields.refuse("missing field \"{s}\"", .{name});
     }
 
     fn string(fields: Fields, name: []const u8) FuzzError![]const u8 {
         const raw = try fields.get(name);
         if (fields.legacy) return raw;
-        return std.json.parseFromSliceLeaky([]const u8, fields.allocator, raw, .{}) catch |err| return map(err);
+        // The native parser would also build a string from an array of bytes.
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r"), "\""))
+            return fields.refuse("field \"{s}\" is not a string", .{name});
+        return std.json.parseFromSliceLeaky([]const u8, fields.allocator, raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return fields.refuse("field \"{s}\" is not a string", .{name}),
+        };
     }
 
     fn optional(fields: Fields, name: []const u8) FuzzError!?[]const u8 {
         if (!fields.fields.contains(name)) return null;
         return try fields.string(name);
     }
+
+    fn natural(fields: Fields, raw: []const u8) FuzzError!u64 {
+        const digits = for (raw) |byte| {
+            if (!std.ascii.isDigit(byte)) break false;
+        } else raw.len > 0;
+        if (digits) {
+            if (std.fmt.parseInt(u64, raw, 10)) |number| {
+                if (number <= tape.max_safe_integer) return number;
+            } else |_| {}
+        }
+        return fields.refuse("expected a non-negative integer, got \"{s}\"", .{raw});
+    }
+
+    fn words(fields: Fields, name: []const u8) FuzzError![]u32 {
+        const raw = try fields.get(name);
+        return tape.decodeWords(fields.allocator, raw, fields.limits.max_words) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WordLimit => return fields.refuse("field \"{s}\" exceeds max_words", .{name}),
+            error.InvalidTape, error.InvalidText => return fields.refuse("invalid tape \"{s}\"", .{raw}),
+        };
+    }
+
+    fn path(fields: Fields) FuzzError![]const u64 {
+        const raw = try fields.get("path");
+        if (raw.len == 0) return &.{};
+        var path_: std.ArrayList(u64) = .empty;
+        var steps = std.mem.splitScalar(u8, raw, '.');
+        while (steps.next()) |step| {
+            if (path_.items.len == fields.limits.max_path) return fields.refuse("field \"path\" exceeds max_path", .{});
+            try path_.append(fields.allocator, try fields.natural(step));
+        }
+        return path_.items;
+    }
 };
 
 pub fn decode(allocator: Allocator, source: []const u8, limits: Limits) FuzzError!Decoded {
-    if (source.len > limits.max_entry_bytes or !std.unicode.utf8ValidateSlice(source)) return error.Corpus;
+    return decodeDetailed(allocator, source, limits, null);
+}
+
+/// Decodes an entry and, when it is refused, explains why in the words of the
+/// pinned decoder. Fields are read in the pinned order, so the first fault is
+/// the one reported.
+pub fn decodeDetailed(allocator: Allocator, source: []const u8, limits: Limits, detail: ?*Message) FuzzError!Decoded {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
     const owner = arena.allocator();
+    var fields: Fields = .{ .allocator = owner, .limits = limits.replay, .detail = detail };
+    if (source.len > limits.max_entry_bytes) return fields.refuse("the entry exceeds max_entry_bytes", .{});
+    if (!std.unicode.utf8ValidateSlice(source)) return fields.refuse("the entry is not UTF-8", .{});
     const text = try owner.dupe(u8, source);
     var lines = std.mem.splitScalar(u8, text, '\n');
     const version = lines.next().?;
-    const legacy = equals(u8, version, legacy_header);
-    if (!legacy and !equals(u8, version, header)) return error.Corpus;
-    var fields: Fields = .{ .allocator = owner, .legacy = legacy };
+    fields.legacy = equals(u8, version, legacy_header);
+    if (!fields.legacy and !equals(u8, version, header)) return fields.refuse("expected \"{s}\" on the first line", .{header});
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
         const position = std.mem.findScalar(u8, line, ' ') orelse line.len;
         const name = line[0..position];
         const raw = if (position == line.len) "" else line[position + 1 ..];
         const slot = try fields.fields.getOrPut(owner, name);
-        if (slot.found_existing) return error.Corpus;
+        if (slot.found_existing) return fields.refuse("duplicate field \"{s}\"", .{name});
         slot.value_ptr.* = raw;
     }
     const kind_str = try fields.get("kind");
-    const kind: Kind = if (equals(u8, kind_str, "input")) .Input else if (equals(u8, kind_str, "failure")) .Failure else return error.Corpus;
-    const bias = try natural(try fields.get("bias"));
-    if (bias < 2 or bias > 6) return error.Corpus;
-    const proto = try fields.get("null-prototype");
-    if (!equals(u8, proto, "true") and !equals(u8, proto, "false")) return error.Corpus;
-    const raw_path = try fields.get("path");
-    var path: std.ArrayList(u64) = .empty;
-    if (raw_path.len > 0) {
-        var steps = std.mem.splitScalar(u8, raw_path, '.');
-        while (steps.next()) |step| {
-            if (path.items.len == limits.replay.max_path) return error.Corpus;
-            try path.append(owner, try natural(step));
-        }
-    }
+    const kind: Kind = if (equals(u8, kind_str, "input"))
+        .Input
+    else if (equals(u8, kind_str, "failure"))
+        .Failure
+    else
+        return fields.refuse("unknown kind \"{s}\"", .{kind_str});
     const codec = try fields.optional("codec");
-    const entry: Entry = .{
+    const revision = try fields.string("revision");
+    const size = try fields.natural(try fields.get("size"));
+    const bias = try fields.natural(try fields.get("bias"));
+    if (bias < 2 or bias > 6) return fields.refuse("expected a bias between 2 and 6, got {d}", .{bias});
+    const proto = try fields.get("null-prototype");
+    if (!equals(u8, proto, "true") and !equals(u8, proto, "false")) return fields.refuse("expected true or false, got \"{s}\"", .{proto});
+    var entry: Entry = .{
         .kind = kind,
-        .revision = try fields.string("revision"),
+        .revision = revision,
         .case = .{
-            .size = try natural(try fields.get("size")),
+            .size = size,
             .bias = @intCast(bias),
             .null_prototype = equals(u8, proto, "true"),
-            .generation = .{
-                .key = try natural(try fields.get("key")),
-                .words = tape.decodeWords(owner, try fields.get("tape"), limits.replay.max_words) catch |err| return map(err),
-            },
-            .schedule = .{
-                .key = try natural(try fields.get("schedule-key")),
-                .words = tape.decodeWords(owner, try fields.get("schedule"), limits.replay.max_words) catch |err| return map(err),
-            },
+            .generation = .{ .key = try fields.natural(try fields.get("key")), .words = try fields.words("tape") },
+            .schedule = .{ .key = try fields.natural(try fields.get("schedule-key")), .words = try fields.words("schedule") },
         },
-        .path = path.items,
-        .signature = try fields.optional("signature"),
-        .value = if (codec) |id| .{ .codec = id, .text = try fields.string("value") } else null,
+        .signature = if (kind == .Failure) try fields.string("signature") else try fields.optional("signature"),
     };
-    try validate(entry, limits);
+    if (kind == .Failure and !replay.validSignature(entry.signature.?))
+        return fields.refuse("\"{s}\" is not a failure signature", .{entry.signature.?});
+    entry.path = try fields.path();
+    if (codec) |id| entry.value = .{ .codec = id, .text = try fields.string("value") };
+    validate(entry, limits) catch return fields.refuse("a field exceeds its native limit", .{});
     return .{ .arena = arena, .entry = entry };
-}
-
-fn natural(raw: []const u8) FuzzError!u64 {
-    if (raw.len == 0) return error.Corpus;
-    for (raw) |byte| if (!std.ascii.isDigit(byte)) return error.Corpus;
-    const number = std.fmt.parseInt(u64, raw, 10) catch return error.Corpus;
-    if (number > tape.max_safe_integer) return error.Corpus;
-    return number;
 }
 
 fn boundedText(text: []const u8, limit: usize) bool {
@@ -242,6 +283,8 @@ pub const Port = struct {
         return port.vtable.save(port.context, allocator, io, id, entry);
     }
 };
+
+pub const MemoryStore = @import("memory_corpus.zig").MemoryStore;
 
 /// An ordered, bounded store using the native atomic replacement contract.
 /// Every load orders failures first, then inputs, with lexical keys in each

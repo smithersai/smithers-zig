@@ -18,12 +18,26 @@ pub const Bounded = fanout.Bounded;
 pub const Quarantine = fanout.Quarantine;
 pub const FanoutMember = fanout.Member;
 pub const Priority = fanout.Priority;
+pub const Burndown = @import("patterns/burndown.zig");
+pub const CheckSuite = @import("patterns/check_suite.zig");
+pub const Debate = @import("patterns/debate.zig");
+pub const DelegationChain = @import("patterns/delegation_chain.zig");
+pub const DriftDetector = @import("patterns/drift_detector.zig");
 pub const Escalation = @import("patterns/escalation.zig");
 pub const Intervene = @import("patterns/intervene.zig");
+pub const Kanban = @import("patterns/kanban.zig");
+pub const MapReduce = @import("patterns/map_reduce.zig");
+pub const MergeQueue = @import("patterns/merge_queue.zig");
+pub const Optimizer = @import("patterns/optimizer.zig");
+pub const Panel = @import("patterns/panel.zig");
+pub const Recursion = @import("patterns/recursion.zig");
 pub const Stall = @import("patterns/stall.zig");
 pub const ReviewLoop = @import("patterns/review_loop.zig");
+pub const Runbook = @import("patterns/runbook.zig");
 pub const Saga = @import("patterns/saga.zig");
 pub const ScanFixVerify = @import("patterns/scan_fix_verify.zig");
+pub const Sidecar = @import("patterns/sidecar.zig");
+pub const Supervisor = @import("patterns/supervisor.zig");
 pub const Trellis = @import("patterns/trellis.zig");
 pub const TrellisFlow = @import("patterns/trellis_flow.zig");
 
@@ -41,6 +55,8 @@ fn fingerprint(_: ?*anyopaque, arena: common.Allocator, value: common.Json) comm
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("patterns/conformance.zig");
+    _ = @import("patterns/scheduling_test.zig");
 }
 
 test "stall observation compares sorted check sets and chooses tree before output" {
