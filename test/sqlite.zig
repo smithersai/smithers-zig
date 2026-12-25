@@ -100,6 +100,10 @@ test "SQLite journal atomically fences writes, compacts and follows across conne
     try smithers.journal.sqlite_testing.conformance(std.testing.allocator, std.testing.io, lib);
 }
 
+test "upstream SQLite journal validates fenced appends and checkpoint-aware cursor pages" {
+    try smithers.journal_upstream_store.testing.runSqlite(std.testing.allocator, std.testing.io, lib);
+}
+
 test "upstream SQLite journal preserves deferred and lossy commit boundaries" {
     try smithers.journal_upstream_store.deferred_testing.runSqlite(std.testing.allocator, std.testing.io, lib);
 }
