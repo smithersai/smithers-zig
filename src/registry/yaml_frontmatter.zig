@@ -45,7 +45,9 @@ const Line = struct {
 
     fn content(line: Line) Error![]const u8 {
         const tail = line.raw[line.indent..];
-        if (tail.len != 0 and tail[0] == '\t') return error.InvalidFrontmatter;
+        const text = std.mem.trimStart(u8, tail, " \t");
+        if (text.len == 0 or text[0] == '#') return "";
+        if (tail[0] == '\t') return error.InvalidFrontmatter;
         return withoutComment(tail);
     }
 };
@@ -154,7 +156,9 @@ const Block = struct {
             const start = block.position;
             const line = (try block.peek()) orelse break;
             if (line.indent <= indent) break;
-            const tail = try line.content();
+            // A continuation is already inside a plain scalar. A leading
+            // apostrophe here is punctuation, not a new quoted node.
+            const tail = plainContinuation(line.raw[line.indent..]);
             if (sequenceStart(tail) or mappingColon(tail) != null) return error.InvalidFrontmatter;
             if (folded.items.len == 0) try folded.appendSlice(block.arena, value.string);
             var blanks: usize = 0;
@@ -178,16 +182,20 @@ const Block = struct {
         while (block.position < block.lines.len) {
             if (block.position % 64 == 0) try block.io.checkCancel();
             const line = block.lines[block.position];
-            if (std.mem.trim(u8, line.raw, " \t").len == 0) {
+            const base = indent orelse line.indent;
+            // Once indentation is known, anything beyond it is content,
+            // even when that content consists entirely of spaces or tabs.
+            if ((indent == null or line.indent < base or line.raw.len == base) and
+                std.mem.trim(u8, line.raw, " \t").len == 0)
+            {
                 block.position += 1;
                 blanks += @intFromBool(line.newline);
                 continue;
             }
             if (line.indent <= parent) break;
-            const base = indent orelse line.indent;
             if (line.indent < base) return error.InvalidFrontmatter;
             indent = base;
-            const more = line.indent > base;
+            const more = inline_yaml.space(line.raw[base]);
             if (!seen) {
                 try output.appendNTimes(block.arena, '\n', blanks);
             } else if (config.fold and !last_more and !more and blanks == 0) {
@@ -239,15 +247,6 @@ fn sequenceStart(source: []const u8) bool {
     return source.len != 0 and source[0] == '-' and (source.len == 1 or inline_yaml.space(source[1]));
 }
 
-fn quotedStart(source: []const u8, index: usize) bool {
-    const byte = source[index];
-    if (byte != '\'' and byte != '"') return false;
-    const preceding = std.mem.trimEnd(u8, source[0..index], " \t");
-    if (preceding.len == 0) return true;
-    return std.mem.indexOfScalar(u8, "{[:,", preceding[preceding.len - 1]) != null or
-        (preceding.len == 1 and preceding[0] == '-');
-}
-
 fn skipQuoted(source: []const u8, start: usize) usize {
     const quote = source[start];
     var index = start + 1;
@@ -268,37 +267,67 @@ fn skipQuoted(source: []const u8, start: usize) usize {
     return index;
 }
 
-fn withoutComment(source: []const u8) []const u8 {
-    var index: usize = 0;
-    while (index < source.len) {
-        if (source[index] == '#' and (index == 0 or inline_yaml.space(source[index - 1])))
-            return std.mem.trimEnd(u8, source[0..index], " \t");
-        if (quotedStart(source, index)) {
-            index = skipQuoted(source, index);
-        } else {
-            index += 1;
-        }
-    }
-    return std.mem.trimEnd(u8, source, " \t");
-}
+const Edge = enum { comment, colon };
 
-fn mappingColon(source: []const u8) ?usize {
+// A comma starts a new node only inside a flow collection. A plain
+// scalar can contain both commas and apostrophes. Anchors prefix nodes.
+fn findEdge(source: []const u8, edge: Edge) ?usize {
     var scope: usize = 0;
+    var fresh = true; // a node may start here
+
     var index: usize = 0;
     while (index < source.len) {
-        if (quotedStart(source, index)) {
-            index = skipQuoted(source, index);
+        const byte = source[index];
+        if (inline_yaml.space(byte)) {
+            index += 1;
             continue;
         }
-        switch (source[index]) {
-            '[', '{' => scope += 1,
-            ']', '}' => scope -|= 1,
-            ':' => if (scope == 0 and (index + 1 == source.len or inline_yaml.space(source[index + 1]))) return index,
-            else => {},
+        if (edge == .comment and byte == '#' and
+            (index == 0 or inline_yaml.space(source[index - 1]))) return index;
+        if (fresh and (byte == '\'' or byte == '"')) {
+            index = skipQuoted(source, index);
+            fresh = false;
+            continue;
+        }
+        if (fresh and byte == '&') {
+            while (index < source.len and !inline_yaml.space(source[index]) and
+                std.mem.indexOfScalar(u8, ",]}", source[index]) == null) index += 1;
+            continue;
+        }
+        const spaced = index + 1 == source.len or inline_yaml.space(source[index + 1]);
+        const closes = scope != 0 and (byte == ']' or byte == '}');
+        if ((fresh or scope != 0) and (byte == '[' or byte == '{')) {
+            scope += 1;
+            fresh = true;
+        } else if (closes) {
+            scope -= 1;
+            fresh = false;
+        } else if (byte == ':' and (spaced or scope != 0)) {
+            if (edge == .colon and scope == 0) return index;
+            fresh = true;
+        } else {
+            fresh = (scope != 0 and byte == ',') or
+                (fresh and scope == 0 and byte == '-' and spaced);
         }
         index += 1;
     }
     return null;
+}
+
+fn withoutComment(source: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, source[0 .. findEdge(source, .comment) orelse source.len], " \t");
+}
+
+fn mappingColon(source: []const u8) ?usize {
+    return findEdge(source, .colon);
+}
+
+fn plainContinuation(source: []const u8) []const u8 {
+    for (source, 0..) |byte, index| {
+        if (byte == '#' and (index == 0 or inline_yaml.space(source[index - 1])))
+            return std.mem.trimEnd(u8, source[0..index], " \t");
+    }
+    return std.mem.trimEnd(u8, source, " \t");
 }
 
 test "frontmatter matches the pinned failsafe YAML scalar and collection projections" {
@@ -394,4 +423,108 @@ test "frontmatter accepts shared YAML anchors within an expanded-node budget" {
     for (1..16) |stage| try expansion.writer.print("n{d}: &x{d} [*x{d}, *x{d}]\n", .{ stage, stage, stage - 1, stage - 1 });
     try std.testing.expectError(error.InvalidFrontmatter, parse(null, arena, std.testing.io, expansion.written()));
     try std.testing.expectError(error.InvalidFrontmatter, parse(null, arena, std.testing.io, "first: *missing\n"));
+}
+
+fn expectProjection(source: []const u8, expected: []const u8) !void {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const output = try parse(null, arena, std.testing.io, source);
+    try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(arena, output, .{}));
+}
+
+test "frontmatter treats tab-only lines between entries as blank" {
+    try expectProjection("first: one\n\t\nsecond: two\n  \t\nthird: three",
+        \\{"first":"one","second":"two","third":"three"}
+    );
+}
+
+test "frontmatter folds a blank line containing a tab inside a plain scalar" {
+    try expectProjection("text: one\n  \t\n  two\nname: ok\n",
+        \\{"text":"one\ntwo","name":"ok"}
+    );
+}
+
+test "frontmatter refuses tabs used to indent nested content" {
+    for ([_][]const u8{
+        "meta:\n\tname: value",
+        "items:\n\t- one",
+        "meta:\n  name: one\n  \tother: two",
+    }) |source| {
+        var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer memory.deinit();
+        try std.testing.expectError(error.InvalidFrontmatter, parse(null, memory.allocator(), std.testing.io, source));
+    }
+}
+
+test "frontmatter strips a comment after a comma and apostrophe in plain prose" {
+    try expectProjection("description: rock, 'n roll # comment\nname: ok\n",
+        \\{"description":"rock, 'n roll","name":"ok"}
+    );
+}
+
+test "frontmatter strips a comment from a plain continuation starting with an apostrophe" {
+    try expectProjection("description: first\n  'tis second # comment\nname: ok\n",
+        \\{"description":"first 'tis second","name":"ok"}
+    );
+}
+
+test "frontmatter keeps a hash inside an anchored double-quoted mapping value" {
+    try expectProjection("label: &label \"scan # literal\" # comment\ncopy: *label\n",
+        \\{"label":"scan # literal","copy":"scan # literal"}
+    );
+}
+
+test "frontmatter keeps a hash inside an anchored single-quoted sequence item" {
+    try expectProjection("labels:\n  - &one 'it''s # one'\n  - *one\n",
+        \\{"labels":["it's # one","it's # one"]}
+    );
+}
+
+test "frontmatter accepts colons inside plain flow mapping keys" {
+    try expectProjection("permissions: {fs:read: allow, proc:spawn: deny}\n",
+        \\{"permissions":{"fs:read":"allow","proc:spawn":"deny"}}
+    );
+}
+
+test "frontmatter accepts colons inside compact block mapping keys" {
+    try expectProjection("permissions:\n  - fs:read: allow\n    proc:spawn: deny\n",
+        \\{"permissions":[{"fs:read":"allow","proc:spawn":"deny"}]}
+    );
+}
+
+test "frontmatter preserves hashes, apostrophes, and tab-only content in literal scalars" {
+    try expectProjection("body: |\n  # heading\n  \t\n  it's, 'n # kept\nname: ok\n",
+        \\{"body":"# heading\n\t\nit's, 'n # kept\n","name":"ok"}
+    );
+}
+
+test "frontmatter keeps spaces beyond block scalar indentation" {
+    try expectProjection("body: |-\n  alpha\n    \n  beta\n",
+        \\{"body":"alpha\n  \nbeta"}
+    );
+}
+
+test "frontmatter retains compact mapping values and quoted keys" {
+    try expectProjection("a: {key:value, quoted:\"text # here\", url: https://example.test, \"k:v\":1}",
+        \\{"a":{"key":"value","quoted":"text # here","url":"https://example.test","k:v":"1"}}
+    );
+}
+
+test "frontmatter retains single component glob values in a compact mapping" {
+    try expectProjection("a: {allow:fs:*}",
+        \\{"a":{"allow":"fs:*"}}
+    );
+}
+
+test "frontmatter retains multi-component glob values in a compact mapping" {
+    try expectProjection("a: {allow:fs:read:**}",
+        \\{"a":{"allow":"fs:read:**"}}
+    );
+}
+
+test "frontmatter leaves punctuation inside compact plain values unchanged" {
+    try expectProjection("a: {say:note:\"hi\", pair:one:&two}",
+        \\{"a":{"say":"note:\"hi\"","pair":"one:&two"}}
+    );
 }

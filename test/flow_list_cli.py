@@ -190,7 +190,47 @@ def check_presentations(root: Path, working: Path, discovered: dict) -> None:
     assert json.loads(run(working, "ls", "--root", str(linked), "--json").stdout) == {"_tag": "flows", "items": []}
 
 
+def check_frontmatter_discovery() -> None:
+    # One catalog scan checks independent fixtures without a database or factory.
+    cases = {
+        "tabbed": ("description: Tab fixture\n\t\nmetadata: {}", "Tab fixture"),
+        "nested": ("metadata:\n  owner: docs\n  \t\n  text: &text Nested fixture\ndescription: *text", "Nested fixture"),
+        "comment": ("description: Read first, 'then review # internal note", "Read first, 'then review"),
+        "possessive": ("description: Check the editor's list # internal", "Check the editor's list"),
+        "attached": ("description: Review issue#42 today # internal", "Review issue#42 today"),
+        "double": ('description: &text "Review issue # 42" # internal', "Review issue # 42"),
+        "single": ("description: &text 'Editor''s # list' # internal", "Editor's # list"),
+        "alias": ('metadata: {label: &text "Queue # one"}\ndescription: *text', "Queue # one"),
+        "key": ("metadata: {build:target: &text Build docs}\ndescription: *text", "Build docs"),
+        "inline": ("{description: Inline fixture, metadata: {area:docs: guide}, capabilities: []}", "Inline fixture"),
+        "quoted": ('description: "Sort pages, \'draft # first\'" # internal', "Sort pages, 'draft # first'"),
+        "literal": ("description: |-\n  alpha\n    \n  beta", "alpha\n  \nbeta"),
+    }
+    invalid = {
+        "indented": "description: Bad indentation\nmetadata:\n\towner: docs",
+        "unclosed": "description: Unclosed fixture\nmetadata: {area:docs: guide",
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / ".jj").mkdir()
+        sources = {name: source for name, (source, _) in cases.items()}
+        for name, source in {**sources, **invalid}.items():
+            flow = root / ".smithers" / "flows" / name
+            flow.mkdir(parents=True)
+            if not source.startswith("{"):
+                source += "\ncapabilities: []"
+            (flow / "flow.mdx").write_text(f"---\n{source}\n---\nBODY-SENTINEL\n")
+        raw = run(root, "ls", "--json").stdout
+        document = json.loads(raw)
+        actual = {item["flowId"]: item["description"] for item in document["items"]}
+        expected = {name: description for name, (_, description) in cases.items()}
+        assert actual == expected, (actual, document.get("warnings"))
+        assert {Path(w["path"]).parent.name for w in document["warnings"]} == set(invalid)
+        assert "BODY-SENTINEL" not in raw and "internal" not in raw
+
+
 def main() -> None:
+    check_frontmatter_discovery()
     with tempfile.TemporaryDirectory(prefix="smithers-zig-list-") as temporary:
         root = Path(temporary).resolve()
         working = root / "child"

@@ -149,18 +149,34 @@ const Parser = struct {
         if (std.mem.indexOfScalar(u8, "&*!|>%@\x60", first) != null) return error.InvalidFrontmatter;
         if ((first == '-' or first == '?') and
             (begin + 1 == parser.source.len or space(parser.source[begin + 1]))) return error.InvalidFrontmatter;
+        var compact: ?usize = null;
         while (parser.peek()) |byte| {
             if (flow and std.mem.indexOfScalar(u8, ",]}", byte) != null) break;
             if (flow and (byte == '[' or byte == '{')) return error.InvalidFrontmatter;
             if (byte == ':') {
-                if (stop_colon) break;
                 const edge = parser.position + 1;
+                if (stop_colon) {
+                    // Prefer the explicit separator in {fs:read: yes}. Retain
+                    // the compact {key:value} form when none follows.
+                    const first_separator = compact == null;
+                    if (first_separator) compact = parser.position;
+                    if (edge == parser.source.len or space(parser.source[edge]) or
+                        std.mem.indexOfScalar(u8, ",[]{}", parser.source[edge]) != null or
+                        (first_separator and std.mem.indexOfScalar(u8, "'\"&*", parser.source[edge]) != null))
+                    {
+                        compact = parser.position;
+                        break;
+                    }
+                    parser.position += 1;
+                    continue;
+                }
                 if (edge == parser.source.len or space(parser.source[edge]) or
                     (flow and std.mem.indexOfScalar(u8, ",]}", parser.source[edge]) != null))
                     return error.InvalidFrontmatter;
             }
             parser.position += 1;
         }
+        if (compact) |separator| parser.position = separator;
         const scalar = std.mem.trim(u8, parser.source[begin..parser.position], " \t");
         if (scalar.len == 0) return error.InvalidFrontmatter;
         return parser.allocator.dupe(u8, scalar);
