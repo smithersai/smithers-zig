@@ -17,7 +17,7 @@ pub const help =
     \\       smithers-zig eval baseline <run> [--root <directory>] [--output <path>] [--force]
     \\       smithers-zig eval compare <run> [--root <directory>] [--baseline <path>] [--mean <score>] [--min <score>] [--output <path>]
     \\       smithers-zig eval scores <run> [--root <directory>] [--sqlite-library <library>]
-    \\\\
+    \\
 ;
 const Action = enum { list, run, baseline, compare, scores };
 const Options = struct {
@@ -221,6 +221,17 @@ fn makeBaseline(project: Project, options: Options, artifact: artifacts.Artifact
     return 0;
 }
 
+// Only a byte-identical report is a completed retry. Keep the exclusive
+// publication path for new files and never replace an existing report.
+fn sameReport(project: Project, path: []const u8, bytes: []const u8) !bool {
+    const existing = files.readSource(project.allocator, project.io, project.dir, path, bytes.len) catch |err| switch (err) {
+        error.InvalidEvaluationArtifact => return false,
+        else => return err,
+    };
+    defer project.allocator.free(existing);
+    return std.mem.eql(u8, existing, bytes);
+}
+
 fn compare(project: Project, options: Options, artifact: artifacts.Artifact) !u8 {
     const path = if (options.baseline) |path| try std.fs.path.resolve(project.arena, &.{ project.path, path }) else try files.defaultBaselinePath(project.arena, project.path, artifact.suite);
     const bytes = files.readSource(project.allocator, project.io, project.dir, path, evals.baseline_max_length) catch |err| switch (err) {
@@ -255,7 +266,16 @@ fn compare(project: Project, options: Options, artifact: artifacts.Artifact) !u8
         defer serialized.deinit();
         try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, &serialized.writer);
         try serialized.writer.writeByte('\n');
-        try files.publishPath(project.allocator, project.io, project.dir, full, serialized.written(), false);
+        const report_bytes = serialized.written();
+        files.publishPath(project.allocator, project.io, project.dir, full, report_bytes, false) catch |err| switch (err) {
+            error.PathAlreadyExists => if (!try sameReport(project, full, report_bytes)) return refusal(
+                project.output,
+                "eval_output_exists",
+                try std.fmt.allocPrint(project.arena, "{s} already exists; choose a different --output path", .{full}),
+                5,
+            ),
+            else => return err,
+        };
     }
     if (grade.exit_code != 0) {
         const code = if (grade.exit_code == 1) "eval_regression" else "eval_inconclusive";

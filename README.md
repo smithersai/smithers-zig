@@ -169,3 +169,5 @@ zig-out/bin/smithers-zig eval scores demo --root /path/to/project
 ```
 
 The CLI persists admitted inputs and observations in `.flows/engine.db` and publishes completed runs under `.flows/evals/runs/`. Repeating an interrupted run ID resumes its recorded inputs. A saved artifact occupies that run ID. Comparisons exit with status 1 for regressions or nondeterminism and 5 for inconclusive results.
+
+Use `eval compare demo --output reports/demo.json` to save a report. Repeating the comparison with byte-identical output preserves the verdict and leaves the file untouched. If the contents differ, the CLI exits with status 5 and reports `eval_output_exists`. Choose a new output path to keep both reports.

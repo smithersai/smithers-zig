@@ -75,6 +75,43 @@ def verify(binary, library, project):
     assert comparison["exitCode"] == 1
     assert comparison["report"]["regressions"][0]["actual"]["stepKey"] == "new"
     assert comparison["report"]["samples"][0]["score"] == 0.25
+
+    def snapshot(path):
+        stat = path.stat()
+        return path.read_bytes(), stat.st_ino, stat.st_mtime_ns, stat.st_mode
+
+    for run, status in (("alpha.json", 0), ("regressed", 1)):
+        saved = project / "reports" / f"repeat-{status}.json"
+        args = ("compare", run, "--output", f"reports/{saved.name}")
+        first = cli(*args, status=status)
+        report = json.loads(saved.read_text())
+        assert report["exitCode"] == status, report
+        assert (report["verdict"]["_tag"] == "Passed") == (status == 0), report
+        if status:
+            assert first["code"] == "eval_regression", first
+        else:
+            assert first == report
+
+        before = snapshot(saved)
+        assert cli(*args, status=status) == first
+        assert snapshot(saved) == before
+
+        # A different encoding of the same JSON is still a conflict.
+        for data in (b"{}\n", b"x" * len(before[0]), before[0] + b"\n"):
+            saved.write_bytes(data)
+            changed = snapshot(saved)
+            conflict = cli(*args, status=5)
+            assert conflict["code"] == "eval_output_exists" and conflict["exitCode"] == 5, conflict
+            assert str(saved) in conflict["message"] and "--output" in conflict["message"], conflict
+            assert snapshot(saved) == changed
+
+        assert cli(*args, "--force", status=2)["code"] == "UsageError"
+        assert snapshot(saved) == changed
+
+    for command in (("eval", "--help"), ("eval", "compare", "--help")):
+        usage = subprocess.run((binary, *command), capture_output=True, text=True, timeout=15, check=True)
+        assert usage.stdout.endswith("[--sqlite-library <library>]\n"), repr(usage.stdout[-40:])
+
     save(artifact("empty"))
     assert cli("compare", "empty", status=5)["code"] == "eval_inconclusive"
     assert cli("baseline", "empty", status=5)["code"] == "eval_run_incomplete"
