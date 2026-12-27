@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "forms": {
+    "module": {
+      "fields": {
+        "name": "id"
+      },
+      "key": "name",
+      "emit": {
+        "export": "pub const $name = @import(\"$name.zig\");\n",
+        "test": "    _ = $name;\n"
+      }
+    }
+  },
+  "regions": [
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 39,
+      "lines": 22,
+      "source": "vibelang-zig/evaluation.vzig",
+      "view": "export"
+    },
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 159,
+      "lines": 22,
+      "source": "vibelang-zig/evaluation.vzig",
+      "view": "test"
+    },
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 74,
+      "lines": 26,
+      "source": "vibelang-zig/runtime.vzig",
+      "view": "export"
+    },
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 197,
+      "lines": 26,
+      "source": "vibelang-zig/runtime.vzig",
+      "view": "test"
+    }
+  ]
+}
