@@ -51,6 +51,24 @@ pub fn causeText(allocator: Allocator, cause: Json, limit: usize) Error![]const 
     return allocator.realloc(buffer, writer.buffered().len);
 }
 
+pub const ErrorHeader = struct { name: []const u8, message: []const u8 };
+
+/// The name and message of the first error `causeText` renders for a cause that
+/// is not empty. The result borrows the cause and `arena`.
+pub fn errorHeader(arena: Allocator, cause: []const record.CauseReason) Error!ErrorHeader {
+    const value = for (cause) |reason| switch (reason) {
+        .fail, .die => |detail| break detail,
+        .interrupt => {},
+    } else return .{ .name = "InterruptError", .message = "All fibers interrupted without error" };
+    const name = text(field(value, "name")) orelse "Error";
+    if (text(field(value, "message"))) |message| return .{ .name = name, .message = message };
+    var output: Writer.Allocating = .init(arena);
+    errdefer output.deinit();
+    if (!truthy(value)) try output.writer.writeAll("Unknown error: ");
+    if (value == .string) try output.writer.writeAll(value.string) else try writeJson(arena, &output.writer, value);
+    return .{ .name = name, .message = try output.toOwnedSlice() };
+}
+
 fn writeError(allocator: Allocator, writer: *Writer, value: Json, depth: usize) Error!void {
     if (depth > record.maximum_snapshot_depth) return error.InvalidRecord;
     const name = text(field(value, "name")) orelse "Error";

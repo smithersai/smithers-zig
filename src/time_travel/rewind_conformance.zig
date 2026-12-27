@@ -34,6 +34,7 @@ pub fn sqliteRewindConformance(allocator: std.mem.Allocator, io: std.Io, lib_pat
     _ = try writer_a.client.execute(allocator, io, "INSERT INTO flows_runs VALUES ('run', 'timer', 12345, 'old-token', 'saved request')", &.{}, null);
     try exerciseQuarantine(b, a, allocator);
     try exerciseReceiptsAndRollback(a, b, allocator);
+    try @import("run_store_conformance.zig").run(allocator, io, &library);
 }
 
 fn exerciseQuarantine(a: rewind.SqlRewindStore, b: rewind.SqlRewindStore, allocator: std.mem.Allocator) !void {

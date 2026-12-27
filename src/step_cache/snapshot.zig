@@ -1,17 +1,21 @@
 //! A bounded cache namespace over an atomic snapshot store.
 const std = @import("std");
 const engine_store = @import("../engine_store.zig");
+const failure = @import("failure.zig");
 const model = @import("model.zig");
 const Metrics = @import("metrics.zig").Metrics;
 
 const SnapshotStore = @This();
 const Allocator = std.mem.Allocator;
 const Error = model.CacheStoreError;
+const Failure = failure.Failure;
+const Reporter = failure.Reporter;
 
 storage: engine_store.Store,
 namespace: []const u8,
 clock: model.Clock = .{},
 metrics: ?Metrics = null,
+failures: ?Reporter = null,
 max_transaction_retries: u8 = 16,
 
 const service_vtable: model.CacheStore.VTable = .{
@@ -53,11 +57,15 @@ const Outcome = struct {
     value: union(enum) { put: model.PutResult, evict: bool, count: usize },
 };
 
+fn refuse(store: *const SnapshotStore, reason: Failure) Error {
+    return Reporter.refuse(store.failures, reason);
+}
+
 fn get(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const u8, options: model.GetOptions) Error!?model.OwnedEntry {
     const store: *const SnapshotStore = @ptrCast(@alignCast(context));
-    try model.validateKey(key);
-    try model.validateRecordedBy(options.recorded_by);
-    try model.validateAge(options.max_age_ms);
+    model.validateKey(key) catch return store.refuse(.key_digest);
+    model.validateAge(options.max_age_ms) catch return store.refuse(.{ .bound = .max_age_ms });
+    model.validateRecordedBy(options.recorded_by) catch return store.refuse(.{ .provenance = .recorded_by });
     const floor = if (options.max_age_ms) |age| store.clock.floor(io, age) else null;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
@@ -72,7 +80,7 @@ fn get(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const
             return null;
         }
     }
-    const found = try record.owned(allocator);
+    const found = try record.decode(allocator, store.failures);
     Metrics.lookup(store.metrics, true);
     return found;
 }
@@ -90,7 +98,7 @@ fn importHead(context: *const anyopaque, allocator: Allocator, io: std.Io, entry
 fn write(store: *const SnapshotStore, allocator: Allocator, io: std.Io, entry: model.CacheEntry, record: bool) Error!model.PutResult {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const stored = try model.Record.prepare(arena.allocator(), entry);
+    const stored = try model.Record.admit(arena.allocator(), entry, store.failures);
     const result = try store.mutate(allocator, io, .{ .put = .{ .entry = stored, .record_provenance = record } });
     Metrics.put(store.metrics, result.value.put);
     return result.value.put;
@@ -98,15 +106,15 @@ fn write(store: *const SnapshotStore, allocator: Allocator, io: std.Io, entry: m
 
 fn evict(context: *const anyopaque, allocator: Allocator, io: std.Io, key: []const u8, options: model.EvictOptions) Error!bool {
     const store: *const SnapshotStore = @ptrCast(@alignCast(context));
-    try model.validateKey(key);
-    try model.validateRecordedBy(options.if_recorded_by);
+    model.validateKey(key) catch return store.refuse(.key_digest);
+    model.validateRecordedBy(options.if_recorded_by) catch return store.refuse(.{ .provenance = .eviction_fence });
     const result = try store.mutate(allocator, io, .{ .evict = .{ .key = key, .fence = options.if_recorded_by } });
     return result.value.evict;
 }
 
 fn sweepExpired(context: *const anyopaque, allocator: Allocator, io: std.Io, age: u64, options: model.SweepOptions) Error!usize {
     const store: *const SnapshotStore = @ptrCast(@alignCast(context));
-    try model.validateBound(age);
+    model.validateBound(age) catch return store.refuse(.{ .bound = .older_than_ms });
     const result = try store.mutate(allocator, io, .{ .sweep = .{
         .floor = store.clock.floor(io, age),
         .reclaim = options.can_reclaim_recorded,
@@ -118,22 +126,22 @@ pub fn rebuildHeads(store: *const SnapshotStore, allocator: Allocator, io: std.I
     var unique: std.StringHashMapUnmanaged(void) = .empty;
     defer unique.deinit(allocator);
     for (candidates) |reference| {
-        try model.validateKey(reference.key_digest);
-        try model.validateRecordedBy(reference.recorded_by);
+        model.validateKey(reference.key_digest) catch return store.refuse(.key_digest);
+        model.validateRecordedBy(reference.recorded_by) catch return store.refuse(.{ .provenance = .rebuild_candidate });
         const item = try unique.getOrPut(allocator, reference.key_digest);
-        if (item.found_existing) return error.InvalidCache;
+        if (item.found_existing) return store.refuse(.repeated_candidate);
     }
     const result = try store.mutate(allocator, io, .{ .rebuild = candidates });
     return result.value.count;
 }
 
 fn read(store: *const SnapshotStore, arena: Allocator, io: std.Io) Error!State {
-    const raw = store.storage.load(arena, io, store.namespace) catch |err| return mapStoreError(err);
+    const raw = store.storage.load(arena, io, store.namespace) catch |err| return store.storageError(err);
     const snapshot = raw orelse return .{};
     const data = std.json.parseFromSliceLeaky(WireState, arena, snapshot.bytes, .{}) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.DecodeFailed;
+        return if (err == error.OutOfMemory) error.OutOfMemory else store.refuse(.snapshot);
     };
-    if (data.version != 1) return error.DecodeFailed;
+    if (data.version != 1) return store.refuse(.snapshot);
     return .{
         .revision = snapshot.revision,
         .heads = .fromOwnedSlice(data.heads),
@@ -157,11 +165,11 @@ fn mutate(store: *const SnapshotStore, allocator: Allocator, io: std.Io, mutatio
         }, .{});
         _ = store.storage.commit(scratch, io, store.namespace, state.revision, bytes) catch |err| switch (err) {
             error.RevisionConflict => continue,
-            else => return mapStoreError(err),
+            else => return store.storageError(err),
         };
         return outcome;
     }
-    return error.PersistenceFailed;
+    return store.refuse(.persistence);
 }
 
 fn apply(state: *State, arena: Allocator, io: std.Io, mutation: Mutation) Error!Outcome {
@@ -246,12 +254,12 @@ fn indexOf(rows: []const model.Record, key: []const u8, provenance: ?model.Recor
     return null;
 }
 
-fn mapStoreError(err: engine_store.StoreError) Error {
+fn storageError(store: *const SnapshotStore, err: engine_store.StoreError) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
-        error.IntegrityMismatch => error.DecodeFailed,
-        error.InvalidExecutionId, error.StateTooLarge => error.Constraint,
-        else => error.PersistenceFailed,
+        error.IntegrityMismatch => store.refuse(.snapshot),
+        error.InvalidExecutionId, error.StateTooLarge => store.refuse(.constraint),
+        else => store.refuse(.persistence),
     };
 }

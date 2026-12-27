@@ -82,6 +82,9 @@ pub const FrontmatterParser = struct {
     /// failsafe schema, requiring scalar string keys and unique mapping keys.
     /// It bounds aliases during conversion and reports parse failures silently.
     parse: *const fn (?*anyopaque, std.mem.Allocator, std.Io, []const u8) ParserError!std.json.Value,
+    /// Describes the latest `InvalidFrontmatter` without quoting source text.
+    /// The message belongs to `context` and lasts until its next parse.
+    explain: ?*const fn (?*anyopaque) ?[]const u8 = null,
 };
 
 pub fn isSkillName(name: []const u8) bool {
@@ -179,7 +182,10 @@ pub fn parseSkill(
     defer scratch.deinit();
     const fields = parser.parse(parser.context, scratch.allocator(), io, source) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |host_error| return host_error,
-        error.InvalidFrontmatter => return .{ .refused = invalid_yaml },
+        error.InvalidFrontmatter => {
+            const message = if (parser.explain) |explain| explain(parser.context) else null;
+            return .{ .refused = failure(.skill_invalid_frontmatter, message orelse invalid_yaml.message) };
+        },
     };
     if (fields != .object) return .{ .refused = failure(
         .skill_invalid_frontmatter,

@@ -71,6 +71,24 @@ pub const Log = struct {
     log_to_stderr: bool = false,
 };
 
+/// A logger as seen by the modules that write lines to it or pass them on.
+pub const LogTarget = struct {
+    context: *anyopaque,
+    log: *const fn (*anyopaque, Log) anyerror!bool,
+
+    /// Adapts a pointer to a logger with a `log` method. The logger outlives the target.
+    pub fn of(logger: anytype) LogTarget {
+        const Pointer = @TypeOf(logger);
+        const Adapter = struct {
+            fn log(context: *anyopaque, event: Log) anyerror!bool {
+                const target: Pointer = @ptrCast(@alignCast(context));
+                return target.log(event);
+            }
+        };
+        return .{ .context = logger, .log = Adapter.log };
+    }
+};
+
 pub const Format = enum { structured, durable };
 
 pub fn value(arena: Allocator, event: Log, now: i64, format: Format) (Allocator.Error || error{InvalidTimestamp})!Json {
@@ -122,7 +140,7 @@ pub fn prettyValue(arena: Allocator, event: Log, now: i64) Allocator.Error!Json 
     return .{ .object = out };
 }
 
-fn messageValue(arena: Allocator, event: Log, flatten: bool) Allocator.Error!Json {
+pub fn messageValue(arena: Allocator, event: Log, flatten: bool) Allocator.Error!Json {
     const parts = event.message_parts orelse return event.message;
     if (flatten and parts.len == 1) return parts[0];
     const count = @min(parts.len, maximum_snapshot_members + 1);
@@ -152,7 +170,7 @@ fn elapsedSpans(arena: Allocator, spans: []const LogSpan, now: i64) Allocator.Er
     return out;
 }
 
-fn reasons(arena: Allocator, cause: []const CauseReason) Allocator.Error!Json {
+pub fn reasons(arena: Allocator, cause: []const CauseReason) Allocator.Error!Json {
     const count = @min(cause.len, maximum_snapshot_members);
     var items = try std.json.Array.initCapacity(arena, count);
     for (cause[0..count]) |reason| {

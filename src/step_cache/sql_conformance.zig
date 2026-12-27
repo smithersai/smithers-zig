@@ -4,9 +4,12 @@ const db = @import("../database.zig");
 const sqlite = @import("../database_sqlite.zig");
 const model = @import("model.zig");
 const adapter = @import("sql.zig");
+const failure_conformance = @import("failure_conformance.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Observed = failure_conformance.Observed;
+const repeat = failure_conformance.repeat;
 
 pub fn sqliteConformance(allocator: Allocator, io: Io, library_path: []const u8) !void {
     var directory = std.testing.tmpDir(.{});
@@ -52,6 +55,8 @@ pub fn sqliteConformance(allocator: Allocator, io: Io, library_path: []const u8)
     try rebuildAndSweep(allocator, io, &store);
     try scopedRollback(allocator, io, &store, &other);
     try persistenceBoundaries(allocator, io, &store, other.service());
+    try storedRows(allocator, io, store);
+    try refusedWrites(allocator, io, store);
 }
 
 const Fixture = struct {
@@ -319,6 +324,102 @@ fn persistenceBoundaries(allocator: Allocator, io: Io, store: *const adapter.Sql
     try std.testing.expectEqual(model.PutResult.inserted, try peer.put(allocator, io, entry));
     entry.result = ordered.value;
     try std.testing.expectEqual(model.PutResult.existing_same, try store.service().put(allocator, io, entry));
+}
+
+/// Reads hand-written heads that the schema admits. The outcomes were produced
+/// by the pinned SQL store at 22e35152356d4d1a9f46e8e93a26be620af7a1a6.
+fn storedRows(allocator: Allocator, io: Io, base: adapter.SqliteStore) !void {
+    var seen: Observed = .{};
+    var store = base;
+    store.failures = seen.reporter();
+    const deepest = repeat("[", 128) ++ "0" ++ repeat("]", 128);
+    const Row = struct { result: []const u8, meta: []const u8 = "null", run: []const u8 = "row" };
+    const admitted = [_]struct { Row, []const u8 }{
+        .{ .{ .result = "{\"a\":1,\"a\":2}" }, "{\"a\":2}" },
+        .{ .{ .result = " { \"b\" : 1 , \"a\" : 2 } " }, "{\"a\":2,\"b\":1}" },
+        .{ .{ .result = "-0" }, "0" },
+        .{ .{ .result = deepest }, deepest },
+    };
+    for (admitted) |case| {
+        try writeHead(store.writer, case[0].result, case[0].meta, case[0].run);
+        var found = (try store.service().get(allocator, io, "row", .{})).?;
+        defer found.deinit();
+        const result = try model.encodeCanonical(allocator, found.value.result);
+        defer allocator.free(result);
+        try std.testing.expectEqualStrings(case[1], result);
+    }
+    try std.testing.expectEqual(@as(usize, 0), seen.count);
+
+    const oversized = try allocator.alloc(u8, model.maximum_json_bytes + 1);
+    defer allocator.free(oversized);
+    @memset(oversized, ' ');
+    oversized[oversized.len - 1] = '1';
+    const refused = [_]struct { Row, []const u8 }{
+        .{ .{ .result = "\"\\ud800\"", .meta = "1e400" }, "result_json contains unbounded or ill-formed text" },
+        .{ .{ .result = "1", .meta = "{\"\\ud800\":1}" }, "meta_json contains an unbounded or ill-formed object key" },
+        .{ .{ .result = "1e400" }, "result_json contains a non-finite number" },
+        .{ .{ .result = "[" ++ deepest ++ "]" }, "result_json exceeds the maximum JSON depth of 128" },
+        .{ .{ .result = "{\"" ++ repeat("a", 16 * 1024 - 1) ++ "\":1}" }, "result_json contains an unbounded or ill-formed object key" },
+        .{ .{ .result = "1", .meta = oversized }, "meta_json exceeds the 4194304-byte limit" },
+        .{ .{ .result = "1e400", .run = repeat("a", 1025) }, "could not decode flows_step_cache row" },
+    };
+    for (refused) |case| {
+        try writeHead(store.writer, case[0].result, case[0].meta, case[0].run);
+        try std.testing.expectError(error.DecodeFailed, store.service().get(allocator, io, "row", .{}));
+        try seen.expect(.decode_failed, case[1]);
+    }
+}
+
+fn writeHead(writer: *db.DurableWriter, result: []const u8, meta: []const u8, run: []const u8) !void {
+    const Head = struct {
+        values: [3]db.Value,
+
+        fn replace(context: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            const head: *const @This() = @ptrCast(@alignCast(context orelse return error.InvalidStatement));
+            _ = try tx.execute("INSERT OR REPLACE INTO flows_step_cache VALUES ('row',?1,?2,5,?3,3)", &head.values, null);
+        }
+    };
+    var head: Head = .{ .values = .{ .{ .text = result }, .{ .text = meta }, .{ .text = run } } };
+    try writer.write(.{ .context = &head, .run = Head.replace });
+}
+
+/// A write reports one refusal, after it has rolled back.
+fn refusedWrites(allocator: Allocator, io: Io, base: adapter.SqliteStore) !void {
+    const Triggers = struct {
+        fn run(_: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
+            // An insert that is ignored without a conflict leaves no row behind.
+            inline for (.{ .{ "flows_step_cache", "lost-head" }, .{ "flows_step_cache_recorded", "lost-row" } }) |target| {
+                _ = try tx.execute("CREATE TRIGGER lose_" ++ target[0] ++ " BEFORE INSERT ON " ++ target[0] ++
+                    " WHEN NEW.key_digest='" ++ target[1] ++ "' BEGIN SELECT RAISE(IGNORE); END", &.{}, null);
+            }
+        }
+    };
+    try base.writer.write(.{ .context = null, .run = Triggers.run });
+    var seen: Observed = .{};
+    var store = base;
+    store.failures = seen.reporter();
+    const svc = store.service();
+    var entry: model.CacheEntry = .{
+        .key_digest = "failed-pub",
+        .result = .null,
+        .meta = .null,
+        .created_at_ms = 0,
+        .recorded_by = .{ .run_id = "refused", .event_seq = 0 },
+    };
+    try std.testing.expectError(error.Constraint, svc.put(allocator, io, entry));
+    try seen.expect(.constraint, "cache persistence failed");
+    entry.key_digest = "lost-head";
+    try std.testing.expectError(error.Unknown, svc.put(allocator, io, entry));
+    try seen.expect(.unknown, "cache entry disappeared during put");
+    try std.testing.expectEqual(null, try svc.get(allocator, io, "lost-head", .{ .recorded_by = entry.recorded_by }));
+    entry.key_digest = "lost-row";
+    try std.testing.expectError(error.Unknown, svc.put(allocator, io, entry));
+    try seen.expect(.unknown, "cache provenance disappeared during put");
+    // A host policy's own refusal passes through without a report.
+    try std.testing.expectError(error.InvalidCache, svc.sweepExpired(allocator, io, 0, .{
+        .can_reclaim_recorded = .{ .context = null, .allowed_fn = Policy.fail },
+    }));
+    try std.testing.expectEqual(@as(usize, 0), seen.count);
 }
 
 const Scalar = struct {

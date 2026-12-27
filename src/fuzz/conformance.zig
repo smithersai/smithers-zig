@@ -350,3 +350,77 @@ test "detached finalizers continue after another finalizer returns an error" {
     try std.testing.expect(fixture.finished);
     try std.testing.expectEqual(@as(u128, 10), world.nowNanos());
 }
+
+const Scripted = struct {
+    script: []const i64,
+    id: usize,
+    at: usize = 0,
+    log: *std.Io.Writer,
+
+    const next = -1;
+    const yield = -2;
+
+    fn step(context: ?*anyopaque, world: *sim.World, _: sim.TaskId) sim.Error!sim.Step {
+        const task: *Scripted = @ptrCast(@alignCast(context.?));
+        if (task.at == task.script.len) return .complete;
+        defer task.at += 1;
+        task.log.print("{d}@{d} ", .{ task.id, world.nowNanos() }) catch return error.OutOfMemory;
+        return switch (task.script[task.at]) {
+            next => .next,
+            yield => .yield_now,
+            else => |delay| .{ .sleep = @intCast(delay) },
+        };
+    }
+};
+
+// Logs, steps, clock readings and schedule reads come from the World class of
+// @smthrs/fuzz at 22e35152356d4d1a9f46e8e93a26be620af7a1a6.
+test "the run timer mode wakes tasks in the pinned order and one step each" {
+    const n = Scripted.next;
+    const y = Scripted.yield;
+    const Case = struct {
+        priorities: [3]i32,
+        scripts: [3][]const i64,
+        max_steps: u32,
+        key: u64,
+        words: []const u32,
+        outcome: sim.Outcome,
+        steps: u64,
+        now: u128,
+        log: []const u8,
+    };
+    const overlapping: [3][]const i64 = .{ &.{ 2, n }, &.{ 0, 2 }, &.{ 2, 2, y, 5 } };
+    const cases = [_]Case{
+        .{ .priorities = .{ 0, -1, -1 }, .scripts = overlapping, .max_steps = 12, .key = 3603589735, .words = &.{ 0, 0, 0 }, .outcome = .completed, .steps = 7, .now = 2, .log = "1@0 2@0 0@0 1@0 2@2 0@2" },
+        .{ .priorities = .{ 0, -1, -1 }, .scripts = overlapping, .max_steps = 5, .key = 3603589735, .words = &.{ 0, 0, 0 }, .outcome = .limited, .steps = 5, .now = 2, .log = "1@0 2@0 0@0 1@0 2@2" },
+        .{ .priorities = .{ 1, 1, 0 }, .scripts = .{ &.{ 2, 1, 0, n }, &.{ n, 5, n, n }, &.{ 1, n, n, 1 } }, .max_steps = 9, .key = 1395517347, .words = &.{}, .outcome = .completed, .steps = 8, .now = 3, .log = "2@0 0@0 1@0 1@0 2@1 2@1 2@1 0@2 0@3 0@3" },
+        .{ .priorities = .{ -1, 0, -1 }, .scripts = .{ &.{5}, &.{ 2, 0 }, &.{ 2, 2, 2, y } }, .max_steps = 22, .key = 3015631322, .words = &.{ 518106478, 0, 0 }, .outcome = .completed, .steps = 8, .now = 5, .log = "0@0 2@0 1@0 2@2 1@2 2@4" },
+    };
+    for (cases) |case| for ([_]sim.TimerWake{ .run, .queue }) |mode| {
+        var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer log.deinit();
+        var used: tape.Used = .{};
+        var world: sim.World = try .init(std.testing.allocator, std.testing.io, .{
+            .tape = .{ .words = case.words, .key = case.key },
+            .used = &used,
+            .limit = 100,
+        }, .{ .max_steps = case.max_steps, .timer_wake = mode });
+        defer world.deinit();
+        var tasks: [3]Scripted = undefined;
+        for (&tasks, case.scripts, case.priorities, 0..) |*task, script, priority, id| {
+            task.* = .{ .script = script, .id = id, .log = &log.writer };
+            _ = try world.spawn(.{ .context = task, .priority = priority, .step = Scripted.step });
+        }
+        const outcome = try world.run(@fromBackingInt(0));
+        // The default mode is a different schedule, not another spelling.
+        if (mode == .queue) {
+            try std.testing.expect(world.steps != case.steps or outcome != case.outcome or used.max != case.steps);
+            continue;
+        }
+        try std.testing.expectEqual(case.outcome, outcome);
+        try std.testing.expectEqual(case.steps, world.steps);
+        try std.testing.expectEqual(case.steps, used.max);
+        try std.testing.expectEqual(case.now, world.nowNanos());
+        try std.testing.expectEqualStrings(case.log, std.mem.trimEnd(u8, log.written(), " "));
+    };
+}

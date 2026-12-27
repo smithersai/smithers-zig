@@ -307,6 +307,9 @@ const Execution = struct {
     ready: std.ArrayList(usize) = .empty,
     head: usize = 0,
     inflight: usize = 0,
+    /// Set by a leaf that did not succeed. A leaf run inline may have taken the run's own
+    /// cancellation with it, so waiting for its report would let the next leaf start first.
+    ended: std.atomic.Value(bool) = .init(false),
 
     fn run(work: *Execution) Allocator.Error!common.Exit {
         const slots = try work.allocator.alloc(Outcome, work.bound);
@@ -332,9 +335,11 @@ const Execution = struct {
             const index = work.ready.items[work.head];
             switch (work.nodes[index].body) {
                 .agent => |leaf| {
-                    if (work.inflight == work.bound) break;
+                    if (work.inflight == work.bound or work.ended.load(.acquire)) break;
                     work.inflight += 1;
-                    pending.async(.leaf, dispatch, .{ index, work.leaf, work.owner, work.io, leaf });
+                    // Inline is the fallback of a host without a worker to spare.
+                    pending.concurrent(.leaf, dispatch, .{ work, index, leaf }) catch
+                        pending.async(.leaf, dispatch, .{ work, index, leaf });
                 },
                 .sequence => |children| try work.ready.append(work.allocator, children[0]),
                 .parallel => |children| try work.ready.appendSlice(work.allocator, children),
@@ -347,8 +352,12 @@ const Execution = struct {
         }
     }
 
-    fn dispatch(index: usize, leaf: common.Member(Leaf), owner: Allocator, io: Io, input: Leaf) Completion {
-        return .{ .index = index, .outcome = leaf.call(owner, io, input) };
+    fn dispatch(work: *Execution, index: usize, input: Leaf) Completion {
+        const outcome = work.leaf.call(work.owner, work.io, input);
+        if (outcome) |exit| {
+            if (exit != .success) work.ended.store(true, .release);
+        } else |_| work.ended.store(true, .release);
+        return .{ .index = index, .outcome = outcome };
     }
 
     fn settle(work: *Execution, child: usize, output: Json) Allocator.Error!?Json {
@@ -448,4 +457,30 @@ test "Trellis reports ordered malformed members and rejects cyclic plans before 
     try std.testing.expectEqualStrings(TrellisError.tag, result.exit.failure.object.get("_tag").?.string);
     try std.testing.expectEqualStrings("root.parallel[0]", result.exit.failure.object.get("path").?.string);
     try std.testing.expectEqual(@as(usize, 0), calls);
+}
+
+test "a leaf that ends the plan admits no other on a host without workers" {
+    const Case = struct {
+        calls: usize = 0,
+
+        fn leaf(ptr: ?*anyopaque, _: Allocator, _: Io, _: Leaf) common.MemberError!common.Exit {
+            const case: *@This() = @ptrCast(@alignCast(ptr.?));
+            case.calls += 1;
+            return error.Canceled;
+        }
+    };
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var plan = try std.json.parseFromSlice(Json, std.testing.allocator,
+        \\{"parallel":[{"agent":{"goal":"a"}},{"agent":{"goal":"b"}}]}
+    , .{});
+    defer plan.deinit();
+    var case: Case = .{};
+    var result = try execute(.{ .allocator = std.testing.allocator, .io = threaded.io() }, plan.value, .{
+        .leaf = .{ .context = &case, .run = Case.leaf },
+        .concurrency = 2,
+    });
+    defer result.deinit();
+    try std.testing.expect(result.exit == .interrupted);
+    try std.testing.expectEqual(1, case.calls);
 }

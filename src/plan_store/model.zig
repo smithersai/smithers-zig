@@ -128,10 +128,15 @@ pub fn fromStore(err: storage.StoreError) PlanStoreError {
     };
 }
 
+/// The candidate is the next generation of the envelope `current` describes.
+pub fn follows(current: plan.Plan, candidate: plan.Plan) bool {
+    return current.generation + 1 == candidate.generation and std.mem.eql(u8, current.flow, candidate.flow) and
+        std.mem.eql(u8, &current.base_digest.hash, &candidate.base_digest.hash);
+}
+
 pub fn fromPlan(err: plan.Error, invalid: PlanStoreError) PlanStoreError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.DigestFailed => error.PersistenceFailed,
         else => invalid,
     };
 }

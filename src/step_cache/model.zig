@@ -1,5 +1,10 @@
 const std = @import("std");
+const bounded_json = @import("../bounded_json.zig");
 const canonical = @import("../canonical.zig");
+const failures = @import("failure.zig");
+
+const Failure = failures.Failure;
+const Reporter = failures.Reporter;
 
 pub const maximum_key_digest_length = 256;
 pub const maximum_recorded_run_id_length = 1_024;
@@ -8,6 +13,23 @@ pub const maximum_json_depth = 128;
 pub const maximum_json_nodes = 100_000;
 pub const maximum_json_members = 100_000;
 pub const maximum_safe_integer = (1 << 53) - 1;
+
+const json_limits: bounded_json.Limits = .{
+    .max_bytes = maximum_json_bytes,
+    .max_depth = maximum_json_depth,
+    .max_members = maximum_json_members,
+    .max_nodes = maximum_json_nodes,
+    .max_string_bytes = maximum_json_bytes,
+    .max_key_bytes = 16 * 1024,
+};
+
+/// Each field keeps its own budget. The envelope adds one level and five nodes.
+const entry_limits: bounded_json.Limits = blk: {
+    var limits = json_limits;
+    limits.max_depth += 1;
+    limits.max_nodes = 2 * maximum_json_nodes + 5;
+    break :blk limits;
+};
 
 pub const CacheStoreError = std.mem.Allocator.Error || std.Io.Cancelable || error{
     InvalidCache,
@@ -151,13 +173,17 @@ pub const Record = struct {
     recorded_by: RecordedBy,
 
     pub fn prepare(arena: std.mem.Allocator, entry: CacheEntry) CacheStoreError!Record {
-        try validateKey(entry.key_digest);
-        try validateRecordedBy(entry.recorded_by);
-        try validateBound(entry.created_at_ms);
+        return admit(arena, entry, null);
+    }
+
+    pub fn admit(arena: std.mem.Allocator, entry: CacheEntry, reporter: ?Reporter) CacheStoreError!Record {
+        const result = try encodeBounded(arena, entry.result, json_limits, .result, reporter);
+        const meta = try encodeBounded(arena, entry.meta, json_limits, .meta, reporter);
+        checkFields(entry.key_digest, entry.recorded_by, entry.created_at_ms) catch return Reporter.refuse(reporter, .entry);
         return .{
             .key_digest = try arena.dupe(u8, entry.key_digest),
-            .result_json = try encodeCanonical(arena, entry.result),
-            .meta_json = try encodeCanonical(arena, entry.meta),
+            .result_json = result,
+            .meta_json = meta,
             .created_at_ms = entry.created_at_ms,
             .recorded_by = .{
                 .run_id = try arena.dupe(u8, entry.recorded_by.run_id),
@@ -167,16 +193,18 @@ pub const Record = struct {
     }
 
     pub fn owned(record: Record, allocator: std.mem.Allocator) CacheStoreError!OwnedEntry {
-        validateKey(record.key_digest) catch return error.DecodeFailed;
-        validateRecordedBy(record.recorded_by) catch return error.DecodeFailed;
-        validateBound(record.created_at_ms) catch return error.DecodeFailed;
+        return record.decode(allocator, null);
+    }
+
+    pub fn decode(record: Record, allocator: std.mem.Allocator, reporter: ?Reporter) CacheStoreError!OwnedEntry {
+        checkFields(record.key_digest, record.recorded_by, record.created_at_ms) catch return Reporter.refuse(reporter, .stored_row);
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const scratch = arena.allocator();
         const value: CacheEntry = .{
             .key_digest = try scratch.dupe(u8, record.key_digest),
-            .result = try parsePayload(scratch, record.result_json),
-            .meta = try parsePayload(scratch, record.meta_json),
+            .result = try parseStored(allocator, scratch, record.result_json, .result_json, reporter),
+            .meta = try parseStored(allocator, scratch, record.meta_json, .meta_json, reporter),
             .created_at_ms = record.created_at_ms,
             .recorded_by = .{
                 .run_id = try scratch.dupe(u8, record.recorded_by.run_id),
@@ -192,9 +220,50 @@ pub const Record = struct {
     }
 };
 
+fn checkFields(key: []const u8, by: RecordedBy, created_at_ms: u64) CacheStoreError!void {
+    try validateKey(key);
+    try validateRecordedBy(by);
+    try validateBound(created_at_ms);
+}
+
 /// The caller owns the returned canonical bytes.
 pub fn encodeCanonical(allocator: std.mem.Allocator, value: std.json.Value) CacheStoreError![]u8 {
-    try validateJson(allocator, value);
+    return encodeBounded(allocator, value, json_limits, .result, null);
+}
+
+/// Encodes a whole entry as the canonical wire form a shared tier stores.
+/// The caller owns the bytes and has already admitted the entry's own fields.
+pub fn encodeEntryCanonical(allocator: std.mem.Allocator, entry: CacheEntry) CacheStoreError![]u8 {
+    return encodeEntry(allocator, entry, null);
+}
+
+pub fn encodeEntry(allocator: std.mem.Allocator, entry: CacheEntry, reporter: ?Reporter) CacheStoreError![]u8 {
+    validateBound(entry.created_at_ms) catch return Reporter.refuse(reporter, .entry);
+    validateBound(entry.recorded_by.event_seq) catch return Reporter.refuse(reporter, .entry);
+    var fields: std.json.ObjectMap = .empty;
+    defer fields.deinit(allocator);
+    try fields.put(allocator, "keyDigest", .{ .string = entry.key_digest });
+    try fields.put(allocator, "result", entry.result);
+    try fields.put(allocator, "meta", entry.meta);
+    try fields.put(allocator, "createdAtMs", .{ .integer = @intCast(entry.created_at_ms) });
+    try fields.put(allocator, "recordedRunId", .{ .string = entry.recorded_by.run_id });
+    try fields.put(allocator, "recordedEventSeq", .{ .integer = @intCast(entry.recorded_by.event_seq) });
+    return encodeBounded(allocator, .{ .object = fields }, entry_limits, .entry, reporter);
+}
+
+fn encodeBounded(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+    limits: bounded_json.Limits,
+    field: Failure.Field,
+    reporter: ?Reporter,
+) CacheStoreError![]u8 {
+    var admission = try bounded_json.admit(allocator, value, limits, .{});
+    defer admission.deinit();
+    switch (admission) {
+        .ok => {},
+        .refused => |refusal| return Reporter.refuse(reporter, .{ .value = .{ .field = field, .complaint = refusal.complaint } }),
+    }
     return canonical.serialize(allocator, value) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidCache,
@@ -202,75 +271,38 @@ pub fn encodeCanonical(allocator: std.mem.Allocator, value: std.json.Value) Cach
 }
 
 pub fn validateJson(allocator: std.mem.Allocator, value: std.json.Value) CacheStoreError!void {
-    var budget: Budget = .{ .allocator = allocator };
-    try budget.visit(value, 0);
+    var admission = try bounded_json.admit(allocator, value, json_limits, .{});
+    defer admission.deinit();
+    if (admission == .refused) return error.InvalidCache;
 }
 
-fn parsePayload(arena: std.mem.Allocator, json: []const u8) CacheStoreError!std.json.Value {
-    if (json.len > maximum_json_bytes) return error.DecodeFailed;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{ .allocate = .alloc_always }) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.DecodeFailed;
+/// Reads JSON as JSON.parse does: the last duplicate member wins, and an
+/// unpaired surrogate escape is left for admission to refuse. The arena owns
+/// the value.
+pub fn parseDocument(arena: std.mem.Allocator, json: []const u8) (std.mem.Allocator.Error || error{Malformed})!std.json.Value {
+    const parsed = canonical.parseLegacyDocument(arena, json, .{ .max_bytes = json.len }) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Malformed;
     };
-    validateJson(arena, value) catch |err| return if (err == error.OutOfMemory) err else error.DecodeFailed;
-    return value;
+    return parsed.value;
 }
 
-const Budget = struct {
+/// Only the parsed value stays in the arena.
+fn parseStored(
     allocator: std.mem.Allocator,
-    bytes: usize = maximum_json_bytes,
-    nodes: usize = maximum_json_nodes,
-    parents: [maximum_json_depth + 1]usize = undefined,
-
-    fn visit(budget: *Budget, value: std.json.Value, depth: usize) CacheStoreError!void {
-        if (depth > maximum_json_depth or budget.nodes == 0) return error.InvalidCache;
-        budget.nodes -= 1;
-        switch (value) {
-            .string => |s| try budget.string(s),
-            .array => |array| {
-                try budget.container(array.items.len, @intFromPtr(array.items.ptr), depth);
-                for (array.items) |child| try budget.visit(child, depth + 1);
-            },
-            .object => |object| {
-                const keys = object.keys();
-                try budget.container(keys.len, @intFromPtr(keys.ptr), depth);
-                try budget.spend(keys.len);
-                for (keys, object.values()) |key, child| {
-                    if (key.len > 16 * 1024) return error.InvalidCache;
-                    try budget.string(key);
-                    try budget.visit(child, depth + 1);
-                }
-            },
-            else => {
-                var buffer: [128]u8 = undefined;
-                var writer: std.Io.Writer = .fixed(&buffer);
-                canonical.write(budget.allocator, &writer, value) catch |err| {
-                    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidCache;
-                };
-                try budget.spend(writer.buffered().len);
-            },
-        }
+    arena: std.mem.Allocator,
+    json: []const u8,
+    field: Failure.StoredField,
+    reporter: ?Reporter,
+) CacheStoreError!std.json.Value {
+    if (json.len > maximum_json_bytes) return Reporter.refuse(reporter, .{ .stored_value = .{ .field = field, .fault = .oversized } });
+    const value = parseDocument(arena, json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => return Reporter.refuse(reporter, .{ .stored_value = .{ .field = field, .fault = .malformed } }),
+    };
+    var admission = try bounded_json.admit(allocator, value, json_limits, .{});
+    defer admission.deinit();
+    switch (admission) {
+        .ok => return value,
+        .refused => |refusal| return Reporter.refuse(reporter, .{ .stored_value = .{ .field = field, .fault = .{ .refused = refusal.complaint } } }),
     }
-
-    fn spend(budget: *Budget, count: usize) CacheStoreError!void {
-        if (count > budget.bytes) return error.InvalidCache;
-        budget.bytes -= count;
-    }
-
-    fn string(budget: *Budget, bytes: []const u8) CacheStoreError!void {
-        if (bytes.len > budget.bytes or !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidCache;
-        try budget.spend(2);
-        for (bytes) |char| try budget.spend(switch (char) {
-            '"', '\\', '\x08', '\x0c', '\n', '\r', '\t' => 2,
-            0...7, 11, 14...31 => 6,
-            else => 1,
-        });
-    }
-
-    fn container(budget: *Budget, len: usize, ptr: usize, depth: usize) CacheStoreError!void {
-        if (len > maximum_json_members or len > budget.nodes) return error.InvalidCache;
-        try budget.spend(2 + (len -| 1));
-        if (len == 0) return;
-        for (budget.parents[0..depth]) |parent| if (parent == ptr) return error.InvalidCache;
-        budget.parents[depth] = ptr;
-    }
-};
+}

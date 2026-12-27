@@ -8,6 +8,7 @@ pub const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 const Signal = common.Signal;
 
 pub const max_request_bytes = 1024 * 1024;
@@ -116,6 +117,8 @@ pub const Options = struct {
     scope_name: []const u8 = "smithers-zig",
     scope_version: ?[]const u8 = null,
     max_bytes: usize = max_request_bytes,
+    /// Spans, log records or metric data points in one request. A metric with
+    /// more points is spread over requests.
     max_records: usize = 1000,
     reporter: ?Reporter = null,
 };
@@ -137,6 +140,8 @@ pub const Exporter = struct {
     in_flight: std.atomic.Value(usize) = .init(0),
     next_warning_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
 
+    /// Counts records as `Options.max_records` does, so a metric counts once
+    /// for each of its data points.
     pub const Receipt = struct {
         records_sent: usize = 0,
         records_dropped: usize = 0,
@@ -145,7 +150,11 @@ pub const Exporter = struct {
     };
 
     /// An admitted, detached record owned by the exporter's allocator.
-    pub const Captured = struct { bytes: []u8 };
+    pub const Captured = struct {
+        bytes: []u8,
+        /// The data points a metric holds. Any other record counts once.
+        records: usize = 1,
+    };
 
     pub fn init(
         allocator: Allocator,
@@ -232,20 +241,22 @@ pub const Exporter = struct {
 
     pub fn capture(exporter: *Exporter, io: std.Io, signal: Signal, record: Json, budget: usize) (Allocator.Error || std.Io.Cancelable)!?Captured {
         const available = @min(budget, exporter.recordBudget(signal));
-        const privacy = exporter.privacy;
-        const encoded = privacy.encode(privacy.context, exporter.allocator, record, available) catch |err| switch (err) {
+        const encoded = exporter.encodeRecord(record, available) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |specific| return specific,
             error.Oversized, error.InvalidTelemetry => {
                 exporter.loss(io, if (err == error.Oversized) .oversized else .transform, 0, null);
                 return null;
             },
         };
-        if (encoded.len > available) {
-            defer exporter.allocator.free(encoded);
-            exporter.loss(io, .oversized, encoded.len, null);
-            return null;
-        }
-        return .{ .bytes = encoded };
+        return .{ .bytes = encoded, .records = recordCount(signal, record) };
+    }
+
+    fn encodeRecord(exporter: *Exporter, record: Json, available: usize) Privacy.EncodeError![]u8 {
+        const privacy = exporter.privacy;
+        const encoded = try privacy.encode(privacy.context, exporter.allocator, record, available);
+        if (encoded.len <= available) return encoded;
+        exporter.allocator.free(encoded);
+        return error.Oversized;
     }
 
     pub fn recordBudget(exporter: *const Exporter, signal: Signal) usize {
@@ -263,9 +274,10 @@ pub const Exporter = struct {
 
     fn exportBatch(exporter: *Exporter, io: std.Io, signal: Signal, records: anytype, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
         if (records.len == 0) return;
+        const total = countRecords(signal, records);
         if (!exporter.tryPermit()) {
             exporter.loss(io, .saturated, 0, null);
-            report.records_dropped = records.len;
+            report.records_dropped = total;
             return;
         }
         defer _ = exporter.in_flight.fetchSub(1, .monotonic);
@@ -274,18 +286,125 @@ pub const Exporter = struct {
         var batch = try Batch.init(exporter, signal);
         defer batch.deinit(exporter.allocator);
         for (records) |item| {
-            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse {
-                report.records_dropped += 1;
-                continue;
+            const settled = if (@TypeOf(item) == Captured)
+                try exporter.enqueueCaptured(io, target, &batch, report, item, deadline)
+            else if (recordCount(signal, item) > 1)
+                try exporter.enqueueMetric(io, target, &batch, report, item, deadline)
+            else single: {
+                const captured = (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse {
+                    report.records_dropped += 1;
+                    continue;
+                };
+                defer exporter.allocator.free(captured.bytes);
+                break :single try exporter.enqueue(io, target, &batch, report, captured, deadline);
             };
-            defer if (@TypeOf(item) != Captured) exporter.allocator.free(captured.bytes);
-            if (try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) continue;
-            report.records_dropped = records.len - report.records_sent;
+            if (settled) continue;
+            report.records_dropped = total - report.records_sent;
             return;
         }
         if (!try exporter.flush(io, target, &batch, report, deadline)) {
-            report.records_dropped = records.len - report.records_sent;
+            report.records_dropped = total - report.records_sent;
         }
+    }
+
+    fn enqueueCaptured(
+        exporter: *Exporter,
+        io: std.Io,
+        target: []const u8,
+        batch: *Batch,
+        report: *Receipt,
+        captured: Captured,
+        deadline: ?std.Io.Clock.Timestamp,
+    ) (Allocator.Error || std.Io.Cancelable)!bool {
+        if (captured.records > 1 and !exporter.fits(batch, captured)) {
+            const metric = std.json.parseFromSlice(Json, exporter.allocator, captured.bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The policy wrote something other than the metric it was given.
+                else => return exporter.enqueue(io, target, batch, report, captured, deadline),
+            };
+            defer metric.deinit();
+            if (recordCount(.metrics, metric.value) == captured.records)
+                return exporter.enqueuePoints(io, target, batch, report, metric.value, deadline);
+        }
+        return exporter.enqueue(io, target, batch, report, captured, deadline);
+    }
+
+    fn enqueueMetric(
+        exporter: *Exporter,
+        io: std.Io,
+        target: []const u8,
+        batch: *Batch,
+        report: *Receipt,
+        metric: Json,
+        deadline: ?std.Io.Clock.Timestamp,
+    ) (Allocator.Error || std.Io.Cancelable)!bool {
+        whole: {
+            const encoded = exporter.encodeRecord(metric, exporter.recordBudget(.metrics)) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |specific| return specific,
+                error.Oversized, error.InvalidTelemetry => break :whole,
+            };
+            defer exporter.allocator.free(encoded);
+            const captured: Captured = .{ .bytes = encoded, .records = recordCount(.metrics, metric) };
+            if (!exporter.fits(batch, captured)) break :whole;
+            return exporter.enqueue(io, target, batch, report, captured, deadline);
+        }
+        return exporter.enqueuePoints(io, target, batch, report, metric, deadline);
+    }
+
+    /// Admits a metric one point at a time and joins neighbours that share a
+    /// request back into one metric.
+    fn enqueuePoints(
+        exporter: *Exporter,
+        io: std.Io,
+        target: []const u8,
+        batch: *Batch,
+        report: *Receipt,
+        metric: Json,
+        deadline: ?std.Io.Clock.Timestamp,
+    ) (Allocator.Error || std.Io.Cancelable)!bool {
+        const allocator = exporter.allocator;
+        const series = pointsOf(metric).?;
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        const empty = try withPoints(scratch.allocator(), metric, series.kind, &.{});
+        const shell: ?[]const u8 = exporter.encodeRecord(empty, exporter.recordBudget(.metrics)) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |specific| return specific,
+            error.Oversized, error.InvalidTelemetry => null,
+        };
+        defer if (shell) |bytes| allocator.free(bytes);
+        var single: std.heap.ArenaAllocator = .init(allocator);
+        defer single.deinit();
+        var joinable = false;
+        for (series.points) |point| {
+            _ = single.reset(.retain_capacity);
+            const one = try withPoints(single.allocator(), metric, series.kind, &.{point});
+            const captured = (try exporter.capture(io, .metrics, one, std.math.maxInt(usize))) orelse {
+                report.records_dropped += 1;
+                continue;
+            };
+            defer allocator.free(captured.bytes);
+            const found = if (shell) |bytes| Insertion.find(captured.bytes, bytes) else null;
+            if (joinable) if (found) |insertion| {
+                const size = batch.bytes.items.len +| insertion.point.len +| 1 +| suffix.len;
+                if (batch.records < exporter.options.max_records and size <= exporter.options.max_bytes) {
+                    try batch.bytes.ensureUnusedCapacity(allocator, insertion.point.len + 1);
+                    batch.bytes.items.len -= insertion.tail.len;
+                    batch.bytes.appendAssumeCapacity(',');
+                    batch.bytes.appendSliceAssumeCapacity(insertion.point);
+                    batch.bytes.appendSliceAssumeCapacity(insertion.tail);
+                    batch.records += 1;
+                    continue;
+                }
+            };
+            if (!try exporter.enqueue(io, target, batch, report, captured, deadline)) return false;
+            joinable = found != null;
+        }
+        return true;
+    }
+
+    fn fits(exporter: *const Exporter, batch: *const Batch, captured: Captured) bool {
+        const total = batch.bytes.items.len +| captured.bytes.len +| suffix.len +| @intFromBool(batch.records != 0);
+        return captured.records <= exporter.options.max_records -| batch.records and total <= exporter.options.max_bytes;
     }
 
     fn enqueue(
@@ -294,22 +413,22 @@ pub const Exporter = struct {
         target: []const u8,
         batch: *Batch,
         report: *Receipt,
-        encoded: []const u8,
+        captured: Captured,
         deadline: ?std.Io.Clock.Timestamp,
     ) (Allocator.Error || std.Io.Cancelable)!bool {
+        const encoded = captured.bytes;
         const available = exporter.options.max_bytes -| (batch.prefix.len + suffix.len);
         if (encoded.len > available) {
             exporter.loss(io, .oversized, encoded.len, null);
-            report.records_dropped += 1;
+            report.records_dropped += captured.records;
             return true;
         }
-        const total = batch.bytes.items.len +| encoded.len +| suffix.len +| @intFromBool(batch.records != 0);
-        if (batch.records >= exporter.options.max_records or total > exporter.options.max_bytes) {
+        if (!exporter.fits(batch, captured)) {
             if (!try exporter.flush(io, target, batch, report, deadline)) return false;
         }
         if (batch.records != 0) try batch.bytes.append(exporter.allocator, ',');
         try batch.bytes.appendSlice(exporter.allocator, encoded);
-        batch.records += 1;
+        batch.records += captured.records;
         return true;
     }
 
@@ -460,6 +579,58 @@ const Batch = struct {
     }
 };
 
+/// Where a metric with one point differs from the same metric with none.
+const Insertion = struct {
+    point: []const u8,
+    tail: []const u8,
+
+    /// Null when the privacy policy did not encode both metrics alike.
+    fn find(one: []const u8, shell: []const u8) ?Insertion {
+        const split = std.mem.findDiff(u8, one, shell) orelse return null;
+        if (one.len <= shell.len or split == shell.len) return null;
+        const tail = shell[split..];
+        if (!std.mem.endsWith(u8, one, tail)) return null;
+        return .{ .point = one[split .. one.len - tail.len], .tail = tail };
+    }
+};
+
+const Points = struct { kind: []const u8, points: []const Json };
+
+/// The first point list with a point in it. A metric without one stays a single record.
+fn pointsOf(metric: Json) ?Points {
+    if (metric != .object) return null;
+    for ([_][]const u8{ "sum", "gauge", "histogram", "exponentialHistogram", "summary" }) |kind| {
+        const data = metric.object.get(kind) orelse continue;
+        if (data != .object) continue;
+        const points = data.object.get("dataPoints") orelse continue;
+        if (points == .array and points.array.items.len != 0) return .{ .kind = kind, .points = points.array.items };
+    }
+    return null;
+}
+
+fn withPoints(arena: Allocator, metric: Json, kind: []const u8, points: []const Json) Allocator.Error!Json {
+    var list = try std.json.Array.initCapacity(arena, points.len);
+    list.appendSliceAssumeCapacity(points);
+    var data: ObjectMap = try metric.object.get(kind).?.object.clone(arena);
+    try data.put(arena, "dataPoints", .{ .array = list });
+    var copy: ObjectMap = try metric.object.clone(arena);
+    try copy.put(arena, kind, .{ .object = data });
+    return .{ .object = copy };
+}
+
+fn recordCount(signal: Signal, record: Json) usize {
+    if (signal != .metrics) return 1;
+    return if (pointsOf(record)) |series| series.points.len else 1;
+}
+
+/// How many records a batch of `Json` or `Exporter.Captured` holds, counted as
+/// `Options.max_records` counts them.
+pub fn countRecords(signal: Signal, records: anytype) usize {
+    var total: usize = 0;
+    for (records) |record| total += if (@TypeOf(record) == Exporter.Captured) record.records else recordCount(signal, record);
+    return total;
+}
+
 fn backoff(attempt: usize, hint: ?u32) u32 {
     return @min(request_timeout_ms, hint orelse (@as(u32, 200) << @as(u5, @intCast(attempt))));
 }
@@ -518,6 +689,7 @@ fn listed(names: []const []const u8, name: []const u8) bool {
 
 test {
     _ = wire;
+    _ = @import("otlp_batch_conformance.zig");
 }
 
 test "OTLP header config decodes valid URI bytes, keeps malformed escapes and updates repeated keys" {

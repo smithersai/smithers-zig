@@ -1,6 +1,7 @@
 //! Immutable keys over an injected cache and a bounded LRU memory backend.
 const std = @import("std");
 const contract = @import("store.zig");
+const metrics = @import("metrics.zig");
 const Allocator = std.mem.Allocator;
 const Runtime = contract.Runtime;
 
@@ -47,10 +48,21 @@ pub const Backend = struct {
 pub const Cache = struct {
     backend: Backend,
     max_entry_bytes: usize = default_max_entry_bytes,
+    /// Names the backend in metrics, such as "cloudflare".
+    label: []const u8 = "custom",
 
     pub fn get(cache: Cache, runtime: Runtime, allocator: Allocator, key: Key) ImmutableCacheError!?OwnedEntry {
         const url = try address(runtime, allocator, key);
         defer allocator.free(url);
+        const found = cache.lookup(runtime, allocator, url);
+        if (found) |entry| {
+            const bytes = if (entry) |hit| hit.value.bytes.len else 0;
+            cache.count(runtime, key, .get, if (entry == null) .miss else .hit, bytes);
+        } else |err| cache.count(runtime, key, .get, failure(err), 0);
+        return found;
+    }
+
+    fn lookup(cache: Cache, runtime: Runtime, allocator: Allocator, url: []const u8) ImmutableCacheError!?OwnedEntry {
         const entry = (try cache.backend.match(cache.backend.context, runtime, allocator, url)) orelse return null;
         errdefer entry.deinit(allocator);
         if (entry.value.bytes.len > cache.max_entry_bytes) return error.CacheCorrupt;
@@ -68,10 +80,40 @@ pub const Cache = struct {
     ) ImmutableCacheError!PutOutcome {
         const url = try address(runtime, allocator, key);
         defer allocator.free(url);
+        const outcome = cache.admit(runtime, allocator, url, entry);
+        if (outcome) |answer| switch (answer) {
+            .stored => cache.count(runtime, key, .put, .stored, entry.bytes.len),
+            .too_large => cache.count(runtime, key, .put, .too_large, 0),
+        } else |err| cache.count(runtime, key, .put, failure(err), 0);
+        return outcome;
+    }
+
+    fn admit(cache: Cache, runtime: Runtime, allocator: Allocator, url: []const u8, entry: Entry) ImmutableCacheError!PutOutcome {
         if (entry.bytes.len > cache.max_entry_bytes) return .too_large;
         var buffer: [max_metadata_bytes]u8 = undefined;
         if (try encodeMetadata(allocator, entry.metadata, &buffer) == null) return .too_large;
         return cache.backend.put(cache.backend.context, runtime, url, entry);
+    }
+
+    fn count(
+        cache: Cache,
+        runtime: Runtime,
+        key: Key,
+        operation: metrics.ImmutableCall.Operation,
+        outcome: metrics.ImmutableCall.Outcome,
+        bytes: usize,
+    ) void {
+        runtime.count(.{ .immutable = .{
+            .backend = cache.label,
+            .namespace = key.namespace,
+            .operation = operation,
+            .outcome = outcome,
+            .bytes = bytes,
+        } });
+    }
+
+    fn failure(err: ImmutableCacheError) metrics.ImmutableCall.Outcome {
+        return if (err == error.Canceled) .interrupted else .failed;
     }
 
     pub const Source = struct {
@@ -134,6 +176,7 @@ pub const MemoryCache = struct {
         return .{
             .backend = .{ .context = memory, .match = get, .put = put },
             .max_entry_bytes = @min(memory.options.max_entry_bytes, memory.options.max_total_bytes),
+            .label = "memory",
         };
     }
 

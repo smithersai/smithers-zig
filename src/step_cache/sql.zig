@@ -1,12 +1,15 @@
 //! Durable SQLite step-cache heads and immutable recording provenance.
 const std = @import("std");
 const db = @import("../database.zig");
+const failures = @import("failure.zig");
 const model = @import("model.zig");
 const Metrics = @import("metrics.zig").Metrics;
 
 const Allocator = std.mem.Allocator;
 const Error = model.CacheStoreError;
 const SqlError = db.DatabaseError || Error;
+const Failure = failures.Failure;
+const Reporter = failures.Reporter;
 const Io = std.Io;
 
 const columns = "key_digest, result_json, meta_json, created_at_ms, recorded_run_id, recorded_event_seq";
@@ -32,6 +35,7 @@ pub const SqliteStore = struct {
     writer: *db.DurableWriter,
     clock: model.Clock,
     metrics: ?Metrics = null,
+    failures: ?Reporter = null,
     transaction: ?*db.Transaction = null,
 
     const vtable: model.CacheStore.VTable = .{
@@ -53,7 +57,7 @@ pub const SqliteStore = struct {
     /// Mutations use a savepoint and their receipts are provisional until the
     /// enclosing transaction commits. The binding lives within that transaction.
     pub fn inTransaction(store: SqliteStore, tx: *db.Transaction) Error!SqliteStore {
-        if (store.writer != tx.writer) return error.PersistenceFailed;
+        if (store.writer != tx.writer) return store.refuse(.persistence);
         var scoped = store;
         scoped.transaction = tx;
         try scoped.checkBackend();
@@ -61,19 +65,32 @@ pub const SqliteStore = struct {
     }
 
     fn checkBackend(store: SqliteStore) Error!void {
-        if (store.writer.client.dialect != .sqlite) return error.PersistenceFailed;
-        if (store.transaction) |tx| if (tx.writer != store.writer) return error.PersistenceFailed;
+        if (store.writer.client.dialect != .sqlite) return store.refuse(.persistence);
+        if (store.transaction) |tx| if (tx.writer != store.writer) return store.refuse(.persistence);
+    }
+
+    fn refuse(store: SqliteStore, failure: Failure) Error {
+        return Reporter.refuse(store.failures, failure);
+    }
+
+    fn databaseError(store: SqliteStore, err: db.DatabaseError) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            error.Constraint => store.refuse(.constraint),
+            else => store.refuse(.persistence),
+        };
     }
 
     fn get(context: *const anyopaque, allocator: Allocator, io: Io, key: []const u8, options: model.GetOptions) Error!?model.OwnedEntry {
         const store: *const SqliteStore = @ptrCast(@alignCast(context));
-        try model.validateKey(key);
-        try model.validateRecordedBy(options.recorded_by);
-        try model.validateAge(options.max_age_ms);
+        model.validateKey(key) catch return store.refuse(.key_digest);
+        model.validateAge(options.max_age_ms) catch return store.refuse(.{ .bound = .max_age_ms });
+        model.validateRecordedBy(options.recorded_by) catch return store.refuse(.{ .provenance = .recorded_by });
         try io.checkCancel();
         try store.checkBackend();
         const floor = if (options.max_age_ms) |age| store.clock.floor(io, age) else null;
-        var reader: OneEntry = .{ .allocator = allocator };
+        var reader: OneEntry = .{ .allocator = allocator, .failures = store.failures };
         errdefer if (reader.entry) |*saved| saved.deinit();
         if (options.recorded_by) |by| {
             const sql =
@@ -99,9 +116,9 @@ pub const SqliteStore = struct {
     fn read(store: *const SqliteStore, reader: *OneEntry, sql: []const u8, args: []const db.Value) Error!void {
         const sink: db.RowSink = .{ .context = reader, .row = OneEntry.read };
         if (store.transaction) |tx| {
-            _ = tx.execute(sql, args, sink) catch |err| return reader.failure orelse mapError(err);
+            _ = tx.execute(sql, args, sink) catch |err| return reader.failure orelse store.databaseError(err);
         } else {
-            store.writer.query(sql, args, sink) catch |err| return reader.failure orelse mapError(err);
+            store.writer.query(sql, args, sink) catch |err| return reader.failure orelse store.databaseError(err);
         }
     }
 
@@ -118,7 +135,7 @@ pub const SqliteStore = struct {
     fn publish(store: *const SqliteStore, allocator: Allocator, io: Io, entry: model.CacheEntry, record: bool) Error!model.PutResult {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
-        const candidate = try model.Record.prepare(arena.allocator(), entry);
+        const candidate = try model.Record.admit(arena.allocator(), entry, store.failures);
         const result = try store.change(allocator, io, .{ .put = .{ .entry = candidate, .record = record } });
         Metrics.put(store.metrics, result.put);
         return result.put;
@@ -126,15 +143,15 @@ pub const SqliteStore = struct {
 
     fn evict(context: *const anyopaque, allocator: Allocator, io: Io, key: []const u8, options: model.EvictOptions) Error!bool {
         const store: *const SqliteStore = @ptrCast(@alignCast(context));
-        try model.validateKey(key);
-        try model.validateRecordedBy(options.if_recorded_by);
+        model.validateKey(key) catch return store.refuse(.key_digest);
+        model.validateRecordedBy(options.if_recorded_by) catch return store.refuse(.{ .provenance = .eviction_fence });
         const result = try store.change(allocator, io, .{ .evict = .{ .key = key, .fence = options.if_recorded_by } });
         return result.evict;
     }
 
     fn sweepExpired(context: *const anyopaque, allocator: Allocator, io: Io, age: u64, options: model.SweepOptions) Error!usize {
         const store: *const SqliteStore = @ptrCast(@alignCast(context));
-        try model.validateBound(age);
+        model.validateBound(age) catch return store.refuse(.{ .bound = .older_than_ms });
         const floor = store.clock.floor(io, age);
         // The schema admits only nonnegative timestamps, so a smaller bound
         // has the same effect as zero and needs no i128 SQL conversion.
@@ -152,9 +169,9 @@ pub const SqliteStore = struct {
         const candidates = try scratch.alloc(model.RecordedRef, references.len);
         var unique: std.StringHashMapUnmanaged(void) = .empty;
         for (references, candidates) |entry, *copy| {
-            try model.validateKey(entry.key_digest);
-            try model.validateRecordedBy(entry.recorded_by);
-            if (unique.contains(entry.key_digest)) return error.InvalidCache;
+            model.validateKey(entry.key_digest) catch return store.refuse(.key_digest);
+            model.validateRecordedBy(entry.recorded_by) catch return store.refuse(.{ .provenance = .rebuild_candidate });
+            if (unique.contains(entry.key_digest)) return store.refuse(.repeated_candidate);
             copy.* = try cloneRef(scratch, entry);
             try unique.putNoClobber(scratch, copy.key_digest, {});
         }
@@ -165,13 +182,13 @@ pub const SqliteStore = struct {
     fn change(store: *const SqliteStore, allocator: Allocator, io: Io, mutation: Mutation) Error!Outcome {
         try io.checkCancel();
         try store.checkBackend();
-        if (store.writer.client.read_only) return error.PersistenceFailed;
+        if (store.writer.client.read_only) return store.refuse(.persistence);
         var job: Job = .{ .allocator = allocator, .io = io, .mutation = mutation };
         const body: db.Body = .{ .context = &job, .run = Job.run };
         if (store.transaction) |tx| {
-            tx.savepoint(body) catch |err| return job.failureOf(err);
+            tx.savepoint(body) catch |err| return job.failureOf(store, err);
         } else {
-            store.writer.write(body) catch |err| return job.failureOf(err);
+            store.writer.write(body) catch |err| return job.failureOf(store, err);
         }
         return job.result;
     }
@@ -179,31 +196,36 @@ pub const SqliteStore = struct {
 
 const OneEntry = struct {
     allocator: Allocator,
+    failures: ?Reporter,
     entry: ?model.OwnedEntry = null,
     failure: ?Error = null,
 
     fn read(raw: ?*anyopaque, fields: []const db.Field) db.DatabaseError!void {
         const reader: *OneEntry = @ptrCast(@alignCast(raw orelse return error.InvalidStatement));
         if (reader.entry != null) {
-            reader.failure = error.DecodeFailed;
+            reader.failure = Reporter.refuse(reader.failures, .stored_row);
             return error.InvalidStatement;
         }
-        reader.entry = decode(reader.allocator, fields) catch |err| {
+        reader.entry = reader.decode(fields) catch |err| {
             reader.failure = err;
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidStatement;
         };
     }
 
-    fn decode(allocator: Allocator, fields: []const db.Field) Error!model.OwnedEntry {
+    fn decode(reader: *OneEntry, fields: []const db.Field) Error!model.OwnedEntry {
+        const record = recordOf(fields) catch return Reporter.refuse(reader.failures, .stored_row);
+        return record.decode(reader.allocator, reader.failures);
+    }
+
+    fn recordOf(fields: []const db.Field) Error!model.Record {
         if (fields.len != 6) return error.DecodeFailed;
-        const record: model.Record = .{
+        return .{
             .key_digest = try text(fields[0].value),
             .result_json = try text(fields[1].value),
             .meta_json = try text(fields[2].value),
             .created_at_ms = try natural(fields[3].value),
             .recorded_by = .{ .run_id = try text(fields[4].value), .event_seq = try natural(fields[5].value) },
         };
-        return record.owned(allocator);
     }
 };
 
@@ -221,14 +243,18 @@ const Job = struct {
     io: Io,
     mutation: Mutation,
     result: Outcome = .initialized,
+    /// A host callback's own refusal, which is returned but not reported.
     failure: ?Error = null,
+    /// A refusal this store raised, reported once the write has rolled back.
+    refusal: ?Failure = null,
 
     fn run(raw: ?*anyopaque, tx: *db.Transaction) db.DatabaseError!void {
         const job: *Job = @ptrCast(@alignCast(raw orelse return error.InvalidStatement));
         job.failure = null;
+        job.refusal = null;
         job.result = job.execute(tx) catch |err| switch (err) {
             error.InvalidCache, error.DecodeFailed, error.PersistenceFailed, error.Unknown => |failure| {
-                job.failure = failure;
+                if (job.refusal == null) job.failure = failure;
                 return error.InvalidStatement;
             },
             else => |other| return other,
@@ -241,7 +267,7 @@ const Job = struct {
                 for (schema) |statement| _ = try tx.execute(statement, &.{}, null);
                 return .initialized;
             },
-            .put => |request| return .{ .put = try insert(tx, request.entry, request.record) },
+            .put => |request| return .{ .put = try insert(job, tx, request.entry, request.record) },
             .evict => |request| {
                 const written = if (request.fence) |by|
                     try tx.execute("DELETE FROM flows_step_cache WHERE " ++ identity, &refArgs(request.key, by), null)
@@ -249,20 +275,26 @@ const Job = struct {
                     try tx.execute("DELETE FROM flows_step_cache WHERE key_digest = ?1", &.{.{ .text = request.key }}, null);
                 return .{ .evict = written != 0 };
             },
-            .sweep => |request| return .{ .count = try sweep(job.allocator, job.io, tx, request.floor, request.reclaim) },
+            .sweep => |request| return .{ .count = try sweep(job, tx, request.floor, request.reclaim) },
             .rebuild => |candidates| return .{ .count = try rebuild(tx, candidates) },
         }
     }
 
-    fn failureOf(job: Job, err: db.DatabaseError) Error {
+    fn failureOf(job: Job, store: *const SqliteStore, err: db.DatabaseError) Error {
         if (err != error.RollbackFailed) {
+            if (job.refusal) |refusal| return store.refuse(refusal);
             if (job.failure) |failure| return failure;
         }
-        return mapError(err);
+        return store.databaseError(err);
+    }
+
+    fn refuse(job: *Job, refusal: Failure) Error {
+        job.refusal = refusal;
+        return refusal.toError();
     }
 };
 
-fn insert(tx: *db.Transaction, entry: model.Record, record: bool) SqlError!model.PutResult {
+fn insert(job: *Job, tx: *db.Transaction, entry: model.Record, record: bool) SqlError!model.PutResult {
     const args: [6]db.Value = .{
         .{ .text = entry.key_digest },
         .{ .text = entry.result_json },
@@ -284,7 +316,7 @@ fn insert(tx: *db.Transaction, entry: model.Record, record: bool) SqlError!model
                 &refArgs(entry.key_digest, entry.recorded_by),
                 .{ .context = &check, .row = Compare.read },
             );
-            if (!(check.equal orelse return error.Unknown)) return .conflict;
+            if (!(check.equal orelse return job.refuse(.provenance_vanished))) return .conflict;
         }
     }
 
@@ -296,7 +328,7 @@ fn insert(tx: *db.Transaction, entry: model.Record, record: bool) SqlError!model
         &.{.{ .text = entry.key_digest }},
         .{ .context = &check, .row = Compare.read },
     );
-    return if (check.equal orelse return error.Unknown) .existing_same else .conflict;
+    return if (check.equal orelse return job.refuse(.entry_vanished)) .existing_same else .conflict;
 }
 
 const Compare = struct {
@@ -341,11 +373,11 @@ fn rebuild(tx: *db.Transaction, candidates: []const model.RecordedRef) SqlError!
     return count;
 }
 
-fn sweep(allocator: Allocator, io: Io, tx: *db.Transaction, floor: i64, reclaim: ?model.Reclaim) SqlError!usize {
+fn sweep(job: *Job, tx: *db.Transaction, floor: i64, reclaim: ?model.Reclaim) SqlError!usize {
     const heads = try tx.execute("DELETE FROM flows_step_cache WHERE created_at_ms < ?1", &.{.{ .integer = floor }}, null);
     const count = std.math.cast(usize, heads) orelse return error.Unknown;
     const policy = reclaim orelse return count;
-    var arena: std.heap.ArenaAllocator = .init(allocator);
+    var arena: std.heap.ArenaAllocator = .init(job.allocator);
     defer arena.deinit();
     var cursor: Cursor = .{};
     while (true) {
@@ -361,12 +393,16 @@ fn sweep(allocator: Allocator, io: Io, tx: *db.Transaction, floor: i64, reclaim:
             .{ .integer = @intCast(cursor.event_seq) },
             .{ .integer = floor },
         }, .{ .context = &page, .row = Page.read }) catch |err| {
-            if (page.invalid) return error.DecodeFailed;
+            if (page.invalid) return job.refuse(.stored_row);
             return err;
         };
         if (page.items.items.len == 0) return count;
         for (page.items.items) |entry| {
-            if (!try policy.allowed_fn(policy.context, io, entry)) continue;
+            const allowed = policy.allowed_fn(policy.context, job.io, entry) catch |err| {
+                job.failure = err;
+                return err;
+            };
+            if (!allowed) continue;
             const args = refArgs(entry.key_digest, entry.recorded_by) ++ [1]db.Value{.{ .integer = floor }};
             _ = try tx.execute("DELETE FROM flows_step_cache_recorded WHERE " ++ identity ++ " AND created_at_ms < ?4", &args, null);
         }
@@ -435,11 +471,4 @@ fn text(value: db.Value) Error![]const u8 {
 fn natural(value: db.Value) Error!u64 {
     if (value != .integer or value.integer < 0 or value.integer > model.maximum_safe_integer) return error.DecodeFailed;
     return @intCast(value.integer);
-}
-
-fn mapError(err: db.DatabaseError) Error {
-    return switch (err) {
-        error.OutOfMemory, error.Canceled, error.Constraint => |known| known,
-        else => error.PersistenceFailed,
-    };
 }

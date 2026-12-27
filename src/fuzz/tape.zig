@@ -156,14 +156,57 @@ pub fn encodeWords(allocator: Allocator, words: []const u32) Error![]u8 {
     return encoded;
 }
 
+/// Base64url text as the pinned codec reads it: padding is optional, line
+/// breaks are skipped, and trailing bits that complete no byte are ignored.
+/// A token copied from a wrapped log therefore still replays.
+pub const Encoded = struct {
+    text: []const u8,
+    /// Number of bytes that decode writes.
+    len: usize,
+
+    pub fn init(text: []const u8) error{InvalidTape}!Encoded {
+        var symbols: usize = 0;
+        var padding: usize = 0;
+        for (text) |byte| switch (byte) {
+            '\r', '\n' => {},
+            '=' => padding += 1,
+            else => {
+                if (padding != 0 or !isSymbol(byte)) return error.InvalidTape;
+                symbols += 1;
+            },
+        };
+        if (symbols % 4 == 1 or padding > 2 or (padding != 0 and (symbols + padding) % 4 != 0)) return error.InvalidTape;
+        return .{ .text = text, .len = symbols / 4 * 3 + symbols % 4 * 3 / 4 };
+    }
+
+    pub fn decode(encoded: Encoded, bytes: []u8) void {
+        var pending: u12 = 0;
+        var bits: u4 = 0;
+        var written: usize = 0;
+        for (encoded.text) |byte| {
+            if (!isSymbol(byte)) continue;
+            pending = pending << 6 | base64.Decoder.char_to_index[byte];
+            bits += 6;
+            if (bits < 8) continue;
+            bits -= 8;
+            bytes[written] = @truncate(pending >> bits);
+            written += 1;
+        }
+    }
+
+    fn isSymbol(byte: u8) bool {
+        return base64.Decoder.char_to_index[byte] < 64;
+    }
+};
+
 pub fn decodeWords(allocator: Allocator, str: []const u8, max_words: usize) Error![]u32 {
-    const size = base64.Decoder.calcSizeForSlice(str) catch return error.InvalidTape;
-    if (size % 4 != 0) return error.InvalidTape;
-    if (size / 4 > max_words) return error.WordLimit;
-    const bytes = try allocator.alloc(u8, size);
+    const encoded: Encoded = try .init(str);
+    if (encoded.len % 4 != 0) return error.InvalidTape;
+    if (encoded.len / 4 > max_words) return error.WordLimit;
+    const bytes = try allocator.alloc(u8, encoded.len);
     defer allocator.free(bytes);
-    base64.Decoder.decode(bytes, str) catch return error.InvalidTape;
-    const words = try allocator.alloc(u32, size / 4);
+    encoded.decode(bytes);
+    const words = try allocator.alloc(u32, bytes.len / 4);
     for (words, 0..) |*word, index| word.* = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
     return words;
 }

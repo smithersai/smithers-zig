@@ -1,5 +1,7 @@
 //! JSON identity material consumed by the injected digest service.
 const std = @import("std");
+const canonical = @import("../canonical.zig");
+const nfc = @import("../unicode_nfc.zig");
 const model = @import("model.zig");
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
@@ -112,31 +114,28 @@ test "step projection distinguishes exact array properties, absent fields and nu
     try std.testing.expect(project(value.value, &.{ "rows", "0", "field" }) == null);
 }
 
-fn sortedStrings(arena: Allocator, items: []const []const u8) Allocator.Error!Json {
-    const sorted = try arena.dupe([]const u8, items);
-    std.mem.sortUnstable([]const u8, sorted, {}, lessThan);
+fn sortedStrings(arena: Allocator, items: []const []const u8) Error!Json {
+    const texts = normalizedSet(arena, items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidText => return error.InvalidNode,
+    };
+    return wire.strings(arena, texts);
+}
+
+/// The hashed form of every set-like key field: NFC, deduplicated and in UTF-16 code-unit order.
+pub fn normalizedSet(arena: Allocator, items: []const []const u8) nfc.Error![]const []const u8 {
+    const texts = try arena.alloc([]const u8, items.len);
+    for (items, texts) |item, *text| text.* = try nfc.normalize(arena, item);
+    std.mem.sortUnstable([]const u8, texts, {}, lessThan);
     var count: usize = 0;
-    for (sorted) |item| {
-        if (count != 0 and std.mem.eql(u8, sorted[count - 1], item)) continue;
-        sorted[count] = item;
+    for (texts) |text| {
+        if (count != 0 and std.mem.eql(u8, texts[count - 1], text)) continue;
+        texts[count] = text;
         count += 1;
     }
-    return wire.strings(arena, sorted[0..count]);
+    return texts[0..count];
 }
 
 fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-    var a = std.unicode.Utf8View.initUnchecked(left).iterator();
-    var b = std.unicode.Utf8View.initUnchecked(right).iterator();
-    while (a.nextCodepoint()) |point| {
-        const other = b.nextCodepoint() orelse return false;
-        if (point == other) continue;
-        return utf16Index(point) < utf16Index(other);
-    }
-    return b.nextCodepoint() != null;
-}
-
-fn utf16Index(point: u21) u22 {
-    if (point >= 0x10000) return @as(u22, point) - 0x10000 + 0xd800;
-    if (point >= 0xe000) return @as(u22, point) + 0x100000;
-    return point;
+    return canonical.utf16LessThan(left, right);
 }
