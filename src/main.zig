@@ -55,6 +55,9 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
         try output.writeAll(help);
         return 0;
     }
+    if ((args.len == 2 or args.len == 3) and std.mem.eql(u8, args[args.len - 1], "--help")) {
+        if (try showCommandHelp(output, args[0 .. args.len - 1])) return 0;
+    }
     if (args.len == 1 and std.mem.eql(u8, args[0], "--version")) {
         try output.print("{s}\n", .{build_info.version});
         return 0;
@@ -98,6 +101,34 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     }
     try output.writeAll(help);
     return 2;
+}
+
+fn showCommandHelp(output: *std.Io.Writer, path: []const []const u8) !bool {
+    if (path.len == 1) {
+        if (std.meta.stringToEnum(smithers.target_commands.Command, path[0])) |command| {
+            try output.print("Usage: smithers-zig {s} --packages <manifest.json> [pattern] [--json]{s}\n", .{
+                @tagName(command), if (command == .graph) " [--mermaid]" else "",
+            });
+            try output.writeAll("Omit the pattern to select all packages (//...). Use :name for a target in current_package.\n");
+            return true;
+        }
+        if (std.mem.eql(u8, path[0], "runs")) {
+            try output.writeAll("Usage: smithers-zig runs list|count --state <database> --sqlite-library <library> [filters]\n");
+            return true;
+        }
+    }
+    const is_ps = path.len == 1 and std.mem.eql(u8, path[0], "ps");
+    const action: runs_command.Action = if (is_ps)
+        .list
+    else if (path.len == 2 and std.mem.eql(u8, path[0], "runs"))
+        std.meta.stringToEnum(runs_command.Action, path[1]) orelse return false
+    else
+        return false;
+    const command = if (is_ps) "ps" else if (action == .list) "runs list" else "runs count";
+    try output.print("Usage: smithers-zig {s} --state <database> --sqlite-library <library> [filters] [--json]\n", .{command});
+    try output.writeAll("Filters: --flow, --status, --since, --until, --sort, --parent and --trigger.\n");
+    if (action == .list) try output.writeAll("Pagination: --limit <n> and --cursor <cursor>.\n");
+    return true;
 }
 
 fn targetCommand(init: std.process.Init, output: *std.Io.Writer, command: smithers.target_commands.Command, args: []const []const u8) !void {

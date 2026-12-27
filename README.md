@@ -35,7 +35,7 @@ The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fix
 
 `zig build test-fuzz` replays journal history, reservation and database savepoint traces against independent models. It also checks Code Mode frame parsing, tool-call limits and terminal settlement with an in-memory handler, compares journal divergence with generated pairs of typed fixtures, and checks canonical JSON round trips and admitted byte counts. On Linux, `zig build test-fuzz --fuzz=20000` enables bounded coverage-guided fuzzing. `zig build verify-lean` audits Lean 4.35.0 proofs for journal cursors, compaction ranges, sequence reservations and partition lock accounting, then compares the executable models with the Zig implementations over 29,512 cases. It also checks 16,111 canonical JSON vectors against the pinned Smithers specification, including serialization, the 10,000-level depth boundary, UTF-16 handling, exact byte counts, and located input refusals. Pass `-Dlean=/absolute/path/to/lean` to select a toolchain explicitly. [Pinned canonical JSON specification](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6/packages/smithers/flows/canonical/spec/lean/canonical)
 
-`zig build verify-smt` checks four arithmetic invariants with Z3. They cover Code Mode ordinals, journal reservation floors, lossy queue byte accounting and stale PostgreSQL leases. Pass `-Dz3=/absolute/path/to/z3` to select the solver explicitly.
+`zig build verify-smt` checks four arithmetic invariants with Z3. They cover Code Mode ordinals, journal reservation floors, lossy queue byte accounting and stale PostgreSQL leases. It also checks that adding a visible edge preserves exactly one caption per selected or reached target in the Mermaid model. Pass `-Dz3=/absolute/path/to/z3` to select the solver explicitly.
 
 Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
 
@@ -46,6 +46,8 @@ CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. Th
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
+
+Mermaid diagrams label the selected targets and their direct dependencies. Shared dependencies appear once, even when several edges reference them. The JSON fields `roots` and `targets` still describe only the selection. The graph omits key-only dependencies and follows outgoing edges only from selected targets.
 
 ```json
 {
@@ -65,7 +67,7 @@ The `index` and `graph` commands read a native declaration manifest. A manifest 
 
 ```sh
 zig-out/bin/smithers-zig index --packages packages.json '//app:*' --json
-zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
+zig-out/bin/smithers-zig graph --packages packages.json '//app:test' --mermaid
 ```
 
 To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.

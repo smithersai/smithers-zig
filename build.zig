@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-inventory", "Check that inline tests register in the compiled suite").dependOn(&inventory_run.step);
     addLeanVerification(b, target, optimize, library);
     const z3 = b.option([]const u8, "z3", "Z3 for checking SMT-LIB proofs") orelse "z3";
-    const verify_smt = b.step("verify-smt", "Check bounded host, journal and PostgreSQL transitions in Z3");
+    const verify_smt = b.step("verify-smt", "Check graph, host, journal and PostgreSQL transitions in Z3");
     const transitions = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
     transitions.addFileArg(b.path("verify/smt/bounded_transitions.smt2"));
     transitions.expectStdOutEqual("code-mode ordinal\nunsat\njournal reservation floors\nunsat\npostgres lease generation\nunsat\n");
@@ -31,6 +31,10 @@ pub fn build(b: *std.Build) void {
     capacity.addFileArg(b.path("verify/smt/lossy_capacity.smt2"));
     capacity.expectStdOutEqual("unsat\n");
     verify_smt.dependOn(&capacity.step);
+    const captions = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
+    captions.addFileArg(b.path("verify/smt/graph_labels.smt2"));
+    captions.expectStdOutEqual("unsat\nsat\nsat\nunsat\n");
+    verify_smt.dependOn(&captions.step);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
     const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
@@ -151,6 +155,7 @@ pub fn build(b: *std.Build) void {
             "test/project_gc_cli.py",
             "test/serve_action_fact_watch_cli.py",
             "test/serve_cache_cli.py",
+            "test/target_cli.py",
         };
         for (scripts) |script| addCliTest(b, test_cli, executable, path, script, &.{});
         if (sandbox_zig != null and bubblewrap != null) {
