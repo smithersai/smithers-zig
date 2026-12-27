@@ -10,15 +10,17 @@ const eql = std.mem.eql;
 
 const Files = struct {
     reads: usize = 0,
+    package_patterns: []const []const u8 = &.{ "packages/*/", "!packages/no", "." },
     bad: enum { none, duplicate, traversal } = .none,
 
     fn service(files: *@This()) workspace.Files {
         return .{ .context = files, .workspace_patterns = patterns, .manifests = manifests, .read = read, .exists = exists };
     }
 
-    fn patterns(_: ?*anyopaque, _: Allocator, _: std.Io, path: []const u8) model.Error![]const []const u8 {
+    fn patterns(context: ?*anyopaque, _: Allocator, _: std.Io, path: []const u8) model.Error![]const []const u8 {
         if (!eql(u8, path, "pnpm-workspace.yaml")) return error.Filesystem;
-        return &.{ "packages/*/", "!packages/no", "." };
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return self.package_patterns;
     }
 
     fn manifests(context: ?*anyopaque, _: Allocator, _: std.Io, globs: []const []const u8, ignore: []const []const u8) model.Error![]const []const u8 {
@@ -117,6 +119,23 @@ test "discovery refuses an escaping adapter path before reading and reports dupl
     try std.testing.expectEqual(@as(usize, 0), escaping.reads);
     var duplicate: Files = .{ .bad = .duplicate };
     try std.testing.expectError(error.DuplicateMember, workspace.discover(allocator, io, duplicate.service(), .{}));
+}
+
+test "workspace discovery normalizes leading dot segments before manifest selection" {
+    // The same adapter checks canonical manifest patterns for both spellings.
+    var fixture: Files = .{ .package_patterns = &.{ "./packages/*/", "!./packages/no", "./" } };
+    var snapshot = try workspace.discover(std.testing.allocator, std.testing.io, fixture.service(), .{});
+    defer snapshot.deinit();
+    try std.testing.expect(snapshot.get(".") != null);
+    try std.testing.expect(snapshot.get("packages/a") != null);
+}
+
+test "workspace dot prefixes do not admit traversal or noncanonical paths" {
+    for ([_][]const u8{ "./../outside", "!./../outside", "./packages/../outside", ".//absolute", "./C:/packages/*", ".\\packages\\*" }) |pattern| {
+        var fixture: Files = .{ .package_patterns = &.{pattern} };
+        try std.testing.expectError(error.InvalidPath, workspace.discover(std.testing.allocator, std.testing.io, fixture.service(), .{}));
+        try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    }
 }
 
 test "package defaults turn detected sources into native graph input edges" {

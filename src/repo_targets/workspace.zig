@@ -13,7 +13,9 @@ pub const ignored = [_][]const u8{ "**/node_modules/**", "**/bower_components/**
 
 /// The adapter reads the YAML package list and expands its ordered globs on
 /// one workspace snapshot. Return paths and byte slices in the supplied arena.
-/// All paths passed to the adapter are workspace-relative.
+/// Discovery strips leading "./" segments after an optional "!" and
+/// appends "package.json" before calling manifests. A root "." selects
+/// "package.json" directly. All paths remain workspace-relative.
 pub const Files = struct {
     context: ?*anyopaque = null,
     workspace_patterns: *const fn (?*anyopaque, Allocator, std.Io, []const u8) Error![]const []const u8,
@@ -65,7 +67,8 @@ pub fn discover(allocator: Allocator, io: std.Io, files: Files, limits: Limits) 
         if (pattern.len == 0) return error.InvalidWorkspace;
         const exclude = pattern[0] == '!';
         const body = if (exclude) pattern[1..] else pattern;
-        const trimmed = if (std.mem.endsWith(u8, body, "/")) body[0 .. body.len - 1] else body;
+        var trimmed = if (std.mem.endsWith(u8, body, "/")) body[0 .. body.len - 1] else body;
+        while (std.mem.startsWith(u8, trimmed, "./")) trimmed = trimmed[2..];
         if (std.mem.eql(u8, trimmed, ".")) {
             entry.* = if (exclude) "!" ++ manifest_name else manifest_name;
             continue;
