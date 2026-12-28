@@ -316,7 +316,12 @@ fn addNpmPackage(b: *std.Build, cli: *std.Build.Step.Compile, target: std.Build.
     smoke.addFileArg2(.{ .relative = .{ .base = .install_prefix, .sub_path = b.fmt("npm/smthrs-{s}.tgz", .{version}) } }, .{ .make_absolute = true });
     smoke.addArg(version);
     smoke.step.dependOn(&package.step);
-    b.step("test-npm", "Verify both npm import conditions and execute the packed CLI aliases").dependOn(&smoke.step);
+    const launcher = b.addSystemCommand(&.{"node"});
+    launcher.addFileArg(b.path("test/npm_launcher.mjs"));
+    launcher.addFileArg(b.path("npm/smthrs.mjs"));
+    const test_npm = b.step("test-npm", "Verify both npm import conditions, the packed CLI aliases and launcher exit statuses");
+    test_npm.dependOn(&smoke.step);
+    test_npm.dependOn(&launcher.step);
 }
 
 fn addCliTest(b: *std.Build, step: *std.Build.Step, executable: std.Build.LazyPath, sqlite_library: []const u8, script: []const u8, extra: []const []const u8) void {
