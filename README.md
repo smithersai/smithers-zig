@@ -19,6 +19,13 @@ printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key
 ```
 
+Run `zig build bench -Doptimize=ReleaseFast` to measure parsing and canonical
+serialization of 32 and 1,024 nested workflow records. Each case checks all
+output bytes against an independently ordered fixture. It reports nine
+samples and the median in nanoseconds after one warm-up. The largest arena
+capacity in bytes includes parsing and serialization, excluding fixtures.
+Compare runs on the same host and Zig version.
+
 The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The default test suite runs without SQLite.
 
 Run `zig build test-ffi` for the native C ABI and atomic framing checks. The FFI port retains the [upstream AGPL license](ffi/LICENSE).

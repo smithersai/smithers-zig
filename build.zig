@@ -8,6 +8,16 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const benchmark = b.addExecutable(.{
+        .name = "bench-canonical",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench-canonical.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    benchmark.root_module.addImport("smithers", library);
+    b.step("bench", "Benchmark canonical JSON parsing and serialization").dependOn(&b.addRunArtifact(benchmark).step);
     const tests = b.addTest(.{ .root_module = library });
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
