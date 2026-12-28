@@ -11,6 +11,7 @@ const home = smithers.targets.home;
 const json = smithers.targets.generated_json;
 
 pub const App = home.App;
+pub const Source = enum { local, remote };
 pub const Row = struct {
     flowId: []const u8,
     description: []const u8,
@@ -43,41 +44,47 @@ pub const Presentation = struct {
         var result: Presentation = .{};
         if (try generated(allocator, io, directory, opener, "factory.json")) |parsed| {
             defer parsed.deinit();
-            const catalog = factory.read(arena, parsed.value) catch |err| switch (err) {
+            const catalog = factory.read(allocator, parsed.value) catch |err| switch (err) {
                 error.InvalidFactoryProjection => null,
                 error.OutOfMemory => return err,
             };
             if (catalog) |entries| {
-                for (entries) |*entry| {
+                defer allocator.free(entries);
+                const stored = try arena.dupe(factory.Entry, entries);
+                for (stored) |*entry| {
+                    try io.checkCancel();
                     entry.id = try arena.dupe(u8, entry.id);
                     if (entry.summary) |summary| entry.summary = try arena.dupe(u8, summary);
                 }
-                result.catalog = entries;
+                result.catalog = stored;
             }
         }
         if (try generated(allocator, io, directory, opener, "home.json")) |parsed| {
             defer parsed.deinit();
-            const apps = home.apps(arena, parsed.value) catch |err| switch (err) {
+            const apps = home.appsCancelable(allocator, io, parsed.value) catch |err| switch (err) {
                 error.InvalidHomeDocument => return result,
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.Canceled => |cause| return cause,
             };
-            for (apps) |*app| {
+            defer allocator.free(apps);
+            const stored = try arena.dupe(App, apps);
+            for (stored) |*app| {
+                try io.checkCancel();
                 app.flow = try arena.dupe(u8, app.flow);
                 app.title = try arena.dupe(u8, app.title);
             }
-            result.apps = apps;
+            result.apps = stored;
         }
         return result;
     }
 
-    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row, max_rows: usize) !?[]const Row {
+    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row, max_rows: usize, source: Source) !?[]const Row {
         const catalog = presentation.catalog orelse return null;
         var by_id: std.StringHashMapUnmanaged(factory.Entry) = .empty;
         defer by_id.deinit(arena);
         for (catalog) |entry| try by_id.put(arena, entry.id, entry);
         var listed: std.StringHashMapUnmanaged(Row) = .empty;
         defer listed.deinit(arena);
-        for (rows) |row| try listed.put(arena, row.flowId, decorate(row, by_id.get(row.flowId)));
+        for (rows) |row| try listed.put(arena, row.flowId, decorate(row, by_id.get(row.flowId), source));
         var featured: std.StringHashMapUnmanaged(void) = .empty;
         defer featured.deinit(arena);
         var result: std.ArrayList(Row) = .empty;
@@ -92,16 +99,17 @@ pub const Presentation = struct {
         for (rows) |row| {
             if (featured.contains(row.flowId)) continue;
             if (result.items.len == max_rows) return null;
-            try result.append(arena, decorate(row, by_id.get(row.flowId)));
+            try result.append(arena, decorate(row, by_id.get(row.flowId), source));
         }
         return @as([]const Row, try result.toOwnedSlice(arena));
     }
 };
 
-fn decorate(row: Row, entry: ?factory.Entry) Row {
+fn decorate(row: Row, entry: ?factory.Entry, source: Source) Row {
     return .{
         .flowId = row.flowId,
         .description = row.description,
+        .inputSchema = if (source == .remote) row.inputSchema else null,
         .featured = if (entry != null and entry.?.featured) true else null,
         .summary = if (entry) |found| found.summary else null,
     };

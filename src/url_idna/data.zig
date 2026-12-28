@@ -1,6 +1,7 @@
 //! Generated from Unicode 16.0.0 UTS #46 and UCD data.
 //! Unicode data is covered by LICENSE-UNICODE. See scripts/generate_url_idna.py.
 
+pub const version = "16.0.0";
 pub const Status = enum(u8) { valid, ignored, disallowed, mapped };
 pub const Map = packed struct(u64) { first: u21, offset: u16, len: u8, status: Status, reserved: u11 };
 pub const Bidi = enum { l, r, al, en, an, es, cs, et, on, bn, nsm, other };
