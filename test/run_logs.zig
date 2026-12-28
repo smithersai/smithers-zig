@@ -74,3 +74,35 @@ test "a follower delivers an event committed just before the run settled" {
     }
     try std.testing.expectEqual(null, lines.next());
 }
+
+test "a limited read says whether events remain, and reports a look that failed" {
+    const allocator = std.testing.allocator;
+    var memory = journal.MemoryStore.init(allocator);
+    defer memory.deinit();
+    const source: journal.Journal = .{ .io = std.testing.io, .store = memory.store(), .redactor = .structural, .digest = .standard };
+    for ([_][]const u8{ "fixture.first", "fixture.last" }) |kind|
+        _ = try source.emitDurableUnfenced(allocator, .{ .run_id = run_id, .source_id = "fixture", .event_type = kind, .payload = .null });
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var reader: run_logs.Reader = .{
+        .allocator = allocator,
+        .output = &output.writer,
+        .service = .{ .source = source, .catalog = .{ .context = &memory, .find = find, .scan = scan } },
+        .run_id = run_id,
+        .cursor = null,
+        .remaining = 1,
+        .flush = false,
+    };
+    try std.testing.expectEqual(run_logs.End.limited, try reader.read(null));
+    try std.testing.expectEqual(run_logs.End.limited, try reader.rest());
+
+    reader.remaining = 1;
+    try std.testing.expectEqual(run_logs.End.limited, try reader.read(null));
+    try std.testing.expectEqual(run_logs.End.settled, try reader.rest());
+
+    // A cursor that Watch refuses stands in for any failure to look.
+    const written = output.written().len;
+    reader.cursor = .{ .sequence = journal.max_sequence + 1 };
+    try std.testing.expectEqual(run_logs.End.failed, try reader.rest());
+    try std.testing.expect(std.mem.indexOf(u8, output.written()[written..], "\"_tag\"") != null);
+}

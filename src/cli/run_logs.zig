@@ -110,16 +110,18 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     return switch (end) {
         .settled => 0,
         .failed => 1,
-        .limited => more: {
-            if (!options.follow and try reader.hasMore()) {
+        .limited => switch (try reader.rest()) {
+            .settled => 0,
+            .failed => 1,
+            .limited => more: {
                 // Leave stdout as pure JSON Lines. The hint names the whole cursor.
                 var diagnostics = std.Io.File.stderr().writerStreaming(io, &.{});
                 const cursor = reader.cursor.?;
                 try diagnostics.interface.print("smithers-zig: more events recorded; continue with --after {d}", .{cursor.sequence});
                 if (cursor.offset) |offset| try diagnostics.interface.print(" --after-offset {d}", .{offset});
                 try diagnostics.interface.writeByte('\n');
-            }
-            break :more 0;
+                break :more 0;
+            },
         },
     };
 }
@@ -145,7 +147,7 @@ pub const Reader = struct {
 
     /// Streams to the current end of history, or until the run settles when a
     /// live run store is supplied.
-    fn read(reader: *Reader, live: ?smithers.run_store.RunStore) !End {
+    pub fn read(reader: *Reader, live: ?smithers.run_store.RunStore) !End {
         var stream = switch (try reader.open(live != null)) {
             .stream => |stream| stream,
             .fail => |fault| return reader.fail(fault),
@@ -169,13 +171,20 @@ pub const Reader = struct {
         }
     }
 
-    fn hasMore(reader: *Reader) !bool {
+    /// Reports whether recorded events remain after a limited read: `.limited`
+    /// when they do and `.settled` when they do not. A failure is written like
+    /// any other, so a partial log never looks complete.
+    pub fn rest(reader: *Reader) !End {
         var stream = switch (try reader.open(false)) {
             .stream => |stream| stream,
-            .fail => return false,
+            .fail => |fault| return reader.fail(fault),
         };
         defer stream.deinit();
-        return try stream.next(.none) == .event;
+        return switch (try stream.next(.none)) {
+            .event => .limited,
+            .fail => |fault| reader.fail(fault),
+            .timeout, .done => .settled,
+        };
     }
 
     fn open(reader: *Reader, live: bool) !watch.Service.Open {

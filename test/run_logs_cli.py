@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read and follow run logs through the installed CLI over a disposable database."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -54,9 +54,17 @@ def exercise(binary, library):
             assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
             return [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
+        @contextmanager
         def follow(*args):
-            return subprocess.Popen([binary, "runs", "logs", RUN, "--follow", *args, *sql],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
+            # An unbuffered pipe: a buffered one can hold lines that select cannot see.
+            with subprocess.Popen([binary, "runs", "logs", RUN, "--follow", *args, *sql],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=ENV) as process:
+                try:
+                    yield process
+                finally:
+                    # A failed assertion must not wait for a follower that never ends.
+                    if process.poll() is None:
+                        process.kill()
 
         def line(process):
             ready, _, _ = select.select([process.stdout], [], [], TIMEOUT)
@@ -139,7 +147,13 @@ def exercise(binary, library):
         with follow("--after", "2", "--limit", "1") as process:
             write(lambda db: put_event(db, RUN, 3, "fixture.live", {"n": 3}))
             assert line(process)["kind"] == "fixture.live"
-            assert process.wait(timeout=TIMEOUT) == 0
+            assert process.communicate(timeout=TIMEOUT)[1] == b"" and process.returncode == 0
+
+        # A followed read that stops at its limit names the cursor too.
+        with follow("--limit", "1") as process:
+            output, diagnostics = process.communicate(timeout=TIMEOUT)
+            assert process.returncode == 0 and json.loads(output) == events[0], (output, diagnostics)
+            assert diagnostics.endswith(b"continue with --after 0\n"), diagnostics
 
         for sequence, status in ((4, "completed"), (5, "failed"), (6, "cancelled")):
             write(lambda db: db.execute("UPDATE smithers_native_state SET revision=revision+1, payload=? WHERE id=?",
