@@ -440,6 +440,10 @@ fn timeoutAfter(milliseconds: u32) Io.Timeout {
 fn addReceipt(total: *otlp.Exporter.Receipt, one: otlp.Exporter.Receipt) void {
     total.records_sent +|= one.records_sent;
     total.records_dropped +|= one.records_dropped;
+    total.rejected_spans +|= one.rejected_spans;
+    total.rejected_log_records +|= one.rejected_log_records;
+    total.rejected_data_points +|= one.rejected_data_points;
+    total.unreadable_responses +|= one.unreadable_responses;
     total.successful_requests +|= one.successful_requests;
     total.transport_failure = total.transport_failure or one.transport_failure;
 }
