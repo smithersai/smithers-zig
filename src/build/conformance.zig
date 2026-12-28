@@ -91,6 +91,26 @@ test "workspace npmrc parsing blocks literal credentials and escaped misplaced s
     try std.testing.expectError(error.UnsafeConfiguration, config.npmrc(allocator, "\"\\u0024{SETTING}\"=x\n"));
 }
 
+test "bunfig counts nested containers and validates strings at the depth limit" {
+    // Feed the adapter's decoded tree directly to exercise the install walk
+    // even when an adapter returns a container beyond its requested limit.
+    const Decoded = struct {
+        fn parse(_: ?*anyopaque, arena: std.mem.Allocator, _: std.Io, source: []const u8, maximum_depth: usize) model.PackageManagerError!std.json.Value {
+            if (maximum_depth != 32) return error.UnsafeConfiguration;
+            return std.json.parseFromSliceLeaky(std.json.Value, arena, source, .{}) catch return error.UnsafeConfiguration;
+        }
+    };
+    const parser: config.Toml = .{ .context = null, .parse = Decoded.parse };
+    const opens: [32]u8 = @splat('[');
+    const closes: [32]u8 = @splat(']');
+    const prefix = "{\"install\":{\"hoistPattern\":" ++ &opens;
+    const suffix = &closes ++ "}}";
+    try config.bunfig(allocator, io, parser, prefix ++ "\"pattern\"" ++ suffix);
+    inline for (.{ "\"$PLACEHOLDER\"", "[]", "{}" }) |leaf| {
+        try std.testing.expectError(error.UnsafeConfiguration, config.bunfig(allocator, io, parser, prefix ++ leaf ++ suffix));
+    }
+}
+
 const Fixture = struct {
     fetches: usize = 0,
     links: usize = 0,
