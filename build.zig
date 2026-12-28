@@ -29,7 +29,16 @@ pub fn build(b: *std.Build) void {
     });
     const inventory_run = b.addRunArtifact(inventory);
     inventory_run.addDirectoryArg(b.path("src"));
-    b.step("test-inventory", "Check that inline tests register in the compiled suite").dependOn(&inventory_run.step);
+    const inventory_step = b.step("test-inventory", "Check that inline tests register in the compiled suite");
+    inventory_step.dependOn(&inventory_run.step);
+    // A misdirected inventory must not pass merely because the binary contains tests.
+    const empty = b.addWriteFiles();
+    _ = empty.add("source.zig", "const marker = true;\n");
+    const reject_empty = b.addRunArtifact(inventory);
+    reject_empty.addDirectoryArg(empty.getDirectory());
+    reject_empty.expectExitCode(1);
+    reject_empty.expectStdErrMatch("EmptyUnitInventory");
+    inventory_step.dependOn(&reject_empty.step);
     addLeanVerification(b, target, optimize, library);
     const z3 = b.option([]const u8, "z3", "Z3 for checking SMT-LIB proofs") orelse "z3";
     const verify_smt = b.step("verify-smt", "Check graph, host, journal and PostgreSQL transitions in Z3");

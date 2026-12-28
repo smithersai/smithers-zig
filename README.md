@@ -12,7 +12,7 @@ zig build test
 zig build
 ```
 
-`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux and macOS CI run the inventory with the unit tests.
+`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux and macOS CI run the inventory with the unit tests. An empty source inventory fails even when the binary contains tests. Check the source directory if you see `EmptyUnitInventory`.
 
 ```sh
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
