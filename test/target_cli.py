@@ -27,9 +27,9 @@ class TargetCli(unittest.TestCase):
         self.path = Path(tmp.name) / "packages.json"
         self.path.write_text(json.dumps(MANIFEST))
 
-    def cli(self, *args, stdin="", expected=0):
+    def cli(self, *args, stdin="", expected=0, env=None):
         reply = subprocess.run([EXE, *args], cwd=self.path.parent, timeout=15,
-                               text=True, input=stdin, capture_output=True)
+                               text=True, input=stdin, capture_output=True, env=env)
         self.assertEqual(reply.returncode, expected, (args, reply.stderr, reply.stdout))
         if expected == 0:
             self.assertEqual(reply.stderr, "")
@@ -138,6 +138,19 @@ class TargetCli(unittest.TestCase):
                 self.assertEqual("--mermaid" in text, command == "graph")
                 self.assertTrue(text.endswith("\n"))
 
+    def test_help_without_runner_or_database(self):
+        self.path.unlink()
+        for command, syntax, requirements in (
+            ("codemode", "<source.zig>", ("SMITHERS_ZIG_ROOT", "SMITHERS_BUBBLEWRAP", "SMITHERS_CODEMODE_SCRATCH")),
+            ("serve", "--state <database> --sqlite-library <library>", ("--listen", "SMITHERS_TOKEN")),
+        ):
+            with self.subTest(command=command):
+                text = self.cli(command, "--help", env={})
+                self.assertTrue(text.startswith(f"Usage: smithers-zig {command} {syntax}"))
+                for requirement in requirements:
+                    self.assertIn(requirement, text)
+                self.assertEqual(list(self.path.parent.iterdir()), [])
+
     def test_runs_help(self):
         self.assertIn("runs list|count", self.cli("runs", "--help"))
 
@@ -151,9 +164,10 @@ class TargetCli(unittest.TestCase):
                 self.assertTrue(text.endswith("\n"))
 
     def test_malformed_commands_still_fail(self):
-        for command in ("graph", "index", "ps", "runs list", "runs count"):
+        for command in ("graph", "index", "ps", "runs list", "runs count", "serve"):
             with self.subTest(command=command):
                 self.cli(*command.split(), "--bad-flag", "--help", expected=1)
+        self.cli("codemode", "--bad-flag", "--help", expected=2)
 
 
 if __name__ == "__main__":

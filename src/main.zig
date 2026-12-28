@@ -105,6 +105,36 @@ fn execute(init: std.process.Init, output: *std.Io.Writer, args: []const []const
 
 fn showCommandHelp(output: *std.Io.Writer, path: []const []const u8) !bool {
     if (path.len == 1) {
+        if (std.mem.eql(u8, path[0], "codemode")) {
+            try output.writeAll(
+                \\Usage: smithers-zig codemode <source.zig>
+                \\
+                \\Run a Zig script in the Linux sandbox. Set these absolute paths first.
+                \\  SMITHERS_ZIG_ROOT          Zig installation directory
+                \\  SMITHERS_BUBBLEWRAP        Bubblewrap executable
+                \\  SMITHERS_CODEMODE_SCRATCH  Existing private directory with mode 0700
+                \\The runner also requires GNU timeout and util-linux prlimit.
+                \\
+            );
+            return true;
+        }
+        if (std.mem.eql(u8, path[0], "serve")) {
+            try output.writeAll(
+                \\Usage: smithers-zig serve --state <database> --sqlite-library <library>
+                \\       [--host <host>] [--port <port>] [--listen]
+                \\       [--write-control] [--allow-plan-decisions] [--flow-root <dir>]
+                \\       [--run-markdown] [--allow-node-decisions] [--zoneinfo <dir>]
+                \\       [--execution-store <database>] [--plan-store <database>]
+                \\       [--otlp-ip <address>] [--otlp-ca <pem>]
+                \\
+                \\Supply an existing Smithers database and the absolute path to a trusted
+                \\SQLite library. The gateway defaults to read-only access on 127.0.0.1:3000.
+                \\Set SMITHERS_TOKEN for --write-control. Binding outside loopback requires
+                \\both --listen and SMITHERS_TOKEN.
+                \\
+            );
+            return true;
+        }
         if (std.meta.stringToEnum(smithers.target_commands.Command, path[0])) |command| {
             try output.print("Usage: smithers-zig {s} --packages <manifest.json> [pattern] [--json]{s}\n", .{
                 @tagName(command), if (command == .graph) " [--mermaid]" else "",
