@@ -126,6 +126,43 @@ test "stale fix attempts and duplicate check results cannot change exact revisio
     try std.testing.expectEqualSlices(Id, reason.failures, imported.state.changes[0].status.unmergeable.failures);
 }
 
+test "a fixed change queues again behind the changes that arrived after it" {
+    var storage_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage_arena.deinit();
+    const arena = storage_arena.allocator();
+    const state = try run(arena, config, .empty, &.{
+        .{ .enqueue = .{ .id = 1, .priority = 0 } },
+        .{ .enqueue = .{ .id = 2, .priority = 0 } },
+        .{ .probe = 1 },
+        .{ .result = .{ .run = 0, .check = 1, .verdict = .fail, .duration = 1 } },
+        .{ .blame = 0 },
+        .{ .fixed = .{ .id = 1, .attempt = 1 } },
+        .{ .start = 2 },
+    });
+    const ordered = [_]Part{ .{ .id = 2, .rev = 0 }, .{ .id = 1, .rev = 1 } };
+    try std.testing.expect(sameTree(&ordered, state.runs[1].batch));
+}
+
+test "an odd failing prefix splits high and narrows above a passing prefix" {
+    var storage_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage_arena.deinit();
+    const arena = storage_arena.allocator();
+    var state: State = .empty;
+    for (1..6) |id| state = try step(arena, config, state, .{ .enqueue = .{ .id = id, .priority = 0 } });
+    state = try policy.settle(arena, config, state, policy.settle_fuel);
+    // Five changes fail, the first three pass, and the next run tests the fourth.
+    for ([_]usize{ 5, 3, 4 }, [_]Verdict{ .fail, .pass, .fail }, 0..) |count, verdict, id| {
+        const latest = state.runs[state.runs.len - 1];
+        try std.testing.expectEqual(id, latest.id);
+        try std.testing.expectEqual(count, latest.batch.len);
+        for (config.required) |check| {
+            state = try step(arena, config, state, .{ .result = .{ .run = id, .check = check, .verdict = verdict, .duration = 1 } });
+        }
+        state = try policy.settle(arena, config, state, policy.settle_fuel);
+    }
+    try std.testing.expectEqual(@as(?Id, 1), state.pushing);
+}
+
 test "target acknowledgment loss is replay-safe and only the exact green tree lands" {
     const Fixture = struct {
         target: [2]Part = undefined,

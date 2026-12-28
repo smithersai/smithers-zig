@@ -190,10 +190,26 @@ test "typed metric series and log records project to OTLP field names" {
     defer scratch.deinit();
     const arena = scratch.allocator();
     var registry: metric.Registry = .{};
+    const cases = .{
+        .{ metric.Counter.observability_otlp_records_dropped, "flows_observability_otlp_records_dropped", 7 },
+        .{ metric.Counter.observability_otlp_rejected_spans, "flows_observability_otlp_rejected_spans", 8 },
+        .{ metric.Counter.observability_otlp_rejected_log_records, "flows_observability_otlp_rejected_log_records", 9 },
+        .{ metric.Counter.observability_otlp_rejected_data_points, "flows_observability_otlp_rejected_data_points", 10 },
+        .{ metric.Counter.observability_otlp_unreadable_responses, "flows_observability_otlp_unreadable_responses", 11 },
+    };
+    inline for (cases) |case| _ = registry.add(case[0], case[2]);
     registry.addRelayLoss(.logs, .over_limit, 2);
     const snapshot = registry.snapshot();
     const series = try metrics(arena, &snapshot, .{ .start_ms = 1, .now_ms = 2 });
-    try std.testing.expectEqual(@as(usize, 9), series.len);
+    // Each counter plus the seat gauge and the two grouped relay metrics.
+    try std.testing.expectEqual(std.enums.values(metric.Counter).len + 3, series.len);
+    inline for (cases) |case| {
+        const records = series[@backingInt(case[0])];
+        try std.testing.expectEqualStrings(case[1], records.object.get("name").?.string);
+        const points = records.object.get("sum").?.object.get("dataPoints").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), points.len);
+        try std.testing.expectEqualStrings(std.fmt.comptimePrint("{d}", .{case[2]}), points[0].object.get("asInt").?.string);
+    }
     const dropped = series[series.len - 1].object.get("sum").?.object.get("dataPoints").?.array.items;
     try std.testing.expectEqual(@as(usize, 6), dropped.len);
     try std.testing.expectEqualStrings("2", dropped[dropped.len - 1].object.get("asInt").?.string);

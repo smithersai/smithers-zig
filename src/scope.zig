@@ -92,6 +92,8 @@ pub const Scope = struct {
         try scope.entries.append(scope.allocator, .{ .finalizer = finalizer });
     }
 
+    /// Registered finalizers run with I/O cancellation blocked. After cleanup,
+    /// the caller retains its previous protection and any pending cancellation.
     /// The closer that transitions the scope owns the finalizer report. Later
     /// close calls return an empty report even when cleanup is still underway.
     pub fn close(scope: *Scope, exit: Exit) CloseReport {
@@ -210,4 +212,51 @@ test "allocation failure leaves registration with the caller and late finalizati
     var cursor: usize = 0;
     try std.testing.expectEqual(null, report.nextFailure(&cursor));
     try std.testing.expectError(error.FinalizerRan, scope.addFinalizerExit(.{ .context = null, .run = Cleanup.run }));
+}
+
+test "scope close protects finalizers and restores pending cancellation" {
+    const Worker = struct {
+        started: std.Io.Event = .unset,
+        idle: std.Io.Event = .unset,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn release(ptr: ?*anyopaque, io: std.Io, exit: Exit) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            try std.testing.expectEqual(@as(?u64, 42), exit.interrupted);
+            try io.checkCancel();
+            _ = self.hits.fetchAdd(1, .monotonic);
+        }
+
+        fn work(self: *@This(), scope: *Scope) anyerror!void {
+            const io = scope.io;
+            self.started.set(io);
+            self.idle.wait(io) catch |err| {
+                try std.testing.expectEqual(error.Canceled, err);
+                // Keep the cancellation pending while the finalizers run.
+                io.recancel();
+                var report = scope.close(.{ .interrupted = 42 });
+                defer report.deinit();
+                var cursor: usize = 0;
+                if (report.nextFailure(&cursor)) |failure| return failure;
+                try std.testing.expectEqual(@as(u32, 2), self.hits.load(.monotonic));
+                try std.testing.expectError(error.Canceled, io.checkCancel());
+                return;
+            };
+            return error.ExpectedCancellation;
+        }
+    };
+    const io = std.testing.io;
+    for ([_]Scope.Strategy{ .sequential, .parallel }) |strategy| {
+        var worker: Worker = .{};
+        var scope = Scope.init(std.testing.allocator, io, strategy);
+        defer {
+            var remaining = scope.close(.{ .interrupted = 42 });
+            remaining.deinit();
+        }
+        try scope.addFinalizerExit(.{ .context = &worker, .run = Worker.release });
+        try scope.addFinalizerExit(.{ .context = &worker, .run = Worker.release });
+        var future = try io.concurrent(Worker.work, .{ &worker, &scope });
+        worker.started.waitUncancelable(io);
+        try future.cancel(io);
+    }
 }

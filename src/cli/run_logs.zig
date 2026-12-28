@@ -106,16 +106,8 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, args: []const []const
         .remaining = options.limit,
         .flush = options.follow,
     };
-    if (options.follow) {
-        switch (try reader.read(control.store)) {
-            .settled => {},
-            .limited => return 0,
-            .failed => return 1,
-        }
-    }
-    // A follower ends here too. Reading once more after observing the terminal
-    // status delivers events that committed between its last page and that status.
-    return switch (try reader.read(null)) {
+    const end = if (options.follow) try reader.follow(control.store) else try reader.read(null);
+    return switch (end) {
         .settled => 0,
         .failed => 1,
         .limited => more: {
@@ -132,9 +124,9 @@ pub fn run(init: std.process.Init, output: *std.Io.Writer, args: []const []const
     };
 }
 
-const End = enum { settled, limited, failed };
+pub const End = enum { settled, limited, failed };
 
-const Reader = struct {
+pub const Reader = struct {
     allocator: std.mem.Allocator,
     output: *std.Io.Writer,
     service: watch.Service,
@@ -142,6 +134,14 @@ const Reader = struct {
     cursor: ?watch.Cursor,
     remaining: ?usize,
     flush: bool,
+
+    /// Streams until the run settles. Reading once more after observing the
+    /// terminal status delivers events that committed between the last page and
+    /// that status.
+    pub fn follow(reader: *Reader, live: smithers.run_store.RunStore) !End {
+        const end = try reader.read(live);
+        return if (end == .settled) reader.read(null) else end;
+    }
 
     /// Streams to the current end of history, or until the run settles when a
     /// live run store is supplied.
@@ -178,7 +178,7 @@ const Reader = struct {
         return try stream.next(.none) == .event;
     }
 
-    fn open(reader: *Reader, follow: bool) !watch.Service.Open {
+    fn open(reader: *Reader, live: bool) !watch.Service.Open {
         // The command already opened the database file as its owner.
         const access: protocol.Access = .{
             .principal = .{ .actor = .{ .id = "local", .kind = "workspace" }, .stamped_at = 0 },
@@ -187,7 +187,7 @@ const Reader = struct {
         return reader.service.open(reader.allocator, access, .{
             .run_id = reader.run_id,
             .after_cursor = reader.cursor,
-            .follow = follow,
+            .follow = live,
         });
     }
 

@@ -12,12 +12,19 @@ zig build test
 zig build
 ```
 
-`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux and macOS CI run the inventory with the unit tests.
+`zig build test-inventory` compares inline test declarations under `src/` with the tests the compiler registers in the unit suite. Linux and macOS CI run the inventory with the unit tests. An empty source inventory fails even when the binary contains tests. Check the source directory if you see `EmptyUnitInventory`.
 
 ```sh
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig canonical
 printf '%s\n' '{"b":2,"a":1}' | zig-out/bin/smithers-zig key
 ```
+
+Run `zig build bench -Doptimize=ReleaseFast` to measure parsing and canonical
+serialization of 32 and 1,024 nested workflow records. Each case checks all
+output bytes against an independently ordered fixture. It reports nine
+samples and the median in nanoseconds after one warm-up. The largest arena
+capacity in bytes includes parsing and serialization, excluding fixtures.
+Compare runs on the same host and Zig version.
 
 The database library accepts an injected SQL driver. To test the SQLite adapter against a system library, run `zig build test-sqlite -Dsqlite-library=/absolute/path/to/libsqlite3.so`. The default test suite runs without SQLite.
 
@@ -31,11 +38,13 @@ Run `smithers-zig doctor --root <project> --json` for local discovery, migration
 
 Run `smithers-zig ls --root <project>` to list discovered flows and homepage apps. Add `--json` for the listing document. The command reads bounded regular `.smithers/factory.json` and `.smithers/home.json` files for presentation without evaluating project declarations. An oversized projection leaves the discovered flows visible. JSON output preserves lone UTF-16 units as escapes. Human output stays valid UTF-8 and escapes terminal controls.
 
+Run `smithers-zig --remote https://<control-host> ls --json` to list flows from a remote Control gateway. `SMITHERS_REMOTE` also selects the gateway, and `SMITHERS_TOKEN` supplies its bearer credential. Requests use Effect NDJSON, enforce a deadline, and keep the credential on the configured endpoint. The client reads each page and rejects repeated cursors. Remote listing avoids local database startup.
+
 The opt-in PostgreSQL tests use a fresh private Unix-socket cluster with the fixture role `fixture_admin`. Supply `-Dpostgres-library`, `-Dpostgres-fixture-socket`, and `-Dpostgres-fixture-port` to `zig build test-postgres`. Include `-Dsqlite-library` to exercise the shared trigger contract across both engines.
 
 `zig build test-fuzz` replays journal history, reservation and database savepoint traces against independent models. It also checks Code Mode frame parsing, tool-call limits and terminal settlement with an in-memory handler, compares journal divergence with generated pairs of typed fixtures, and checks canonical JSON round trips and admitted byte counts. On Linux, `zig build test-fuzz --fuzz=20000` enables bounded coverage-guided fuzzing. `zig build verify-lean` audits Lean 4.35.0 proofs for journal cursors, compaction ranges, sequence reservations and partition lock accounting, then compares the executable models with the Zig implementations over 29,512 cases. It also checks 16,111 canonical JSON vectors against the pinned Smithers specification, including serialization, the 10,000-level depth boundary, UTF-16 handling, exact byte counts, and located input refusals. Pass `-Dlean=/absolute/path/to/lean` to select a toolchain explicitly. [Pinned canonical JSON specification](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6/packages/smithers/flows/canonical/spec/lean/canonical)
 
-`zig build verify-smt` checks four arithmetic invariants with Z3. They cover Code Mode ordinals, journal reservation floors, lossy queue byte accounting and stale PostgreSQL leases. Pass `-Dz3=/absolute/path/to/z3` to select the solver explicitly.
+`zig build verify-smt` checks four arithmetic invariants with Z3. They cover Code Mode ordinals, journal reservation floors, lossy queue byte accounting and stale PostgreSQL leases. It also checks that adding a visible edge preserves exactly one caption per selected or reached target in the Mermaid model. The models under `verify/smt` are hand-written and the solver does not read the Zig source, so this step cannot detect a change in the implementation. Pass `-Dz3=/absolute/path/to/z3` to select the solver explicitly.
 
 Run `zig build test-cli -Dsqlite-library=/absolute/path/to/libsqlite3.so` for installed CLI checks against disposable databases and loopback services. On Linux, `test-cli-sandbox` also exercises installed eval and gateway workflows with `-Dcodemode-zig-root` and `-Dcodemode-bubblewrap` configured.
 
@@ -46,6 +55,8 @@ CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. Th
 ## Target inspection
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
+
+Mermaid diagrams label the selected targets and their direct dependencies. Shared dependencies appear once, even when several edges reference them. The JSON fields `roots` and `targets` still describe only the selection. The graph omits key-only dependencies and follows outgoing edges only from selected targets.
 
 ```json
 {
@@ -65,7 +76,7 @@ The `index` and `graph` commands read a native declaration manifest. A manifest 
 
 ```sh
 zig-out/bin/smithers-zig index --packages packages.json '//app:*' --json
-zig-out/bin/smithers-zig graph --packages packages.json '//app:test'
+zig-out/bin/smithers-zig graph --packages packages.json '//app:test' --mermaid
 ```
 
 To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
@@ -93,6 +104,12 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
   zig-out/bin/smithers-zig serve --state /path/to/workspace.sqlite \
   --sqlite-library /path/to/libsqlite3.so --otlp-ip 127.0.0.1
 ```
+
+The Zig exporter tracks discard events in `flows_observability_otlp_dropped`. A failed batch increments this counter once. Use `flows_observability_otlp_records_dropped` for the number of records lost, including queued records discarded after a failure and offers dropped during the signal's one-minute disable window. The export receipt counts records as sent on HTTP 2xx, including batches the collector partially rejected.
+
+The native transport reads up to 16 KiB of an HTTP 200 `application/json` response within the original request deadline. It records OTLP `partialSuccess` counts in `flows_observability_otlp_rejected_spans`, `flows_observability_otlp_rejected_log_records`, and `flows_observability_otlp_rejected_data_points`. A single metric record can contain many data points. Check these counters separately from local drops. The exporter discards collector messages and treats a warning with zero rejections as success.
+
+Malformed, truncated, oversized, stalled or signal-mismatched JSON responses increment `flows_observability_otlp_unreadable_responses`. The exporter skips untyped responses. Neither partial rejection nor unreadable JSON triggers a retry or disables the signal. For example, if a collector reports one rejected span in a batch of five, the receipt shows five records sent, one rejected span and zero local drops.
 
 With `SMITHERS_TOKEN` set, `--write-control` opens an existing native database in WAL mode and enables the `Cancel` RPC. An existing database with tables must have a Smithers migration ledger. Startup retries transient SQLite lock failures during inspection and WAL conversion. Cancel records the authenticated cancellation request and its idempotency receipt atomically. The driving host observes the durable request and settles the execution. An existing migrated Control ledger also enables Steer. Steering notifications commit with their journal events and receipts, and are delivered by the driving host at turn boundaries. Signal uses the migrated inbox. The gateway admits commands under the authenticated principal, and the injected driver binds and settles them.
 
@@ -139,6 +156,16 @@ zig-out/bin/smithers-zig serve-cache --cache-root /path/to/private-cache \
 
 Set `CACHE_READ_TOKEN` and `CACHE_WRITE_TOKEN` to distinct lowercase SHA-256 digests of the client bearer credentials. `CACHE_READ_NAMESPACE_PREFIX` optionally narrows read access to action keys below a prefix ending in `/`. The default endpoint is `127.0.0.1:7332`, with a public loopback health check at `/healthz`. Pass `--port 0` to select an available port and print it at startup.
 
+`serve-cache` has no cobuild lease coordinator. It answers `404` on `/cobuild/`, and refuses a publication carrying `Smithers-Cobuild-Id` and `Smithers-Cobuild-Owner` with `412` before reading its body.
+
+To run the published Smithers clients against the installed command, install them outside this repository and pass their `node_modules` directory. The test uses loopback only. Fences need `@smthrs/build-cli` 1.0.0-rc.24 or later.
+
+```sh
+npm install --ignore-scripts --prefix /path/to/clients @smthrs/build-cli@1.0.0-rc.29 @smthrs/artifacts@1.0.0-rc.29
+zig build test-cache-client -Dsqlite-library=/absolute/path/to/libsqlite3.so \
+  -Dsmithers-packages=/path/to/clients/node_modules
+```
+
 ## Zig Code Mode
 
 The CLI's `codemode` command takes a Zig source file. The library takes an injected `Runner`, `Handler`, allocator, and `std.Io`. Host tool calls use bounded JSON frames. A script terminates with a result, a successor program, or a reason to park. The host derives the successor digest from its source text.
@@ -176,3 +203,13 @@ zig-out/bin/smithers-zig eval scores demo --root /path/to/project
 ```
 
 The CLI persists admitted inputs and observations in `.flows/engine.db` and publishes completed runs under `.flows/evals/runs/`. Repeating an interrupted run ID resumes its recorded inputs. A saved artifact occupies that run ID. Comparisons exit with status 1 for regressions or nondeterminism and 5 for inconclusive results.
+
+Use `eval compare demo --output reports/demo.json` to save a report. Repeating the comparison with byte-identical output preserves the verdict and leaves the file untouched. If the contents differ, the CLI exits with status 5 and reports `eval_output_exists`. Choose a new output path to keep both reports.
+
+## Checking diagnostic behavior
+
+On a fresh project, `doctor` leaves `.flows` absent. The [integration test](test/doctor_cli.py) runs the compiled CLI with fresh, initialized and damaged databases, checks their contents after inspection and confirms no flow ran. SQLite may create sidecar files as described above.
+
+After `zig build`, run the test with the path to your SQLite library. On macOS use `python3 test/doctor_cli.py zig-out/bin/smithers-zig /usr/lib/libsqlite3.dylib`.
+
+Update this guide when a linked test changes. [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)

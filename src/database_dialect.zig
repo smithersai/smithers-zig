@@ -53,11 +53,15 @@ pub const Trigger = struct {
     table: []const u8,
     timing: Timing,
     event: Event,
+    /// An SQL expression that may end with a line comment.
     condition: ?TrustedSql = null,
     action: Action,
 };
 
 /// Installs an ordinary row trigger in the caller's migration transaction.
+/// Trigger names must be unique across tables in the same schema. Drop the
+/// old trigger before reusing a name. PostgreSQL returns error.Schema if any
+/// trigger still uses the generated function in the current schema.
 /// PostgreSQL's condition runs inside its function, so it can query tables.
 pub fn trigger(tx: *db.Transaction, definition: Trigger) Error!void {
     const dialect = tx.writer.client.dialect;
@@ -78,7 +82,7 @@ pub fn trigger(tx: *db.Transaction, definition: Trigger) Error!void {
             executeFunction(&statement.writer, definition.name) catch return error.OutOfMemory;
         },
     }
-    if (dialect == .postgres) _ = try tx.execute(function.writer.buffered(), &.{}, null);
+    if (dialect == .postgres) try executeBlock(tx, function.writer.buffered());
     _ = try tx.execute(statement.writer.buffered(), &.{}, null);
 }
 
@@ -211,7 +215,7 @@ fn emitModes(out: *Writer, triggers: []const DeferredTrigger, modes: []const Con
 fn emitSqlite(out: *Writer, definition: Trigger) Writer.Error!void {
     try triggerHead(out, definition);
     if (definition.condition) |condition| try out.print(" WHEN {s}", .{condition.get(.sqlite)});
-    try out.writeAll(" BEGIN\n");
+    try out.writeAll("\nBEGIN\n");
     switch (definition.action) {
         .body => |body| try out.writeAll(body.get(.sqlite)),
         .reject => |message| {
@@ -226,7 +230,7 @@ fn emitSqlite(out: *Writer, definition: Trigger) Writer.Error!void {
 
 fn emitFunctionBody(out: *Writer, definition: Trigger) Writer.Error!void {
     try out.writeAll("BEGIN\n");
-    if (definition.condition) |condition| try out.print("IF {s} THEN\n", .{condition.get(.postgres)});
+    if (definition.condition) |condition| try out.print("IF {s}\nTHEN\n", .{condition.get(.postgres)});
     switch (definition.action) {
         .body => |body| try out.writeAll(body.get(.postgres)),
         .reject => |message| {
@@ -242,10 +246,28 @@ fn emitFunctionBody(out: *Writer, definition: Trigger) Writer.Error!void {
 }
 
 fn emitFunction(out: *Writer, name: []const u8, body: []const u8) Writer.Error!void {
+    // Functions are schema-wide even though PostgreSQL trigger names are
+    // table-local. Reuse the function left by dropTrigger only when detached.
+    try out.writeAll("DECLARE fn_name text := ");
+    try literal(out, name, .postgres);
+    try out.writeAll(
+        \\ || '_fn';
+        \\BEGIN
+        \\  IF EXISTS (
+        \\    SELECT 1 FROM pg_catalog.pg_trigger t
+        \\      JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+        \\      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        \\    WHERE n.nspname = pg_catalog.current_schema() AND p.proname = fn_name
+        \\  ) THEN
+        \\    RAISE EXCEPTION 'trigger function % is already in use', fn_name USING ERRCODE = '42710';
+        \\  END IF;
+        \\
+    );
     try out.writeAll("CREATE OR REPLACE FUNCTION ");
     try quoteName(out, name, "_fn");
     try out.writeAll("() RETURNS trigger LANGUAGE plpgsql AS ");
     try literal(out, body, .postgres);
+    try out.writeAll(";\nEND");
 }
 
 fn executeFunction(out: *Writer, name: []const u8) Writer.Error!void {
@@ -363,6 +385,24 @@ test "trigger options reject ambiguous event shapes before executing SQL" {
     definition.timing = .before;
     definition.condition = TrustedSql.both("\x00");
     try expectError(error.InvalidStatement, validate(definition, .postgres));
+}
+
+test "a condition ending in a line comment preserves the next keyword" {
+    const definition: Trigger = .{
+        .table = "sample",
+        .name = "sample_ignore",
+        .timing = .before,
+        .event = .insert,
+        .condition = .both("NEW.value = 999 -- reserved"),
+        .action = .ignore,
+    };
+    var buffer: [256]u8 = undefined;
+    var out: Writer = .fixed(&buffer);
+    try emitSqlite(&out, definition);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "-- reserved\nBEGIN") != null);
+    out = .fixed(&buffer);
+    try emitFunctionBody(&out, definition);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "-- reserved\nTHEN") != null);
 }
 
 test "trigger quote syntax preserves identifier boundaries and rejection text" {

@@ -8,6 +8,16 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const benchmark = b.addExecutable(.{
+        .name = "bench-canonical",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench-canonical.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    benchmark.root_module.addImport("smithers", library);
+    b.step("bench", "Benchmark canonical JSON parsing and serialization").dependOn(&b.addRunArtifact(benchmark).step);
     const tests = b.addTest(.{ .root_module = library });
     const run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run Smithers tests");
@@ -19,10 +29,19 @@ pub fn build(b: *std.Build) void {
     });
     const inventory_run = b.addRunArtifact(inventory);
     inventory_run.addDirectoryArg(b.path("src"));
-    b.step("test-inventory", "Check that inline tests register in the compiled suite").dependOn(&inventory_run.step);
+    const inventory_step = b.step("test-inventory", "Check that inline tests register in the compiled suite");
+    inventory_step.dependOn(&inventory_run.step);
+    // A misdirected inventory must not pass merely because the binary contains tests.
+    const empty = b.addWriteFiles();
+    _ = empty.add("source.zig", "const marker = true;\n");
+    const reject_empty = b.addRunArtifact(inventory);
+    reject_empty.addDirectoryArg(empty.getDirectory());
+    reject_empty.expectExitCode(1);
+    reject_empty.expectStdErrMatch("EmptyUnitInventory");
+    inventory_step.dependOn(&reject_empty.step);
     addLeanVerification(b, target, optimize, library);
     const z3 = b.option([]const u8, "z3", "Z3 for checking SMT-LIB proofs") orelse "z3";
-    const verify_smt = b.step("verify-smt", "Check bounded host, journal and PostgreSQL transitions in Z3");
+    const verify_smt = b.step("verify-smt", "Check graph, host, journal and PostgreSQL transitions in Z3");
     const transitions = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
     transitions.addFileArg(b.path("verify/smt/bounded_transitions.smt2"));
     transitions.expectStdOutEqual("code-mode ordinal\nunsat\njournal reservation floors\nunsat\npostgres lease generation\nunsat\n");
@@ -31,6 +50,10 @@ pub fn build(b: *std.Build) void {
     capacity.addFileArg(b.path("verify/smt/lossy_capacity.smt2"));
     capacity.expectStdOutEqual("unsat\n");
     verify_smt.dependOn(&capacity.step);
+    const captions = b.addSystemCommand(&.{ z3, "-T:30", "-smt2" });
+    captions.addFileArg(b.path("verify/smt/graph_labels.smt2"));
+    captions.expectStdOutEqual("unsat\nsat\nsat\nunsat\n");
+    verify_smt.dependOn(&captions.step);
     const ffi_checks = addFfiTests(b, target, optimize);
     test_step.dependOn(ffi_checks.run);
     const sqlite_library = b.option([]const u8, "sqlite-library", "Absolute path to a trusted SQLite library for integration tests");
@@ -136,6 +159,25 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(cli);
     addNpmPackage(b, cli, target);
+    const run_logs_tests = b.addTest(.{
+        .name = "run-logs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/run_logs.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = cli.root_module.link_libc,
+            .imports = &.{
+                .{ .name = "smithers", .module = library },
+                .{ .name = "run_logs", .module = b.createModule(.{
+                    .root_source_file = b.path("src/cli/run_logs.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "smithers", .module = library }},
+                }) },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(run_logs_tests).step);
     if (sqlite_library) |path| {
         const test_cli = b.step("test-cli", "Run the installed CLI against disposable databases and loopback services");
         const executable: std.Build.LazyPath = .{ .relative = .{
@@ -149,11 +191,23 @@ pub fn build(b: *std.Build) void {
             "test/evaluation_cli.py",
             "test/flow_list_cli.py",
             "test/project_gc_cli.py",
+            "test/remote_flow_list_cli.py",
             "test/run_logs_cli.py",
             "test/serve_action_fact_watch_cli.py",
             "test/serve_cache_cli.py",
+            "test/target_cli.py",
         };
         for (scripts) |script| addCliTest(b, test_cli, executable, path, script, &.{});
+        if (b.option([]const u8, "smithers-packages", "Absolute path to a node_modules directory with @smthrs/build-cli and @smthrs/artifacts")) |packages| {
+            const command = b.addSystemCommand(&.{"node"});
+            command.addFileArg(b.path("test/serve_cache_client.mjs"));
+            command.addFileArg2(executable, .{ .make_absolute = true });
+            command.addArgs(&.{ path, packages });
+            _ = command.addOutputDirectoryArg2("serve-cache-client", .{});
+            command.has_side_effects = true;
+            command.step.dependOn(b.getInstallStep());
+            b.step("test-cache-client", "Run the published Smithers cache clients against serve-cache").dependOn(&command.step);
+        }
         if (sandbox_zig != null and bubblewrap != null) {
             const test_cli_sandbox = b.step("test-cli-sandbox", "Run installed eval and gateway workflows through Zig Code Mode");
             const sandbox = [_][]const u8{ sandbox_zig.?, bubblewrap.? };
@@ -194,6 +248,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "smithers-testing-assertions-fuzz", .file = "test/fuzz/testing_assertions.zig" },
         .{ .name = "smithers-canonical-fuzz", .file = "test/fuzz/canonical.zig" },
         .{ .name = "smithers-projections-fuzz", .file = "test/fuzz/projections.zig" },
+        .{ .name = "smithers-idna-fuzz", .file = "test/fuzz/idna.zig" },
     };
     for (suites) |suite| {
         const fuzz = b.addTest(.{

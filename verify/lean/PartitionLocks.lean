@@ -60,6 +60,48 @@ def step (state : State) (operation : Nat) : State :=
     let scope := if operation == 3 then 0 else operation - 2
     if covers state.locks scope then state else { state with locks := ⟨scope, state.height⟩ :: state.locks }
 
+def Bounded (state : State) : Prop :=
+  ∀ lock ∈ state.locks, lock.depth ≤ state.height
+
+theorem step_preserves_bound (state : State) (operation : Nat) (held : Bounded state) :
+    Bounded (step state operation) := by
+  unfold step
+  split
+  · exact fun lock member => Nat.le_succ_of_le (held lock member)
+  · split
+    · intro lock member
+      obtain ⟨source, present, rfl⟩ := List.mem_map.mp member
+      have := held source present
+      dsimp only
+      split
+      · exact Nat.le_refl _
+      · simp_all
+        omega
+    · exact held
+  · split
+    · intro lock member
+      have := of_decide_eq_true (List.mem_filter.mp member).2
+      dsimp only
+      omega
+    · exact held
+  · dsimp only
+    generalize (if operation == 3 then 0 else operation - 2) = scope
+    split
+    · exact held
+    · intro lock member
+      rcases List.mem_cons.mp member with rfl | present
+      · exact Nat.le_refl _
+      · exact held lock present
+
+/-- No operation sequence leaves a lock owned by a savepoint that has already closed. -/
+theorem reachable_locks_have_open_owner (root : Nat) (operations : List Nat) :
+    Bounded (operations.foldl step ⟨0, [⟨root, 0⟩]⟩) := by
+  suffices preserved : ∀ state, Bounded state → Bounded (operations.foldl step state) from
+    preserved _ (by simp [Bounded])
+  induction operations with
+  | nil => exact fun _ held => held
+  | cons operation _ ih => exact fun state held => ih _ (step_preserves_bound state operation held)
+
 def accessMask (state : State) : Nat :=
   ([0, 1, 2, 3].filter (covers state.locks)).foldl (fun bits scope => bits + 2 ^ scope) 0
 
@@ -75,6 +117,8 @@ elab "#audit_partitions" : command => do
     , ``SmithersPartitionLocks.rollback_releases_scope
     , ``SmithersPartitionLocks.released_lock_survives_its_savepoint
     , ``SmithersPartitionLocks.schema_covers_every_partition
+    , ``SmithersPartitionLocks.step_preserves_bound
+    , ``SmithersPartitionLocks.reachable_locks_have_open_owner
     ]
   for anchor in anchors do
     unless (env.find? anchor).any (fun info => match info with
