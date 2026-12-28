@@ -179,7 +179,8 @@ def exercise(binary, library):
                 waits(process)
                 put_event(db, RUN, 4, "fixture.unlocked", {})
             assert line(process)["kind"] == "fixture.unlocked"
-            assert process.wait(timeout=TIMEOUT) == 0
+            # A read that hit the lock and was retried leaves a warning.
+            assert process.communicate(timeout=TIMEOUT)[1] == b"" and process.returncode == 0
 
         # A followed read that stops at its limit names the cursor too.
         with follow("--limit", "1") as process:
