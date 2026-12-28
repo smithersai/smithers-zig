@@ -398,7 +398,11 @@ test "Trellis shares one leaf limit across branches and returns plan-ordered arr
             return .{ .success = .{ .string = leaf.goal } };
         }
     };
-    const runtime: common.Runtime = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    // The default pool allows CPU count minus one async workers. This
+    // fixture waits for two leaves to overlap, even on a single-core host.
+    var pool = Io.Threaded.init(std.testing.allocator, .{ .async_limit = .limited(2) });
+    defer pool.deinit();
+    const runtime: common.Runtime = .{ .allocator = std.testing.allocator, .io = pool.io() };
     var parsed = try std.json.parseFromSlice(Json, runtime.allocator,
         \\{"parallel":[{"sequence":[{"agent":{"goal":"one"}},{"agent":{"goal":"two"}}]},{"agent":{"goal":"three"}},{"agent":{"goal":"four"}}]}
     , .{});

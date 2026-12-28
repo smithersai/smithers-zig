@@ -1,6 +1,7 @@
 //! The closed error vocabulary shared by Smithers integration adapters.
 //! Zig distinguishes native type identity, wire shape, and exact tag routing.
 const std = @import("std");
+const object_order = @import("bounded_json/object_order.zig");
 const encoding = @import("errors/encoding.zig");
 
 pub const ERROR_REFERENCE_URL =
@@ -85,9 +86,10 @@ pub const SmithersError = struct {
             }
             copied = snapshot;
         }
+        const tag = try arena.dupe(u8, options.tag);
         return .{
             .arena = arena_state,
-            .tag = try arena.dupe(u8, options.tag),
+            .tag = tag,
             .code = code,
             .message = decorated,
             .summary = summary,
@@ -144,6 +146,10 @@ pub const SmithersError = struct {
     }
 };
 
+fn fieldBefore(_: void, a: []const u8, b: []const u8) bool {
+    return object_order.propertyIndex(a) < object_order.propertyIndex(b);
+}
+
 pub fn ErrorWithFields(comptime Fields: type) type {
     const info = @typeInfo(Fields);
     if (info != .@"struct" or info.@"struct".is_tuple) @compileError("Smithers error adapter fields must be a named struct");
@@ -153,14 +159,26 @@ pub fn ErrorWithFields(comptime Fields: type) type {
             if (std.mem.eql(u8, field, reserved)) @compileError("reserved Smithers error field: " ++ field);
         }
     }
+    // The base fields are all non-index keys. A stable sort keeps them together
+    // at the position of their first key, ahead of other non-index fields.
+    const ordered_names = blk: {
+        var ordered: [names.len + 1][]const u8 = undefined;
+        ordered[0] = "code";
+        for (names, 1..) |name, i| ordered[i] = name;
+        std.mem.sort([]const u8, &ordered, {}, fieldBefore);
+        break :blk ordered;
+    };
     return struct {
         failure: *const SmithersError,
         fields: Fields,
 
         pub fn jsonStringify(value: @This(), writer: *std.json.Stringify) std.Io.Writer.Error!void {
             try writer.beginObject();
-            try value.failure.writeFields(writer);
-            inline for (names) |name| {
+            inline for (ordered_names) |name| {
+                if (comptime std.mem.eql(u8, name, "code")) {
+                    try value.failure.writeFields(writer);
+                    continue;
+                }
                 try writer.objectField(name);
                 const field = @field(value.fields, name);
                 if (@TypeOf(field) == std.json.Value)

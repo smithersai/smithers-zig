@@ -78,11 +78,21 @@ fn decodedHeader(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
 
 pub const Transport = struct {
     context: *anyopaque,
-    /// Send one cancelable POST before its deadline, with redirects disabled and no response-body read.
+    /// Send one cancelable POST before its deadline, with redirects disabled.
     post: *const fn (*anyopaque, std.Io, Request) SendError!Answer,
 
     pub const SendError = error{ Canceled, TimedOut, Temporary, Failed };
-    pub const Answer = struct { status: u16, retry_after_ms: ?u32 = null };
+    /// Only the count and its unit leave the transport. Never retain collector text.
+    pub const Collector = union(enum) {
+        none,
+        unreadable,
+        rejected: struct { signal: Signal, count: u64 },
+    };
+    pub const Answer = struct {
+        status: u16,
+        retry_after_ms: ?u32 = null,
+        collector: Collector = .none,
+    };
     pub const Request = struct { url: []const u8, headers: []const Header, body: []const u8, timeout: std.Io.Timeout };
 };
 
@@ -138,10 +148,46 @@ pub const Exporter = struct {
     next_warning_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
 
     pub const Receipt = struct {
+        /// Records in HTTP 2xx requests, including partial successes.
         records_sent: usize = 0,
         records_dropped: usize = 0,
         successful_requests: usize = 0,
         transport_failure: bool = false,
+        rejected_spans: u64 = 0,
+        rejected_log_records: u64 = 0,
+        rejected_data_points: u64 = 0,
+        unreadable_responses: u64 = 0,
+
+        fn observe(receipt: *Receipt, registry: *metrics.Registry, signal: Signal, collector: Transport.Collector) void {
+            if (collector == .none) return;
+            if (collector == .unreadable or collector.rejected.signal != signal) {
+                receipt.unreadable_responses +|= 1;
+                _ = registry.add(.observability_otlp_unreadable_responses, 1);
+                return;
+            }
+            const count = collector.rejected.count;
+            switch (signal) {
+                .traces => {
+                    receipt.rejected_spans +|= count;
+                    _ = registry.add(.observability_otlp_rejected_spans, count);
+                },
+                .logs => {
+                    receipt.rejected_log_records +|= count;
+                    _ = registry.add(.observability_otlp_rejected_log_records, count);
+                },
+                .metrics => {
+                    receipt.rejected_data_points +|= count;
+                    _ = registry.add(.observability_otlp_rejected_data_points, count);
+                },
+            }
+        }
+
+        /// Account at the point of discard, never when aggregating receipts.
+        pub fn drop(receipt: *Receipt, registry: *metrics.Registry, count: usize) void {
+            if (count == 0) return;
+            receipt.records_dropped +|= count;
+            _ = registry.add(.observability_otlp_records_dropped, count);
+        }
     };
 
     /// An admitted, detached record owned by the exporter's allocator.
@@ -263,9 +309,12 @@ pub const Exporter = struct {
 
     fn exportBatch(exporter: *Exporter, io: std.Io, signal: Signal, records: anytype, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
         if (records.len == 0) return;
+        // A failed split also loses its unsent tail. Settle the entire input once,
+        // including privacy rejections, without counting retries or the sent prefix.
+        const sent_before = report.records_sent;
+        defer report.drop(exporter.registry, records.len - (report.records_sent - sent_before));
         if (!exporter.tryPermit()) {
             exporter.loss(io, .saturated, 0, null);
-            report.records_dropped = records.len;
             return;
         }
         defer _ = exporter.in_flight.fetchSub(1, .monotonic);
@@ -274,18 +323,11 @@ pub const Exporter = struct {
         var batch = try Batch.init(exporter, signal);
         defer batch.deinit(exporter.allocator);
         for (records) |item| {
-            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse {
-                report.records_dropped += 1;
-                continue;
-            };
+            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse continue;
             defer if (@TypeOf(item) != Captured) exporter.allocator.free(captured.bytes);
-            if (try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) continue;
-            report.records_dropped = records.len - report.records_sent;
-            return;
+            if (!try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) return;
         }
-        if (!try exporter.flush(io, target, &batch, report, deadline)) {
-            report.records_dropped = records.len - report.records_sent;
-        }
+        _ = try exporter.flush(io, target, &batch, report, deadline);
     }
 
     fn enqueue(
@@ -300,7 +342,6 @@ pub const Exporter = struct {
         const available = exporter.options.max_bytes -| (batch.prefix.len + suffix.len);
         if (encoded.len > available) {
             exporter.loss(io, .oversized, encoded.len, null);
-            report.records_dropped += 1;
             return true;
         }
         const total = batch.bytes.items.len +| encoded.len +| suffix.len +| @intFromBool(batch.records != 0);
@@ -324,7 +365,7 @@ pub const Exporter = struct {
         if (batch.records == 0) return true;
         try batch.bytes.appendSlice(exporter.allocator, suffix);
         switch (try exporter.deliver(io, target, batch.bytes.items, deadline)) {
-            .delivered => {},
+            .delivered => |collector| report.observe(exporter.registry, batch.signal, collector),
             .stalled => return false,
             .failed => {
                 report.transport_failure = true;
@@ -338,7 +379,7 @@ pub const Exporter = struct {
         return true;
     }
 
-    const Delivery = enum { delivered, stalled, failed };
+    const Delivery = union(enum) { delivered: Transport.Collector, stalled, failed };
 
     fn deliver(exporter: *Exporter, io: std.Io, target: []const u8, bytes: []const u8, deadline: ?std.Io.Clock.Timestamp) std.Io.Cancelable!Delivery {
         for (0..attempts) |attempt| {
@@ -374,7 +415,9 @@ pub const Exporter = struct {
                     return .failed;
                 },
             };
-            if (response.status >= 200 and response.status < 300) return .delivered;
+            if (response.status >= 200 and response.status < 300) {
+                return .{ .delivered = if (response.status == 200) response.collector else .none };
+            }
             if (transient(response.status) and attempt + 1 < attempts) {
                 if (!try exporter.retryDelay(io, bytes, backoff(attempt, response.retry_after_ms), deadline)) return .stalled;
                 continue;
@@ -442,6 +485,7 @@ const suffix = "]}]}]}";
 const envelope = "{{\"{s}\":[{{\"resource\":{s},\"{s}\":[{{\"scope\":{s},\"{s}\":[";
 
 const Batch = struct {
+    signal: Signal,
     prefix: []u8,
     bytes: std.ArrayList(u8) = .empty,
     records: usize = 0,
@@ -449,7 +493,7 @@ const Batch = struct {
     fn init(exporter: *Exporter, signal: Signal) Allocator.Error!Batch {
         const prefix = try std.fmt.allocPrint(exporter.allocator, envelope, exporter.envelopeArgs(signal));
         errdefer exporter.allocator.free(prefix);
-        var batch: Batch = .{ .prefix = prefix };
+        var batch: Batch = .{ .signal = signal, .prefix = prefix };
         try batch.bytes.appendSlice(exporter.allocator, prefix);
         return batch;
     }

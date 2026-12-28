@@ -220,6 +220,7 @@ pub fn otlpRetry(comptime observation: type, comptime journal: type) !void {
     const Harness = struct {
         calls: usize = 0,
         sleeps: usize = 0,
+        second_status: u16 = 503,
 
         fn post(
             context: *anyopaque,
@@ -239,7 +240,7 @@ pub fn otlpRetry(comptime observation: type, comptime journal: type) !void {
                 std.mem.find(u8, request.body, "[REDACTED]") == null) return error.Failed;
             const expected_id: []const u8 = if (harness.calls == 0) "first-id" else "second-id";
             if (std.mem.find(u8, request.body, expected_id) == null) return error.Failed;
-            return .{ .status = if (harness.calls == 1) 503 else 200 };
+            return .{ .status = if (harness.calls == 1) harness.second_status else 200 };
         }
 
         fn now(_: ?*anyopaque, _: std.Io) i64 {
@@ -259,6 +260,7 @@ pub fn otlpRetry(comptime observation: type, comptime journal: type) !void {
     var exporter = try otlp.Exporter.init(allocator, .{
         .base_url = "https://collector.test/otel/",
         .max_records = 1,
+        .max_bytes = 1024,
     }, configured, observation.exporterPrivacy(&redactor), .{ .context = &harness, .post = Harness.post }, .{
         .context = &harness,
         .now_fn = Harness.now,
@@ -275,4 +277,26 @@ pub fn otlpRetry(comptime observation: type, comptime journal: type) !void {
     try std.testing.expectEqual(@as(usize, 0), result.records_dropped);
     try std.testing.expectEqual(@as(usize, 3), harness.calls);
     try std.testing.expectEqual(@as(usize, 1), harness.sleeps);
+    try std.testing.expectEqual(@as(u64, 0), registry.count(.observability_otlp_records_dropped));
+
+    // Discard one oversized record, send the first split, then lose the refused split and its tail.
+    harness = .{ .second_status = 403 };
+    const pair = input.value.array.items;
+    const oversized: [1200]u8 = @splat('x');
+    const mixed = [_]Json{ .{ .string = &oversized }, pair[0], pair[1], pair[1], pair[1] };
+    const refused = try exporter.exportRecords(std.testing.io, .logs, &mixed);
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
+    try std.testing.expectEqual(@as(usize, 1), refused.records_sent);
+    try std.testing.expectEqual(@as(usize, 4), refused.records_dropped);
+    try std.testing.expectEqual(@as(u64, 4), registry.count(.observability_otlp_records_dropped));
+    try std.testing.expectEqual(@as(u64, 2), registry.count(.observability_otlp_dropped));
+
+    // Model all four permits held. No request is attempted for the saturated batch.
+    exporter.in_flight.store(4, .monotonic);
+    const saturated = try exporter.exportRecords(std.testing.io, .logs, pair);
+    exporter.in_flight.store(0, .monotonic);
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
+    try std.testing.expectEqual(@as(usize, 2), saturated.records_dropped);
+    try std.testing.expectEqual(@as(u64, 6), registry.count(.observability_otlp_records_dropped));
+    try std.testing.expectEqual(@as(u64, 3), registry.count(.observability_otlp_dropped));
 }

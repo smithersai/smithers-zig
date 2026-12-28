@@ -57,22 +57,34 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const rows = try scratch.alloc(Row, selected.len);
+    const mermaid = format == .mermaid or format == .json_mermaid;
     const roots = try scratch.alloc([]const u8, selected.len);
-    var edges: std.ArrayList(Edge) = .empty;
-
-    for (selected, rows, roots) |target, *row, *root| {
-        row.* = try projection(scratch, target);
+    // Reserve the first positions for selected targets. Additional diagram
+    // nodes have captions but are neither roots nor new sources of edges.
+    var nodes: std.ArrayList(Row) = .empty;
+    try nodes.ensureTotalCapacity(scratch, selected.len);
+    var declared = try std.DynamicBitSetUnmanaged.initEmpty(scratch, if (mermaid) index.rows.len else 0);
+    for (selected, roots) |target, *root| {
+        nodes.appendAssumeCapacity(try projection(scratch, target));
         root.* = target.label;
-        if (command == .index) continue;
+        if (mermaid) declared.set(target.id);
+    }
+
+    var edges: std.ArrayList(Edge) = .empty;
+    if (command == .graph) for (selected) |target| {
         const dependencies = try index.edgesFor(allocator, target, null);
         defer allocator.free(dependencies);
         if (dependencies.len > 200_000 - edges.items.len) return error.ResourceLimit;
         for (dependencies) |dependency| {
             if (dependency.kind == .key_only) continue;
+            if (mermaid and !declared.isSet(dependency.target.id)) {
+                try nodes.append(scratch, try projection(scratch, dependency.target));
+                declared.set(dependency.target.id);
+            }
             try edges.append(scratch, .{ .from = target.label, .to = dependency.target.label, .kind = @tagName(dependency.kind) });
         }
-    }
+    };
+    const rows = nodes.items[0..selected.len];
     if (command == .index) {
         if (format == .mermaid or format == .json_mermaid) return error.InvalidFormat;
         if (format == .json) {
@@ -87,14 +99,13 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
         return;
     }
 
-    const mermaid = format == .mermaid or format == .json_mermaid;
     if (format == .text or format == .mermaid) {
-        try render(output, rows, edges.items, mermaid);
+        try render(output, nodes.items, edges.items, mermaid);
         return output.writeByte('\n');
     }
     var graph: Writer.Allocating = .init(scratch);
     defer graph.deinit();
-    try render(&graph.writer, rows, edges.items, mermaid);
+    try render(&graph.writer, nodes.items, edges.items, mermaid);
     try std.json.Stringify.value(.{
         .pattern = pattern,
         .format = if (mermaid) "mermaid" else "text",
@@ -216,4 +227,76 @@ test "target graph projects ordered data and gate edges without executing declar
     try std.testing.expectEqual(@as(usize, 2), value.get("edges").?.array.items.len);
     try std.testing.expectEqualStrings("//app:lint", value.get("edges").?.array.items[0].object.get("to").?.string);
     try std.testing.expectEqualStrings("ZigTest", value.get("targets").?.array.items[0].object.get("target").?.string);
+}
+
+// Include shared, hidden, refused and transitive dependencies in one fixture.
+// The selected package deliberately differs from the dependency package.
+const diagram_fixture =
+    \\{"current_package":"app","packages":[
+    \\  {"path":"app","targets":[
+    \\    {"name":"a","dependencies":[{"pattern":"//lib:build"},{"pattern":":b","kind":"gates"},
+    \\      {"pattern":"//lib:api","kind":"services"},{"pattern":"//lib:hidden","kind":"key_only"}]},
+    \\    {"name":"b","dependencies":[{"pattern":"//lib:build"},{"pattern":"//lib:build","kind":"gates"}]}]},
+    \\  {"path":"lib","targets":[
+    \\    {"name":"build","rule":"Build <X> & \"Y\"","dependencies":[{"pattern":":transitive"}]},
+    \\    {"name":"api","refused":true},{"name":"hidden"},{"name":"transitive"}]}]}
+;
+
+fn checkDiagram(pattern: []const u8, fragment: []const u8, expected: usize) !void {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(std.testing.allocator, &out.writer, diagram_fixture, .graph, pattern, .mermaid);
+    try std.testing.expectEqual(expected, std.mem.count(u8, out.written(), fragment));
+}
+
+test "mermaid captions the other endpoint of a relative gate" {
+    try checkDiagram(":a", "[\"//app:b\\nb\"]", 1);
+}
+
+test "mermaid escapes external rule captions" {
+    try checkDiagram(":a", "Build &lt;X&gt; &amp; &quot;Y&quot;", 1);
+}
+
+test "mermaid displays refusal on a direct service" {
+    try checkDiagram(":a", "//lib:api\\napi\\nrefused: Target refused by its declaration", 1);
+}
+
+test "mermaid declares shared dependencies only once" {
+    try checkDiagram("//app:*", "[\"//lib:build\\n", 1);
+}
+
+test "mermaid includes each kind of edge to the same destination" {
+    try checkDiagram(":b", " -->|", 2);
+    try checkDiagram(":b", "[\"//lib:build\\n", 1);
+}
+
+test "mermaid skips a key-only dependency" {
+    try checkDiagram(":a", "//lib:hidden", 0);
+}
+
+test "mermaid does not expand an unselected dependency" {
+    try checkDiagram(":a", "//lib:transitive", 0);
+    try checkDiagram(":a", " -->|", 3);
+}
+
+test "mermaid declares a later selected root only once" {
+    try checkDiagram("//app:*", "[\"//app:b\\n", 1);
+}
+
+test "mermaid leaves a fully selected graph free of duplicate declarations" {
+    try checkDiagram("//...", "[\"", 6);
+}
+
+test "mermaid retains root-only metadata in the JSON envelope" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try write(allocator, &out.writer, diagram_fixture, .graph, ":a", .json_mermaid);
+    const parsed = try json.parse(allocator, out.written(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 1), obj.get("roots").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), obj.get("targets").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 3), obj.get("edges").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, obj.get("graph").?.string, "[\""));
 }

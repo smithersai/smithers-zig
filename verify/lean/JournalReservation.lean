@@ -66,6 +66,12 @@ theorem automatic_retry_does_not_reuse_coordinates (ceiling : Nat) (cached durab
 def observe (floors : Floors) (sequence : Nat) : Floors :=
   { floors with seq := max floors.seq (sequence + 1) }
 
+theorem observations_compose (floors : Floors) (first second : Nat) :
+    observe (observe floors first) second = observe floors (max first second) := by
+  simp only [observe]
+  congr 1
+  omega
+
 theorem reservation_after_observation (ceiling sequence : Nat) (cached durable : Floors)
     (supplied : Option Nat) (allocation : Allocation)
     (h : allocate ceiling (observe cached sequence) durable supplied = some allocation) :
@@ -73,6 +79,29 @@ theorem reservation_after_observation (ceiling sequence : Nat) (cached durable :
   have bound := (admitted_advances_floors ceiling (observe cached sequence) durable supplied allocation h).1
   simp only [observe] at bound
   omega
+
+/-- A successful reservation clears all observed sequences, even when they
+    arrive out of order or more than once. -/
+theorem reservation_after_trace (ceiling : Nat) (cached durable : Floors)
+    (supplied : Option Nat) (allocation : Allocation) (trace : List Nat)
+    (h : allocate ceiling (trace.foldl observe cached) durable supplied = some allocation) :
+    ∀ sequence ∈ trace, sequence < allocation.reserved.seq := by
+  have bound := (admitted_advances_floors ceiling _ durable supplied allocation h).1
+  clear h
+  induction trace generalizing cached with
+  | nil => simp
+  | cons n tail ih =>
+    rw [List.foldl_cons] at bound
+    intro sequence member
+    rcases List.mem_cons.mp member with rfl | later
+    · have monotone (xs : List Nat) (f : Floors) : f.seq ≤ (xs.foldl observe f).seq := by
+        induction xs generalizing f with
+        | nil => exact Nat.le_refl _
+        | cons m rest step =>
+          exact Nat.le_trans (Nat.le_max_left f.seq (m + 1)) (step (observe f m))
+      exact Nat.lt_of_lt_of_le (Nat.lt_succ_self _)
+        (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_trans (monotone tail (observe cached _)) bound))
+    · exact ih _ bound sequence later
 
 theorem observed_ceiling_exhausts_run (ceiling : Nat) (cached durable : Floors) (supplied : Option Nat) :
     allocate ceiling (observe cached ceiling) durable supplied = none := by
@@ -92,6 +121,8 @@ elab "#audit_reservation" : command => do
     , ``SmithersReservation.automatic_producer_respects_durable_floor
     , ``SmithersReservation.refused_when_sequence_exhausted
     , ``SmithersReservation.automatic_retry_does_not_reuse_coordinates
+    , ``SmithersReservation.observations_compose
+    , ``SmithersReservation.reservation_after_trace
     , ``SmithersReservation.reservation_after_observation
     , ``SmithersReservation.observed_ceiling_exhausts_run
     ]

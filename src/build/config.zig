@@ -9,6 +9,8 @@ const Error = model.PackageManagerError;
 pub const Toml = struct {
     context: ?*anyopaque,
     /// Decodes TOML as inert JSON-shaped data without invoking workspace code.
+    /// The adapter must enforce the supplied nesting limit across the document.
+    /// Arrays and inline tables consume depth. Their scalar values do not.
     parse: *const fn (?*anyopaque, Allocator, std.Io, []const u8, usize) Error!Json,
 };
 
@@ -138,6 +140,8 @@ pub fn isSpace(point: u21) bool {
     };
 }
 
+const max_bunfig_depth = 32;
+
 const install_settings = [_][]const u8{
     "auto",                      "ca",          "cache",    "cafile",       "concurrentScripts", "dev",                   "dryRun",             "exact",    "frozenLockfile",   "globalBinDir",
     "globalDir",                 "globalStore", "hoist",    "hoistPattern", "ignoreScripts",     "linkWorkspacePackages", "linker",             "lockfile", "logLevel",         "minimumReleaseAge",
@@ -150,7 +154,7 @@ pub fn bunfig(allocator: Allocator, io: std.Io, parser: ?Toml, source: []const u
     const adapter = parser orelse return error.Unsupported;
     var memory: std.heap.ArenaAllocator = .init(allocator);
     defer memory.deinit();
-    const value = adapter.parse(adapter.context, memory.allocator(), io, source, 32) catch |err| switch (err) {
+    const value = adapter.parse(adapter.context, memory.allocator(), io, source, max_bunfig_depth) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |other| return other,
         else => return error.UnsafeConfiguration,
     };
@@ -179,7 +183,8 @@ pub fn bunfig(allocator: Allocator, io: std.Io, parser: ?Toml, source: []const u
 }
 
 fn unsafeValue(value: Json, depth: usize) bool {
-    if (depth > 32) return true;
+    // A scalar inside the last permitted container still needs validation.
+    if (depth > max_bunfig_depth and (value == .array or value == .object)) return true;
     switch (value) {
         .string => |text| return !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, '$') != null or hasUserInfo(text),
         .object => |object| {

@@ -139,3 +139,31 @@ test "Smithers native metadata serialization writes shared references and report
     defer out.deinit();
     try testing.expectError(error.WriteFailed, std.json.Stringify.value(failure, .{}, &out.writer));
 }
+
+test "Smithers frees the tag when an empty summary needs no arena storage" {
+    var failure = try errors.SmithersError.make(testing.allocator, .INVALID_INPUT, "", null, .{});
+    defer failure.deinit();
+    try testing.expectEqualStrings(errors.smithers_error_tag, failure.tag);
+}
+
+test "Smithers adapter array indices precede base fields in JavaScript property order" {
+    const allocator = testing.allocator;
+    var failure = try errors.SmithersError.make(allocator, .INTEGRATION_ERROR, "poll failed", null, .{});
+    defer failure.deinit();
+    const bytes = try std.json.Stringify.valueAlloc(allocator, failure.withFields(.{
+        .reason = "transport",
+        .@"10" = "ten",
+        .@"01" = "leading zero",
+        .@"4294967295" = "not an index",
+        .@"2" = std.json.Value{ .integer = 2 },
+        .@"4294967294" = "last index",
+        .@"0" = "zero",
+    }), .{});
+    defer allocator.free(bytes);
+    try testing.expectEqualStrings(
+        "{\"0\":\"zero\",\"2\":2,\"10\":\"ten\",\"4294967294\":\"last index\"," ++
+            "\"code\":\"INTEGRATION_ERROR\",\"summary\":\"poll failed\",\"docsUrl\":\"" ++ reference ++
+            "\",\"_tag\":\"SmithersError\",\"reason\":\"transport\",\"01\":\"leading zero\",\"4294967295\":\"not an index\"}",
+        bytes,
+    );
+}
