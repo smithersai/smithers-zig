@@ -69,7 +69,9 @@ def exercise(binary, library):
         def line(process):
             ready, _, _ = select.select([process.stdout], [], [], TIMEOUT)
             assert ready, "The follower did not deliver an event"
-            return json.loads(process.stdout.readline())
+            text = process.stdout.readline()
+            assert text, ("The follower ended early", process.communicate(timeout=TIMEOUT)[1])
+            return json.loads(text)
 
         def seed(db):
             for run in (RUN, QUIET, FOREIGN):
@@ -149,13 +151,43 @@ def exercise(binary, library):
             assert line(process)["kind"] == "fixture.live"
             assert process.communicate(timeout=TIMEOUT)[1] == b"" and process.returncode == 0
 
+        # A reader waits for another process that holds the database, both when it
+        # opens the file and when it looks for more events.
+        @contextmanager
+        def locked():
+            with closing(sqlite3.connect(state, timeout=TIMEOUT, isolation_level=None)) as db:
+                assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+                db.execute("BEGIN EXCLUSIVE")
+                yield db
+                db.execute("COMMIT")
+
+        def waits(process):
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                return
+            raise AssertionError(("The reader did not wait for the lock", process.communicate()))
+
+        with locked():
+            process = subprocess.Popen([binary, "runs", "logs", RUN, *sql], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+            waits(process)
+        output, diagnostics = process.communicate(timeout=TIMEOUT)
+        assert process.returncode == 0 and len(output.splitlines()) == len(events) + 1, (output, diagnostics)
+        with follow("--after", "2", "--limit", "2") as process:
+            assert line(process)["kind"] == "fixture.live"
+            with locked() as db:
+                waits(process)
+                put_event(db, RUN, 4, "fixture.unlocked", {})
+            assert line(process)["kind"] == "fixture.unlocked"
+            assert process.wait(timeout=TIMEOUT) == 0
+
         # A followed read that stops at its limit names the cursor too.
         with follow("--limit", "1") as process:
             output, diagnostics = process.communicate(timeout=TIMEOUT)
             assert process.returncode == 0 and json.loads(output) == events[0], (output, diagnostics)
             assert diagnostics.endswith(b"continue with --after 0\n"), diagnostics
 
-        for sequence, status in ((4, "completed"), (5, "failed"), (6, "cancelled")):
+        for sequence, status in ((5, "completed"), (6, "failed"), (7, "cancelled")):
             write(lambda db: db.execute("UPDATE smithers_native_state SET revision=revision+1, payload=? WHERE id=?",
                                         (document(RUN, "running"), address(RUN))))
             with follow("--after", str(sequence - 1)) as process:
