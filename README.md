@@ -182,3 +182,11 @@ zig-out/bin/smithers-zig eval scores demo --root /path/to/project
 The CLI persists admitted inputs and observations in `.flows/engine.db` and publishes completed runs under `.flows/evals/runs/`. Repeating an interrupted run ID resumes its recorded inputs. A saved artifact occupies that run ID. Comparisons exit with status 1 for regressions or nondeterminism and 5 for inconclusive results.
 
 Use `eval compare demo --output reports/demo.json` to save a report. Repeating the comparison with byte-identical output preserves the verdict and leaves the file untouched. If the contents differ, the CLI exits with status 5 and reports `eval_output_exists`. Choose a new output path to keep both reports.
+
+## Checking diagnostic behavior
+
+On a fresh project, `doctor` leaves `.flows` absent. The [integration test](test/doctor_cli.py) runs the compiled CLI with fresh, initialized and damaged databases, checks their contents after inspection and confirms no flow ran. SQLite may create sidecar files as described above.
+
+After `zig build`, run the test with the path to your SQLite library. On macOS use `python3 test/doctor_cli.py zig-out/bin/smithers-zig /usr/lib/libsqlite3.dylib`.
+
+Update this guide when a linked test changes. [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)
