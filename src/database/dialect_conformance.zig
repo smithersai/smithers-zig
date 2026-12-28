@@ -56,6 +56,9 @@ fn contract(allocator: Allocator, io: Io, client: db.SqlClient) !void {
     try durable.write(.{ .context = null, .run = ordinaryTriggers });
     try testing.expectEqual(@as(i64, 1), try scalar(client, allocator, io, "SELECT count(*) FROM sample"));
     try testing.expectError(error.Constraint, durable.write(.{ .context = null, .run = immutableWrite }));
+    if (client.dialect == .postgres) {
+        try testing.expectError(error.Schema, durable.write(.{ .context = null, .run = reuseGuardOnPinned }));
+    }
     try testing.expectError(error.Constraint, durable.write(.{ .context = null, .run = guardedDelete }));
     try testing.expectEqual(@as(i64, 1), try scalar(client, allocator, io, "SELECT count(*) FROM ordinary_audit WHERE action = 'insert' AND id = 7"));
     try durable.write(.{ .context = null, .run = allowDelete });
@@ -110,7 +113,7 @@ fn ordinaryTriggers(_: ?*anyopaque, tx: *db.Transaction) Error!void {
         .table = "sample",
         .timing = .before,
         .event = .insert,
-        .condition = Sql.both("NEW.value = 999"),
+        .condition = Sql.both("NEW.value = 999 -- reserved value"),
         .action = .ignore,
     });
     try dialect.trigger(tx, .{
@@ -155,9 +158,28 @@ fn guardedDelete(_: ?*anyopaque, tx: *db.Transaction) Error!void {
     return execute(tx, "DELETE FROM sample WHERE id = 7");
 }
 
+fn reuseGuardOnPinned(_: ?*anyopaque, tx: *db.Transaction) Error!void {
+    try dialect.trigger(tx, .{
+        .name = "guard\" owner",
+        .table = "pinned",
+        .timing = .before,
+        .event = .delete,
+        .action = .ignore,
+    });
+}
+
 fn allowDelete(_: ?*anyopaque, tx: *db.Transaction) Error!void {
     try dialect.dropTrigger(tx, "guard\" owner", "sample");
+    try dialect.trigger(tx, .{
+        .name = "guard\" owner",
+        .table = "sample",
+        .timing = .before,
+        .event = .delete,
+        .condition = Sql.both("OLD.id <> 7"),
+        .action = .{ .reject = "only fixture 7 may be removed" },
+    });
     try guardedDelete(null, tx);
+    try dialect.dropTrigger(tx, "guard\" owner", "sample");
 }
 
 fn createRevisionTable(_: ?*anyopaque, tx: *db.Transaction) Error!void {
