@@ -95,7 +95,7 @@ pub fn run(init: std.process.Init, output: *Io.Writer, before: []const []const u
         return 0;
     }
     if (!try project_root.exists(directory, init.io, flow_discovery.project_directory)) {
-        try render(output, options.json, &.{}, &.{}, null, presentation.apps);
+        try render(output, options.json, .local, &.{}, &.{}, null, presentation.apps);
         return 0;
     }
     const path = try std.fs.path.join(arena, &.{ root, flow_discovery.project_directory });
@@ -126,8 +126,8 @@ fn renderRemote(init: std.process.Init, arena: Allocator, output: *Io.Writer, re
         if (flow_discovery.isReserved(row.flowId)) continue;
         rows.appendAssumeCapacity(.{ .flowId = row.flowId, .description = row.description, .inputSchema = row.inputSchema });
     }
-    const presented = try presentation.present(arena, rows.items, max_entries - catalog.warnings.len);
-    try render(output, json, rows.items, catalog.warnings, presented, presentation.apps);
+    const presented = try presentation.present(arena, rows.items, max_entries - catalog.warnings.len, .remote);
+    try render(output, json, .remote, rows.items, catalog.warnings, presented, presentation.apps);
 }
 
 fn renderView(arena: Allocator, io: Io, output: *Io.Writer, view: smithers.registry.View, presentation: Presentation, json: bool) !void {
@@ -145,8 +145,8 @@ fn renderView(arena: Allocator, io: Io, output: *Io.Writer, view: smithers.regis
         try charge(&size, row);
         try rows.append(arena, .{ .flowId = row.flowId, .description = row.description, .inputSchema = row.inputSchema });
     }
-    const presented = try presentation.present(arena, rows.items, max_entries - warnings.len);
-    try render(output, json, rows.items, warnings, presented, presentation.apps);
+    const presented = try presentation.present(arena, rows.items, max_entries - warnings.len, .local);
+    try render(output, json, .local, rows.items, warnings, presented, presentation.apps);
 }
 
 fn charge(size: *Io.Writer.Discarding, value: anytype) !void {
@@ -172,7 +172,7 @@ const Page = struct {
     }
 };
 
-fn render(output: *Io.Writer, json: bool, discovered: []const Row, warnings: []const Warning, featured: ?[]const Row, home_apps: []const App) !void {
+fn render(output: *Io.Writer, json: bool, source: flow_presentation.Source, discovered: []const Row, warnings: []const Warning, featured: ?[]const Row, home_apps: []const App) !void {
     var page: Page = .{ .items = discovered, .warnings = if (warnings.len == 0) null else warnings };
     if (!(try page.fits())) return error.FlowListingResourceLimit;
     if (featured) |items| {
@@ -189,7 +189,10 @@ fn render(output: *Io.Writer, json: bool, discovered: []const Row, warnings: []c
     }
     const rows = page.items;
     const apps = page.apps orelse &.{};
-    if (rows.len == 0) try output.writeAll("No flows discovered under " ++ flow_discovery.project_directory ++ "/.\n");
+    if (rows.len == 0) try output.writeAll(switch (source) {
+        .local => "No flows discovered under " ++ flow_discovery.project_directory ++ "/.\n",
+        .remote => "No remote flows found.\n",
+    });
     var width: usize = 0;
     for (rows) |row| width = @max(width, operator.width(row.flowId));
     for (rows) |row| {

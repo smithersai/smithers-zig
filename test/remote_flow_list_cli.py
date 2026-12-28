@@ -66,7 +66,18 @@ class Fixture(BaseHTTPRequestHandler):
 
         cursor = message["payload"].get("cursor")
         warning = {"code": "retired_root", "path": "/old/flows", "name": "earliest", "message": "Retired root"}
-        if cursor is None:
+        if mode == "empty":
+            page = {"_tag": "flows", "items": []}
+        elif mode == "full":
+            start = int(cursor or 0)
+            end = start + message["payload"]["limit"]
+            page = {
+                "_tag": "flows",
+                "items": [{"flowId": str(i), "description": "flow"} for i in range(start, end)],
+            }
+            if end < 50_000:
+                page["nextCursor"] = str(end)
+        elif cursor is None:
             page = {
                 "_tag": "flows",
                 "items": [
@@ -174,6 +185,29 @@ def main():
                 assert traces == expected, traces
                 human = run(client_root, "workflow", "list", env={**ENVIRONMENT, "SMITHERS_REMOTE": address}).stdout
                 assert human == "  first   First flow\n  second  Second flow\nRetired root\n", human
+                factory = client_root / ".smithers" / "factory.json"
+                factory.parent.mkdir()
+                projection = {
+                    "summary": "Remote catalog", "flows": [], "on": [],
+                    "github": {"mirror": "none", "issues": "none", "changes": "none"},
+                }
+                factory.write_text(json.dumps(projection))
+                assert json.loads(run(client_root, "ls", "--remote", address, "--json").stdout) == listing
+                projection["flows"].append({
+                    "id": "first", "description": "Local", "summary": "Featured remote", "featured": True,
+                    "kind": "mdx", "path": "first", "model": None, "modelInvocable": True, "capabilities": [],
+                })
+                factory.write_text(json.dumps(projection))
+                featured = json.loads(run(client_root, "ls", "--remote", address, "--json").stdout)
+                assert featured["items"][0] == {**listing["items"][0], "featured": True, "summary": "Featured remote"}, featured
+                factory.unlink()
+                server.mode = "empty"
+                assert run(client_root, "ls", "--remote", address).stdout == "No remote flows found.\n"
+                server.mode = "full"
+                server.calls.clear()
+                full = json.loads(run(client_root, "ls", "--remote", address, "--json").stdout)
+                assert len(server.calls) == 100 and len(full["items"]) == 50_000
+                assert full["items"][-1]["flowId"] == "49999"
                 for mode, failure in {
                     "redirect": "ProtocolFailed", "unauthorized-http": "Unauthorized", "unauthorized-rpc": "Unauthorized",
                     "wrong-id": "UnexpectedReply", "wrong-page": "UnexpectedFlowListing", "truncated": "ProtocolFailed",

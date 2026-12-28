@@ -44,6 +44,9 @@ pub fn collect(allocator: Allocator, arena: Allocator, io: Io, client: transport
     var next_id: i64 = 0;
     var byte_buffer: [1024]u8 = undefined;
     var budget: Budget = .{ .size = .init(&byte_buffer) };
+    // Bound cursor history even for empty pages, independently of catalog rows and warnings.
+    var cursor_buffer: [1024]u8 = undefined;
+    var cursor_budget: Budget = .{ .size = .init(&cursor_buffer) };
 
     while (true) : (next_id += 1) {
         try io.checkCancel();
@@ -110,7 +113,7 @@ pub fn collect(allocator: Allocator, arena: Allocator, io: Io, client: transport
         }
         const next = (try json.optional(body, "nextCursor")) orelse break;
         if (cursors.contains(next)) return error.RepeatedFlowListingCursor;
-        try budget.reserve(next);
+        try cursor_budget.reserve(next);
         cursor = try arena.dupe(u8, next);
         try cursors.put(allocator, cursor.?, {});
     }

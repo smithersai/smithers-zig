@@ -11,6 +11,7 @@ const home = smithers.targets.home;
 const json = smithers.targets.generated_json;
 
 pub const App = home.App;
+pub const Source = enum { local, remote };
 pub const Row = struct {
     flowId: []const u8,
     description: []const u8,
@@ -60,7 +61,7 @@ pub const Presentation = struct {
         }
         if (try generated(allocator, io, directory, opener, "home.json")) |parsed| {
             defer parsed.deinit();
-            const apps = home.apps(allocator, io, parsed.value) catch |err| switch (err) {
+            const apps = home.appsCancelable(allocator, io, parsed.value) catch |err| switch (err) {
                 error.InvalidHomeDocument => return result,
                 error.OutOfMemory, error.Canceled => |cause| return cause,
             };
@@ -76,14 +77,14 @@ pub const Presentation = struct {
         return result;
     }
 
-    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row, max_rows: usize) !?[]const Row {
+    pub fn present(presentation: Presentation, arena: Allocator, rows: []const Row, max_rows: usize, source: Source) !?[]const Row {
         const catalog = presentation.catalog orelse return null;
         var by_id: std.StringHashMapUnmanaged(factory.Entry) = .empty;
         defer by_id.deinit(arena);
         for (catalog) |entry| try by_id.put(arena, entry.id, entry);
         var listed: std.StringHashMapUnmanaged(Row) = .empty;
         defer listed.deinit(arena);
-        for (rows) |row| try listed.put(arena, row.flowId, decorate(row, by_id.get(row.flowId)));
+        for (rows) |row| try listed.put(arena, row.flowId, decorate(row, by_id.get(row.flowId), source));
         var featured: std.StringHashMapUnmanaged(void) = .empty;
         defer featured.deinit(arena);
         var result: std.ArrayList(Row) = .empty;
@@ -98,16 +99,17 @@ pub const Presentation = struct {
         for (rows) |row| {
             if (featured.contains(row.flowId)) continue;
             if (result.items.len == max_rows) return null;
-            try result.append(arena, decorate(row, by_id.get(row.flowId)));
+            try result.append(arena, decorate(row, by_id.get(row.flowId), source));
         }
         return @as([]const Row, try result.toOwnedSlice(arena));
     }
 };
 
-fn decorate(row: Row, entry: ?factory.Entry) Row {
+fn decorate(row: Row, entry: ?factory.Entry, source: Source) Row {
     return .{
         .flowId = row.flowId,
         .description = row.description,
+        .inputSchema = if (source == .remote) row.inputSchema else null,
         .featured = if (entry != null and entry.?.featured) true else null,
         .summary = if (entry) |found| found.summary else null,
     };
