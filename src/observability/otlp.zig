@@ -138,10 +138,18 @@ pub const Exporter = struct {
     next_warning_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
 
     pub const Receipt = struct {
+        /// Records in HTTP 2xx requests. The transport does not inspect OTLP partial success.
         records_sent: usize = 0,
         records_dropped: usize = 0,
         successful_requests: usize = 0,
         transport_failure: bool = false,
+
+        /// Account at the point of discard, never when aggregating receipts.
+        pub fn drop(receipt: *Receipt, registry: *metrics.Registry, count: usize) void {
+            if (count == 0) return;
+            receipt.records_dropped +|= count;
+            _ = registry.add(.observability_otlp_records_dropped, count);
+        }
     };
 
     /// An admitted, detached record owned by the exporter's allocator.
@@ -263,9 +271,12 @@ pub const Exporter = struct {
 
     fn exportBatch(exporter: *Exporter, io: std.Io, signal: Signal, records: anytype, deadline: ?std.Io.Clock.Timestamp, report: *Receipt) (Allocator.Error || std.Io.Cancelable)!void {
         if (records.len == 0) return;
+        // A failed split also loses its unsent tail. Settle the entire input once,
+        // including privacy rejections, without counting retries or the sent prefix.
+        const sent_before = report.records_sent;
+        defer report.drop(exporter.registry, records.len - (report.records_sent - sent_before));
         if (!exporter.tryPermit()) {
             exporter.loss(io, .saturated, 0, null);
-            report.records_dropped = records.len;
             return;
         }
         defer _ = exporter.in_flight.fetchSub(1, .monotonic);
@@ -274,18 +285,11 @@ pub const Exporter = struct {
         var batch = try Batch.init(exporter, signal);
         defer batch.deinit(exporter.allocator);
         for (records) |item| {
-            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse {
-                report.records_dropped += 1;
-                continue;
-            };
+            const captured = if (@TypeOf(item) == Captured) item else (try exporter.capture(io, signal, item, std.math.maxInt(usize))) orelse continue;
             defer if (@TypeOf(item) != Captured) exporter.allocator.free(captured.bytes);
-            if (try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) continue;
-            report.records_dropped = records.len - report.records_sent;
-            return;
+            if (!try exporter.enqueue(io, target, &batch, report, captured.bytes, deadline)) return;
         }
-        if (!try exporter.flush(io, target, &batch, report, deadline)) {
-            report.records_dropped = records.len - report.records_sent;
-        }
+        _ = try exporter.flush(io, target, &batch, report, deadline);
     }
 
     fn enqueue(
@@ -300,7 +304,6 @@ pub const Exporter = struct {
         const available = exporter.options.max_bytes -| (batch.prefix.len + suffix.len);
         if (encoded.len > available) {
             exporter.loss(io, .oversized, encoded.len, null);
-            report.records_dropped += 1;
             return true;
         }
         const total = batch.bytes.items.len +| encoded.len +| suffix.len +| @intFromBool(batch.records != 0);

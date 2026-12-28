@@ -10,7 +10,10 @@ pub const Counter = enum {
     agent_structured_output_rejections,
     agent_structured_output_exhausted,
     observability_log_dropped,
+    /// Discard events (typically a whole batch), matching Smithers diagnostics.
     observability_otlp_dropped,
+    /// Individual records lost by direct exports and scoped queues.
+    observability_otlp_records_dropped,
 
     pub fn name(comptime counter: Counter) []const u8 {
         return "flows_" ++ @tagName(counter);

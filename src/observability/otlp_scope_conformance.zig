@@ -90,25 +90,28 @@ pub fn queuedBackpressure(comptime observation: type, comptime journal: type) !v
     defer resource.deinit(allocator);
     var exporter = try observation.otlp.Exporter.init(allocator, .{ .base_url = "https://collector.invalid/otel" }, resource, observation.exporterPrivacy(&redactor), .{ .context = &harness, .post = Harness.post }, .standard, &registry);
     defer exporter.deinit();
-    var scope = try observation.otlp_scope.ScopedExporter.init(io, &exporter, .{ .batch_size = 1, .shutdown_timeout_ms = 20 });
+    var scope = try observation.otlp_scope.ScopedExporter.init(io, &exporter, .{ .batch_size = 3, .export_interval_ms = 60_000, .shutdown_timeout_ms = 20 });
     defer scope.deinit();
     try scope.start();
-    try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
-    try harness.posted.waitTimeout(io, timeout);
-    try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
-    try std.testing.expectEqual(.dropped, try scope.offer(.logs, .{ .object = .empty }));
+    for (0..2) |_| try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
     const brief: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) } };
     try std.testing.expectError(error.Timeout, scope.flush(brief));
+    try harness.posted.waitTimeout(io, timeout);
+    for (0..3) |_| try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
+    try std.testing.expectEqual(.dropped, try scope.offer(.logs, .{ .object = .empty }));
     try std.testing.expectEqual(.timed_out, try scope.shutdown());
     try std.testing.expect(harness.canceled.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), harness.calls.load(.monotonic));
-    try std.testing.expectEqual(@as(usize, 3), scope.stats(.logs).records_dropped);
+    // Two in flight, three queued, one refused at admission.
+    try std.testing.expectEqual(@as(usize, 6), scope.stats(.logs).records_dropped);
+    try std.testing.expectEqual(@as(u64, 6), registry.count(.observability_otlp_records_dropped));
     try std.testing.expectEqual(@as(u64, 3), registry.count(.observability_otlp_dropped));
 }
 
 pub fn virtualInterval(comptime observation: type, comptime journal: type) !void {
     const Harness = struct {
         clock: std.atomic.Value(i64) = .init(0),
+        release: std.Io.Event = .unset,
         posted: std.Io.Event = .unset,
         calls: std.atomic.Value(usize) = .init(0),
 
@@ -121,6 +124,7 @@ pub fn virtualInterval(comptime observation: type, comptime journal: type) !void
             const harness: *@This() = @ptrCast(@alignCast(context));
             const call = harness.calls.fetchAdd(1, .monotonic);
             harness.posted.set(io);
+            if (call == 0) try harness.release.wait(io);
             return .{ .status = if (call == 0) 403 else 204 };
         }
     };
@@ -140,10 +144,15 @@ pub fn virtualInterval(comptime observation: type, comptime journal: type) !void
     defer scope.deinit();
     try scope.start();
     try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
+    try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
     harness.clock.store(1000, .monotonic);
     scope.wake();
     try harness.posted.waitTimeout(io, timeout);
+    // Admission continues during the POST. A failed POST discards this queued prefix.
+    try std.testing.expectEqual(.queued, try scope.offer(.logs, .{ .object = .empty }));
+    harness.release.set(io);
     try scope.flush(timeout);
+    try std.testing.expectEqual(@as(u64, 3), registry.count(.observability_otlp_records_dropped));
     try std.testing.expectEqual(.dropped, try scope.offer(.logs, .{ .object = .empty }));
     try std.testing.expectEqual(.queued, try scope.offer(.traces, .{ .object = .empty }));
     try scope.flush(timeout);
@@ -154,6 +163,8 @@ pub fn virtualInterval(comptime observation: type, comptime journal: type) !void
     try std.testing.expectEqual(.drained, try scope.shutdown());
     try std.testing.expectEqual(@as(usize, 3), harness.calls.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), scope.stats(.logs).records_sent);
-    try std.testing.expectEqual(@as(usize, 2), scope.stats(.logs).records_dropped);
+    try std.testing.expectEqual(@as(usize, 4), scope.stats(.logs).records_dropped);
+    try std.testing.expectEqual(@as(u64, 4), registry.count(.observability_otlp_records_dropped));
+    try std.testing.expectEqual(@as(u64, 1), registry.count(.observability_otlp_dropped));
     try std.testing.expectEqual(@as(usize, 1), scope.stats(.traces).records_sent);
 }

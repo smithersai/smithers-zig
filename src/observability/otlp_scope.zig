@@ -223,7 +223,7 @@ pub const ScopedExporter = struct {
             }
             state.size = 0;
             state.charge = 0;
-            state.receipt.records_dropped +|= lost.*;
+            state.receipt.drop(scope.exporter.registry, lost.*);
         }
         scope.mutex.unlock(io);
         for (losses) |lost| if (lost != 0) scope.exporter.loss(io, .stalled, 0, null);
@@ -242,13 +242,13 @@ pub const ScopedExporter = struct {
         if (scope.phase != .open or state.stopped) return .closed;
         if (state.disabled_until) |until| {
             if (scope.exporter.clock.monotonicMillis(io) < until) {
-                state.receipt.records_dropped +|= 1;
+                state.receipt.drop(scope.exporter.registry, 1);
                 return .disabled;
             }
         }
         const budget = @min(scope.options.queue_bytes - state.charge, scope.exporter.recordBudget(signal));
         if (state.size == state.slots.len or budget == 0 or state.admitted == std.math.maxInt(u64)) {
-            state.receipt.records_dropped +|= 1;
+            state.receipt.drop(scope.exporter.registry, 1);
             return .full;
         }
         const index = (state.head + state.size) % state.slots.len;
@@ -274,7 +274,7 @@ pub const ScopedExporter = struct {
             state.charge += record.bytes.len;
         } else {
             state.slots[token.index] = .skipped;
-            state.receipt.records_dropped +|= 1;
+            state.receipt.drop(scope.exporter.registry, 1);
         }
         scope.changed.broadcast(io);
         return if (captured == null) .dropped else .queued;
@@ -292,14 +292,13 @@ pub const ScopedExporter = struct {
         while (try scope.take(signal)) |job| {
             var receipt: otlp.Exporter.Receipt = .{};
             const result = if (job.discard) blk: {
-                receipt.records_dropped = job.records.len;
+                receipt.drop(scope.exporter.registry, job.records.len);
                 break :blk {};
             } else scope.exporter.exportCaptured(io, signal, job.records, job.deadline, &receipt);
             for (job.records) |record| scope.exporter.allocator.free(record.bytes);
             var canceled = false;
             if (result) |_| {} else |err| {
                 canceled = err == error.Canceled;
-                receipt.records_dropped = job.records.len - receipt.records_sent;
                 scope.exporter.loss(io, if (canceled) .stalled else .failed, 0, null);
             }
             if (!canceled and job.sample) canceled = scope.sampleMetrics(job.deadline, &receipt);
@@ -374,7 +373,6 @@ pub const ScopedExporter = struct {
         var sampled: otlp.Exporter.Receipt = .{};
         const result = scope.exporter.exportSnapshot(scope.io, .metrics, records, deadline, &sampled);
         if (result) |_| {} else |err| {
-            sampled.records_dropped = records.len - sampled.records_sent;
             scope.exporter.loss(scope.io, if (err == error.Canceled) .stalled else .failed, 0, null);
         }
         addReceipt(receipt, sampled);

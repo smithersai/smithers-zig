@@ -190,10 +190,15 @@ test "typed metric series and log records project to OTLP field names" {
     defer scratch.deinit();
     const arena = scratch.allocator();
     var registry: metric.Registry = .{};
+    _ = registry.add(.observability_otlp_records_dropped, 7);
     registry.addRelayLoss(.logs, .over_limit, 2);
     const snapshot = registry.snapshot();
     const series = try metrics(arena, &snapshot, .{ .start_ms = 1, .now_ms = 2 });
-    try std.testing.expectEqual(@as(usize, 9), series.len);
+    try std.testing.expectEqual(@as(usize, 10), series.len);
+    const records = series[@backingInt(metric.Counter.observability_otlp_records_dropped)];
+    try std.testing.expectEqualStrings("flows_observability_otlp_records_dropped", records.object.get("name").?.string);
+    const points = records.object.get("sum").?.object.get("dataPoints").?.array.items;
+    try std.testing.expectEqualStrings("7", points[0].object.get("asInt").?.string);
     const dropped = series[series.len - 1].object.get("sum").?.object.get("dataPoints").?.array.items;
     try std.testing.expectEqual(@as(usize, 6), dropped.len);
     try std.testing.expectEqualStrings("2", dropped[dropped.len - 1].object.get("asInt").?.string);
