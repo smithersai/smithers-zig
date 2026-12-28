@@ -675,3 +675,11 @@ test "native OTLP runtime refuses bad policy and pins before opening a connectio
 test "native OTLP transport closes redirects and stalled response heads without reading payloads" {
     try @import("observability/otlp_runtime_conformance.zig").redirectAndTimeout(@This(), journal);
 }
+
+test "native OTLP shutdown preserves HTTP 200 when the JSON body stalls" {
+    try @import("observability/otlp_runtime_conformance.zig").shutdownDuringBody(@This(), journal);
+}
+
+test "native OTLP handles split partial successes and unreadable JSON responses once" {
+    try @import("observability/otlp_runtime_conformance.zig").partialSuccess(@This(), journal);
+}

@@ -10,15 +10,17 @@ const eql = std.mem.eql;
 
 const Files = struct {
     reads: usize = 0,
+    package_patterns: []const []const u8 = &.{ "packages/*/", "!packages/no", "." },
     bad: enum { none, duplicate, traversal } = .none,
 
     fn service(files: *@This()) workspace.Files {
         return .{ .context = files, .workspace_patterns = patterns, .manifests = manifests, .read = read, .exists = exists };
     }
 
-    fn patterns(_: ?*anyopaque, _: Allocator, _: std.Io, path: []const u8) model.Error![]const []const u8 {
+    fn patterns(context: ?*anyopaque, _: Allocator, _: std.Io, path: []const u8) model.Error![]const []const u8 {
         if (!eql(u8, path, "pnpm-workspace.yaml")) return error.Filesystem;
-        return &.{ "packages/*/", "!packages/no", "." };
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return self.package_patterns;
     }
 
     fn manifests(context: ?*anyopaque, _: Allocator, _: std.Io, globs: []const []const u8, ignore: []const []const u8) model.Error![]const []const u8 {
@@ -43,6 +45,7 @@ const Files = struct {
     const Payload = struct { path: []const u8, json: []const u8 };
     const documents = [_]Payload{
         .{ .path = "package.json", .json = "{\"name\":\"host\"}" },
+        .{ .path = "!packages/keep/package.json", .json = "{\"name\":\"kept\"}" },
         .{ .path = "packages/root/package.json", .json =
         \\{"name":"pkg-root","optionalDependencies":{"pkg-b":"*"},
         \\"devDependencies":{"pkg-a":"*"},"peerDependencies":{"pkg-c":"*","outside":"1.0.0"}}
@@ -117,6 +120,47 @@ test "discovery refuses an escaping adapter path before reading and reports dupl
     try std.testing.expectEqual(@as(usize, 0), escaping.reads);
     var duplicate: Files = .{ .bad = .duplicate };
     try std.testing.expectError(error.DuplicateMember, workspace.discover(allocator, io, duplicate.service(), .{}));
+}
+
+test "workspace discovery normalizes leading dot segments before manifest selection" {
+    // The same adapter checks canonical manifest patterns for both spellings.
+    var fixture: Files = .{ .package_patterns = &.{ "./packages/*/", "!./packages/no", "./" } };
+    var snapshot = try workspace.discover(std.testing.allocator, std.testing.io, fixture.service(), .{});
+    defer snapshot.deinit();
+    try std.testing.expect(snapshot.get(".") != null);
+    try std.testing.expect(snapshot.get("packages/a") != null);
+}
+
+test "workspace discovery preserves escaped leading bangs for inclusion and exclusion" {
+    const Adapter = struct {
+        fn manifests(_: ?*anyopaque, _: Allocator, _: std.Io, globs: []const []const u8, _: []const []const u8) model.Error![]const []const u8 {
+            if (globs.len != 2 or !eql(u8, globs[0], "\\!packages/**/package.json") or
+                !eql(u8, globs[1], "!\\!packages/skip/package.json")) return error.Filesystem;
+            return &.{"!packages/keep/package.json"};
+        }
+    };
+    var fixture: Files = .{ .package_patterns = &.{ "\\!packages/**", "!\\!packages/skip" } };
+    var files = fixture.service();
+    files.manifests = Adapter.manifests;
+    var snapshot = try workspace.discover(std.testing.allocator, std.testing.io, files, .{});
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings("kept", snapshot.get("!packages/keep").?.name);
+}
+
+test "workspace discovery rejects traversal and other backslashes with escaped bangs" {
+    for ([_][]const u8{ "\\!packages/../outside", "!\\!packages/../outside", "\\!packages\\bad", "packages/\\!bad", "\\\\!packages" }) |pattern| {
+        var fixture: Files = .{ .package_patterns = &.{pattern} };
+        try std.testing.expectError(error.InvalidPath, workspace.discover(std.testing.allocator, std.testing.io, fixture.service(), .{}));
+        try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    }
+}
+
+test "workspace dot prefixes do not admit traversal or noncanonical paths" {
+    for ([_][]const u8{ "./../outside", "!./../outside", "./packages/../outside", ".//absolute", "./C:/packages/*", ".\\packages\\*" }) |pattern| {
+        var fixture: Files = .{ .package_patterns = &.{pattern} };
+        try std.testing.expectError(error.InvalidPath, workspace.discover(std.testing.allocator, std.testing.io, fixture.service(), .{}));
+        try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    }
 }
 
 test "package defaults turn detected sources into native graph input edges" {

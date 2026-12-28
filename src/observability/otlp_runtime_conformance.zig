@@ -15,6 +15,7 @@ const Fixture = struct {
     base: []const u8,
     pins: std.atomic.Value(usize) = .init(0),
     sleeps: std.atomic.Value(usize) = .init(0),
+    head_received: ?*Io.Event = null,
     wrong_pin: bool = false,
     reject: bool = false,
 
@@ -36,7 +37,9 @@ const Fixture = struct {
         return .{ .context = fixture, .now_fn = now, .sleep_fn = sleep, .monotonic_fn = common.Clock.standard.monotonic_fn };
     }
 
-    fn now(_: ?*anyopaque, _: Io) i64 {
+    fn now(context: ?*anyopaque, io: Io) i64 {
+        const fixture: *Fixture = @ptrCast(@alignCast(context.?));
+        if (fixture.head_received) |event| event.set(io);
         return 784111776000;
     }
 
@@ -285,11 +288,25 @@ pub fn redirectAndTimeout(comptime observation: type, comptime journal: type) !v
         .timeout = .{ .deadline = deadline },
     }));
     try stalled.await(io);
-    try testing.expectEqual(@as(usize, 2), fixture.pins.load(.monotonic));
+
+    var late = try io.concurrent(holdConnection, .{ allocator, io, &collector, .stalled_body });
+    defer _ = late.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("synthetic stalled body collector stopped with {s}", .{@errorName(err)}),
+    };
+    const receipt_deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(500) });
+    var sent: otlp.Exporter.Receipt = .{};
+    try runtime.exporter.exportSnapshot(io, .metrics, &.{.{ .object = .empty }}, receipt_deadline, &sent);
+    try late.await(io);
+    try testing.expectEqual(@as(usize, 1), sent.records_sent);
+    try testing.expectEqual(@as(usize, 0), sent.records_dropped);
+    try testing.expectEqual(@as(u64, 1), sent.unreadable_responses);
+    try testing.expect(!sent.transport_failure);
+    try testing.expectEqual(@as(usize, 3), fixture.pins.load(.monotonic));
     try testing.expectEqual(.drained, try runtime.shutdown());
 }
 
-fn holdConnection(allocator: std.mem.Allocator, io: Io, collector: *Io.net.Server, mode: enum { redirect, stalled }) !void {
+fn holdConnection(allocator: std.mem.Allocator, io: Io, collector: *Io.net.Server, mode: enum { redirect, stalled, stalled_body }) !void {
     const socket = try collector.accept(io);
     defer socket.close(io);
     var input_buffer: [8192]u8 = undefined;
@@ -301,16 +318,172 @@ fn holdConnection(allocator: std.mem.Allocator, io: Io, collector: *Io.net.Serve
     try testing.expectEqual(.POST, request.head.method);
     try testing.expectEqualStrings(switch (mode) {
         .redirect => "/collector/v1/logs",
-        .stalled => "/collector/v1/metrics",
+        .stalled, .stalled_body => "/collector/v1/metrics",
     }, request.head.target);
     var scratch: [1024]u8 = undefined;
     const body = try (try request.readerExpectContinue(&scratch)).allocRemaining(allocator, .limited(2048));
     defer allocator.free(body);
-    if (mode == .redirect) {
+    if (mode == .stalled_body) {
+        try output.interface.writeAll(json_head ++ "Content-Length: 2\r\n\r\n{");
+        try output.interface.flush();
+    } else if (mode == .redirect) {
         try output.interface.writeAll("HTTP/1.1 307 Temporary Redirect\r\nLocation: /collector/v1/logs\r\nContent-Length: 99999\r\n\r\n");
         try output.interface.flush();
     }
     var tail: [1]u8 = undefined;
     var parts = [_][]u8{&tail};
     try testing.expectEqual(@as(usize, 0), try socket.read(io, &parts));
+}
+
+pub fn shutdownDuringBody(comptime observation: type, comptime journal: type) !void {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var threaded: Io.Threaded = .init(allocator, .{ .concurrent_limit = .limited(14) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var collector = try local.listen(io, .{});
+    defer collector.deinit(io);
+    const address = collector.socket.address;
+    const base = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/collector", .{address.getPort()});
+    defer allocator.free(base);
+    var head_received: Io.Event = .unset;
+    var fixture: Fixture = .{ .address = address, .base = base, .head_received = &head_received };
+    var registry: observation.metric.Registry = .{};
+    const redactor = journal.Redactor.structural;
+    const resource = try observation.resource.Resource.make(allocator, .{ .service_name = "fixture" });
+    defer resource.deinit(allocator);
+    const runtime = try native.Runtime.start(allocator, io, .{
+        .exporter = .{ .base_url = base },
+        .worker = .{ .batch_size = 1, .shutdown_timeout_ms = 0 },
+    }, resource, .{
+        .authority = fixture.authority(),
+        .clock = fixture.clock(),
+        .privacy = observation.exporterPrivacy(&redactor),
+        .registry = &registry,
+    });
+    defer runtime.deinit();
+    var stalled = try io.concurrent(holdConnection, .{ allocator, io, &collector, .stalled_body });
+    defer _ = stalled.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("synthetic shutdown collector stopped with {s}", .{@errorName(err)}),
+    };
+    try testing.expectEqual(.queued, try runtime.worker.offer(.metrics, .{ .object = .empty }));
+    // The exchange reads the wall clock after receiving the head. Parsing
+    // it and marking the JSON body precede the next cancellation point.
+    try head_received.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    try testing.expectEqual(.timed_out, try runtime.shutdown());
+    try stalled.await(io);
+    const receipt = runtime.worker.stats(.metrics);
+    try testing.expectEqual(@as(usize, 1), receipt.successful_requests);
+    try testing.expectEqual(@as(usize, 1), receipt.records_sent);
+    try testing.expectEqual(@as(usize, 0), receipt.records_dropped);
+    try testing.expectEqual(@as(u64, 1), receipt.unreadable_responses);
+    try testing.expect(!receipt.transport_failure);
+    try testing.expectEqual(@as(u64, 1), registry.count(.observability_otlp_unreadable_responses));
+    try testing.expectEqual(@as(u64, 0), registry.count(.observability_otlp_records_dropped));
+    try testing.expectEqual(@as(u64, 0), registry.count(.observability_otlp_dropped));
+    try testing.expectEqual(@as(usize, 1), fixture.pins.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), fixture.sleeps.load(.monotonic));
+}
+
+pub fn partialSuccess(comptime observation: type, comptime journal: type) !void {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var threaded: Io.Threaded = .init(allocator, .{ .concurrent_limit = .limited(14) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var collector = try local.listen(io, .{});
+    defer collector.deinit(io);
+    const address = collector.socket.address;
+    const base = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/collector", .{address.getPort()});
+    defer allocator.free(base);
+    var fixture: Fixture = .{ .address = address, .base = base };
+    var registry: observation.metric.Registry = .{};
+    const redactor = journal.Redactor.structural;
+    const resource = try observation.resource.Resource.make(allocator, .{ .service_name = "fixture" });
+    defer resource.deinit(allocator);
+    const runtime = try native.Runtime.start(allocator, io, .{
+        .exporter = .{ .base_url = base, .max_records = 1 },
+        .worker = .{ .batch_size = 16, .export_interval_ms = 60_000 },
+    }, resource, .{
+        .authority = fixture.authority(),
+        .clock = fixture.clock(),
+        .privacy = observation.exporterPrivacy(&redactor),
+        .registry = &registry,
+    });
+    defer runtime.deinit();
+    var receiving = try io.concurrent(collectReplies, .{ allocator, io, &collector });
+    defer _ = receiving.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => std.log.err("synthetic partial success collector stopped with {s}", .{@errorName(err)}),
+    };
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    const worker = &runtime.worker;
+    for (0..8) |_| try testing.expectEqual(.queued, try worker.offer(.logs, .{ .object = .empty }));
+    try worker.flush(timeout);
+    // Neither a rejection nor an unreadable response disables the signal.
+    for ([_]common.Signal{ .logs, .traces, .metrics }) |signal| {
+        try testing.expectEqual(.queued, try worker.offer(signal, .{ .object = .empty }));
+        try worker.flush(timeout);
+    }
+    try testing.expectEqual(@as(usize, 11), fixture.pins.load(.monotonic));
+    try receiving.await(io);
+    try testing.expectEqual(.drained, try runtime.shutdown());
+    const logs = worker.stats(.logs);
+    try testing.expectEqual(@as(usize, 9), logs.records_sent);
+    try testing.expectEqual(@as(usize, 9), logs.successful_requests);
+    try testing.expectEqual(@as(usize, 0), logs.records_dropped);
+    try testing.expect(!logs.transport_failure);
+    try testing.expectEqual(@as(u64, 2), logs.rejected_log_records);
+    try testing.expectEqual(@as(u64, 0), logs.rejected_spans);
+    try testing.expectEqual(@as(u64, 5), logs.unreadable_responses);
+    try testing.expectEqual(@as(u64, 1), worker.stats(.traces).rejected_spans);
+    try testing.expectEqual(@as(u64, 42), worker.stats(.metrics).rejected_data_points);
+    try testing.expectEqual(@as(u64, 2), registry.count(.observability_otlp_rejected_log_records));
+    try testing.expectEqual(@as(u64, 1), registry.count(.observability_otlp_rejected_spans));
+    try testing.expectEqual(@as(u64, 42), registry.count(.observability_otlp_rejected_data_points));
+    try testing.expectEqual(@as(u64, 5), registry.count(.observability_otlp_unreadable_responses));
+    try testing.expectEqual(@as(u64, 0), registry.count(.observability_otlp_records_dropped));
+    try testing.expectEqual(@as(u64, 0), registry.count(.observability_otlp_dropped));
+    try testing.expectEqual(@as(usize, 0), fixture.sleeps.load(.monotonic));
+}
+
+const json_head = "HTTP/1.1 200 OK\r\nContent-Type: Application/JSON; charset=utf-8\r\n";
+fn fixedReply(comptime json: []const u8) []const u8 {
+    return json_head ++ std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{json.len}) ++ json;
+}
+
+fn collectReplies(allocator: std.mem.Allocator, io: Io, collector: *Io.net.Server) !void {
+    const chunk = "\"partialSuccess\":{\"rejectedLogRecords\":1}}";
+    const chunked = json_head ++ "Transfer-Encoding: chunked\r\n\r\n";
+    const replies = [_][]const u8{
+        fixedReply("{\"partialSuccess\":{\"rejectedLogRecords\":\"1\",\"errorMessage\":\"private\"}}"),
+        chunked ++ "1\r\n{\r\n" ++ std.fmt.comptimePrint("{x}\r\n", .{chunk.len}) ++ chunk ++ "\r\n0\r\n\r\n",
+        fixedReply("{\"partialSuccess\":{\"rejectedLogRecords\":0,\"errorMessage\":\"warning\"}}"),
+        fixedReply("{\"partialSuccess\":{\"rejectedSpans\":1}}"),
+        fixedReply("bad json"),
+        json_head ++ "Content-Length: 3\r\n\r\n{}",
+        json_head ++ "Content-Length: 16385\r\n\r\n",
+        chunked ++ "2\r\n{}\r\n",
+        fixedReply("{}"),
+        fixedReply("{\"partialSuccess\":{\"rejectedSpans\":1}}"),
+        fixedReply("{\"partialSuccess\":{\"rejectedDataPoints\":\"42\"}}"),
+    };
+    for (replies) |reply| {
+        const socket = try collector.accept(io);
+        defer socket.close(io);
+        var input_buffer: [8192]u8 = undefined;
+        var output_buffer: [4096]u8 = undefined;
+        var input = socket.reader(io, &input_buffer);
+        var output = socket.writer(io, &output_buffer);
+        var http: std.http.Server = .init(&input.interface, &output.interface);
+        var request = try http.receiveHead();
+        var scratch: [1024]u8 = undefined;
+        const body = try (try request.readerExpectContinue(&scratch)).allocRemaining(allocator, .limited(2048));
+        defer allocator.free(body);
+        try output.interface.writeAll(reply);
+        try output.interface.flush();
+    }
 }

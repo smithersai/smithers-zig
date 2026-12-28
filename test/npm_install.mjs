@@ -52,11 +52,20 @@ try {
   success(process.execPath, ["--input-type=commonjs", "-e", `
     const assert = require("node:assert/strict");
     assert.throws(() => require("smthrs"), { name: "Error", message: ${expected} });
+    assert.throws(() => require("smthrs/undeclared"), (error) => {
+      assert.equal(error.code, "ERR_PACKAGE_PATH_NOT_EXPORTED");
+      assert.notEqual(error.message, ${expected});
+      return true;
+    });
   `]);
   const exec = [...prefix, "exec", "--yes", "--package", archive, "--"];
   assert.equal(success("npm", [...exec, "smthrs", "--version"]).trim(), version);
   assert.equal(success("npm", [...exec, "smithers", "--migration-notice"]), `${notice}\n`);
   assert.equal(success("npm", [...exec, "smthrs", "canonical"], '{"b":2,"a":1}\n').trim(), '{"a":1,"b":2}');
+  assert.equal(
+    success("npm", [...exec, "smthrs", "canonical"], '{"z":{"d":4,"c":3},"a":[{"f":6,"e":5}]}\n').trim(),
+    '{"a":[{"e":5,"f":6}],"z":{"c":3,"d":4}}',
+  );
   assert.equal(run("npm", [...exec, "smthrs", "unknown-test-command"]).status, 2);
   process.stdout.write("The packaged migration notice and both native CLI aliases passed.\n");
 } finally {

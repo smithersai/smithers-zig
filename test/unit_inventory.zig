@@ -61,6 +61,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try diagnostics.interface.print("{d} test declarations across {d} files, {d} compiled unit tests\n", .{ declared, files, builtin.test_functions.len });
+    if (declared == 0) return error.EmptyUnitInventory;
     if (missing != 0) return error.UnregisteredUnitTests;
 }
 

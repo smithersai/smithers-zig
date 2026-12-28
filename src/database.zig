@@ -562,7 +562,10 @@ test "a joined partition outlives a failed nested write and ends with the savepo
         }
 
         fn join(self: *@This(), tx: *Transaction, run: @FieldType(Body, "run"), joins: usize) !void {
-            const refused = if (tx.savepointWithOptions(.{ .context = null, .run = run }, .{ .partition = "run-b" })) |_| false else |err| err == error.InvalidStatement;
+            const refused = if (tx.savepointWithOptions(.{ .context = null, .run = run }, .{ .partition = "run-b" })) |_| false else |err| switch (err) {
+                error.InvalidStatement => true,
+                else => return err,
+            };
             if (refused != (run == &fail) or self.joins != joins) return error.InvalidTransaction;
         }
 
