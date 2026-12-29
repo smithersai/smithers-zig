@@ -159,6 +159,25 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(cli);
     addNpmPackage(b, cli, target);
+    const run_logs_tests = b.addTest(.{
+        .name = "run-logs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/run_logs.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = cli.root_module.link_libc,
+            .imports = &.{
+                .{ .name = "smithers", .module = library },
+                .{ .name = "run_logs", .module = b.createModule(.{
+                    .root_source_file = b.path("src/cli/run_logs.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "smithers", .module = library }},
+                }) },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(run_logs_tests).step);
     if (sqlite_library) |path| {
         const test_cli = b.step("test-cli", "Run the installed CLI against disposable databases and loopback services");
         const executable: std.Build.LazyPath = .{ .relative = .{
@@ -173,6 +192,7 @@ pub fn build(b: *std.Build) void {
             "test/flow_list_cli.py",
             "test/project_gc_cli.py",
             "test/remote_flow_list_cli.py",
+            "test/run_logs_cli.py",
             "test/serve_action_fact_watch_cli.py",
             "test/serve_cache_cli.py",
             "test/target_cli.py",

@@ -152,7 +152,15 @@ class TargetCli(unittest.TestCase):
                 self.assertEqual(list(self.path.parent.iterdir()), [])
 
     def test_runs_help(self):
-        self.assertIn("runs list|count", self.cli("runs", "--help"))
+        text = self.cli("runs", "--help")
+        self.assertIn("runs list|count", text)
+        self.assertIn("runs logs <run-id>", text)
+
+    def test_run_logs_help(self):
+        text = self.cli("runs", "logs", "--help")
+        self.assertTrue(text.startswith("Usage: smithers-zig runs logs <run-id> --state"))
+        for flag in ("--after-offset", "--limit", "--follow"):
+            self.assertIn(flag, text)
 
     def test_listing_help(self):
         for command in (("ps",), ("runs", "list"), ("runs", "count")):
@@ -164,7 +172,7 @@ class TargetCli(unittest.TestCase):
                 self.assertTrue(text.endswith("\n"))
 
     def test_malformed_commands_still_fail(self):
-        for command in ("graph", "index", "ps", "runs list", "runs count", "serve"):
+        for command in ("graph", "index", "ps", "runs list", "runs count", "runs logs", "serve"):
             with self.subTest(command=command):
                 self.cli(*command.split(), "--bad-flag", "--help", expected=1)
         self.cli("codemode", "--bad-flag", "--help", expected=2)

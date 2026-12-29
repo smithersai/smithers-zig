@@ -2,6 +2,10 @@
 const std = @import("std");
 const smithers = @import("smithers");
 
+/// How long a read waits for another process to finish a commit. A database in
+/// rollback-journal mode blocks readers for that moment.
+const read_wait_ms = 5_000;
+
 pub const NativeRead = struct {
     library: smithers.sqlite.Library,
     connection: smithers.sqlite.Connection,
@@ -39,7 +43,7 @@ pub const NativeRead = struct {
     pub fn openExisting(native: *const NativeRead, allocator: std.mem.Allocator, io: std.Io, file: []const u8, read_only: bool) !smithers.sqlite.Connection {
         const path = try allocator.dupeSentinel(u8, file, 0);
         defer allocator.free(path);
-        if (read_only) return smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = true, .create = false });
+        if (read_only) return smithers.sqlite.Connection.open(&native.library, io, path, .{ .read_only = true, .create = false, .busy_timeout_ms = read_wait_ms });
         return smithers.sqlite.workspace.openExisting(&native.library, allocator, io, path, .{}, .{ .context = null, .retry = openRetried });
     }
 
