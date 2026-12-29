@@ -65,7 +65,7 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
     try nodes.ensureTotalCapacity(scratch, selected.len);
     var declared = try std.DynamicBitSetUnmanaged.initEmpty(scratch, if (mermaid) index.rows.len else 0);
     for (selected, roots) |target, *root| {
-        nodes.appendAssumeCapacity(try projection(scratch, target));
+        nodes.appendAssumeCapacity(projection(target));
         root.* = target.label;
         if (mermaid) declared.set(target.id);
     }
@@ -78,7 +78,7 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
         for (dependencies) |dependency| {
             if (dependency.kind == .key_only) continue;
             if (mermaid and !declared.isSet(dependency.target.id)) {
-                try nodes.append(scratch, try projection(scratch, dependency.target));
+                try nodes.append(scratch, projection(dependency.target));
                 declared.set(dependency.target.id);
             }
             try edges.append(scratch, .{ .from = target.label, .to = dependency.target.label, .kind = @tagName(dependency.kind) });
@@ -141,14 +141,11 @@ fn displayable(value: []const u8) bool {
     return true;
 }
 
-fn projection(allocator: Allocator, target: *const targets.IndexedTarget) Allocator.Error!Row {
-    const kinds = try allocator.alloc(targets.Kind, target.kinds.count());
-    var iterator = target.kinds.iterator();
-    for (kinds) |*kind| kind.* = iterator.next().?;
+fn projection(target: *const targets.IndexedTarget) Row {
     return .{
         .label = target.label,
         .target = target.rule,
-        .kinds = kinds,
+        .kinds = target.kind_order,
         .summary = target.summary,
         .featured = target.featured,
         .refusal = if (target.refused) "Target refused by its declaration" else null,
@@ -205,6 +202,31 @@ fn caption(output: *Writer, text: []const u8) Writer.Error!void {
         '\\' => try output.writeAll("&#92;"),
         else => try output.writeByte(byte),
     };
+}
+
+test "index and graph keep the first occurrence of each declared kind" {
+    const manifest =
+        \\{"packages":[{"path":"","targets":[
+        \\  {"name":"z","kinds":["lint","run"]},
+        \\  {"name":"a","kinds":["run","lint","run"]},
+        \\  {"name":"empty"}
+        \\]}]}
+    ;
+    for ([_]Command{ .index, .graph }) |command| {
+        var out: Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try write(std.testing.allocator, &out.writer, manifest, command, "//...", .json);
+        const parsed = try json.parse(std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        const rows = parsed.value.object.get("targets").?.array.items;
+        try std.testing.expectEqual(3, rows.len);
+        const expected = [_][]const []const u8{ &.{ "run", "lint" }, &.{}, &.{ "lint", "run" } };
+        for (rows, expected) |row, names| {
+            const actual = row.object.get("kinds").?.array.items;
+            try std.testing.expectEqual(names.len, actual.len);
+            for (actual, names) |value, name| try std.testing.expectEqualStrings(name, value.string);
+        }
+    }
 }
 
 test "target graph projects ordered data and gate edges without executing declarations" {

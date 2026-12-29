@@ -65,6 +65,8 @@ pub const IndexedTarget = struct {
     summary: ?[]const u8,
     featured: bool,
     kinds: Kinds,
+    /// Unique kinds in first-declared order. The index owns the slice.
+    kind_order: []const Kind = &.{},
     dependencies: []const Dependency,
     hosts: ?[]const []const u8,
     verb_gate: ?Kinds,
@@ -152,6 +154,15 @@ pub const PackageIndex = struct {
                         .kind = source.kind,
                     };
                 }
+                // The planner needs constant-time membership. Presentation follows
+                // the declaration's insertion order, including after label sorting.
+                var kinds: Kinds = .empty;
+                var order: [std.enums.values(Kind).len]Kind = undefined;
+                for (target.kinds) |kind| {
+                    if (kinds.contains(kind)) continue;
+                    order[kinds.count()] = kind;
+                    kinds.insert(kind);
+                }
                 try rows.append(arena, .{
                     .id = 0,
                     .label = display,
@@ -160,7 +171,8 @@ pub const PackageIndex = struct {
                     .rule = if (target.rule) |rule| try arena.dupe(u8, rule) else name,
                     .summary = if (target.summary) |summary| try arena.dupe(u8, summary) else null,
                     .featured = target.featured,
-                    .kinds = kindsOf(target.kinds),
+                    .kinds = kinds,
+                    .kind_order = try arena.dupe(Kind, order[0..kinds.count()]),
                     .dependencies = dependencies,
                     .hosts = try cloneHosts(arena, target.hosts),
                     .verb_gate = if (target.verb_gate) |allowed| kindsOf(allowed) else null,

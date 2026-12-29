@@ -56,6 +56,8 @@ CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. Th
 
 The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
 
+Both commands list targets in label order. In JSON, each target’s `kinds` array keeps the first occurrence of each kind in declaration order. For example, `["run", "lint", "run"]` becomes `["run", "lint"]`. The planner still checks membership independently of that order.
+
 Mermaid diagrams label the selected targets and their direct dependencies. Shared dependencies appear once, even when several edges reference them. The JSON fields `roots` and `targets` still describe only the selection. The graph omits key-only dependencies and follows outgoing edges only from selected targets.
 
 ```json
