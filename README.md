@@ -106,6 +106,26 @@ The native CLI requires a manifest. It does not evaluate TypeScript declarations
 
 To expose the read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
 
+### Export a manifest from Smithers
+
+Use the [optional exporter](scripts/export_target_manifest.mjs) to inspect an existing Smithers source tree. **Run it only in a trusted checkout.** Node evaluates the workspace's TypeScript declarations with your permissions. It does not schedule the declared targets. Keep the output private if labels, summaries or dependency names are sensitive.
+
+These commands assume sibling `smithers-zig` and `smithers` checkouts. Start in `smithers-zig` with Zig 0.17.1, Node 26.15.1 and pnpm 11.25.0 available. The example was checked against [Smithers 8c4de75](https://github.com/smithersai/smithers/commit/8c4de757c8fe6f1ee6e9ee8ef119d96edaffa0b7). Other revisions may have different declaration APIs or install requirements.
+
+```sh
+zig build
+native="$PWD"
+cd ../smithers
+pnpm --filter smithers --filter '@smthrs/build-cli...' --filter '@smthrs/repo-targets...' install --frozen-lockfile --ignore-scripts
+out="$(mktemp -d)/packages.json"
+node "$native/scripts/export_target_manifest.mjs" "$out"
+"$native/zig-out/bin/smithers-zig" query --packages "$out" 'deps(//packages/smithers/flows/flow:lib)'
+```
+
+The first line at that revision is `//packages/smithers/flows/flow:lib depends on 25 targets`. The exporter requires a new output path. If the file already exists, choose a fresh path. Remove the file and its temporary directory when finished.
+
+The export records named targets, effective kinds and visible edges after the TypeScript loader resolves private helpers. It rejects external repository targets. Use absolute labels. Regenerate the snapshot after changing declarations. The result omits execution settings and is unsuitable for scheduling builds. Once exported, the file can be queried with the native binary without Node. Run `node --test test/export_target_manifest.test.mjs` from the Zig checkout for the exporter's local tests.
+
 ## Control gateway
 
 Use `init-state` to create a native workspace database in an existing directory. It installs the journal, Control ledger and native engine schema, then publishes a mode-`0600` database at the requested path. An existing destination is preserved. Pass the absolute path to a trusted SQLite library.

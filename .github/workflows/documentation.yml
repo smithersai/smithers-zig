@@ -28,6 +28,7 @@ jobs:
             | sha256sum --check --status
           tar --extract --file "$archive" --directory "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - run: node --test test/export_target_manifest.test.mjs
       - run: zig build -j1
       - run: python3 test/doctor_cli.py zig-out/bin/smithers-zig /lib/x86_64-linux-gnu/libsqlite3.so.0
       - uses: smithersai/action/docs/native@201f5da6e2334d60b13ad220f33c391a5403cbab
