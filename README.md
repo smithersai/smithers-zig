@@ -54,9 +54,9 @@ CI runs the PostgreSQL storage fixtures on PostgreSQL 18 with UTF-8 encoding. Th
 
 ## Target inspection
 
-The `index` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
+The `index`, `query` and `graph` commands read a native declaration manifest. A manifest has a `packages` array and may set `current_package` for labels such as `:test`. Use `--json` for structured output or `--mermaid` on `graph` for a Mermaid diagram. These commands read the manifest and resolve its declared edges without running targets.
 
-Both commands list targets in label order. In JSON, each target’s `kinds` array keeps the first occurrence of each kind in declaration order. For example, `["run", "lint", "run"]` becomes `["run", "lint"]`. The planner still checks membership independently of that order.
+These commands list targets in label order. In JSON, each target’s `kinds` array keeps the first occurrence of each kind in declaration order. For example, `["run", "lint", "run"]` becomes `["run", "lint"]`. The planner still checks membership independently of that order.
 
 Mermaid diagrams label the selected targets and their direct dependencies. Shared dependencies appear once, even when several edges reference them. The JSON fields `roots` and `targets` still describe only the selection. The graph omits key-only dependencies and follows outgoing edges only from selected targets.
 
@@ -81,7 +81,30 @@ zig-out/bin/smithers-zig index --packages packages.json '//app:*' --json
 zig-out/bin/smithers-zig graph --packages packages.json '//app:test' --mermaid
 ```
 
-To expose the same read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
+Use `query` to inspect a manifest without executing a build. Quote the expression in a shell.
+
+```sh
+zig-out/bin/smithers-zig query --packages packages.json '//app:*'
+zig-out/bin/smithers-zig query --packages packages.json 'deps(//app:test)'
+zig-out/bin/smithers-zig query --packages packages.json 'rdeps(//app:compile)' --json
+```
+
+The second command prints the following two lines.
+
+```text
+//app:test depends on 1 target
+  //app:compile
+```
+
+The third returns `{"query":"rdeps(//app:compile)","root":"//app:compile","dependents":["//app:test"]}`.
+
+A plain query lists matching targets. Its JSON uses `query` for the expression and `targets` for the rows. Plain text pads columns by UTF-16 length. Use JSON for names that occupy multiple terminal columns.
+
+Both dependency expressions require a single matching target. They follow data, gate and service edges transitively, skip key-only links and report each other label once, even in a cycle. The `edges` array in a forward JSON query contains just the root’s direct edges. Reverse queries read every declaration to find incoming edges, so an invalid dependency elsewhere can stop the query. Forward queries only expand reachable nodes.
+
+The native CLI requires a manifest. It does not evaluate TypeScript declarations or resolve external repositories. The manifest limit is 4 MiB. Graph and dependency queries each allow up to 200,000 expanded edges. Use JSON if an unusually wide listing exceeds the 16 MiB column padding budget.
+
+To expose the read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
 
 ## Control gateway
 

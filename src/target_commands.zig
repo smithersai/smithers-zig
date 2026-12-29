@@ -6,11 +6,12 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const max_manifest_bytes = 4 * 1024 * 1024;
-pub const Command = enum { graph, index };
+pub const Command = enum { graph, index, query };
 pub const Format = enum { text, mermaid, json, json_mermaid };
 
 const Manifest = struct { version: u8 = 1, current_package: ?[]const u8 = null, packages: []const targets.Package };
-const Edge = struct { from: []const u8, to: []const u8, kind: []const u8 };
+const query = @import("targets/query.zig");
+const Edge = query.Edge;
 const Row = struct {
     label: []const u8,
     target: []const u8,
@@ -52,12 +53,19 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
 
     var index = try targets.PackageIndex.init(allocator, manifest.value.packages);
     defer index.deinit();
-    const selected = try index.resolve(allocator, pattern, manifest.value.current_package);
+    const mermaid = format == .mermaid or format == .json_mermaid;
+    if (mermaid and command != .graph) return error.InvalidFormat;
+    const request = if (command == .query) try query.Request.parse(pattern) else null;
+    if (command == .query and request == null and !displayable(pattern)) return error.InvalidQuery;
+    const selected = try index.resolve(allocator, if (request) |r| r.label else pattern, manifest.value.current_package);
     defer allocator.free(selected);
+    if (request) |r| {
+        if (selected.len != 1) return error.ExpectedSingleTarget;
+        return query.write(allocator, output, &index, selected[0], pattern, r, format == .json);
+    }
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const mermaid = format == .mermaid or format == .json_mermaid;
     const roots = try scratch.alloc([]const u8, selected.len);
     // Reserve the first positions for selected targets. Additional diagram
     // nodes have captions but are neither roots nor new sources of edges.
@@ -74,7 +82,7 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
     if (command == .graph) for (selected) |target| {
         const dependencies = try index.edgesFor(allocator, target, null);
         defer allocator.free(dependencies);
-        if (dependencies.len > 200_000 - edges.items.len) return error.ResourceLimit;
+        if (dependencies.len > query.max_edges - edges.items.len) return error.ResourceLimit;
         for (dependencies) |dependency| {
             if (dependency.kind == .key_only) continue;
             if (mermaid and !declared.isSet(dependency.target.id)) {
@@ -85,8 +93,8 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
         }
     };
     const rows = nodes.items[0..selected.len];
+    if (command == .query) return writeQuery(output, pattern, rows, format);
     if (command == .index) {
-        if (format == .mermaid or format == .json_mermaid) return error.InvalidFormat;
         if (format == .json) {
             try std.json.Stringify.value(.{ .pattern = pattern, .targets = rows }, .{}, output);
             return output.writeByte('\n');
@@ -116,6 +124,41 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
         .warnings = @as([]const []const u8, &.{}),
     }, .{}, output);
     try output.writeByte('\n');
+}
+
+fn writeQuery(output: *Writer, expression: []const u8, rows: []const Row, format: Format) !void {
+    if (format == .json) {
+        try std.json.Stringify.value(.{ .query = expression, .targets = rows }, .{}, output);
+        return output.writeByte('\n');
+    }
+    if (rows.len == 0) return output.print("no targets match {s}\n", .{expression});
+    var labels: usize = "LABEL".len;
+    var rules: usize = "TARGET".len;
+    for (rows) |row| {
+        labels = @max(labels, json.utf16Length(row.label).?);
+        rules = @max(rules, json.utf16Length(row.target).?);
+    }
+    // A single unusually long name must not amplify into gigabytes of padding.
+    if ((labels + rules) > (16 * 1024 * 1024) / (rows.len + 1)) return error.ResourceLimit;
+    try column(output, "LABEL", labels);
+    try column(output, "TARGET", rules);
+    try output.writeAll("KINDS\n");
+    for (rows) |row| {
+        try column(output, row.label, labels);
+        try column(output, row.target, rules);
+        for (row.kinds, 0..) |kind, i| {
+            if (i != 0) try output.writeByte(' ');
+            try output.writeAll(@tagName(kind));
+        }
+        if (row.refusal) |refusal| try output.print("  (refused: {s})", .{refusal});
+        try output.writeByte('\n');
+    }
+}
+
+// The CLI pads by JavaScript string length, including two units per astral character.
+fn column(output: *Writer, value: []const u8, width: usize) Writer.Error!void {
+    try output.writeAll(value);
+    try output.splatByteAll(' ', width - json.utf16Length(value).? + 2);
 }
 
 fn validateManifest(manifest: Manifest) error{InvalidManifest}!void {
@@ -321,4 +364,45 @@ test "mermaid retains root-only metadata in the JSON envelope" {
     try std.testing.expectEqual(@as(usize, 1), obj.get("targets").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 3), obj.get("edges").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, obj.get("graph").?.string, "[\""));
+}
+
+test "query validates a single root before writing results" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidFormat, write(allocator, &out.writer, diagram_fixture, .query, ":b", .mermaid));
+    try std.testing.expectError(error.ExpectedSingleTarget, write(allocator, &out.writer, diagram_fixture, .query, "deps(//app:*)", .json));
+    try std.testing.expectError(error.ExpectedSingleTarget, write(allocator, &out.writer, diagram_fixture, .query, "rdeps(//none/...)", .json));
+    try std.testing.expectError(error.InvalidQuery, write(allocator, &out.writer, diagram_fixture, .query, "rdeps(  )", .text));
+    try std.testing.expectError(error.InvalidQuery, write(allocator, &out.writer, diagram_fixture, .query, "deps(:a", .text));
+    try std.testing.expectError(error.UnknownLabel, write(allocator, &out.writer, diagram_fixture, .query, "deps(:absent)", .text));
+    try std.testing.expectEqual(0, out.written().len);
+}
+
+test "dependency queries include transitives and omit key-only links" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try write(allocator, &out.writer, diagram_fixture, .query, "deps(\u{feff}:a )", .text);
+    try std.testing.expectEqualStrings("//app:a depends on 4 targets\n  //app:b\n  //lib:api\n  //lib:build\n  //lib:transitive\n", out.written());
+    out.clearRetainingCapacity();
+    try write(allocator, &out.writer, diagram_fixture, .query, "rdeps(//lib:transitive)", .text);
+    try std.testing.expectEqualStrings("//lib:transitive is depended on by 3 targets\n  //app:a\n  //app:b\n  //lib:build\n", out.written());
+    out.clearRetainingCapacity();
+    try write(allocator, &out.writer, diagram_fixture, .query, "rdeps(//lib:hidden)", .text);
+    try std.testing.expectEqualStrings("//lib:hidden is depended on by 0 targets\n", out.written());
+}
+
+test "query matches JavaScript column widths and empty subtree output" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const manifest =
+        \\{"packages":[{"path":"🙂","targets":[{"name":"a","rule":"中🙂","kinds":["run","lint"]}]}]}
+    ;
+    try write(allocator, &out.writer, manifest, .query, "//...", .text);
+    try std.testing.expectEqualStrings("LABEL   TARGET  KINDS\n//🙂:a  中🙂     run lint\n", out.written());
+    out.clearRetainingCapacity();
+    try write(allocator, &out.writer, manifest, .query, "//absent/...", .text);
+    try std.testing.expectEqualStrings("no targets match //absent/...\n", out.written());
 }

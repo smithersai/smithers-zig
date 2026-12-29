@@ -16,6 +16,7 @@ const help =
     \\Usage: smithers-zig canonical | key | codemode <source.zig>
     \\       smithers-zig graph --packages <manifest.json> [pattern] [--json] [--mermaid]
     \\       smithers-zig index --packages <manifest.json> [pattern] [--json]
+    \\       smithers-zig query --packages <manifest.json> [expression] [--json]
     \\       smithers-zig --mcp --packages <manifest.json>
     \\       smithers-zig init-state --state <absolute database> --sqlite-library <absolute library>
     \\       smithers-zig flows-backup backup|verify|restore
@@ -140,6 +141,11 @@ fn showCommandHelp(output: *std.Io.Writer, path: []const []const u8) !bool {
             return true;
         }
         if (std.meta.stringToEnum(smithers.target_commands.Command, path[0])) |command| {
+            if (command == .query) {
+                try output.writeAll("Usage: smithers-zig query --packages <manifest.json> [expression] [--json]\n");
+                try output.writeAll("Use a pattern (default //...), deps(label) or rdeps(label). Quote parentheses in the shell.\n");
+                return true;
+            }
             try output.print("Usage: smithers-zig {s} --packages <manifest.json> [pattern] [--json]{s}\n", .{
                 @tagName(command), if (command == .graph) " [--mermaid]" else "",
             });

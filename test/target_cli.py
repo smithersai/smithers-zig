@@ -38,6 +38,72 @@ class TargetCli(unittest.TestCase):
     def graph(self, *args):
         return self.cli("graph", "--packages", self.path.name, *args)
 
+    def query(self, *args, **kwargs):
+        return self.cli("query", "--packages", self.path.name, *args, **kwargs)
+
+    def test_query_examples(self):
+        self.assertEqual(self.query("deps(//app:test)"),
+                         "//app:test depends on 1 target\n  //app:compile\n")
+        reverse = json.loads(self.query("rdeps(//app:compile)", "--json"))
+        self.assertEqual(reverse, {"query": "rdeps(//app:compile)",
+                                   "root": "//app:compile", "dependents": ["//app:test"]})
+        self.assertEqual(json.loads(self.query("--json"))["targets"],
+                         json.loads(self.graph("//...", "--json"))["targets"])
+        self.assertIn("rdeps(label)", self.cli("query", "--help"))
+        self.assertEqual(self.query("deps(//app:*)", expected=1), "")
+        self.assertEqual(self.query("--mermaid", expected=1), "")
+
+    def test_query_follows_declared_edges_in_both_directions(self):
+        # Independent transitive closure over a graph with a shared target,
+        # two different edge kinds, a self-loop, a cycle and a disconnected row.
+        edges = [
+            ("default", "a", "gates"), ("default", "b", "data"),
+            ("default", "a", "data"), ("b", "c", "services"),
+            ("a", "c", "data"), ("c", "a", "gates"), ("a", "a", "data"),
+            ("c", "hidden", "key_only"), ("b", "c", "services"),
+        ]
+        names = ["default", "hidden", "a", "b", "c"]
+
+        def label(name):
+            return f"//app:{name}"
+
+        visible = {(a, b, k) for a, b, k in edges if k != "key_only"}
+        reaches = {(a, b) for a, b, _ in visible}
+        for via in names:
+            reaches |= {(a, b) for a in names for b in names
+                        if (a, via) in reaches and (via, b) in reaches}
+        targets = [
+            {"name": name, "dependencies": [
+                {"pattern": ":" + b, "kind": kind}
+                for a, b, kind in edges if a == name]}
+            for name in names
+        ]
+        self.path.write_text(json.dumps({"packages": [{"path": "app", "targets": targets}]}))
+        for name in names:
+            pattern = "//app" if name == "default" else label(name)
+            expected = sorted(label(b) for a, b in reaches if a == name and a != b)
+            reverse = sorted(label(a) for a, b in reaches if b == name and a != b)
+            deps = json.loads(self.query(f"deps({pattern})", "--json"))
+            self.assertEqual(deps, {
+                "query": f"deps({pattern})", "root": label(name),
+                "dependencies": expected,
+                "edges": [{"from": label(a), "to": label(b), "kind": kind}
+                          for a, b, kind in sorted(visible) if a == name],
+            })
+            self.assertEqual(json.loads(self.query(f"rdeps({pattern})", "--json")), {
+                "query": f"rdeps({pattern})", "root": label(name), "dependents": reverse,
+            })
+
+    def test_query_handles_a_deep_chain_without_recursing(self):
+        size = 3000
+        targets = [{"name": f"t{i}", "dependencies": [{"pattern": f":t{i - 1}"}] if i else []}
+                   for i in range(size)]
+        self.path.write_text(json.dumps({"packages": [{"path": "", "targets": targets}]}))
+        deps = json.loads(self.query(f"deps(//:t{size - 1})", "--json"))
+        self.assertEqual(deps["dependencies"], sorted(f"//:t{i}" for i in range(size - 1)))
+        reverse = json.loads(self.query("rdeps(//:t0)", "--json"))
+        self.assertEqual(reverse["dependents"], sorted(f"//:t{i}" for i in range(1, size)))
+
     def test_readme(self):
         diagram = self.graph("//app:test", "--mermaid")
         self.assertIn('["//app:compile\\nZigBuild"]', diagram)
@@ -131,7 +197,7 @@ class TargetCli(unittest.TestCase):
             self.assertCountEqual(actual, visible)
 
     def test_target_help(self):
-        for command in ("graph", "index"):
+        for command in ("graph", "index", "query"):
             with self.subTest(command=command):
                 text = self.cli(command, "--help")
                 self.assertIn("smithers-zig " + command + " --packages", text)
