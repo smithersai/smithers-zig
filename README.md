@@ -102,7 +102,7 @@ A plain query lists matching targets. Its JSON uses `query` for the expression a
 
 Both dependency expressions require a single matching target. They follow data, gate and service edges transitively, skip key-only links and report each other label once, even in a cycle. The `edges` array in a forward JSON query contains just the root’s direct edges. Reverse queries read every declaration to find incoming edges, so an invalid dependency elsewhere can stop the query. Forward queries only expand reachable nodes.
 
-The native CLI requires a manifest. It does not evaluate TypeScript declarations or resolve external repositories. The manifest limit is 4 MiB. Graph and dependency queries each allow up to 200,000 expanded edges. Use JSON if an unusually wide listing exceeds the 16 MiB column padding budget.
+The native CLI requires a manifest. It does not evaluate TypeScript declarations or resolve external repositories. The manifest limit is 4 MiB and 200,000 JSON scanner tokens, including fragments of escaped strings. Graph and dependency queries each allow up to 200,000 expanded edges. Use JSON if an unusually wide listing exceeds the 16 MiB column padding budget.
 
 To expose the read-only `index` and `graph` commands to an MCP client, launch `zig-out/bin/smithers-zig --mcp --packages packages.json` as a stdio server. The client receives access to the selected manifest through tool discovery. The server does not read package paths supplied in an MCP request or run declared targets.
 
@@ -125,6 +125,51 @@ node "$native/scripts/export_target_manifest.mjs" "$out"
 The first line at that revision is `//packages/smithers/flows/flow:lib depends on 25 targets`. The exporter requires a new output path. If the file already exists, choose a fresh path. Remove the file and its temporary directory when finished.
 
 The export records named targets, effective kinds and visible edges after the TypeScript loader resolves private helpers. It rejects external repository targets. Use absolute labels. Regenerate the snapshot after changing declarations. The result omits execution settings and is unsuitable for scheduling builds. Once exported, the file can be queried with the native binary without Node. Run `node --test test/export_target_manifest.test.mjs` from the Zig checkout for the exporter's local tests.
+
+### Inspect the owners of a package
+
+When a teammate asks who can review a target, export ownership from the same trusted workspace. The flag is optional. Run these commands in the same shell as the export above, from the Smithers source checkout.
+
+```sh
+owned="$(mktemp -d)/ownership.json"
+node "$native/scripts/export_target_manifest.mjs" --include-owners "$owned"
+"$native/zig-out/bin/smithers-zig" query --packages "$owned" 'owners(//packages/smithers/flows/flow:lib)' --json
+```
+
+The result names the package, its owners with reasons, the agent policy for its `PACKAGE.ts` and the upstream packages reached from **all** its targets. Pick an expression that resolves to one target. A plain package name selects its `default` target. Omit `--json` for the text listing.
+
+The flag writes a version 2 manifest. The original command still writes version 1. A version 1 snapshot works for graphs, listings and dependency queries. An owner query against it exits with an error because the necessary data is missing. Regenerate with the flag. Keep the version 1 snapshot to use with older binaries.
+
+To try the native query without a checkout of the TypeScript workspace, save this file as `review.json` in the Zig checkout.
+
+```json
+{
+  "version": 2,
+  "packages": [
+    { "path": "app", "targets": [{ "name": "default" }] }
+  ],
+  "ownership": {
+    "workspaceOwners": ["team:support"],
+    "packages": [
+      { "path": "", "owners": ["sam"], "noparent": false, "agentPolicy": "human-approve", "upstream": [] },
+      { "path": "app", "owners": [], "noparent": false, "agentPolicy": "deny", "upstream": [] }
+    ]
+  }
+}
+```
+
+Run `zig-out/bin/smithers-zig query --packages review.json 'owners(//app)'` and expect this output.
+
+```text
+//app agents: deny
+  sam                       approve  inherited from //
+```
+
+Change the app's `noparent` to `true` and run it again. The workspace fallback now supplies `team:support` with reason `workspace`. Restore `false` and confirm Sam returns.
+
+Include every package in `ownership.packages`, including ancestors without targets. A missing ancestor could silently change inheritance. The exporter includes them automatically. Zig combines declarations from the nearest package up to the root, keeping the reasons for repeated names in that order. The first `noparent` stops inheritance. Workspace owners apply only when no package supplied a name. Agent policy and transitive upstream paths come from the source loader because file rules and unnamed dependencies can affect them.
+
+The displayed policy applies to `PACKAGE.ts`. Source files in the same package may have different overrides. Treat the output as a historical report. It cannot authorize a change or resolve an arbitrary file's policy. Keep ownership snapshots private. Delete the scratch files and empty temporary directories after comparing results.
 
 ## Control gateway
 

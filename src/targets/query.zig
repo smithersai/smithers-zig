@@ -9,7 +9,7 @@ const Text = []const u8;
 
 pub const Edge = struct { from: Text, to: Text, kind: Text };
 pub const max_edges = 200_000;
-const Direction = enum { deps, rdeps };
+const Direction = enum { deps, rdeps, owners };
 
 pub const Request = struct {
     direction: Direction,
@@ -61,6 +61,7 @@ pub fn write(allocator: Allocator, output: *Writer, index: *const targets.Packag
     try walk.visit(arena, root.id);
     var direct: std.ArrayList(Edge) = .empty;
     switch (request.direction) {
+        .owners => return error.MissingOwnership,
         .deps => while (walk.pending.pop()) |id| {
             const edges = try walk.read(allocator, index, &index.rows[id]);
             defer allocator.free(edges);
@@ -97,6 +98,7 @@ pub fn write(allocator: Allocator, output: *Writer, index: *const targets.Packag
     for (labels) |*label| label.* = index.rows[iter.next().?].label;
     if (json) {
         switch (request.direction) {
+            .owners => unreachable,
             .deps => try std.json.Stringify.value(.{ .query = expression, .root = root.label, .dependencies = labels, .edges = direct.items }, .{}, output),
             .rdeps => try std.json.Stringify.value(.{ .query = expression, .root = root.label, .dependents = labels }, .{}, output),
         }

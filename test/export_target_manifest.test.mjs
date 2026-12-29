@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { snapshot } from "../scripts/export_target_manifest.mjs"
+import { snapshot, writeManifest } from "../scripts/export_target_manifest.mjs"
 
 function declaration(packagePath, key, target) {
   return { label: `//${packagePath}:${key}`, packagePath, key, target }
@@ -66,4 +66,52 @@ test("help, usage and overwrite checks run before loading any workspace code", t
   assert.equal(exists.status, 1)
   assert.match(exists.stderr, /already exists/)
   assert.equal(readFileSync(file, "utf8"), "keep")
+})
+
+test("ownership is opt-in and preserves targetless packages, private dependencies and root policy", async () => {
+  const index = {
+    targets: () => [app, lib],
+    edges: () => [],
+    packages: () => ["", "app", "internal"],
+    workspace: { owners: { owners: ["team:workspace"] } },
+    ownersOf: path => path === "internal" ? { owners: ["local"], noparent: true } : undefined,
+  }
+  const args = [index, x => x, async () => ["build"]]
+  const legacy = await snapshot(...args)
+  assert.equal(legacy.version, 1)
+  assert(!("ownership" in legacy))
+  const current = await snapshot(...args, {
+    agentPolicyOf: (source, path) => {
+      assert.equal(source, index)
+      return path === "PACKAGE.ts" ? "deny" : "human-approve"
+    },
+    upstreamPackages: (source, path) => {
+      assert.equal(source, index)
+      return path === "app" ? ["", "internal"] : []
+    },
+  })
+  assert.equal(current.version, 2)
+  assert.deepEqual(current.packages, legacy.packages)
+  assert.deepEqual(current.ownership, {
+    workspaceOwners: ["team:workspace"],
+    packages: [
+      { path: "", owners: [], noparent: false, agentPolicy: "deny", upstream: [] },
+      { path: "app", owners: [], noparent: false, agentPolicy: "human-approve", upstream: ["", "internal"] },
+      { path: "internal", owners: ["local"], noparent: true, agentPolicy: "human-approve", upstream: [] },
+    ],
+  })
+})
+
+test("an over-budget export fails without creating a file, including escaped fragments", t => {
+  const dir = mkdtempSync(join(tmpdir(), "target-export-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, "targets.json")
+  // Two array delimiters, a split before the quote, an escaped tab
+  // with a preceding fragment, and the final string token.
+  const values = ["a\"b\t", ...Array(199_994).fill(false)]
+  assert.throws(() => writeManifest(file, [...values, "one more"]), /200,000-token/)
+  assert.throws(() => readFileSync(file), { code: "ENOENT" })
+  writeManifest(file, values)
+  assert.equal(readFileSync(file, "utf8"), JSON.stringify(values) + "\n")
+  assert.throws(() => writeManifest(file, []), { code: "EEXIST" })
 })

@@ -113,3 +113,16 @@ pub fn validText(value: []const u8) bool {
 }
 
 pub const order = text.utf16Order;
+
+/// Safe to display without terminal controls or bidirectional overrides.
+pub fn displayable(value: []const u8) bool {
+    const view = std.unicode.Utf8View.init(value) catch return false;
+    var cursor = view.iterator();
+    while (cursor.nextCodepoint()) |point| {
+        switch (point) {
+            0...31, 0x7f...0x9f, 0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => return false,
+            else => {},
+        }
+    }
+    return true;
+}

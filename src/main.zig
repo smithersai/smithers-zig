@@ -143,7 +143,7 @@ fn showCommandHelp(output: *std.Io.Writer, path: []const []const u8) !bool {
         if (std.meta.stringToEnum(smithers.target_commands.Command, path[0])) |command| {
             if (command == .query) {
                 try output.writeAll("Usage: smithers-zig query --packages <manifest.json> [expression] [--json]\n");
-                try output.writeAll("Use a pattern (default //...), deps(label) or rdeps(label). Quote parentheses in the shell.\n");
+                try output.writeAll("Use a pattern (default //...), deps(label), rdeps(label) or owners(label). Export a version 2 manifest with --include-owners for owner queries. Quote parentheses in the shell.\n");
                 return true;
             }
             try output.print("Usage: smithers-zig {s} --packages <manifest.json> [pattern] [--json]{s}\n", .{

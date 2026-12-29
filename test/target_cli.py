@@ -53,6 +53,82 @@ class TargetCli(unittest.TestCase):
         self.assertEqual(self.query("deps(//app:*)", expected=1), "")
         self.assertEqual(self.query("--mermaid", expected=1), "")
 
+    def test_owners_walk_each_ancestor_and_honor_the_workspace_fallback(self):
+        def record(path, names=(), stop=False, policy="human-approve", upstream=()):
+            return {"path": path, "owners": names, "noparent": stop,
+                    "agentPolicy": policy, "upstream": upstream}
+
+        rows = [
+            record("", ["root"]),
+            record("lib", ["team:lib", "shared"], True),
+            record("lib/s", ["unrelated"]),
+            record("lib/sub", ["shared", "case"], False, "deny", ["", "lib"]),
+        ]
+        data = {
+            "version": 2, "current_package": "lib/sub",
+            "packages": [{"path": "lib/sub", "targets": [{"name": "default"}, {"name": "test"}]}],
+            "ownership": {"workspaceOwners": ["team:all"], "packages": rows},
+        }
+        self.path.write_text(json.dumps(data))
+        expected = [
+            {"owner": "case", "role": "approve", "reasons": ["direct"]},
+            {"owner": "shared", "role": "approve", "reasons": ["direct", "inherited from //lib"]},
+            {"owner": "team:lib", "role": "approve", "reasons": ["inherited from //lib"]},
+        ]
+        for pattern in ("//lib/sub", ":test", "//lib/sub:default", "//lib/...:test"):
+            expr = f"owners({pattern})"
+            with self.subTest(pattern=pattern):
+                value = json.loads(self.query(expr, "--json"))
+                self.assertEqual(value, {"query": expr, "package": "//lib/sub", "agentPolicy": "deny",
+                                         "owners": expected, "upstream": ["//", "//lib"]})
+        self.assertEqual(self.query("owners(//lib/sub:*)", expected=1), "")
+
+        # Reject conflicting declarations instead of silently choosing one.
+        rows.append(record("lib/sub", stop=True))
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(self.query("owners(:test)", "--json", expected=1), "")
+        rows.pop()
+
+        # A package with per-file rules can stop inheritance and still have
+        # no default owners. The workspace fallback applies in this case.
+        rows[-1] = record("lib/sub", stop=True)
+        self.path.write_text(json.dumps(data))
+        value = json.loads(self.query("owners(:test)", "--json"))
+        self.assertEqual(value["owners"], [{"owner": "team:all", "role": "approve", "reasons": ["workspace"]}])
+        data["ownership"]["workspaceOwners"] = []
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(self.query("owners(:test)"), "//lib/sub agents: human-approve\n  no owners\n")
+
+    def test_owners_do_not_invent_a_policy_for_older_snapshots(self):
+        self.assertIn("owners(label)", self.cli("query", "--help"))
+        self.assertEqual(self.query("owners(:test)", expected=1), "")
+        self.assertEqual(self.query("owners(:compile)", "--json", expected=1), "")
+
+    def test_owners_compare_paths_in_utf16_order_and_skip_non_ancestors(self):
+        path = "tools/" + "nested/" * 1024 + "cli"
+        upstream = ["B", "a", "a-b", "a/b", "\U0001f600", "\ue000"]
+        declarations = [
+            {"path": p, "owners": [], "noparent": False,
+             "agentPolicy": "human-approve", "upstream": []}
+            for p in [*upstream, "tools", "tools/nest", path]
+        ]
+        declarations[-3]["owners"] = ["alice", "Zed", "team:kit"]
+        declarations[-2]["owners"] = ["wrong-prefix"]
+        declarations[-1]["upstream"] = upstream
+        data = {
+            "version": 2,
+            "packages": [{"path": path, "targets": [{"name": "default"}]}],
+            "ownership": {"workspaceOwners": [], "packages": declarations},
+        }
+        self.path.write_text(json.dumps(data))
+        expr = f"owners(//{path})"
+        report = json.loads(self.query(expr, "--json"))
+        self.assertEqual([row["owner"] for row in report["owners"]], ["Zed", "alice", "team:kit"])
+        self.assertEqual(report["upstream"], [f"//{p}" for p in upstream])
+        declarations[-1]["upstream"] = sorted(upstream)
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(self.query(expr, "--json", expected=1), "")
+
     def test_query_follows_declared_edges_in_both_directions(self):
         # Independent transitive closure over a graph with a shared target,
         # two different edge kinds, a self-loop, a cycle and a disconnected row.

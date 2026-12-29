@@ -9,7 +9,13 @@ pub const max_manifest_bytes = 4 * 1024 * 1024;
 pub const Command = enum { graph, index, query };
 pub const Format = enum { text, mermaid, json, json_mermaid };
 
-const Manifest = struct { version: u8 = 1, current_package: ?[]const u8 = null, packages: []const targets.Package };
+const owners = @import("targets/owners.zig");
+const Manifest = struct {
+    version: u8 = 1,
+    current_package: ?[]const u8 = null,
+    packages: []const targets.Package,
+    ownership: ?owners.Snapshot = null,
+};
 const query = @import("targets/query.zig");
 const Edge = query.Edge;
 const Row = struct {
@@ -48,7 +54,13 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
     try json.preflight(allocator, bytes, .{ .max_frame = max_manifest_bytes, .max_depth = 24, .max_tokens = 200_000 });
     const manifest = try std.json.parseFromSlice(Manifest, allocator, bytes, .{});
     defer manifest.deinit();
-    if (manifest.value.version != 1) return error.UnsupportedManifestVersion;
+    var metadata = std.heap.ArenaAllocator.init(allocator);
+    defer metadata.deinit();
+    const ownership: ?owners.Index = switch (manifest.value.version) {
+        1 => if (manifest.value.ownership == null) null else return error.InvalidManifest,
+        2 => try owners.Index.init(metadata.allocator(), manifest.value.ownership orelse return error.MissingOwnership, manifest.value.packages),
+        else => return error.UnsupportedManifestVersion,
+    };
     try validateManifest(manifest.value);
 
     var index = try targets.PackageIndex.init(allocator, manifest.value.packages);
@@ -61,6 +73,11 @@ pub fn write(allocator: Allocator, output: *Writer, bytes: []const u8, command: 
     defer allocator.free(selected);
     if (request) |r| {
         if (selected.len != 1) return error.ExpectedSingleTarget;
+        if (r.direction == .owners) {
+            if (!displayable(pattern)) return error.InvalidQuery;
+            const info = ownership orelse return error.MissingOwnership;
+            return info.write(metadata.allocator(), output, selected[0].package_path, pattern, format == .json);
+        }
         return query.write(allocator, output, &index, selected[0], pattern, r, format == .json);
     }
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -172,17 +189,7 @@ fn validateManifest(manifest: Manifest) error{InvalidManifest}!void {
     }
 }
 
-fn displayable(value: []const u8) bool {
-    const view = std.unicode.Utf8View.init(value) catch return false;
-    var cursor = view.iterator();
-    while (cursor.nextCodepoint()) |point| {
-        switch (point) {
-            0...31, 0x7f...0x9f, 0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => return false,
-            else => {},
-        }
-    }
-    return true;
-}
+const displayable = targets.label.displayable;
 
 fn projection(target: *const targets.IndexedTarget) Row {
     return .{
@@ -405,4 +412,77 @@ test "query matches JavaScript column widths and empty subtree output" {
     out.clearRetainingCapacity();
     try write(allocator, &out.writer, manifest, .query, "//absent/...", .text);
     try std.testing.expectEqualStrings("no targets match //absent/...\n", out.written());
+}
+
+const ownership_fixture =
+    \\{"version":2,"packages":[{"path":"tools/runner","targets":[{"name":"runner"},{"name":"build"}]}],
+    \\ "ownership":{"workspaceOwners":["fallback"],"packages":[
+    \\   {"path":"","owners":["alice"],"noparent":false,"agentPolicy":"deny","upstream":[]},
+    \\   {"path":"tools","owners":["team:kit","alice"],"noparent":false,"agentPolicy":"deny","upstream":[]},
+    \\   {"path":"tools/runner","owners":["alice"],"noparent":false,"agentPolicy":"auto-land","upstream":["","tools"]}
+    \\ ]}}
+;
+
+test "owners aggregate nearest first, include targetless parents and retain the package policy" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try write(allocator, &out.writer, ownership_fixture, .query, "owners( //tools/runner:build )", .text);
+    try std.testing.expectEqualStrings(
+        "//tools/runner agents: auto-land\n" ++
+            "  alice                     approve  direct, inherited from //tools, inherited from //\n" ++
+            "  team:kit                  approve  inherited from //tools\n" ++
+            "depends on // //tools\n",
+        out.written(),
+    );
+    out.clearRetainingCapacity();
+    try write(allocator, &out.writer, ownership_fixture, .query, "owners(//tools/runner:runner)", .json);
+    try std.testing.expectEqualStrings(
+        \\{"query":"owners(//tools/runner:runner)","package":"//tools/runner","owners":[{"owner":"alice","role":"approve","reasons":["direct","inherited from //tools","inherited from //"]},{"owner":"team:kit","role":"approve","reasons":["inherited from //tools"]}],"agentPolicy":"auto-land","upstream":["//","//tools"]}
+    ++ "\n", out.written());
+}
+
+test "missing ownership, ambiguous labels and invalid metadata fail before output" {
+    const allocator = std.testing.allocator;
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try std.testing.expectError(error.MissingOwnership, write(allocator, &out.writer, diagram_fixture, .query, "owners(:b)", .text));
+    try std.testing.expectError(error.MissingOwnership, write(allocator, &out.writer, "{\"version\":2,\"packages\":[]}", .query, "//...", .json));
+    try std.testing.expectError(error.ExpectedSingleTarget, write(allocator, &out.writer, ownership_fixture, .query, "owners(//...)", .text));
+    try std.testing.expectError(error.InvalidQuery, write(allocator, &out.writer, ownership_fixture, .query, "owners()", .text));
+    try std.testing.expectError(error.UnknownLabel, write(allocator, &out.writer, ownership_fixture, .query, "owners(//tools/runner:absent)", .text));
+    for ([_][2][]const u8{
+        .{ "\"version\":2", "\"version\":1" },
+        .{ "\"auto-land\"", "\"unknown\"" },
+        .{ "\"alice\"", "\"team:\"" },
+        .{ "\"alice\"", "\"alice\",\"alice\"" },
+        .{ "\"team:kit\"", "\"team:bad\\nname\"" },
+        .{ "\"tools\"", "\"tools/runner\"" },
+        .{ "\"tools\"", "\"tools\\u001b\"" },
+        .{ "\"tools\"", "\"/tools/\"" },
+        .{ "\"tools\"", "\"../tools\"" },
+        .{ "[\"\",\"tools\"]", "[\"tools\",\"\"]" },
+        .{ "[\"\",\"tools\"]", "[\"tools\",\"tools\"]" },
+        .{ "[\"\",\"tools\"]", "[\"unknown\"]" },
+        .{ "[\"\",\"tools\"]", "[\"tools/runner\"]" },
+    }) |bad| {
+        const input = try std.mem.replaceOwned(u8, allocator, ownership_fixture, bad[0], bad[1]);
+        defer allocator.free(input);
+        try std.testing.expectError(error.InvalidManifest, write(allocator, &out.writer, input, .query, "owners(//tools/runner:build)", .json));
+    }
+    try std.testing.expectEqualStrings("", out.written());
+}
+
+fn checkOwners(allocator: Allocator) !void {
+    // Separate allocator failures from a writer running out of space.
+    var buffer: [1024]u8 = undefined;
+    var writer = Writer.fixed(&buffer);
+    try write(allocator, &writer, ownership_fixture, .query, "owners(//tools/runner:build)", .json);
+}
+
+test "ownership queries clean up after allocation and output failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOwners, .{});
+    var buffer: [8]u8 = undefined;
+    var writer = Writer.fixed(&buffer);
+    try std.testing.expectError(error.WriteFailed, write(std.testing.allocator, &writer, ownership_fixture, .query, "owners(//tools/runner:build)", .text));
 }
