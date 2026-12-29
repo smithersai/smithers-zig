@@ -190,6 +190,20 @@ zig-out/bin/smithers-zig runs logs <run-id> --state /path/to/workspace.sqlite \
   --sqlite-library /path/to/libsqlite3.so --follow
 ```
 
+## Inspect stored artifacts
+
+Call `smithers.artifacts.filesystem.FileStore.inventory` with the artifact
+runtime, allocator, workspace directory and a relative objects directory.
+The default layout uses `smithers.artifacts.filesystem.default_directory`
+(`.flows/objects`). A workspace with no store returns an empty slice and
+stays unchanged. Invalid directory names and host errors propagate.
+
+The caller frees the returned slice and keeps the workspace handle. Each
+entry includes the address, size in bytes and native modification timestamp.
+Order follows the filesystem. Sort by address before comparing inventories.
+A listed address comes from the filename. Use the store's verified read
+before trusting the bytes. Concurrent publication can change the listing.
+
 ## Local build cache
 
 `serve-cache` starts the native result cache on loopback. Use an existing private directory, a trusted SQLite library with JSON support, and a cache namespace. The cache creates its own SQLite database and object directories under that root.

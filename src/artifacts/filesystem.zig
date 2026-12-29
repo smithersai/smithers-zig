@@ -34,16 +34,8 @@ pub const FileStore = struct {
     /// Open or create the objects directory relative to a caller-owned workspace.
     /// Each path segment is resolved on an already validated directory handle.
     pub fn open(runtime: Runtime, workspace: Dir, directory: []const u8, options: Options) Error!FileStore {
-        if (!relative(directory)) return error.InvalidConfiguration;
-        var current = (try openDir(runtime, workspace, ".")) orelse return error.Unavailable;
-        errdefer current.close(runtime.io);
-        var iterator = std.mem.splitScalar(u8, directory, '/');
-        while (iterator.next()) |segment| {
-            const next = try openOrCreate(runtime, current, segment, options);
-            current.close(runtime.io);
-            current = next;
-        }
-        return .{ .root = current, .options = options };
+        const root = (try openRoot(runtime, workspace, directory, options)) orelse return error.Unavailable;
+        return .{ .root = root, .options = options };
     }
 
     pub fn deinit(files: FileStore, runtime: Runtime) void {
@@ -161,12 +153,25 @@ pub const FileStore = struct {
 
     pub const SweepCandidate = struct { address: Digest, last_modified: std.Io.Timestamp, size_bytes: u64 };
 
+    /// Inspect a workspace without creating an objects directory. Missing
+    /// directories yield an empty inventory. Other host errors propagate.
+    /// The caller owns the slice and retains ownership of the workspace.
+    pub fn inventory(runtime: Runtime, allocator: Allocator, workspace: Dir, directory: []const u8) Error![]SweepCandidate {
+        const root = (try openRoot(runtime, workspace, directory, null)) orelse return &.{};
+        defer root.close(runtime.io);
+        return listRoot(runtime, allocator, root);
+    }
+
     /// Canonically addressed artifacts only. Temporary, lock and foreign names are excluded.
     pub fn list(files: FileStore, runtime: Runtime, allocator: Allocator) Error![]SweepCandidate {
-        var result: std.ArrayList(SweepCandidate) = .empty;
-        defer result.deinit(allocator);
         const root = (try openDir(runtime, files.root, ".")) orelse return error.Unavailable;
         defer root.close(runtime.io);
+        return listRoot(runtime, allocator, root);
+    }
+
+    fn listRoot(runtime: Runtime, allocator: Allocator, root: Dir) Error![]SweepCandidate {
+        var result: std.ArrayList(SweepCandidate) = .empty;
+        defer result.deinit(allocator);
         var top = root.iterate();
         while (top.next(runtime.io) catch |err| return contract.hostFailure(runtime, err)) |entry| {
             if (entry.kind != .directory or !isFanout(entry.name)) continue;
@@ -188,6 +193,27 @@ pub const FileStore = struct {
         return result.toOwnedSlice(allocator);
     }
 };
+
+/// Passing creation options opts into the writer's directory creation
+/// and durability policy. Inventory only opens existing directories.
+fn openRoot(runtime: Runtime, workspace: Dir, directory: []const u8, create: ?Options) Error!?Dir {
+    if (!relative(directory)) return error.InvalidConfiguration;
+    var current = (try openDir(runtime, workspace, ".")) orelse return error.Unavailable;
+    errdefer current.close(runtime.io);
+    var iterator = std.mem.splitScalar(u8, directory, '/');
+    while (iterator.next()) |segment| {
+        const next = if (create) |options|
+            try openOrCreate(runtime, current, segment, options)
+        else
+            (try openDir(runtime, current, segment)) orelse {
+                current.close(runtime.io);
+                return null;
+            };
+        current.close(runtime.io);
+        current = next;
+    }
+    return current;
+}
 
 fn relative(path: []const u8) bool {
     if (!std.unicode.utf8ValidateSlice(path)) return false;

@@ -112,6 +112,109 @@ test "filesystem CAS detects corruption, atomically heals and respects the sweep
     try std.testing.expect((try store.getAddress(rt, allocator, address)) == .missing);
 }
 
+test "filesystem inventory leaves an unpublished store absent and reports invalid roots" {
+    const t = std.testing;
+    const rt = runtime(t.io, .standard);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const inventory = filesystem.FileStore.inventory;
+    const empty = try inventory(rt, t.allocator, tmp.dir, filesystem.default_directory);
+    defer t.allocator.free(empty);
+    try t.expectEqual(0, empty.len);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".flows", .{}));
+
+    try tmp.dir.createDir(t.io, ".flows", .default_dir);
+    const missing = try inventory(rt, t.allocator, tmp.dir, filesystem.default_directory);
+    defer t.allocator.free(missing);
+    try t.expectEqual(0, missing.len);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".flows/objects", .{}));
+    try t.expectError(error.InvalidConfiguration, inventory(rt, t.allocator, tmp.dir, "../objects"));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".flows/objects", .data = "file" });
+    try t.expectError(error.Unavailable, inventory(rt, t.allocator, tmp.dir, filesystem.default_directory));
+}
+
+test "filesystem inventory closes every acquired handle when a directory open is canceled" {
+    const t = std.testing;
+    const Dir = std.Io.Dir;
+    const Probe = struct {
+        stop: usize,
+        opened: usize = 0,
+        closed: usize = 0,
+
+        fn open(ctx: ?*anyopaque, parent: Dir, name: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.opened == self.stop) return error.Canceled;
+            const dir = try t.io.vtable.dirOpenDir(t.io.userdata, parent, name, options);
+            self.opened += 1;
+            return dir;
+        }
+
+        fn close(ctx: ?*anyopaque, dirs: []const Dir) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.closed += dirs.len;
+            t.io.vtable.dirClose(t.io.userdata, dirs);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, ".flows", .default_dir);
+    var table = t.io.vtable.*;
+    table.dirOpenDir = Probe.open;
+    table.dirClose = Probe.close;
+    for (0..3) |stop| {
+        var probe = Probe{ .stop = stop };
+        const rt = runtime(.{ .userdata = &probe, .vtable = &table }, .standard);
+        try t.expectError(error.Canceled, filesystem.FileStore.inventory(rt, t.allocator, tmp.dir, filesystem.default_directory));
+        try t.expectEqual(stop, probe.opened);
+        try t.expectEqual(probe.opened, probe.closed);
+    }
+}
+
+test "filesystem inventory lists canonical blobs once and preserves host timestamps" {
+    const t = std.testing;
+    const rt = runtime(t.io, .standard);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const objects = "custom/cache";
+    const files = try filesystem.FileStore.open(rt, tmp.dir, objects, .{});
+    defer files.deinit(rt);
+    const payload = "from the build";
+    const address = try rt.hash.hash(payload);
+    const name = address.text();
+    const fan = name[0..2];
+    try files.root.createDir(t.io, fan, .default_dir);
+    const dir = try files.root.openDir(t.io, fan, .{});
+    defer dir.close(t.io);
+    try dir.writeFile(t.io, .{ .sub_path = &name, .data = payload });
+    const before = try dir.statFile(t.io, &name, .{});
+    // An interrupted publication, a malformed name, and a valid digest in
+    // the wrong directory must never become sweep candidates.
+    var scratch: [96]u8 = undefined;
+    const temporary = try std.fmt.bufPrint(&scratch, "{s}.tmp-1", .{&name});
+    try dir.writeFile(t.io, .{ .sub_path = temporary, .data = "temp" });
+    try dir.writeFile(t.io, .{ .sub_path = fan, .data = "short" });
+    var other = name;
+    other[0] = if (name[0] == 'a') 'b' else 'a';
+    try dir.writeFile(t.io, .{ .sub_path = &other, .data = "wrong" });
+    try files.root.writeFile(t.io, .{ .sub_path = "README", .data = "notes" });
+    if (@import("builtin").os.tag != .windows) {
+        // A literal backslash in one POSIX filename is not a path separator.
+        const alias = try std.fmt.bufPrint(&scratch, "{s}\\{s}", .{ fan, &name });
+        try files.root.writeFile(t.io, .{ .sub_path = alias, .data = "unrelated" });
+    }
+
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, filesystem.FileStore.inventory(rt, failing.allocator(), tmp.dir, objects));
+    const listed = try filesystem.FileStore.inventory(rt, t.allocator, tmp.dir, objects);
+    defer t.allocator.free(listed);
+    try t.expectEqual(1, listed.len);
+    try t.expect(listed[0].address.eql(address));
+    try t.expectEqual(payload.len, listed[0].size_bytes);
+    try t.expectEqual(before.mtime, listed[0].last_modified);
+    const after = try dir.statFile(t.io, &name, .{});
+    try t.expectEqual(before.mtime, after.mtime);
+}
+
 test "filesystem CAS refuses links and traversal at every path boundary" {
     const allocator = std.testing.allocator;
     const rt = runtime(std.testing.io, .standard);
