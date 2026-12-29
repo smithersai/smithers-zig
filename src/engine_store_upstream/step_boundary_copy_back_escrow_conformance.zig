@@ -1,6 +1,7 @@
 //! Private escrow and real fenced workspace settlement on isolated SQL.
 const std = @import("std");
 const db = @import("../database.zig");
+const sqlite = @import("../database_sqlite.zig");
 const journal = @import("../journal.zig");
 const runs = @import("../run_store_upstream.zig");
 const artifacts = @import("../artifacts.zig");
@@ -27,6 +28,7 @@ const raw = "{  \"test\" : \"retained casing\" , \"number\" : 17.0 }";
 const old_bytes = "initial host output";
 const desired = "sandbox output";
 const restart_run = "escrow-restart";
+const observer: db.WriteObserver = .{ .context = null, .event = observe };
 const Mode = enum { same_owner, changed_owner, legacy, process_stage };
 const profile: escrow.Placement = .{
     .profile = "synthetic-placed-linux",
@@ -45,6 +47,26 @@ pub fn verify(writer: *db.DurableWriter, private: Dir) !void {
     try scenario(writer, dir, "escrow-new-owner", .changed_owner);
     try scenario(writer, dir, "escrow-legacy-only", .legacy);
 }
+
+/// Stages on one connection, closes it, then resumes from the on-disk state.
+pub fn verifySqliteFile(allocator: Allocator, io: Io, library: *const sqlite.Library, path: [:0]const u8, private: Dir) !void {
+    {
+        var file = try sqlite.Connection.open(library, io, path, .{ .no_follow = true });
+        defer file.close() catch |err| std.log.err("copy-back escrow SQLite close: {s}", .{@errorName(err)});
+        var writer: db.DurableWriter = .{ .client = file.service(), .allocator = allocator, .io = io, .observer = observer };
+        _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
+        var migrated = try @import("migrations.zig").run(allocator, &writer, .{});
+        defer migrated.deinit();
+        try stageFreshProcess(&writer, private);
+    }
+    var restored = try sqlite.Connection.open(library, io, path, .{ .no_follow = true, .create = false });
+    defer restored.close() catch |err| std.log.err("copy-back escrow SQLite reopen: {s}", .{@errorName(err)});
+    var writer: db.DurableWriter = .{ .client = restored.service(), .allocator = allocator, .io = io, .observer = observer };
+    _ = try writer.client.execute(allocator, io, "PRAGMA foreign_keys=ON", &.{}, null);
+    try resumeFreshProcess(&writer, private);
+}
+
+fn observe(_: ?*anyopaque, _: db.WriteObserver.Event, _: db.DatabaseError) void {}
 
 /// These phases can run in separate executables against the same private
 /// directory and database. The only value passed is the persisted reference.

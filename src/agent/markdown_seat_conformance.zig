@@ -171,7 +171,7 @@ test "configured seat checks the exact model grant and fence before provider I/O
     try std.testing.expectEqual(@as(usize, 1), peer.closes);
     const reads = peer.reads;
     peer.cancel = id;
-    try std.testing.expectError(error.Canceled, selected.author.propose(selected.author.context, arena, io, .{
+    try std.testing.expectError(error.ToolDenied, selected.author.propose(selected.author.context, arena, io, .{
         .id = id,
         .frame = 1,
         .task = request.prompt,

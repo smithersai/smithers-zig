@@ -3,6 +3,7 @@
 
 pub const Mapping = struct { point: u21, offset: u16, len: u8 };
 pub const Interval = struct { first: u21, last: u21 };
+pub const Class = struct { first: u21, last: u21, value: u8 };
 
 pub const compatibility = [_]Mapping{
     .{ .point = 0xa0, .offset = 0, .len = 1 },
@@ -5407,4 +5408,19 @@ pub const meaningful = [_]Interval{
     .{ .first = 0x30000, .last = 0x3134a },
     .{ .first = 0x31350, .last = 0x33479 },
     .{ .first = 0xe0100, .last = 0xe01ef },
+};
+
+/// Combining classes that Unicode 17 adds to the shared Unicode 16 table.
+pub const added_classes = [_]Class{
+    .{ .first = 0x1acf, .last = 0x1adc, .value = 230 },
+    .{ .first = 0x1add, .last = 0x1add, .value = 220 },
+    .{ .first = 0x1ae0, .last = 0x1ae5, .value = 230 },
+    .{ .first = 0x1ae6, .last = 0x1ae6, .value = 220 },
+    .{ .first = 0x1ae7, .last = 0x1aea, .value = 230 },
+    .{ .first = 0x1aeb, .last = 0x1aeb, .value = 234 },
+    .{ .first = 0x10efa, .last = 0x10efb, .value = 220 },
+    .{ .first = 0x1e6e3, .last = 0x1e6e3, .value = 230 },
+    .{ .first = 0x1e6e6, .last = 0x1e6e6, .value = 230 },
+    .{ .first = 0x1e6ee, .last = 0x1e6ef, .value = 230 },
+    .{ .first = 0x1e6f5, .last = 0x1e6f5, .value = 230 },
 };

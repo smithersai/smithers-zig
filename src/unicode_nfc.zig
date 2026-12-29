@@ -27,16 +27,22 @@ const syllables_per_initial = vowel_count * trailing_count;
 const syllable_count = leading_count * syllables_per_initial;
 
 pub fn normalize(allocator: Allocator, text: []const u8) Error![]u8 {
-    return normalizeForm(allocator, text, .canonical);
+    return normalizeForm(allocator, text, .canonical, combiningClass);
+}
+
+/// Canonical composition with caller-supplied combining classes, for callers
+/// pinned to a later Unicode version whose decompositions are unchanged.
+pub fn normalizeWithClasses(allocator: Allocator, text: []const u8, comptime classOf: fn (u21) u8) Error![]u8 {
+    return normalizeForm(allocator, text, .canonical, classOf);
 }
 
 pub fn normalizeCompatibility(allocator: Allocator, text: []const u8) Error![]u8 {
-    return normalizeForm(allocator, text, .compatibility);
+    return normalizeForm(allocator, text, .compatibility, combiningClass);
 }
 
 const Form = enum { canonical, compatibility };
 
-fn normalizeForm(allocator: Allocator, text: []const u8, comptime form: Form) Error![]u8 {
+fn normalizeForm(allocator: Allocator, text: []const u8, comptime form: Form, comptime classOf: fn (u21) u8) Error![]u8 {
     for (text) |byte| {
         if (!std.ascii.isAscii(byte)) break;
     } else return allocator.dupe(u8, text);
@@ -49,12 +55,12 @@ fn normalizeForm(allocator: Allocator, text: []const u8, comptime form: Form) Er
             if (std.sort.binarySearch(search_ucd.Mapping, &search_ucd.mappings, character, compareMapping)) |index| {
                 const entry = search_ucd.mappings[index];
                 for (search_ucd.points[entry.offset..][0..entry.len]) |component| {
-                    try points.append(allocator, .{ .value = component, .class = combiningClass(component) });
+                    try points.append(allocator, .{ .value = component, .class = classOf(component) });
                 }
                 continue;
             }
         }
-        try decompose(allocator, &points, character);
+        try decompose(allocator, &points, character, classOf);
     }
 
     var start: usize = 0;
@@ -76,7 +82,7 @@ fn normalizeForm(allocator: Allocator, text: []const u8, comptime form: Form) Er
     return result.toOwnedSlice(allocator);
 }
 
-fn decompose(allocator: Allocator, points: *std.ArrayList(Point), character: u21) Allocator.Error!void {
+fn decompose(allocator: Allocator, points: *std.ArrayList(Point), character: u21, comptime classOf: fn (u21) u8) Allocator.Error!void {
     if (character >= syllable_base and character < syllable_base + syllable_count) {
         const syllable = character - syllable_base;
         const initial = leading_base + syllable / syllables_per_initial;
@@ -90,10 +96,10 @@ fn decompose(allocator: Allocator, points: *std.ArrayList(Point), character: u21
     if (std.sort.binarySearch(ucd.Decomposition, &ucd.decompositions, character, compareDecomposition)) |index| {
         const decomposition = ucd.decompositions[index];
         for (decomposition.parts[0..decomposition.len]) |component|
-            try points.append(allocator, .{ .value = component, .class = combiningClass(component) });
+            try points.append(allocator, .{ .value = component, .class = classOf(component) });
         return;
     }
-    try points.append(allocator, .{ .value = character, .class = combiningClass(character) });
+    try points.append(allocator, .{ .value = character, .class = classOf(character) });
 }
 
 fn compose(points: []Point) usize {

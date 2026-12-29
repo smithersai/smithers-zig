@@ -117,7 +117,8 @@ pub const FileStore = struct {
         io: std.Io,
         name: []const u8,
     ) StoreError!?Snapshot {
-        const limit = std.math.add(usize, store.max_bytes, header_len) catch return error.StateTooLarge;
+        // readFileAlloc fails when it reaches its limit, so allow one byte past the largest record.
+        const limit = std.math.add(usize, store.max_bytes, header_len + 1) catch return error.StateTooLarge;
         const raw = store.directory.readFileAlloc(io, name, allocator, .limited(limit)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => |other| return fromIo(other),
@@ -192,4 +193,40 @@ test "file store refuses to overwrite corrupt state" {
     try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = "corrupt" });
     try std.testing.expectError(error.IntegrityMismatch, store.service().load(allocator, io, "run"));
     try std.testing.expectError(error.IntegrityMismatch, store.service().commit(allocator, io, "run", null, "first"));
+}
+
+test "file store reopens a state at its exact byte limit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const store: FileStore = .{ .directory = tmp.dir, .digest = .standard, .max_bytes = 5 };
+    const service = store.service();
+    try std.testing.expectEqual(@as(u64, 1), try service.commit(allocator, io, "run", null, "four"));
+    try std.testing.expectEqual(@as(u64, 2), try service.commit(allocator, io, "run", 1, "first"));
+    try std.testing.expectError(error.StateTooLarge, service.commit(allocator, io, "run", 2, "second"));
+    var snapshot = (try service.load(allocator, io, "run")).?;
+    defer snapshot.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), snapshot.revision);
+    try std.testing.expectEqualStrings("first", snapshot.bytes);
+    try std.testing.expectEqual(@as(u64, 3), try service.commit(allocator, io, "run", 2, "third"));
+    const smaller: FileStore = .{ .directory = tmp.dir, .digest = .standard, .max_bytes = 4 };
+    try std.testing.expectError(error.StateTooLarge, smaller.service().load(allocator, io, "run"));
+}
+
+test "file store rejects a well-formed snapshot with a changed payload byte" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const store: FileStore = .{ .directory = tmp.dir, .digest = .standard };
+    const service = store.service();
+    _ = try service.commit(allocator, io, "run", null, "first");
+    const name = (try store.stem("run")) ++ ".snapshot".*;
+    const raw = try tmp.dir.readFileAlloc(io, &name, allocator, .limited(1024));
+    defer allocator.free(raw);
+    raw[raw.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = raw });
+    try std.testing.expectError(error.IntegrityMismatch, service.load(allocator, io, "run"));
+    try std.testing.expectError(error.IntegrityMismatch, service.commit(allocator, io, "run", 1, "second"));
 }

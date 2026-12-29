@@ -308,10 +308,11 @@ pub const Runtime = struct {
     fn recordAdmission(diagnostic: *AdmissionDiagnostic, value: AdmissionDiagnostic.Conflict) Allocator.Error!void {
         const expected = try diagnostic.allocator.dupe(u8, value.expected);
         errdefer diagnostic.allocator.free(expected);
+        const actual = try diagnostic.allocator.dupe(u8, value.actual);
         diagnostic.conflict = .{
             .field = value.field,
             .expected = expected,
-            .actual = try diagnostic.allocator.dupe(u8, value.actual),
+            .actual = actual,
             .status = value.status,
         };
     }
@@ -1036,4 +1037,83 @@ test "a measured native dispatch pins the environment and keys from observed inp
     harness.reads = &.{.{ .path = "source.txt", .digest = "new-content" }};
     try std.testing.expectEqual(.completed, try runtime.advance("third", second));
     try std.testing.expect(!same(&key.hash, &harness.key.?.hash));
+}
+
+test "admission diagnostic stays empty when its second copy fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var diagnostic: AdmissionDiagnostic = .{ .allocator = failing.allocator() };
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.OutOfMemory, Runtime.recordAdmission(&diagnostic, .{
+        .field = .payload,
+        .expected = "saved",
+        .actual = "requested",
+        .status = .pending,
+    }));
+    try std.testing.expect(diagnostic.conflict == null);
+}
+
+test "an interrupted dispatch holds its lease then replays sealed work and quarantines irreversible work" {
+    const Harness = struct {
+        now: i64 = 100,
+        calls: usize = 0,
+
+        fn clock(context: ?*anyopaque, _: std.Io) i64 {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            return harness.now;
+        }
+
+        fn events(_: ?*anyopaque, _: []const u8, _: u64, _: Status, _: usize) void {}
+
+        fn dispatch(context: ?*anyopaque, _: Allocator, _: std.Io, action: ActionRequest) RuntimeError!ActionOutcome {
+            const harness: *@This() = @ptrCast(@alignCast(context.?));
+            harness.calls += 1;
+            if (action.attempt != 1) return error.InvalidRunState;
+            if (harness.calls == 1) return error.ActionDispatchFailed;
+            return .{ .success = .null };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |irreversible| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const store: storage.FileStore = .{ .directory = tmp.dir, .digest = .standard };
+        var prng = std.Random.DefaultPrng.init(0);
+        var harness: Harness = .{};
+        var compiled = try plan.compile(allocator, .standard, .{
+            .plan_id = "p1",
+            .flow = "process",
+            .nodes = &.{.{ .id = "only", .material = .{ .body = .null, .kind = if (irreversible) .irreversible else .sealed } }},
+        });
+        defer compiled.deinit();
+        const runtime: Runtime = .{
+            .allocator = allocator,
+            .io = io,
+            .store = store.service(),
+            .actions = .{ .context = &harness, .run = Harness.dispatch },
+            .clock = .{ .context = &harness, .now_ms = Harness.clock },
+            .digest = .standard,
+            .random = prng.random(),
+            .policy = .{ .initial_ms = 10, .factor = 1, .max_ms = 10, .max_attempts = 2 },
+            .observer = .{ .context = null, .transition = Harness.events },
+            .lease_ms = 50,
+        };
+        _ = try runtime.admit("run", compiled, .null);
+        try std.testing.expectError(error.ActionDispatchFailed, runtime.advance("run", compiled));
+        harness.now = 149;
+        try std.testing.expectEqual(.running, try runtime.advance("run", compiled));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        harness.now = 150;
+        const expected: Status = if (irreversible) .suspended else .completed;
+        try std.testing.expectEqual(expected, try runtime.advance("run", compiled));
+        try std.testing.expectEqual(expected, try runtime.advance("run", compiled));
+        try std.testing.expectEqual(@as(usize, if (irreversible) 1 else 2), harness.calls);
+        var run = try runtime.poll("run");
+        defer run.deinit();
+        try std.testing.expect(run.state.leaseUntil == null);
+        if (irreversible) {
+            try std.testing.expectEqualStrings("quarantine", run.state.waiting.?.reason);
+            try std.testing.expectError(error.StaleWait, runtime.wake("run", "any", .null));
+        }
+    }
 }

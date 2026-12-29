@@ -22,6 +22,81 @@ pub const sqliteCancelConformance = @import("cancel_conformance.zig").sqliteConf
 pub const sqliteExecutionConformance = @import("execution_sql_conformance.zig").sqliteConformance;
 const SqlCatalog = @import("sql_catalog.zig").SqlCatalog;
 
+/// Rejected candidates must not cost one catalog scan each, and a page that
+/// fills inside a wide batch must resume directly after its last match.
+fn sparsePages(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
+    const Fixture = struct {
+        catalog: read.Catalog,
+        scans: usize = 0,
+
+        fn now(_: ?*anyopaque, _: std.Io) i64 {
+            return 100;
+        }
+        fn event(_: ?*anyopaque, _: database.WriteObserver.Event, _: database.DatabaseError) void {}
+        fn scan(context: *const anyopaque, arena: std.mem.Allocator, host: std.Io, query: read.Query) read.CatalogError!read.Page {
+            const fixture: *@This() = @ptrCast(@alignCast(@constCast(context)));
+            fixture.scans += 1;
+            return fixture.catalog.scan(fixture.catalog.context, arena, host, query);
+        }
+    };
+    var library = try sqlite.Library.open(library_path);
+    defer library.close();
+    var connection = try sqlite.Connection.open(&library, io, ":memory:", .{});
+    defer connection.close() catch |err| std.log.err("Sparse page fixture close failed: {s}", .{@errorName(err)});
+    var writer: database.DurableWriter = .{
+        .client = connection.service(),
+        .io = io,
+        .allocator = allocator,
+        .observer = .{ .context = null, .event = Fixture.event },
+    };
+    const backing: storage.SqlStore = .{ .writer = &writer };
+    try backing.initialize();
+    const store: run_store.RunStore = .{
+        .allocator = allocator,
+        .io = io,
+        .backend = backing.service(),
+        .digest = .standard,
+        .clock = .{ .context = null, .now_ms = Fixture.now },
+    };
+    const matching = [_][]const u8{ "run-20", "run-21", "run-39" };
+    for (0..40) |index| {
+        var id: [6]u8 = undefined;
+        const name = try std.fmt.bufPrint(&id, "run-{d:0>2}", .{index});
+        const wanted = index == 20 or index == 21 or index == 39;
+        try store.create(name, if (wanted) "{\"flowName\":\"wanted\"}" else "{\"flowName\":\"other\"}");
+    }
+    const catalog: SqlCatalog = .{ .writer = &writer, .digest = .standard };
+    var fixture: Fixture = .{ .catalog = catalog.service() };
+    const service: read.ReadService = .{
+        .store = store,
+        .catalog = .{ .context = &fixture, .find = fixture.catalog.find, .scan = Fixture.scan },
+    };
+    const reader: protocol.Access = .{ .principal = .{ .actor = .{ .id = "operator", .kind = "user" }, .stamped_at = 250 }, .sees_all_runs = true };
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    for ([_]protocol.Order{ .oldest, .newest }) |order| {
+        for ([_]usize{ 1, 2, 3, 4 }) |limit| {
+            var request: protocol.List = .{ .order = order, .limit = limit, .filters = .{ .flowId = "wanted" } };
+            var seen: usize = 0;
+            while (true) {
+                fixture.scans = 0;
+                const page = (try service.list(scratch, io, reader, request)).ok;
+                try std.testing.expect(fixture.scans <= 2);
+                for (page.items) |item| {
+                    try std.testing.expect(seen < matching.len);
+                    const index = if (order == .oldest) seen else matching.len - 1 - seen;
+                    try std.testing.expectEqualStrings(matching[index], item.runId);
+                    seen += 1;
+                }
+                request.cursor = page.nextCursor orelse break;
+                try std.testing.expectEqual(limit, page.items.len);
+            }
+            try std.testing.expectEqual(matching.len, seen);
+        }
+    }
+}
+
 pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) !void {
     const Fixture = struct {
         stamp: i64 = 100,
@@ -82,6 +157,7 @@ pub fn sqliteConformance(allocator: std.mem.Allocator, io: std.Io, library_path:
     const filtered = (try service.list(scratch, io, reader, .{ .order = .newest, .limit = 1, .filters = .{ .terminal = true, .since = 99.5, .until = 200 } })).ok;
     try std.testing.expectEqualStrings("run-a", filtered.items[0].runId);
     try std.testing.expect(filtered.nextCursor == null);
+    try sparsePages(allocator, io, library_path);
     const exact = (try service.list(scratch, io, reader, .{ .filters = .{ .runId = "run-b" } })).ok;
     try std.testing.expectEqualStrings("run-b", exact.items[0].runId);
 

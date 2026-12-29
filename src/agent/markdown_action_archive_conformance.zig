@@ -276,7 +276,7 @@ test "Markdown action dispatch uses only the approved archive and rechecks the r
     launch.sequence += 1;
     fixture.cancel = .{ .store = run_store, .id = "late-run-fence" };
     _ = try runtime.admitLaunched("late-run-fence", retained, .{ .object = payload }, launch, null);
-    try std.testing.expectError(error.Canceled, runtime.advance("late-run-fence", retained, claim));
+    try std.testing.expectError(error.RevisionConflict, runtime.advance("late-run-fence", retained, claim));
     fixture.cancel = null;
     try std.testing.expectEqual(@as(usize, 1), fixture.provider_calls);
 
