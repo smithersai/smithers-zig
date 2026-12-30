@@ -54,7 +54,15 @@ pub const Minimum = union(enum) {
     }
 };
 
-pub const SpanIdentity = struct { trace_id: [16]u8, span_id: [8]u8 };
+pub const SpanIdentity = struct {
+    trace_id: [16]u8,
+    span_id: [8]u8,
+
+    /// Both identifiers must be nonzero for a record to reference a span.
+    pub fn isValid(ids: SpanIdentity) bool {
+        return !std.mem.allEqual(u8, &ids.trace_id, 0) and !std.mem.allEqual(u8, &ids.span_id, 0);
+    }
+};
 pub const LogSpan = struct { label: []const u8, started_ms: i64 };
 pub const CauseReason = union(enum) { fail: Json, die: Json, interrupt: ?u64 };
 

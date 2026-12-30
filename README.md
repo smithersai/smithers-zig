@@ -195,6 +195,10 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
   --sqlite-library /path/to/libsqlite3.so --otlp-ip 127.0.0.1
 ```
 
+Use `observability.otlp.wire.logRecord(arena, log, now_ms)` to prepare a single log for an exporter. It uses the supplied Unix time in milliseconds for both the event and observation time. For example, 42 ms becomes `"42000000"` in both nanosecond fields. Keep the input strings and arena alive until serialization finishes.
+
+A log without a span still carries its severity, message and attributes. If either the trace ID or the span ID is all zero, the exporter omits both identifiers. Leading zeroes in valid IDs are preserved. A span ID with only its final byte set to `0xcd` appears as `"00000000000000cd"` alongside a valid trace ID.
+
 Read counter values as cumulative totals since the start of the measurement period. Two readings of 4 and 7 in that period mean three new events. The `flows_seat_active` gauge reports the current seat count and can decrease. The registry saturates counters at the unsigned 64-bit maximum. OTLP sends values through the signed 64-bit maximum as decimal `asInt` strings. Larger values use `asDouble` and may lose integer precision.
 
 The Zig exporter tracks discard events in `flows_observability_otlp_dropped`. A failed batch increments this counter once. Use `flows_observability_otlp_records_dropped` for the number of records lost, including queued records discarded after a failure and offers dropped during the signal's one-minute disable window. The export receipt counts records as sent on HTTP 2xx, including batches the collector partially rejected.

@@ -47,8 +47,8 @@ pub const Context = struct {
     }
 
     pub fn isValid(context: Context) bool {
-        return !isZero(&context.ids.trace_id) and !isZero(&context.ids.span_id) and
-            (context.trace_id_width == .full or isZero(context.ids.trace_id[0..8]));
+        return context.ids.isValid() and
+            (context.trace_id_width == .full or std.mem.allEqual(u8, context.ids.trace_id[0..8], 0));
     }
 
     /// Copy the current trace and span identifiers into a detached log record.
@@ -493,10 +493,6 @@ fn integer(value: i64) Json {
 fn allowed(names: ?[]const []const u8, name: []const u8) bool {
     for (names orelse return true) |entry| if (std.mem.eql(u8, entry, name)) return true;
     return false;
-}
-
-fn isZero(bytes: []const u8) bool {
-    return std.mem.allEqual(u8, bytes, 0);
 }
 
 fn validName(name: []const u8) bool {

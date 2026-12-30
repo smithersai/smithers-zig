@@ -65,6 +65,8 @@ fn metricPoint(arena: Allocator, point: metric.Point, timestamp: Json, start: Js
     return .{ .object = data };
 }
 
+/// Project a detached record. Omit invalid span context without losing the log.
+/// The result borrows strings from the input and uses the caller's arena.
 pub fn logRecord(arena: Allocator, log: record.Log, now_ms: i64) Error!Json {
     var out: std.json.ObjectMap = .empty;
     const stamp = try nanos(arena, now_ms);
@@ -76,6 +78,7 @@ pub fn logRecord(arena: Allocator, log: record.Log, now_ms: i64) Error!Json {
     try out.put(arena, "body", try encoder.value(log.message, 0));
     try out.put(arena, "attributes", .{ .array = try encoder.attributes(log.annotations, 0) });
     if (log.span) |ids| {
+        if (!ids.isValid()) return .{ .object = out };
         try out.put(arena, "traceId", text(try arena.dupe(u8, &std.fmt.bytesToHex(ids.trace_id, .lower))));
         try out.put(arena, "spanId", text(try arena.dupe(u8, &std.fmt.bytesToHex(ids.span_id, .lower))));
     }
@@ -272,4 +275,38 @@ test "metric projection rejects ambiguous instruments and unrepresentable time r
     try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = 0, .now_ms = last_ms + 1 }));
     try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = -1, .now_ms = 0 }));
     try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = 2, .now_ms = 1 }));
+}
+
+test "log projection keeps the message and omits both identifiers when either is zero" {
+    var region = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer region.deinit();
+    const arena = region.allocator();
+    var ids: record.SpanIdentity = .{ .trace_id = @splat(0), .span_id = @splat(0) };
+    // A valid ID can have leading zero bytes, including a padded 64-bit trace.
+    ids.trace_id[15] = 0xab;
+    ids.span_id[7] = 0xcd;
+    const base: record.Log = .{ .level = .info, .message = text("ready") };
+    var log = base;
+    log.span = ids;
+    const correlated = (try logRecord(arena, log, 42)).object;
+    try std.testing.expectEqualStrings("000000000000000000000000000000ab", correlated.get("traceId").?.string);
+    try std.testing.expectEqualStrings("00000000000000cd", correlated.get("spanId").?.string);
+
+    const plain = (try logRecord(arena, base, 42)).object;
+    try std.testing.expect(!plain.contains("traceId"));
+    try std.testing.expect(!plain.contains("spanId"));
+    for ([_]record.SpanIdentity{
+        .{ .trace_id = @splat(0), .span_id = ids.span_id },
+        .{ .trace_id = ids.trace_id, .span_id = @splat(0) },
+        .{ .trace_id = @splat(0), .span_id = @splat(0) },
+    }) |invalid| {
+        log.span = invalid;
+        const fields = (try logRecord(arena, log, 42)).object;
+        try std.testing.expect(!fields.contains("traceId"));
+        try std.testing.expect(!fields.contains("spanId"));
+        try std.testing.expectEqualStrings("ready", fields.get("body").?.object.get("stringValue").?.string);
+        try std.testing.expectEqualStrings("42000000", fields.get("observedTimeUnixNano").?.string);
+        try std.testing.expectEqualStrings("INFO", fields.get("severityText").?.string);
+        try std.testing.expectEqual(9, fields.get("severityNumber").?.integer);
+    }
 }
