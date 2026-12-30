@@ -197,23 +197,46 @@ pub fn Collection(comptime Row: type) type {
             return self.rowsForView(allocator, .optimistic);
         }
 
+        /// Borrow rows in collection order without allocating a list.
+        /// Do not modify the collection while using this iterator or its rows.
+        pub fn iterate(self: *const Self, view: View) Iterator {
+            return .{ .source = self, .view = view };
+        }
+
+        pub const Iterator = struct {
+            source: *const Self,
+            view: View,
+            index: usize = 0,
+            edit_index: usize = 0,
+
+            pub fn next(it: *Iterator) ?Row {
+                const keys = it.source.rows.keys();
+                while (it.index < keys.len) {
+                    const key = keys[it.index];
+                    it.index += 1;
+                    if (it.source.rowForView(key, it.view)) |row| return row.value;
+                }
+                // Updates keep their place. Only new rows follow the
+                // committed keys, in the order of the pending edits.
+                if (it.view == .committed) return null;
+                const pending = it.source.pending orelse return null;
+                if (pending.publication != .optimistic) return null;
+                while (it.edit_index < pending.edits.len) {
+                    const edit = pending.edits[it.edit_index];
+                    it.edit_index += 1;
+                    if (edit.type == .insert) return edit.fresh.?.value;
+                }
+                return null;
+            }
+        };
+
         /// The slice is owned, with rows borrowing the serialized source.
         pub fn rowsForView(self: *const Self, allocator: Allocator, view: View) Allocator.Error![]Row {
             var rows: std.ArrayList(Row) = .empty;
             defer rows.deinit(allocator);
             try rows.ensureTotalCapacity(allocator, self.rows.count());
-            for (self.rows.keys()) |key| {
-                if (self.rowForView(key, view)) |row| rows.appendAssumeCapacity(row.value);
-            }
-            if (view == .optimistic) {
-                if (self.pending) |pending| {
-                    if (pending.publication == .optimistic) {
-                        for (pending.edits) |edit| {
-                            if (edit.type == .insert) try rows.append(allocator, edit.fresh.?.value);
-                        }
-                    }
-                }
-            }
+            var it = self.iterate(view);
+            while (it.next()) |row| try rows.append(allocator, row);
             return rows.toOwnedSlice(allocator);
         }
 

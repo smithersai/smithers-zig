@@ -254,3 +254,207 @@ test "TanStack lookup can watch one collection in both roles" {
     try cursor.deinit();
     try t.expectEqual(0, shown.listeners.items.len);
 }
+
+const OptionalDraft = db.LeftLookup(Shown, Draft, selectedKey);
+
+test "TanStack lookup left join distinguishes an empty source from null and dangling references" {
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{first})).ok;
+    defer drafts.deinit();
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{})).ok;
+    defer shown.deinit();
+    const cursor = try OptionalDraft.watch(t.allocator, &shown, &drafts, .{});
+    defer cursor.deinit() catch unreachable;
+    var empty = (try cursor.next()).?;
+    defer empty.deinit();
+    try t.expect(empty.pair == null);
+    try t.expect(try cursor.next() == null);
+
+    const other = "{\"id\":\"other\",\"draftId\":\"first\"}";
+    try t.expectEqual(.persisted, try shown.commitSource(t.io, &.{ .{ .insert = choose_none }, .{ .insert = other } }));
+    var unset = (try cursor.next()).?;
+    defer unset.deinit();
+    try t.expectEqualStrings("tab", unset.pair.?.left.id);
+    try t.expect(unset.pair.?.left.draftId == null);
+    try t.expect(unset.pair.?.right == null);
+    try t.expectEqual(.persisted, try shown.commitSource(t.io, &.{revise("tab", choose_second)}));
+    var missing = (try cursor.next()).?;
+    defer missing.deinit();
+    try t.expectEqualStrings("second", missing.pair.?.left.draftId.?);
+    try t.expect(missing.pair.?.right == null);
+
+    var inner = try Selected.read(t.allocator, &shown, &drafts, .{});
+    defer inner.deinit();
+    try t.expectEqualStrings("other", inner.pair.?.left.id);
+    try t.expectEqual(.persisted, try drafts.commitSource(t.io, &.{.{ .insert = second }}));
+    var ready = (try cursor.next()).?;
+    defer ready.deinit();
+    try t.expectEqualStrings("Say goodbye", ready.pair.?.right.?.request);
+    try t.expectEqual(.persisted, try drafts.commitSource(t.io, &.{.{ .delete = key("second") }}));
+    var lost = (try cursor.next()).?;
+    defer lost.deinit();
+    try t.expectEqualStrings("second", lost.pair.?.left.draftId.?);
+    try t.expect(lost.pair.?.right == null);
+    try t.expectEqualStrings("Say goodbye", ready.pair.?.right.?.request);
+}
+
+test "TanStack lookup left join charges only present rows and retries after a rejected read" {
+    var retained = blk: {
+        var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{choose_first})).ok;
+        defer shown.deinit();
+        var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{first})).ok;
+        defer drafts.deinit();
+        const size = shown.rowBytes(key("tab"), .committed).?.len;
+        const cursor = try OptionalDraft.watch(t.allocator, &shown, &drafts, .{ .view = .optimistic, .result_bytes = size });
+        defer cursor.deinit() catch unreachable;
+        try t.expectError(error.ResultLimit, cursor.next());
+        try t.expectError(error.ResultLimit, cursor.next());
+        const pending = (try drafts.delete(&.{key("first")})).ok;
+        var committed = try OptionalDraft.read(t.allocator, &shown, &drafts, .{});
+        defer committed.deinit();
+        try t.expectEqualStrings("Say hello", committed.pair.?.right.?.request);
+        try t.expectError(error.ResultLimit, OptionalDraft.read(t.allocator, &shown, &drafts, .{ .view = .optimistic, .result_bytes = size - 1 }));
+        var row = (try cursor.next()).?;
+        errdefer row.deinit();
+        try t.expect(row.pair.?.right == null);
+        _ = try drafts.rollback(pending, error.NotSaved);
+        try t.expectError(error.ResultLimit, cursor.next());
+        break :blk row;
+    };
+    defer retained.deinit();
+    try t.expectEqualStrings("first", retained.pair.?.left.draftId.?);
+}
+
+test "TanStack lookup streams updates, deletions and pending inserts in view order" {
+    const removed = "{\"id\":\"obsolete\",\"draftId\":\"first\"}";
+    const added = "{\"id\":\"new\",\"draftId\":\"first\"}";
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{ removed, choose_none })).ok;
+    defer shown.deinit();
+    const tx = (try shown.prepare(&.{ .{ .insert = added }, revise("tab", choose_second), .{ .delete = key("obsolete") } })).ok;
+    var committed = shown.iterate(.committed);
+    try t.expectEqualStrings("obsolete", committed.next().?.id);
+    try t.expect(committed.next().?.draftId == null);
+    try t.expect(committed.next() == null);
+    var optimistic = shown.iterate(.optimistic);
+    try t.expectEqualStrings("second", optimistic.next().?.draftId.?);
+    try t.expectEqualStrings("new", optimistic.next().?.id);
+    try t.expect(optimistic.next() == null);
+    try t.expect(optimistic.next() == null);
+    _ = try shown.rollback(tx, error.NotSaved);
+    var after = shown.iterate(.optimistic);
+    try t.expectEqualStrings("obsolete", after.next().?.id);
+    try t.expect(after.next().?.draftId == null);
+    try t.expect(after.next() == null);
+}
+
+test "TanStack lookup inner miss needs no list allocation and invalid keys stay errors for left joins" {
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{choose_first})).ok;
+    defer shown.deinit();
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{})).ok;
+    defer drafts.deinit();
+    var no_space = std.heap.FixedBufferAllocator.init(&.{});
+    var result = try Selected.read(no_space.allocator(), &shown, &drafts, .{});
+    defer result.deinit();
+    try t.expect(result.pair == null);
+    const Bad = db.LeftLookup(Shown, Draft, invalidReference);
+    try t.expectError(error.InvalidKey, Bad.read(t.allocator, &shown, &drafts, .{}));
+}
+
+test "TanStack lookup left selection restores on rollback and stays in order across persistence" {
+    const b = "{\"id\":\"b\",\"draftId\":null}";
+    const c = "{\"id\":\"c\",\"draftId\":\"second\"}";
+    const d = "{\"id\":\"d\",\"draftId\":\"first\"}";
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{ choose_first, b, c })).ok;
+    defer shown.deinit();
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{first})).ok;
+    defer drafts.deinit();
+    const cursor = try OptionalDraft.watch(t.allocator, &shown, &drafts, .{ .view = .optimistic });
+    defer cursor.deinit() catch unreachable;
+    const batch = [_]db.Mutation{ .{ .delete = key("tab") }, .{ .insert = d } };
+    const rejected = (try shown.prepare(&batch)).ok;
+    var pending = (try cursor.next()).?;
+    defer pending.deinit();
+    try t.expectEqualStrings("b", pending.pair.?.left.id);
+    try t.expect(pending.pair.?.right == null);
+    _ = try shown.rollback(rejected, error.Conflict);
+    var restored = (try cursor.next()).?;
+    defer restored.deinit();
+    try t.expectEqualStrings("tab", restored.pair.?.left.id);
+    try t.expectEqualStrings("first", restored.pair.?.right.?.id);
+
+    const accepted = (try shown.prepare(&batch)).ok;
+    for ([_]db.View{ .optimistic, .committed }) |view| {
+        if (view == .committed) try t.expectEqual(.persisted, try shown.persist(t.io, accepted));
+        var it = shown.iterate(view);
+        for ([_][]const u8{ "b", "c", "d" }) |id| try t.expectEqualStrings(id, it.next().?.id);
+        try t.expect(it.next() == null);
+        var result = try OptionalDraft.read(t.allocator, &shown, &drafts, .{ .view = view });
+        defer result.deinit();
+        try t.expectEqualStrings("b", result.pair.?.left.id);
+    }
+}
+
+fn invalidAfterNull(row: Shown) ?db.Key {
+    return if (row.draftId == null) null else invalidReference(row);
+}
+
+test "TanStack lookup left join does not evaluate later references" {
+    const later = "{\"id\":\"later\",\"draftId\":\"first\"}";
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{ choose_none, later })).ok;
+    defer shown.deinit();
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{})).ok;
+    defer drafts.deinit();
+    var result = try db.LeftLookup(Shown, Draft, invalidAfterNull).read(t.allocator, &shown, &drafts, .{});
+    defer result.deinit();
+    try t.expectEqualStrings("tab", result.pair.?.left.id);
+    try t.expectError(error.InvalidKey, db.Lookup(Shown, Draft, invalidAfterNull).read(t.allocator, &shown, &drafts, .{}));
+}
+
+const SchemaError = @import("schema.zig").CodecError;
+
+fn changeReference(_: ?*const anyopaque, allocator: std.mem.Allocator, input: []const u8) SchemaError!Shown {
+    const row = try shown_codec.decode(null, allocator, input);
+    return .{ .id = row.id, .draftId = if (row.draftId) |id| (if (std.mem.eql(u8, id, "first")) null else "first") else "second" };
+}
+
+fn changeId(_: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) SchemaError!Draft {
+    return .{ .id = "other", .request = "wrong row" };
+}
+
+fn rejectDraft(_: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) SchemaError!Draft {
+    return error.InvalidRow;
+}
+
+test "TanStack lookup left join refuses changed references and corrupt matches" {
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{first})).ok;
+    defer drafts.deinit();
+    for ([_][]const u8{ choose_none, choose_first, choose_second }) |wire| {
+        var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{wire})).ok;
+        defer shown.deinit();
+        shown.codec.decode = changeReference;
+        try t.expectError(error.InvalidRow, OptionalDraft.read(t.allocator, &shown, &drafts, .{}));
+    }
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{choose_first})).ok;
+    defer shown.deinit();
+    drafts.codec.decode = changeId;
+    try t.expectError(error.InvalidRow, OptionalDraft.read(t.allocator, &shown, &drafts, .{}));
+    drafts.codec.decode = rejectDraft;
+    try t.expectError(error.InvalidRow, OptionalDraft.read(t.allocator, &shown, &drafts, .{}));
+}
+
+fn copySelection(allocator: std.mem.Allocator, shown: *Selection, drafts: *Drafts, bytes: usize, matched: bool) !void {
+    var result = try OptionalDraft.read(allocator, shown, drafts, .{ .result_bytes = bytes });
+    defer result.deinit();
+    try t.expectEqual(matched, result.pair.?.right != null);
+}
+
+test "TanStack lookup left join accounts for every allocation and byte of a present or absent target" {
+    var shown = (try Selection.local(t.allocator, .{ .id = "shown" }, shown_codec, .{}, &.{choose_first})).ok;
+    defer shown.deinit();
+    var drafts = (try Drafts.local(t.allocator, .{ .id = "drafts" }, draft_codec, .{}, &.{first})).ok;
+    defer drafts.deinit();
+    const bytes = shown.rowBytes(key("tab"), .committed).?.len + drafts.rowBytes(key("first"), .committed).?.len;
+    try t.expectError(error.ResultLimit, OptionalDraft.read(t.allocator, &shown, &drafts, .{ .result_bytes = bytes - 1 }));
+    try t.checkAllAllocationFailures(t.allocator, copySelection, .{ &shown, &drafts, bytes, true });
+    try t.expectEqual(.persisted, try drafts.commitSource(t.io, &.{.{ .delete = key("first") }}));
+    try t.checkAllAllocationFailures(t.allocator, copySelection, .{ &shown, &drafts, bytes, false });
+}

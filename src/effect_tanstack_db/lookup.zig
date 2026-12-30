@@ -1,4 +1,4 @@
-//! First matching inner join against a second local collection's primary key.
+//! First row of an inner or left join against a second local collection's primary key.
 const std = @import("std");
 const store = @import("collection.zig");
 const schema = @import("schema.zig");
@@ -6,17 +6,33 @@ const Allocator = std.mem.Allocator;
 
 /// Both collections share one serialized owner. The key callback may borrow
 /// from its row. Like the codecs, it must leave both sources unchanged.
+/// Null and dangling references do not mask later matches.
 pub fn Lookup(comptime Left: type, comptime Right: type, comptime foreignKey: fn (Left) ?schema.Key) type {
+    return First(Left, Right, foreignKey, .inner);
+}
+
+/// Keep the first left row even if its key is null or has no match.
+/// The right field is optional. A missing pair means the left side is empty.
+pub fn LeftLookup(comptime Left: type, comptime Right: type, comptime foreignKey: fn (Left) ?schema.Key) type {
+    return First(Left, Right, foreignKey, .left);
+}
+
+fn sameKey(a: ?schema.Key, b: ?schema.Key) bool {
+    if (a) |key| return key.equal(b orelse return false);
+    return b == null;
+}
+
+fn First(comptime Left: type, comptime Right: type, comptime foreignKey: fn (Left) ?schema.Key, comptime kind: enum { inner, left }) type {
     return struct {
         const L = store.Collection(Left);
         const R = store.Collection(Right);
 
         pub const Options = struct {
             view: store.View = .committed,
-            /// Combined encoded bytes of the matched pair.
+            /// Combined encoded bytes of the rows present in the result.
             result_bytes: usize = 64 * 1024 * 1024,
         };
-        pub const Pair = struct { left: Left, right: Right };
+        pub const Pair = struct { left: Left, right: if (kind == .left) ?Right else Right };
         pub const Snapshot = struct {
             storage: std.heap.ArenaAllocator,
             pair: ?Pair = null,
@@ -31,8 +47,7 @@ pub fn Lookup(comptime Left: type, comptime Right: type, comptime foreignKey: fn
             }
         };
 
-        /// Find the first joined pair in left collection order. Null or
-        /// dangling foreign keys do not mask later matches. The caller owns
+        /// Find the first result in left collection order. The caller owns
         /// the snapshot, even when empty. Its rows survive source teardown.
         pub fn read(allocator: Allocator, left: *const L, right: *const R, options: Options) !Snapshot {
             var snapshot = Snapshot{
@@ -41,26 +56,33 @@ pub fn Lookup(comptime Left: type, comptime Right: type, comptime foreignKey: fn
                 .right_version = right.committedVersion(),
             };
             errdefer snapshot.deinit();
-            const candidates = try left.rowsForView(allocator, options.view);
-            defer allocator.free(candidates);
-            for (candidates) |candidate| {
-                const key = foreignKey(candidate) orelse continue;
-                if (!key.valid()) return error.InvalidKey;
-                const target = right.rowBytes(key, options.view) orelse continue;
+            var candidates = left.iterate(options.view);
+            while (candidates.next()) |candidate| {
+                const key = foreignKey(candidate);
+                const target = if (key) |k| blk: {
+                    if (!k.valid()) return error.InvalidKey;
+                    break :blk right.rowBytes(k, options.view);
+                } else null;
+                if (kind == .inner and target == null) continue;
                 const id = left.codec.get_key(left.codec.context, candidate);
                 const source = left.rowBytes(id, options.view) orelse return error.InvalidRow;
-                if (source.len > options.result_bytes or target.len > options.result_bytes - source.len)
+                if (source.len > options.result_bytes or
+                    (target != null and target.?.len > options.result_bytes - source.len))
                     return error.ResultLimit;
 
                 // Codecs may return strings borrowed directly from the input.
                 const a = snapshot.storage.allocator();
                 const l = try left.codec.decode(left.codec.context, a, try a.dupe(u8, source));
-                const r = try right.codec.decode(right.codec.context, a, try a.dupe(u8, target));
+                const r: ?Right = if (target) |bytes|
+                    try right.codec.decode(right.codec.context, a, try a.dupe(u8, bytes))
+                else
+                    null;
                 if (!id.equal(left.codec.get_key(left.codec.context, l)) or
-                    !key.equal(right.codec.get_key(right.codec.context, r)) or
-                    !key.equal(foreignKey(l) orelse return error.InvalidRow))
-                    return error.InvalidRow;
-                snapshot.pair = .{ .left = l, .right = r };
+                    !sameKey(key, foreignKey(l))) return error.InvalidRow;
+                if (r) |row| {
+                    if (!key.?.equal(right.codec.get_key(right.codec.context, row))) return error.InvalidRow;
+                }
+                snapshot.pair = .{ .left = l, .right = if (kind == .left) r else r.? };
                 break;
             }
             return snapshot;
