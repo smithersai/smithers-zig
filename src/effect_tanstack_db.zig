@@ -23,12 +23,14 @@ pub const sqlite = @import("effect_tanstack_db/sqlite.zig");
 pub const sqlite_testing = @import("effect_tanstack_db/sqlite_conformance.zig");
 pub const query = @import("effect_tanstack_db/query.zig");
 const live = @import("effect_tanstack_db/live_query.zig");
+pub const Lookup = @import("effect_tanstack_db/lookup.zig").Lookup;
 pub const LiveQuery = live.LiveQuery;
 pub const WindowLoader = live.Loader;
 pub const WindowDemand = live.Demand;
 
 test {
     _ = @import("effect_tanstack_db/conformance.zig");
+    _ = @import("effect_tanstack_db/lookup_conformance.zig");
     _ = query;
     _ = @import("effect_tanstack_db/sqlite_wire.zig");
 }
