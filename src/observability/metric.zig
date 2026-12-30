@@ -133,3 +133,16 @@ test "metric instances isolate state and permit only bounded dimensions" {
     try std.testing.expectEqual(@as(u64, 0), try second.modifySeats(-1));
     try std.testing.expectError(error.SeatUnderflow, second.modifySeats(-1));
 }
+
+test "seat updates leave the gauge unchanged on overflow and underflow" {
+    var registry: Registry = .{};
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    _ = try registry.modifySeats(max);
+    _ = try registry.modifySeats(max);
+    try std.testing.expectEqual(std.math.maxInt(u64), try registry.modifySeats(1));
+    try std.testing.expectError(error.SeatOverflow, registry.modifySeats(1));
+    try std.testing.expectEqual(max, try registry.modifySeats(min));
+    try std.testing.expectError(error.SeatUnderflow, registry.modifySeats(min));
+    try std.testing.expectEqual(0, try registry.modifySeats(-max));
+}

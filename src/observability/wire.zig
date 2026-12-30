@@ -217,3 +217,59 @@ test "typed metric series and log records project to OTLP field names" {
     try std.testing.expectEqual(@as(i64, 13), projected.object.get("severityNumber").?.integer);
     try std.testing.expectEqualStrings("3000000", projected.object.get("timeUnixNano").?.string);
 }
+
+test "metric projection keeps counters cumulative and gauges instantaneous" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const snapshot = [_]metric.Point{
+        .{ .name = "loss", .kind = .counter, .value = std.math.maxInt(i64), .signal = .logs, .reason = .over_limit },
+        .{ .name = "seats", .kind = .gauge, .value = 0 },
+        .{ .name = "loss", .kind = .counter, .value = 1 << 63, .signal = .traces, .reason = .not_allowed },
+    };
+    const series = try metrics(scratch.allocator(), &snapshot, .{ .start_ms = 5, .now_ms = 8 });
+    try std.testing.expectEqual(2, series.len);
+    const sum = series[0].object.get("sum").?.object;
+    try std.testing.expect(sum.get("isMonotonic").?.bool);
+    try std.testing.expectEqual(2, sum.get("aggregationTemporality").?.integer);
+    const losses = sum.get("dataPoints").?.array.items;
+    try std.testing.expectEqual(2, losses.len);
+    const first = losses[0].object;
+    try std.testing.expectEqualStrings("5000000", first.get("startTimeUnixNano").?.string);
+    try std.testing.expectEqualStrings("8000000", first.get("timeUnixNano").?.string);
+    try std.testing.expectEqualStrings("9223372036854775807", first.get("asInt").?.string);
+    try std.testing.expect(!first.contains("asDouble"));
+    try std.testing.expectEqual(0x1p63, losses[1].object.get("asDouble").?.float);
+    try std.testing.expect(!losses[1].object.contains("asInt"));
+    const labels = losses[1].object.get("attributes").?.array.items;
+    try std.testing.expectEqual(2, labels.len);
+    try std.testing.expectEqualStrings("signal", labels[0].object.get("key").?.string);
+    try std.testing.expectEqualStrings("traces", labels[0].object.get("value").?.object.get("stringValue").?.string);
+    try std.testing.expectEqualStrings("reason", labels[1].object.get("key").?.string);
+    try std.testing.expectEqualStrings("not_allowed", labels[1].object.get("value").?.object.get("stringValue").?.string);
+
+    const gauge = series[1].object.get("gauge").?.object;
+    try std.testing.expect(!gauge.contains("isMonotonic"));
+    try std.testing.expect(!gauge.contains("aggregationTemporality"));
+    const seats = gauge.get("dataPoints").?.array.items;
+    try std.testing.expectEqual(1, seats.len);
+    try std.testing.expect(!seats[0].object.contains("startTimeUnixNano"));
+    try std.testing.expectEqualStrings("8000000", seats[0].object.get("timeUnixNano").?.string);
+    try std.testing.expectEqualStrings("0", seats[0].object.get("asInt").?.string);
+}
+
+test "metric projection rejects ambiguous instruments and unrepresentable time ranges" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const snapshot = [_]metric.Point{
+        .{ .name = "requests", .kind = .counter, .value = 1 },
+        .{ .name = "requests", .kind = .gauge, .value = 2 },
+    };
+    try std.testing.expectError(error.InvalidTelemetry, metrics(arena, &snapshot, .{ .start_ms = 0, .now_ms = 1 }));
+    const last_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
+    const one = snapshot[0..1];
+    _ = try metrics(arena, one, .{ .start_ms = last_ms, .now_ms = last_ms });
+    try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = 0, .now_ms = last_ms + 1 }));
+    try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = -1, .now_ms = 0 }));
+    try std.testing.expectError(error.InvalidTimestamp, metrics(arena, one, .{ .start_ms = 2, .now_ms = 1 }));
+}
