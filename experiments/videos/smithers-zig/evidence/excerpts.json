@@ -1,0 +1,95 @@
+{
+ "sha": "13f59ceaa09bf93155c110406efd59b457b342ad",
+ "excerpts": {
+  "host": {
+   "path": "src/gateway.zig",
+   "first": 158,
+   "lines": [
+    "        const host = authority.Authority.parse(request.host orelse \"\");",
+    "        if (host == null or !host.?.isAllowed(options.host, options.allowed_hosts, credentials == null)) {"
+   ]
+  },
+  "origin": {
+   "path": "src/gateway.zig",
+   "first": 165,
+   "lines": [
+    "        if (!authority.sameOrigin(host.?, request.origin, options.external_scheme orelse request.scheme)) {"
+   ]
+  },
+  "frame": {
+   "path": "src/gateway.zig",
+   "first": 228,
+   "lines": [
+    "            if (resolved.rpc() and !try carriesRpcRequest(allocator, options.serialization, body, max)) {"
+   ]
+  },
+  "unary": {
+   "path": "src/control.zig",
+   "first": 183,
+   "lines": [
+    "            try respond(arena, &output.writer, request, try mount.unary(arena, io, access, request));"
+   ]
+  },
+  "list": {
+   "path": "src/control.zig",
+   "first": 349,
+   "lines": [
+    "        const list = protocol.List.decode(request.payload) catch return died(arena);",
+    "        switch (try mount.service.list(arena, io, access, list)) {",
+    "            .fail => |fault| return failed(arena, fault),"
+   ]
+  },
+  "order": {
+   "path": "src/control/sql_catalog.zig",
+   "first": 88,
+   "lines": [
+    "                \"ORDER BY created DESC, source DESC, sequence DESC, run_id COLLATE BINARY DESC LIMIT ?9\","
+   ]
+  },
+  "plus_one": {
+   "path": "src/control/sql_catalog.zig",
+   "first": 101,
+   "lines": [
+    "            .{ .integer = @intCast(query.limit + 1) },"
+   ]
+  },
+  "has_more": {
+   "path": "src/control/sql_catalog.zig",
+   "first": 105,
+   "lines": [
+    "        return .{",
+    "            .entries = rows.entries.items[0..@min(rows.entries.items.len, query.limit)],",
+    "            .has_more = rows.entries.items.len > query.limit,",
+    "        };"
+   ]
+  },
+  "loop": {
+   "path": "src/control/read.zig",
+   "first": 117,
+   "lines": [
+    "            for (result.entries) |entry| {"
+   ]
+  },
+  "observe": {
+   "path": "src/control/read.zig",
+   "first": 123,
+   "lines": [
+    "                const summary = service.observe(arena, entry, launcher, filters) catch |err| switch (err) {"
+   ]
+  },
+  "get": {
+   "path": "src/control/read.zig",
+   "first": 152,
+   "lines": [
+    "        var read = service.store.get(entry.key.runId) catch |err| switch (err) {"
+   ]
+  },
+  "load": {
+   "path": "src/engine_store_sql.zig",
+   "first": 104,
+   "lines": [
+    "        .sqlite => \"SELECT revision, payload FROM smithers_native_state WHERE id = ?1\","
+   ]
+  }
+ }
+}

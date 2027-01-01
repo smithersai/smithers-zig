@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "current_package": "app",
+  "packages": [
+    { "path": "app", "targets": [
+      { "name": "compile", "rule": "ZigBuild", "kinds": ["build"],
+        "dependencies": [{ "pattern": "//lib:compile" }] },
+      { "name": "lint", "rule": "ZigFmt", "kinds": ["lint"] },
+      { "name": "test", "rule": "ZigTest", "kinds": ["test"],
+        "dependencies": [{ "pattern": ":compile" },
+                         { "pattern": ":lint", "kind": "gates" }] }
+    ] },
+    { "path": "lib", "targets": [
+      { "name": "compile", "rule": "ZigBuild", "kinds": ["build"] }
+    ] }
+  ]
+}

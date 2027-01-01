@@ -1,0 +1,73 @@
+WEBVTT
+
+1
+00:00:00.000 --> 00:00:05.100
+You are about to change a library. Which tests and builds sit on top of it?
+
+2
+00:00:05.100 --> 00:00:09.900
+smithers-zig can answer from a manifest, using two read-only commands.
+
+3
+00:00:09.900 --> 00:00:14.100
+Start with Zig 0.17.1. The project pins that exact version.
+
+4
+00:00:14.100 --> 00:00:17.800
+Run zig build, then ask the binary for its version.
+
+5
+00:00:17.800 --> 00:00:22.700
+The input is one JSON file. This one has two packages and four targets.
+
+6
+00:00:22.700 --> 00:00:27.000
+Every target has a name, a rule and the kinds of work it does.
+
+7
+00:00:27.000 --> 00:00:31.400
+Here the test depends on compile, and lint is marked as a gate.
+
+8
+00:00:31.400 --> 00:00:35.900
+index with the pattern //... lists every target in every package.
+
+9
+00:00:35.900 --> 00:00:39.700
+Each line is a label followed by the rule behind it.
+
+10
+00:00:39.700 --> 00:00:43.400
+graph prints each target with the edges leaving it.
+
+11
+00:00:43.400 --> 00:00:48.400
+Read upward: lib feeds app compile, which feeds the test. Lint is a gate.
+
+12
+00:00:48.400 --> 00:00:51.400
+First, the exit status is zero.
+
+13
+00:00:51.400 --> 00:00:56.700
+Second, the JSON output has three edges, matching three declared dependencies.
+
+14
+00:00:56.700 --> 00:01:01.100
+Third, the folder still holds only the manifest. No target ran.
+
+15
+00:01:01.100 --> 00:01:04.100
+Misspell one label to see a failure.
+
+16
+00:01:04.100 --> 00:01:09.100
+The command exits with status one and prints an error instead of a graph.
+
+17
+00:01:09.100 --> 00:01:14.000
+The message does not say which label is wrong, so keep manifests small.
+
+18
+00:01:14.000 --> 00:01:18.800
+Describe, list, trace, then check the exit status and the edge count.
